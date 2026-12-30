@@ -1,0 +1,13 @@
+/// `start_platform`: a platformer from the side: four stages of a ridge, made for its own hero and anew for every seed from the text `assets/ridge.level`.
+Package {
+    name: "start_platform"
+    entry: "start_platform.main"
+    caps: [.Scheduler]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "kit", caps: [.Scheduler] }, Dep { name: "par", caps: [.Scheduler] }, Dep { name: "logic", caps: [.Scheduler] }
+        Dep { name: "agent" }, Dep { name: "app" }, Dep { name: "gen" }, Dep { name: "mixer" }, Dep { name: "scene" }, Dep { name: "seed" }, Dep { name: "sprite" }, Dep { name: "ui" }
+        Dep { name: "art", allow_ffi: true }, Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bones_start", "bones_frame"] }
+}

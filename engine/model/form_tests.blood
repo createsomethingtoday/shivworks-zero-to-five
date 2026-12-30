@@ -1,0 +1,54 @@
+namespace model
+
+// Finished files: the same small thing, once sound and once with each fault, judged as a model that came from anywhere.
+
+fn finished(text: str, name: str) -> Report needs { std.tasks.Tasks } {
+    let (k, _) = found_in(text)
+    form(k.finish(Bake {}), name, true)
+}
+const STAND: str = """
+model stand
+base: box (0.6,0.05,0.6) at=(0,0.025,0) bevel=0 mat=oak
+post: cylinder 0.05 0.6 at=(0,0.35,0) bevel=0 mat=steel
+"""
+
+test "a finished model is sound, and hollow things and what hangs beside it are no fault" {
+    provide { std.tasks.PoolTasks } {
+        for more in ["", "cup: lathe [(0,0.7),(0.2,0.7),(0.2,0.9),(0.18,0.9),(0.18,0.72),(0,0.72)] smooth=0 at=(0,-0.05,0) mat=red", "bird: ball 0.05 at=(0.4,1,0) mat=red"] {
+            let r = finished("$STAND\n$more\n", "stand.glb")
+            if !(r.sound()) { dbg("$more: ${r.text(true)}") }
+            assert r.sound()
+        }
+        let r = finished("$STAND\nbird: ball 0.05 at=(0.4,1,0) mat=red\n", "stand.glb")
+        if !(r.text(true).contains("hangs in the air, touching nothing")) { dbg(r.text(true)) }
+        assert r.text(true).contains("hangs in the air, touching nothing")
+        if !(r.text(true).contains("\"bird_2\"")) { dbg(r.text(true)) }
+        assert r.text(true).contains("\"bird_2\"")
+    }
+}
+test "a finished model that is inside out, open, flickers or is 100 times too large is told of, with the place" {
+    provide { std.tasks.PoolTasks } {
+        let rows = [
+            ("flag: box (0.2,0.2,0.2) bevel=0 at=(0,0.75,0) mat=red flip=1", "stand.glb", "faces point inwards"),
+            ("flag: mesh points=[(-0.1,0.65,-0.1),(0.1,0.65,-0.1),(0.1,0.65,0.1),(-0.1,0.65,0.1),(0,0.9,0)] faces=[(0,1,2),(0,2,3),(1,0,4),(2,1,4),(3,2,4)] mat=red", "stand.glb", "a hole in \"flag_2\""),
+            ("flag: box (0.2,0.1,0.6) bevel=0 at=(0.2,0.05,0) mat=red", "stand.glb", "two colours in one plane"),
+            ("", "coin.glb", "a coin is usually about 0.03 m")
+        ]
+        for q in rows {
+            let r = finished("$STAND\n${q.0}\n", q.1)
+            if !(r.faults.len() == 1 && r.faults[0].text.contains(q.2)) { dbg("${q.2}: ${r.text(true)}") }
+            assert r.faults.len() == 1 && r.faults[0].text.contains(q.2)
+        }
+    }
+}
+test "a file that lies on its back, and one whose numbers are nowhere" {
+    let g = geo.box(math.Vec3.new(0.4, 0.4, 1.0))
+    for i in 0..g.vertex_count() { g.pos[i * 3 + 2] += 0.5 }
+    let r = form(geo.Model { meshes: [g.clone()] }, "part.stl", false)
+    if !(r.sound()) { dbg(r.text(true)) }
+    assert r.sound()
+    if !(r.text(true).contains("stands on z = 0")) { dbg(r.text(true)) }
+    assert r.text(true).contains("stands on z = 0")
+    g.pos[4] = std.f32.NAN
+    assert !form(geo.Model { meshes: [g.clone()] }, "part.stl", false).sound()
+}

@@ -1,0 +1,90 @@
+namespace sprite
+
+fn hero() -> Jumper { Jumper.new(16.0, 16.0, Feel {}, Walker { x: 0.0, y: 0.0 }) }
+fn side(rows: [str]) -> gen.Level {
+    let l = gen.Level.drawn([gen.Kind { letter: '.', name: "air" }, gen.Kind { letter: '#', name: "ground", flags: gen.SOLID }, gen.Kind { letter: '=', name: "plank", flags: gen.TOP }, gen.Kind { letter: '^', name: "thorns", flags: gen.HURTS }], rows)
+    l.side = true
+    for y in 0..l.h { for x in 0..l.w {
+        let c = l.at(x, y)
+        if c == '@' { l.start = (x, y) } else if c == '>' { l.goal = (x, y) } else if c == '*' || c == 'g' { l.spots.push(gen.Spot { id: "x", role: if c == 'g' { "foe" } else { "coin" }, name: if c == 'g' { "crab" } else { "coin" }, x, y, seed: seed.Seed.new(1) }) } else { continue }
+        l.put(x, y, '.')
+    } }
+    l
+}
+fn jumps(presses: [u8]) -> u64 { [p for p in presses if p & gen.JUMP != 0].len() }
+test "the reach of a hero is measured by letting it jump" {
+    let r = gen.Reach.measure(mut hero())
+    assert r.high == 3 && r.gap(0) >= 4 && r.gap(0) <= 6 && r.gap(3) < r.gap(0) && r.gap(-4) > r.gap(0) && r.gap(4) == 0 && !r.double
+    let twice = Jumper.new(16.0, 16.0, Feel { air_jumps: 1 }, Walker { x: 0.0, y: 0.0 })
+    assert gen.Reach.measure(mut twice).double
+}
+test "a level from the side is proved by playing it" {
+    let l = side(["....................", "....*...............", ".........==.........", "@......=....*...g..>", "#####..#######^^####", "#####..#######..####"])
+    let h = hero()
+    let p = l.play(mut h, true)
+    assert p.ok && p.presses.len() > 100
+    let again = hero()
+    assert l.replay(mut again, p.presses)
+    assert p.stuck.is_empty()
+    // It runs where one can run: one jump over the gap, one over the thorns, no more.
+    assert jumps(p.presses) == 2 && jumps(side(["............", "@...........", "#####......>", "############"]).play(mut hero(), false).presses) == 0
+    assert jumps(side(["............", "...........>", "@....#######", "############"]).play(mut hero(), false).presses) == 1
+    // Also to the left, where the goal lies behind it.
+    assert jumps(side(["............", ">..........@", "####..######", "####..######"]).play(mut hero(), false).presses) == 1
+    // Too wide for this hero, not for one that jumps farther.
+    let far = side(["..............", "..............", "@............>", "###........###"])
+    let q = far.play(mut hero(), false)
+    assert !q.ok && q.faults[0].contains("no way found to the goal at 13,2: the hero gets as far as 3,2")
+    assert far.play(mut Jumper.new(16.0, 16.0, Feel { jump: 80.0, speed: 220.0 }, Walker { x: 0.0, y: 0.0 }), false).ok
+}
+test "a pit that nobody gets out of is found, and what lies out of reach" {
+    let l = side(["...........*..", "..............", "..............", "..............", "@............>", "#####..#######", "#####..#######", "#####..#######", "#####..#######", "#####..#######", "##############"])
+    let p = l.play(mut hero(), true)
+    assert p.ok && p.stuck.len() == 2 && p.notes.any { n => n.contains("never gets away") }
+    assert p.notes.any { n => n.contains("coin at 11,0 cannot be reached") }
+    let low = side(["########", "@..g...>", "########"]).play(mut hero(), false)
+    assert low.ok && low.notes[0].contains("crab at 3,1 stands in a passage 1 cells high")
+}
+test "platform levels are made for this hero, and each can be played" {
+    // Half as long as the sample, for the time it takes.
+    let r = gen.parse(gen.RIDGE.replace("size=240x28", "size=130x28").replace("pieces=9..40", "pieces=5..40").replace("crab 3..6", "crab 1..2"))?
+    let (cellars, attics) = (0u32, 0u32)
+    for n in 1..=8u64 {
+        let l = r.make_for(seed.Seed.new(n), hero())
+        if !l.ok { dbg("seed $n: ${l.why}") }
+        assert l.ok && l.left_out.is_empty()
+        // A fresh hero, who knows nothing but the presses, gets to the goal.
+        assert l.replay(mut hero(), l.proof.presses)
+        assert jumps(l.proof.presses) * 60 < l.proof.presses.len()
+        for s in l.spots {
+            assert l.open(s.x, s.y)
+            if s.name == "coin" { assert l.proof.reached[(s.y * l.w + s.x).to_u64()] }
+            if s.name == "crab" { assert l.means(l.at(s.x, s.y + 1)) & (gen.SOLID | gen.TOP) != 0 && s.x >= 20 }
+            if s.name == "gem" { assert l.rooms[s.room.to_u64()].role == "secret" }
+        }
+        // The pieces follow the line of the tension: the quiet third is easier than the end.
+        let (calm, hard): (Vec<i32>, Vec<i32>) = ([], [])
+        for q in l.rooms { let part = (q.x + q.w / 2) * 6 * 100 / l.w; if q.role == "way" { if part > 270 && part < 330 { calm.push(q.tension) } else if part > 470 && part < 530 { hard.push(q.tension) } } }
+        if !calm.is_empty() && !hard.is_empty() { assert calm.fold(0i32) { a, x => a + x } * hard.len().to_i32() < hard.fold(0i32) { a, x => a + x } * calm.len().to_i32() }
+        for q in l.rooms { if q.role == "secret" { if q.y + 1 > l.rooms[0].y + l.rooms[0].h || l.means(l.at(q.x + 4, q.y - 1)) & gen.SOLID == 0 && l.at(q.x + 4, q.y + 3) == '#' { cellars += 1 } else { attics += 1 } } }
+    }
+    assert cellars > 0 && attics > 0
+}
+test "from the side: what is kept is passed, slices make the same level, and what cannot be is said" {
+    let keep = "keep bridge at=100,12\n  ..........\n  <........>\n  ##======##\nfill"
+    let r = gen.parse(gen.RIDGE.replace("\nfill", "\n$keep"))?
+    let b = r.builder_for(seed.Seed.new(5), hero())
+    let slices: u32 = 0
+    while b.step() { slices += 1 }
+    let l = b.finish()
+    if !l.ok { dbg(l.why.clone()) }
+    assert l.ok && slices > 20 && l.hash() == r.make_for(seed.Seed.new(5), hero()).hash()
+    for x in 0..10i32 { assert l.at(100 + x, 14) == (if x < 2 || x > 7 { '#' } else { '=' }) && l.at(100 + x, 13) == '.' }
+    // A hero that hardly jumps gets no wide gaps, or an honest answer.
+    let weak = Jumper.new(16.0, 16.0, Feel { jump: 20.0 }, Walker { x: 0.0, y: 0.0 })
+    let w = r.make_for(seed.Seed.new(5), weak)
+    assert w.ok || w.why.contains("the hero gets as far as")
+    assert r.make(seed.Seed.new(5)).why.contains("use make_for(seed, hero)") && gen.parse(gen.CAVE)?.make_for(seed.Seed.new(5), hero()).why.contains("use make(seed)")
+    let e = gen.parse(gen.RIDGE.replace("  <.....>\n  #######", "  <......\n  #######")) catch { gen.Bad { text } => { assert text.contains("seen from the side a drawing has a > in the last column"); return } }
+    assert e.pieces.is_empty()
+}

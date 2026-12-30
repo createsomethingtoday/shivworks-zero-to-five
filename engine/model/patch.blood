@@ -1,0 +1,236 @@
+namespace model
+
+// Walls of the second edition, `model NAME materials=2`: plaster, concrete and stone are laid in patches. A texture holds four of them, two plain and two
+// with a crack, whose edges all fit each other, turned by half a turn too, so any may lie beside any. Each part has patches of a size that suits it, and two alike cracks never
+// stand near each other.
+
+/// Sides that a patch may have, in metres: few, so that neighbouring parts of about one size have the same and run into each other.
+const PATCHES: [f32; 8] = [0.1, 0.15, 0.22, 0.32, 0.45, 0.65, 0.9, 1.2]
+/// Most patches on one part; a larger one gets larger patches.
+const MOST_PATCHES: f32 = 500.0
+/// The same where nobody asked for patches: every one of them is drawn in every picture of a game.
+const MOST_USED: f32 = 48.0
+
+/// The side of a patch on a part of this size: a crack is then about a sixth of its height, and no longer than half a metre on a wall.
+fn patch_side(size: math.Vec3, age: f32 = 0.0) -> f32 {
+    let (lo, hi) = (fmin(size.x, fmin(size.y, size.z)), fmax(size.x, fmax(size.y, size.z)))
+    let want = (size.x + size.y + size.z - lo - hi) * 0.4
+    let side = PATCHES[0]
+    for p in PATCHES { if (p - want).abs() < (side - want).abs() { side = p } }
+    fmax(side, (2.0 * (size.x * size.y + size.y * size.z + size.z * size.x) / if age > 0.0 { MOST_USED } else { MOST_PATCHES }).sqrt())
+}
+fn Pattern.patched(p: Pattern) -> bool { p is .Render || p is .Cast || p is .Hewn || p is .Daub || p is .Poured || p is .Weathered }
+/// Pixels a side of the pattern's textures where a bake asks for `n`: one with four patches needs more.
+fn Pattern.pixels(p: Pattern, n: u32) -> u32 { if p.patched() || p is .Timber { n * 2 } else { n } }
+/// Metres one repeat of the look covers on a part whose patches are `side` wide; for a look with patches, one patch.
+fn Finish.span(f: Finish, side: f32) -> f32 { if f.metres > 0.0 { f.metres } else { side } }
+
+/// Which of the four patches lies at a place of the grid, and whether it is turned by half a turn. The eight round it are all others, whatever the place; one with
+/// a crack may turn into a plain one. Four in such an order must come again two places on, at the same height: there they are turned, so that a crack looks new.
+fn patch_at(i: i32, j: i32, plane: i32, cracks: f32, seed: u32) -> (i32, bool) {
+    let k = wrap(i + j * 2 + plane + (seed % 4).to_i32(), 4)
+    // Steps of (2, 1) and (0, 2) lead from one to all of its kind; each turns it.
+    let b = (i - wrap(i, 2)) / 2
+    let a = (j - b - wrap(j - b, 2)) / 2
+    let turned = wrap(a + b, 2) == 1
+    if k % 2 == 0 { return (k, turned) }
+    let own = hash3(i, j, plane, seed) * 0.5 + 0.5
+    // The two of its kind that lie near and are turned the same way: of them only one has its crack.
+    let hidden = own >= cracks
+    for (x, y) in [(i + 2, j - 1), (i - 2, j + 1)] {
+        let other = hash3(x, y, plane, seed) * 0.5 + 0.5
+        if other < cracks && other < own { hidden = true }
+    }
+    (if hidden { k - 1 } else { k }, turned)
+}
+
+/// A corner of a face that is being cut into patches: `t` counts patches.
+@derive(Copy) struct Corner { p: math.Vec3, n: math.Vec3, t: math.Vec2, tint: math.Vec3, point: u32 }
+fn Corner.along(c: Corner, v: bool) -> f32 { if v { c.t.y } else { c.t.x } }
+/// Where the edge between two corners meets a line of the grid. Both faces at an edge get the very same point.
+fn meeting(a: Corner, b: Corner, v: bool, line: f32) -> Corner {
+    let first = a.p.x < b.p.x || a.p.x == b.p.x && (a.p.y < b.p.y || a.p.y == b.p.y && a.p.z < b.p.z)
+    let (x, y) = if first { (a, b) } else { (b, a) }
+    let s = (line - x.along(v)) / (y.along(v) - x.along(v))
+    let t = x.t.mix(y.t, s)
+    Corner { p: x.p.mix(y.p, s), n: x.n.mix(y.n, s).normalize_or_zero(), t: if v { v2(t.x, line) } else { v2(line, t.y) }, tint: x.tint.mix(y.tint, s), point: NONE }
+}
+/// Nearer to a line than this, in patches, is on it.
+const ON_LINE: f32 = 0.0001
+/// What of a flat, convex face lies below the line and what above.
+fn parted(face: [Corner], v: bool, line: f32) -> (Vec<Corner>, Vec<Corner>) {
+    let (low, high): (Vec<Corner>, Vec<Corner>) = ([], [])
+    for i in 0..face.len() {
+        let (a, b) = (face[i], face[(i + 1) % face.len()])
+        let (d, e) = (a.along(v) - line, b.along(v) - line)
+        if d < ON_LINE { low.push(a) }
+        if d > -ON_LINE { high.push(a) }
+        if d.abs() >= ON_LINE && e.abs() >= ON_LINE && (d < 0.0) != (e < 0.0) {
+            let c = meeting(a, b, v, line)
+            low.push(c)
+            high.push(c)
+        }
+    }
+    (low, high)
+}
+/// Most lines that cut one face.
+const MOST_LINES: f32 = 2000.0
+/// Cuts a face along every line of the grid that crosses it.
+fn striped(face: Vec<Corner>, v: bool) -> Vec<Vec<Corner>> {
+    let (lo, hi) = (std.f32.INFINITY, -std.f32.INFINITY)
+    for c in face {
+        lo = fmin(lo, c.along(v))
+        hi = fmax(hi, c.along(v))
+    }
+    // From a broken file come numbers that no count of lines reaches, and single steps no longer change.
+    if !(hi - lo < MOST_LINES) || !(lo.abs() < 1000000.0) { return [face.clone()] }
+    let out: Vec<Vec<Corner>> = []
+    let rest = face.clone()
+    let line = (lo + ON_LINE).floor() + 1.0
+    while line < hi - ON_LINE {
+        let (low, high) = parted(rest, v, line)
+        if low.len() > 2 { out.push(low) }
+        rest = high
+        line += 1.0
+    }
+    if rest.len() > 2 { out.push(rest) }
+    out
+}
+/// The whole number below; 0 for what is too far out to have one.
+fn below(x: f32) -> i32 { if x.abs() < 1000000.0 { x.floor().to_i32() } else { 0 } }
+/// Lays a face that is no wider than a patch along the two that have no crack, one above the other, which goes on for ever: nothing has to be cut.
+/// False for one that is wider both ways. `where` from 0 to 1: how far to the side.
+fn in_strip(mut face: Vec<Corner>, at: f32) -> bool {
+    let (lo, hi) = (face[0].t, face[0].t)
+    for c in face {
+        lo = lo.min(c.t)
+        hi = hi.max(c.t)
+    }
+    let d = hi.sub(lo)
+    if fmin(d.x, d.y) > 1.0 || !(fmax(d.x, d.y) < MOST_LINES) { return false }
+    let upright = d.x <= d.y
+    let room = 1.0 - fmin(d.x, d.y)
+    for i in 0..face.len() {
+        let t = face[i].t
+        let (x, y) = if upright { (t.x - lo.x, t.y) } else { (t.y - lo.y, t.x) }
+        face[i].t = v2((x + room * at) * 0.5, y * 0.5)
+    }
+    true
+}
+/// The triangle in pieces that lie in one patch each, with their texture places; `plane` tells the sides of a part apart.
+fn in_patches(tri: Vec<Corner>, plane: i32, cracks: f32, seed: u32) -> Vec<Vec<Corner>> {
+    let out: Vec<Vec<Corner>> = []
+    for s in striped(tri, false) { for q in striped(s, true) {
+        let mid = math.Vec2.ZERO
+        for c in q { mid = mid.add(c.t.scale(1.0 / q.len().to_f32())) }
+        let (k, turned) = patch_at(below(mid.x), below(mid.y), plane, cracks, seed)
+        let (from, to) = (v2(mid.x.floor(), mid.y.floor()), v2((k % 2).to_f32(), (k / 2).to_f32()))
+        out.push([Corner { t: (if turned { math.Vec2.ONE.sub(c.t.sub(from)) } else { c.t.sub(from) }).add(to).scale(0.5), ..c } for c in q])
+    } }
+    out
+}
+
+/// A crack as a line of places in its patch, with its width at each: a stem and a branch.
+const CRACK_A: [(f32, f32, f32); 9] = [(0.27, 0.80, 0.2), (0.33, 0.72, 0.8), (0.34, 0.63, 1.0), (0.41, 0.56, 0.9), (0.43, 0.46, 0.8), (0.51, 0.40, 0.6), (0.53, 0.32, 0.4), (0.60, 0.27, 0.2), (0.62, 0.22, 0.0)]
+const FORK_A: [(f32, f32, f32); 4] = [(0.41, 0.56, 0.7), (0.50, 0.58, 0.5), (0.56, 0.64, 0.3), (0.63, 0.65, 0.0)]
+const CRACK_B: [(f32, f32, f32); 6] = [(0.78, 0.30, 0.0), (0.71, 0.36, 0.5), (0.67, 0.44, 0.9), (0.58, 0.47, 0.8), (0.52, 0.55, 0.4), (0.49, 0.62, 0.0)]
+const FORK_B: [(f32, f32, f32); 3] = [(0.67, 0.44, 0.6), (0.70, 0.52, 0.3), (0.68, 0.58, 0.0)]
+/// How much of a crack is at a place: 1 in its middle. `wide` and `fine`, the width of a pixel, in patches.
+fn cracked(line: [(f32, f32, f32)], x: f32, y: f32, wide: f32, fine: f32) -> f32 {
+    let most: f32 = 0.0
+    for i in 1..line.len() {
+        let (a, b) = (line[i - 1], line[i])
+        let (ab, ap) = (v2(b.0 - a.0, b.1 - a.1), v2(x - a.0, y - a.1))
+        let s = unit(ap.dot(ab) / ab.length_sq())
+        let half = mix(a.2, b.2, s) * wide * 0.5
+        most = fmax(most, unit((half - ap.sub(ab.scale(s)).length()) / fine + 0.5) * fmin(half * 2.0 / fine, 1.0))
+    }
+    most
+}
+/// The crack of the patch that a place of the texture lies in: 0 in a plain one, and near every edge.
+fn crack_at(u: f32, v: f32, wide: f32, bend: math.Vec2) -> f32 {
+    let (a, b) = ((u * 2.0).floor(), (v * 2.0).floor())
+    if a < 0.5 { return 0.0 }
+    let x = u * 2.0 - a + (bend.x - 0.5) * 0.045
+    let y = v * 2.0 - b + (bend.y - 0.5) * 0.045
+    // The four lines and a margin: outside there is none.
+    if x < 0.25 || x > 0.8 || y < 0.2 || y > 0.82 { return 0.0 }
+    if b < 0.5 { fmax(cracked(CRACK_A, x, y, wide, 0.009), cracked(FORK_A, x, y, wide, 0.009)) } else { fmax(cracked(CRACK_B, x, y, wide, 0.009), cracked(FORK_B, x, y, wide, 0.009)) }
+}
+/// `tile_fractal` and `tile_noise` about 0 that look the same after half a turn: what all patches share, or a turned one would not fit its neighbours.
+fn even_fractal(x: f32, y: f32, px: i32, py: i32, seed: u32) -> f32 { (tile_fractal(x, y, px, py, seed) + tile_fractal(1.0 - x, 1.0 - y, px, py, seed) - 1.0) * 0.7071 }
+fn even_noise(x: f32, y: f32, px: i32, py: i32, seed: u32) -> f32 { (tile_noise(x, y, px, py, seed) + tile_noise(1.0 - x, 1.0 - y, px, py, seed) - 1.0) * 0.7071 }
+/// Clouds or lumps about 0 at a place `x`, `y` of patch `k`: at its edges those that all four share, further in its own, so that a plain wall has no beat.
+fn own_clouds(x: f32, y: f32, k: u32, px: i32, py: i32, seed: u32) -> f32 {
+    let w = step(0.0, 0.22, fmin(fmin(x, 1.0 - x), fmin(y, 1.0 - y)))
+    // Two that have nothing in common, mixed, are flatter than either.
+    let level = 1.0 / (w * w + (1.0 - w) * (1.0 - w)).sqrt()
+    // Most of a patch is only its own.
+    let shared = if w < 1.0 { even_fractal(x, y, px, py, seed) * (1.0 - w) } else { 0.0 }
+    (shared + (tile_fractal(x, y, px, py, seed + 100 + k * 13) - 0.5) * w) * level
+}
+/// `own_clouds` along one row of a patch: it is asked for at every fourth pixel of a wall, and costs a tenth so.
+struct Clouds { y: f32, own: [Lane; 4], there: [Lane; 4], back: [Lane; 4] }
+fn octaves(y: f32, px: i32, py: i32, seed: u32) -> [Lane; 4] { [Lane.of(y, px, py, seed), Lane.of(y, px * 2, py * 2, seed + 1), Lane.of(y, px * 4, py * 4, seed + 2), Lane.of(y, px * 8, py * 8, seed + 3)] }
+fn along(l: [Lane; 4], x: f32) -> f32 { (l[0].of_u(x) * 8.0 + l[1].of_u(x) * 4.0 + l[2].of_u(x) * 2.0 + l[3].of_u(x)) / 15.0 }
+fn Clouds.of(y: f32, k: u32, px: i32, py: i32, seed: u32) -> Clouds {
+    Clouds { y, own: octaves(y, px, py, seed + 100 + k * 13), there: octaves(y, px, py, seed), back: octaves(1.0 - y, px, py, seed) }
+}
+fn Clouds.at(c: Clouds, x: f32) -> f32 {
+    let w = step(0.0, 0.22, fmin(fmin(x, 1.0 - x), fmin(c.y, 1.0 - c.y)))
+    let level = 1.0 / (w * w + (1.0 - w) * (1.0 - w)).sqrt()
+    let shared = if w < 1.0 { (along(c.there, x) + along(c.back, 1.0 - x) - 1.0) * 0.7071 * (1.0 - w) } else { 0.0 }
+    (shared + (along(c.own, x) - 0.5) * w) * level
+}
+/// A pore of air in concrete: few, and in groups.
+fn pore_at(x: f32, y: f32) -> f32 {
+    let some = step(0.58, 0.68, tile_noise(x, y, 7, 7, 27))
+    if some <= 0.0 { 0.0 } else { (1.0 - step(0.05, 0.13, tile_cells(x, y, 15, 9).0)) * some }
+}
+/// Brightness, height in texture widths and extra roughness of a pattern with patches, as `Pattern.at` gives them for the others.
+fn Pattern.patch(p: Pattern, u: f32, v: f32) -> (f32, f32, f32) {
+    let (i, j) = ((u * 2.0).floor(), (v * 2.0).floor())
+    let (x, y) = (u * 2.0 - i, v * 2.0 - j)
+    let bend = if i < 0.5 { math.Vec2.ZERO } else { v2(tile_noise(u * 2.0, v * 2.0, 16, 16, 61), tile_noise(u * 2.0, v * 2.0, 16, 16, 62)) }
+    p.patch_with(u, v, p.lumps(x, y, (i + j * 2.0).to_u32()), Grain { fine: even_noise(x, y, 60, 60, 14), pits: if p is .Render || p is .Cast { 0.0 } else { even_noise(x, y, 26, 26, 33) }, bend })
+}
+/// What is finest in a pattern with patches: sand, pits, and how a crack wavers.
+@derive(Copy) struct Grain { fine: f32, pits: f32, bend: math.Vec2 }
+/// The grain along one row, `y` of its patches.
+struct Grains { fine: [Lane; 2], pits: [Lane; 2], bend: [Lane; 2] }
+fn Grains.of(y: f32) -> Grains {
+    Grains { fine: [Lane.of(y, 60, 60, 14), Lane.of(1.0 - y, 60, 60, 14)], pits: [Lane.of(y, 26, 26, 33), Lane.of(1.0 - y, 26, 26, 33)], bend: [Lane.of(y, 16, 16, 61), Lane.of(y, 16, 16, 62)] }
+}
+fn Grains.at(g: Grains, x: f32) -> Grain {
+    Grain { fine: (g.fine[0].of_u(x) + g.fine[1].of_u(1.0 - x) - 1.0) * 0.7071, pits: (g.pits[0].of_u(x) + g.pits[1].of_u(1.0 - x) - 1.0) * 0.7071, bend: v2(g.bend[0].of_u(x), g.bend[1].of_u(x)) }
+}
+/// The widest unevenness of a pattern with patches at a place of patch `k`: waves of the trowel, clouds of cement, lumps of stone.
+fn Pattern.lumps(p: Pattern, x: f32, y: f32, k: u32) -> f32 {
+    let (px, py, seed) = p.lumpy()
+    own_clouds(x, y, k, px, py, seed)
+}
+/// How many lumps a patch has along and across, and their seed.
+fn Pattern.lumpy(p: Pattern) -> (i32, i32, u32) { if p is .Render { (3, 5, 12) } else if p is .Cast { (3, 3, 23) } else { (6, 6, 12) } }
+/// The same where its `lumps` and its grain are known.
+fn Pattern.patch_with(p: Pattern, u: f32, v: f32, lump: f32, g: Grain) -> (f32, f32, f32) {
+    let (i, j) = ((u * 2.0).floor(), (v * 2.0).floor())
+    let (x, y) = (u * 2.0 - i, v * 2.0 - j)
+    let fine = g.fine
+    if p is .Render {
+        // Trowelled flat: long, low waves, and grains of sand.
+        let wave = lump
+        let crack = crack_at(u, v, 0.010, g.bend)
+        (unit(0.93 + wave * 0.10 + fine * 0.035 - crack * 0.24), wave * 0.0035 + fine * 0.00025 - crack * 0.0012, fine * 0.06)
+    } else if p is .Cast {
+        // Clouds of lighter and darker cement, and the pores of air that stood at the boards.
+        let cloud = lump
+        let pore = fmax(pore_at(x, y), pore_at(1.0 - x, 1.0 - y))
+        let crack = crack_at(u, v, 0.009, g.bend)
+        (unit(0.88 + cloud * 0.22 + fine * 0.05 - pore * 0.22 - crack * 0.26), cloud * 0.0010 + fine * 0.00025 - pore * 0.0012 - crack * 0.0012, fine * 0.06)
+    } else {
+        // Dressed stone: lumps as large as a hand, pits, short cracks.
+        let pit = step(0.15, 0.27, g.pits)
+        let crack = crack_at(u, v, 0.013, g.bend)
+        (unit(0.82 + lump * 0.42 + fine * 0.07 - pit * 0.07 - crack * 0.26), lump * 0.011 + fine * 0.0004 - pit * 0.0012 - crack * 0.0022, 0.0)
+    }
+}

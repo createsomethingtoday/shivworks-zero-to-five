@@ -1,0 +1,662 @@
+namespace model
+
+/// Usual longest side in metres of things people model, to notice slips of scale.
+const USUAL: str = "chair 1 table 1.8 lantern 0.4 sword 1.1 chest 0.9 crate 1 barrel 1 car 4.5 truck 8 ship 30 boat 6 house 10 tower 20 castle 40 tree 8 robot 2.5 dragon 6 guitar 1 camera 0.2 teapot 0.3 mug 0.12 bottle 0.3 spaceship 25 plane 12 helicopter 12 bicycle 1.8 motorbike 2.2 person 1.8 dog 0.9 cat 0.6 horse 2.4 fish 0.5 lamp 0.6 street_lamp 5 clock 0.4 book 0.25 key 0.08 coin 0.03 shield 0.9 axe 1 hammer 0.4 cannon 2.5 windmill 14 bridge 20 bench 1.6 bed 2.1 phone 0.15 hydrant 0.8 mushroom 0.2 anvil 0.7 cart 2.5 train 15 rocket 30 drone 0.5 helmet 0.35 throne 2 well 2.2 cabinet 1.5 cupboard 1.5 wardrobe 2 sofa 2"
+
+/// The report shows so many faults, and of each so many places.
+const MOST_FAULTS: u64 = 12
+const MOST_PLACES: u64 = 2
+
+/// One fault, or one odd thing, however many copies of a line have it.
+pub struct Finding {
+    /// The kind, the lines of the recipe, what to do.
+    pub text: str
+    /// Every place where it is so, one a line.
+    pub places: Vec<str> = []
+}
+/// What `report` found in a model.
+pub struct Report {
+    /// Size, parts, triangles, materials.
+    pub about: str
+    /// What wants fixing.
+    pub faults: Vec<Finding> = []
+    /// What is odd, and may be meant.
+    pub notes: Vec<Finding> = []
+    /// Lines with `must` that hold.
+    pub kept: u64 = 0
+    /// What it was looked at for: said when nothing is wrong.
+    pub good: str = SOUND
+}
+/// What a sound model was looked at for.
+pub const SOUND: str = "closed, facing out, nothing floating, no flicker"
+pub fn Report.sound(r: Report) -> bool { r.faults.len() == 0 }
+/// The report in words: `!` begins a fault, `-` a note. `long` leaves nothing out and lists every place.
+pub fn Report.text(r: Report, long: bool) -> str {
+    let o: Vec<str> = [r.about.clone()]
+    told_of(r.faults, "!", long, mut o)
+    told_of(r.notes, "-", long, mut o)
+    if r.sound() { o.push("sound: ${r.good}${if r.kept == 0 { "" } else if r.kept == 1 { "; 1 promise kept" } else { "; ${r.kept} promises kept" }}") }
+    std.text.join(o, "\n")
+}
+fn told_of(list: [Finding], mark: str, long: bool, mut o: Vec<str>) {
+    for i in 0..list.len() {
+        if !long && i >= MOST_FAULTS {
+            o.push("$mark and ${list.len() - i} more, see --long")
+            return
+        }
+        o.push("$mark ${list[i].text}")
+        if long { for p in list[i].places { o.push("    $p") } }
+    }
+}
+//# Looking at a model
+/// What is wrong or odd about a model, and its size, in few words. Lines that start with `!` want fixing. `report` gives it in pieces.
+pub fn check(k: Kit) -> str { report(k).text(false) }
+
+/// Things found on parts, gathered by the lines that made these.
+priv struct Tally { rows: Vec<(u64, Vec<u64>)> = [] }
+fn Tally.add(mut t: Tally, k: Kit, part: u64) {
+    for r in mut t.rows { if same_line(k.parts[r.0].origin, k.parts[part].origin) {
+        r.1.push(part)
+        return
+    } }
+    t.rows.push((part, [part]))
+}
+/// `line 7`, or `parts/wheel.txt line 7`.
+fn Origin.at(o: Origin) -> str { if o.file.is_empty() { "line ${o.line}" } else { "${o.file} line ${o.line}" } }
+/// A part as it is written, with its line.
+fn Kit.wrote(k: Kit, i: u64) -> str {
+    let o = k.parts[i].origin
+    if o.line == 0 { "`${k.parts[i].name}`" } else { "`${o.name}` (${o.at()})" }
+}
+fn times(n: u64) -> str { if n > 1 { " x$n" } else { "" } }
+fn between(lo: f32, hi: f32) -> str { if fine(lo) == fine(hi) { fine(hi) } else { "${fine(lo)} to ${fine(hi)}" } }
+/// A length in few digits, but never 0 for something.
+fn fine(x: f32) -> str {
+    let k: f32 = 100.0
+    while k < 1000000.0 && x.abs() * k < 9.5 && x != 0.0 { k *= 10.0 }
+    digits((x * k).round() / k + 0.0)
+}
+fn spot(p: math.Vec3) -> str { "(${std.text.join([if x.abs() < 0.0005 { "0" } else { fine(x) } for x in [p.x, p.y, p.z]], ",")})" }
+fn middle_of(b: math.Aabb) -> math.Vec3 { b.min.add(b.max).scale(0.5) }
+
+/// Everything `check` tells, in pieces.
+pub fn report(k: Kit) -> Report {
+    let s = Held.of(k)
+    let whole = s.bounds()
+    let d = whole.max.sub(whole.min)
+    let size = fmax(d.length(), 0.000001)
+    let (count, tris) = (0u64, 0u64)
+    for b in s.body {
+        tris += b.faces()
+        if b.faces() > 0 { count += 1 }
+    }
+    let looks = k.sharing().mats.len()
+    let r = Report { about: "size ${round2(d.x)} x ${round2(d.y)} x ${round2(d.z)} m (x y z), $count parts, $tris triangles, $looks materials" }
+    let long = d.x.max(d.y).max(d.z)
+    if long > 500.0 { r.fault("larger than 500 m: are the numbers metres?") }
+    if long < 0.01 { r.fault("smaller than 1 cm: are the numbers metres?") }
+    if usual(k.name) is .Some(q) { if long > q.1 * 5.0 || long < q.1 / 5.0 { r.fault("a ${q.0} is usually about ${digits(q.1)} m, this one is ${round2(long)} m") } }
+    if whole.min.y.abs() > size * 0.01 { r.note("the lowest point is ${round2(whole.min.y.abs())} m ${if whole.min.y < 0.0 { "below" } else { "above" }} y=0; to stand it there: `model NAME ground=yes`") }
+    k.namesakes(mut r)
+    let mid = middle_of(whole)
+    if v2(mid.x, mid.z).length() > size * 0.2 { r.note("off centre by (${round2(mid.x)}, ${round2(mid.z)}) in x and z") }
+    // Bodies as they were made: standing them in the model may turn them inside out and back.
+    let open: Vec<u64> = Vec.filled(k.parts.len(), 0u64)
+    let (holes, turned) = (Tally {}, Tally {})
+    for i in 0..k.parts.len() {
+        let b = k.parts[i].body
+        if b.faces() == 0 { continue }
+        open[i] = b.open_edges()
+        if open[i] > 0 { holes.add(k, i) } else if b.volume() < 0.0 { turned.add(k, i) }
+    }
+    for h in holes.rows {
+        let (lo, hi) = (std.u64.MAX, 0u64)
+        for i in h.1 {
+            lo = std.num.min(lo, open[i])
+            hi = std.num.max(hi, open[i])
+        }
+        r.faults.push(Finding { text: "open edges, so light and physics leak: ${k.wrote(h.0)}${times(h.1.len())}, ${if lo == hi { "$hi" } else { "$lo to $hi" }} of them", places: ["${k.parts[i].name} at ${spot(middle_of(s.box[i]))}: ${open[i]}" for i in h.1] })
+    }
+    for h in turned.rows { r.faults.push(Finding { text: "faces point inwards: ${k.wrote(h.0)}${times(h.1.len())}; add flip=1", places: ["${k.parts[i].name} at ${spot(middle_of(s.box[i]))}" for i in h.1] }) }
+    // Which parts touch: overlapping boxes, then real distance between surfaces.
+    let reach = touch_reach(whole)
+    let group = s.groups(reach)
+    let held = s.held(group, reach)
+    for l in s.loose(k, group, held) { r.faults.push(k.floating(s, l)) }
+    k.adrift(s, reach, mut r)
+    k.flicker(mut r)
+    k.crossed(s, open, mut r)
+    k.slipped(mut r)
+    k.buried(s, open, mut r)
+    k.doubles(s, mut r)
+    k.collides(s, mut r)
+    k.judge(s, mut r)
+    // Walls thinner than the eye or a shadow map can hold.
+    let least: Vec<f32> = Vec.filled(k.parts.len(), std.f32.MAX)
+    let thin = Tally {}
+    for i in 0..k.parts.len() {
+        let b = s.body[i]
+        let stride = b.faces() / 60 + 1
+        for f in 0..b.faces() {
+            if f % stride != 0 { continue }
+            let n = b.normal(f)
+            if n.length_sq() < 0.5 { continue }
+            let h = s.tree[i].ray(b.centre(f).sub(n.scale(size * 0.00002)), n.neg(), size, false)
+            if h.0 > 0.0 && b.normal(h.1.to_u64()).dot(n) < -0.9 { least[i] = fmin(least[i], h.0) }
+        }
+        if least[i] < size * 0.0012 { thin.add(k, i) }
+    }
+    if thin.rows.len() > 0 {
+        let names: Vec<str> = []
+        let places: Vec<str> = []
+        for h in thin.rows {
+            let w = std.f32.MAX
+            for i in h.1 {
+                w = fmin(w, least[i])
+                places.push("${k.parts[i].name} at ${spot(middle_of(s.box[i]))}: ${fine(least[i] * 1000.0)} mm")
+            }
+            names.push("${k.wrote(h.0)}${times(h.1.len())} ${fine(w * 1000.0)} mm")
+        }
+        r.notes.push(Finding { text: "very thin for a model of this size: ${some(names, 4)}", places })
+    }
+    if tris > 60000 { r.note("heavy: $tris triangles; lower `style detail`, raise a blob's cell, or use lods()") }
+    if looks > 12 { r.note("$looks materials mean that many draw calls; reuse a few") }
+    r
+}
+/// What a name says that it is, and how long such a thing usually is.
+fn usual(name: str) -> Option<(str, f32)> {
+    let words = USUAL.split(" ")
+    let named = words_of(name)
+    // The last word says what it is, the ones before it which kind: a house key is a key.
+    let known = NONE.to_u64()
+    for n in 0..named.len() { for i in 0..words.len() / 2 { if words[i * 2] == named[n] || n > 0 && words[i * 2] == "${named[n - 1]}_${named[n]}" { known = i } } }
+    if known < words.len() { .Some((words[known * 2].replace("_", " "), num(words[known * 2 + 1]))) } else { .None }
+}
+/// The words in a name such as `red_car2`.
+fn words_of(name: str) -> Vec<str> {
+    let o: Vec<str> = []
+    let was = false
+    for i in 0..name.len() {
+        let c = name.byte(i) | 32
+        let is = c >= 'a' && c <= 'z'
+        if is && !was { o.push("") }
+        if is {
+            let at = o.len() - 1
+            o[at].push(std.text.from_scalar(c.to_u32()))
+        }
+        was = is
+    }
+    o
+}
+/// Two lines that call their part the same: a line that names it can only mean one of them.
+fn Kit.namesakes(k: Kit, mut r: Report) {
+    let first: Map<str, u64> = Map.new()
+    let told: Vec<str> = []
+    for i in 0..k.parts.len() {
+        let p = k.parts[i]
+        if p.origin.line == 0 || p.name.is_empty() { continue }
+        let .Some(j) = first.lookup(p.name) else {
+            first.insert(p.name.clone(), i)
+            continue
+        }
+        if same_line(k.parts[j].origin, p.origin) || told.contains(p.origin.name) { continue }
+        told.push(p.origin.name.clone())
+        r.note("two parts are called `${p.origin.name}` (${k.parts[j].origin.at()} and ${p.origin.at()}): give each a name of its own, or on=, cut and edit cannot tell them apart")
+    }
+}
+fn Report.fault(mut r: Report, text: str) { r.faults.push(Finding { text: text.clone() }) }
+fn Report.note(mut r: Report, text: str) { r.notes.push(Finding { text: text.clone() }) }
+
+/// Parts of which some pieces are held and others hang in the air, as the outer letters of a flat text on a round body do.
+fn Kit.adrift(k: Kit, s: Held, reach: f32, mut r: Report) {
+    let told: Vec<u64> = []
+    for i in 0..k.parts.len() {
+        if !s.solid(i) || k.parts[i].skinned || told.any({ t => same_line(k.parts[t].origin, k.parts[i].origin) }) { continue }
+        let (id, n) = s.body[i].shells()
+        if n < 2 || n > 64 { continue }
+        let pieces = [Solid {} for _j in 0..n]
+        // Per corner: the piece it was last copied to, and its number there. Two pieces may share one.
+        let where_: Vec<(u32, u32)> = Vec.filled(s.body[i].p.len(), (NONE, 0u32))
+        for f in 0..s.body[i].faces() {
+            let h = id[f].to_u64()
+            for c in s.body[i].at[f]..s.body[i].at[f + 1] {
+                let q = s.body[i].idx[c.to_u64()].to_u64()
+                if where_[q].0 != id[f] {
+                    where_[q] = (id[f], pieces[h].p.len().to_u32())
+                    pieces[h].p.push(s.body[i].p[q])
+                }
+                pieces[h].idx.push(where_[q].1)
+            }
+            pieces[h].at.push(pieces[h].idx.len().to_u32())
+            pieces[h].mat.push(s.body[i].mat[f])
+        }
+        let (tree, box) = ([b.tree() for b in pieces], [b.bounds() for b in pieces])
+        // Those that touch another part or the ground, then all that hang on them.
+        let floor = s.bounds().min.y
+        let near = [j for j in 0..k.parts.len() if j != i && s.solid(j) && box_gap(s.box[i], s.box[j]) <= reach]
+        let all = [a for a in 0..pieces.len()]
+        let held = [box[a].min.y - floor <= reach || near.any({ j => touches(pieces[a], tree[a], box[a], s.body[j], s.tree[j], s.box[j], reach) }) for a in 0..pieces.len()]
+        if !held.any({ h => h }) { continue }
+        let more = true
+        while more {
+            more = false
+            for a in 0..pieces.len() { if !held[a] && all.any({ b => held[b] && touches(pieces[a], tree[a], box[a], pieces[b], tree[b], box[b], reach) }) {
+                held[a] = true
+                more = true
+            } }
+        }
+        let off = [a for a in 0..pieces.len() if !held[a]]
+        if off.is_empty() { continue }
+        told.push(i)
+        r.faults.push(Finding { text: "partly in the air: ${off.len()} of the $n pieces of ${k.wrote(i)} touch nothing; sink it in deeper, make it smaller or place its pieces one by one", places: ["${k.parts[i].name}, a piece at ${spot(middle_of(box[a]))}" for a in off] })
+    }
+}
+/// What lines asked for and did not get.
+fn Kit.slipped(k: Kit, mut r: Report) {
+    for s in k.slips {
+        let at = Origin { line: s.line, file: s.file.clone() }.at()
+        // The parts of that line, or the one that it cuts.
+        let mine: Vec<u64> = if s.what is .Cut || s.what is .Late { [s.part.to_u64()] } else { [i for i in 0..k.parts.len() if k.parts[i].origin.line == s.line && k.parts[i].origin.file == s.file] }
+        let who = if mine.is_empty() || k.parts[mine[0]].origin.name.is_empty() { at.clone() } else { "`${k.parts[mine[0]].origin.name}` ($at)" }
+        match s.what {
+            .Wide => if s.got <= 0.0 { r.fault("one of its sides is 0 m, so there is no room for an edge: $who; give every side a size, 0.002 for a thin sheet, or write bevel=0 to leave it flat") } else { r.fault("its edges leave no flat side: $who, ${fine(s.asked)} m wide where at most ${fine(s.got)} m fit, half of the thinnest side; write bevel=${fine(s.got * 0.2)}, or round=${fine(s.got * 0.99)} for a side that is all round") }
+            .Short => r.fault("no height given, so it is ${digits(s.got)} m high: $who; write the height after the radius, or h=${digits(s.got)} when that is meant")
+            .Late => r.fault("an edge that is made stays: $who has its bevel from the line that makes it, so 0 does nothing on `edit`; write bevel=0 there")
+            .Cut => {
+                if s.got == 0.0 { r.fault("this cut touches nothing: $who; its at= counts like that of any part, from the middle of the group it stands in") }
+            }
+        }
+    }
+}
+/// Parts that lie wholly inside of others, so that nobody can see them. A row with most of its copies in sight is meant.
+fn Kit.buried(k: Kit, s: Held, open: [u64], mut r: Report) {
+    let n = k.parts.len()
+    let hair = s.long() * 0.0001
+    let clear = [f.mat.opacity < 1.0 || f.mat.transmission > 0.0 || !(f.mat.alpha is .Opaque) for f in k.finishes]
+    let shut = [s.solid(i) && open[i] == 0 && !k.parts[i].skinned && !s.body[i].mat.any({ m => clear[m.to_u64()] }) && s.body[i].volume() > 0.0 for i in 0..n]
+    // The first body around each part, or n.
+    let into: Vec<u64> = Vec.filled(n, n)
+    for i in 0..n {
+        if !s.solid(i) || k.parts[i].skinned { continue }
+        let near = [j for j in 0..n if j != i && shut[j] && box_gap(s.box[i], s.box[j]) == 0.0 && k.mover(i) == k.mover(j)]
+        into[i] = s.hidden(i, near, hair) ?? n
+    }
+    let told: Vec<u64> = []
+    for i in 0..n {
+        if into[i] == n || told.any({ t => same_line(k.parts[t].origin, k.parts[i].origin) }) { continue }
+        told.push(i)
+        let all = [j for j in 0..n if j == i || s.solid(j) && same_line(k.parts[j].origin, k.parts[i].origin)]
+        let lost = [j for j in all if into[j] < n]
+        if lost.len() * 2 < all.len() { continue }
+        let how = if all.len() == 1 { "" } else if lost.len() == all.len() { " x${all.len()}" } else { ", ${lost.len()} of its ${all.len()} copies," }
+        r.faults.push(Finding { text: "buried: ${k.wrote(i)}$how lies wholly inside ${k.wrote(into[i])}, ${fine(s.depth(i, into[i]))} m below its surface, so nobody ever sees it; make it larger, move it out or leave it away", places: ["${k.parts[j].name} at ${spot(middle_of(s.box[j]))} inside ${k.parts[into[j]].name}" for j in lost] })
+    }
+}
+/// Parts that lie twice in one place: twice the work for the same picture.
+fn Kit.doubles(k: Kit, s: Held, mut r: Report) {
+    let n = k.parts.len()
+    let hair = fmax(s.long() * 0.00005, 0.000001)
+    let told: Vec<u64> = []
+    for i in 0..n { for j in 0..i {
+        if !s.solid(i) || !s.solid(j) || s.body[i].p.len() != s.body[j].p.len() { continue }
+        if s.box[i].min.distance(s.box[j].min) > hair || s.box[i].max.distance(s.box[j].max) > hair || k.mover(i) != k.mover(j) { continue }
+        if s.body[i].p.any({ p => s.tree[j].nearest(p, hair * 2.0).0 > hair }) || s.body[j].p.any({ p => s.tree[i].nearest(p, hair * 2.0).0 > hair }) { continue }
+        if told.any({ t => same_line(k.parts[t].origin, k.parts[i].origin) }) { continue }
+        told.push(i)
+        let twin = same_line(k.parts[i].origin, k.parts[j].origin)
+        r.faults.push(Finding { text: "twice in one place: ${k.wrote(i)}${if twin { ", two of its copies" } else { " and ${k.wrote(j)}" }}; leave one away${if twin { ", or take the line out of its mirror or loop" } else { "" }}", places: ["${k.parts[j].name} and ${k.parts[i].name} at ${spot(middle_of(s.box[i]))}"] })
+    } }
+}
+/// What a clip moves together with this part: the nearest part above it, or itself, that one turns.
+fn Kit.mover(k: Kit, i: u64) -> i32 {
+    let j = i.to_i32()
+    while j >= 0 && !k.parts[j.to_u64()].moves { j = k.parts[j.to_u64()].parent }
+    j
+}
+fn Held.long(s: Held) -> f32 {
+    let b = s.bounds()
+    b.max.sub(b.min).length()
+}
+/// The first of these bodies that a part lies in, when its whole surface lies inside of them by more than a hair.
+fn Held.hidden(s: Held, i: u64, near: [u64], hair: f32) -> Option<u64> {
+    if near.is_empty() { return .None }
+    let q = s.body[i]
+    let first: Option<u64> = .None
+    // Points at most a twentieth of the part apart: between two bodies that hide its ends, a long side may be in plain view.
+    let step = fmax(s.box[i].max.sub(s.box[i].min).length() * 0.05, hair)
+    for f in 0..q.faces() {
+        let up = q.normal(f).scale(hair)
+        let c = q.face(f)
+        let (a, b, d) = (q.p[c[0].to_u64()], q.p[c[1].to_u64()], q.p[c[2].to_u64()])
+        let n = std.num.clamp((fmax(a.distance(b), fmax(b.distance(d), d.distance(a))) / step).ceil().to_u64(), 2u64, 24u64)
+        for x in 0..=n { for y in 0..=n - x {
+            let at = a.add(b.sub(a).scale(x.to_f32() / n.to_f32())).add(d.sub(a).scale(y.to_f32() / n.to_f32())).add(up)
+            let held: Option<u64> = .None
+            for j in near { if held is .None && s.tree[j].inside(at) { held = .Some(j) } }
+            if held is .None { return .None }
+            if first is .None { first = held }
+        } }
+    }
+    first
+}
+/// How far the surface of the one is from that of the other at least.
+fn Held.depth(s: Held, i: u64, j: u64) -> f32 {
+    let d = std.f32.MAX.sqrt()
+    for p in s.body[i].p { d = fmin(d, s.tree[j].nearest(p, d).0) }
+    d
+}
+
+/// Where something is, seen from what it should touch.
+fn beside(d: math.Vec3) -> str {
+    let a = d.abs()
+    let most = a.x.max(a.y).max(a.z)
+    if most < d.length() * 0.7 { "from" } else if a.y == most { if d.y < 0.0 { "above" } else { "below" } } else if a.x == most { if d.x < 0.0 { "to +x of" } else { "to -x of" } } else if d.z < 0.0 { "to +z of" } else { "to -z of" }
+}
+fn Kit.floating(k: Kit, s: Held, l: Loose) -> Finding {
+    // Each line once, all of them: a shift is only right when none is left out.
+    let lines: Vec<u64> = []
+    for t in l.tops[0] { if !lines.any({ x => k.alike(x, t) }) { lines.push(t) } }
+    let n = l.pieces.len()
+    let one = lines.len() == 1
+    let who = if one { "${k.wrote(lines[0])}${if l.hang < l.copies { ", ${l.hang} of its ${l.copies} copies" } else { times(l.hang) }}" } else { "${some(["`${k.parts[t].origin.name}`" for t in lines], 3)} (${if lines.any({ t => !k.parts[t].origin.file.is_empty() }) { std.text.join([k.parts[t].origin.at() for t in lines], ", ") } else { "lines ${std.text.join(["${k.parts[t].origin.line}" for t in lines], ", ")}" }})${times(n)}" }
+    let (lo, hi, side_, to) = (std.f32.MAX, 0.0f32, "", "")
+    let places: Vec<str> = []
+    for i in 0..n {
+        let name = std.text.join([k.parts[t].name.clone() for t in l.tops[i]], ", ")
+        let at = spot(middle_of(s.box[l.pieces[i][0]]))
+        let way: Option<Way> = if i < l.ways.len() { l.ways[i] } else { .None }
+        let .Some(w) = way else {
+            places.push("$name at $at")
+            continue
+        }
+        lo = fmin(lo, w.gap)
+        hi = fmax(hi, w.gap)
+        let by = beside(w.d)
+        side_ = if side_.is_empty() || side_ == by { by.clone() } else { "from" }
+        if to.is_empty() { to = if w.to == NONE { "the ground" } else { k.wrote(w.to.to_u64()) } }
+        let own = shift_for(w, [k.parts[t].origin.frame for t in l.tops[i]])
+        places.push("$name at $at: ${fine(w.gap)} m $by ${if w.to == NONE { "the ground" } else { k.parts[w.to.to_u64()].name.clone() }}${if own is .Some(q) { ", add ${plain(q)}" } else { "" }}")
+    }
+    if to.is_empty() { return Finding { text: "floating, touching nothing: $who", places } }
+    let how = if l.add is .Some(q) {
+        if k.parts[l.tops[0][0]].origin.line == 0 { "; move it by ${plain(q)}" } else { "; add ${plain(q)} to ${if one { "its at=" } else { "the at= of each" }}" }
+    } else if l.copies > 1 { "; no one shift holds all copies, see --long" } else { "" }
+    Finding { text: "floating: $who, ${between(lo, hi)} m $side_ $to${if l.after { " once that is moved" } else { "" }}$how", places }
+}
+fn plain(q: math.Vec3) -> str { "(${digits(q.x)},${digits(q.y)},${digits(q.z)})" }
+
+/// Whether two parts are copies of one line, or the same.
+fn Kit.alike(k: Kit, a: u64, b: u64) -> bool { a == b || same_line(k.parts[a].origin, k.parts[b].origin) }
+/// Two colours in one plane, one finding for each pair of lines.
+fn Kit.flicker(k: Kit, mut r: Report) {
+    let world = k.world()
+    let rows: Vec<(u64, u64, Vec<geo.Clash>)> = []
+    let list = k.faces(world).clashes()
+    for c in list {
+        let (a, b) = (index_of(c.one), index_of(c.other))
+        let found = false
+        for q in mut rows {
+            if found || !(k.alike(q.0, a) && k.alike(q.1, b) || k.alike(q.0, b) && k.alike(q.1, a)) { continue }
+            // The same two parts once for each side, whatever their tints.
+            if !told_already(q.2, c) { q.2.push(c.clone()) }
+            found = true
+        }
+        if !found { rows.push((a, b, [c.clone()])) }
+    }
+    for q in rows {
+        // One finish in one body: shades of wear where a rounded edge folds over itself. Nothing there can be moved, and nobody sees it.
+        if q.0 == q.1 && !k.parts[q.0].body.mat.any({ m => m != k.parts[q.0].body.mat[0] }) { continue }
+        let n = q.2.len()
+        let where: Vec<str> = ["${spot(c.at)} ${toward(c.facing)}" for c in q.2]
+        let both = if k.alike(q.0, q.1) { "${k.wrote(q.0)} and ${if q.0 == q.1 { "itself" } else { "its copy" }}" } else { "${k.wrote(q.0)} and ${k.wrote(q.1)}" }
+        r.faults.push(Finding { text: "flicker, two colours in one plane: $both${times(n)} at ${some(where, MOST_PLACES)}; move one 1 mm out, or cut it", places: ["${k.parts[index_of(c.one)].name} ${ink_word(c.one)} and ${k.parts[index_of(c.other)].name} ${ink_word(c.other)} at ${spot(c.at)} ${toward(c.facing)}, ${(c.area * 10000.0 + 0.5).to_u32()} cm2" for c in q.2] })
+    }
+}
+fn told_already(list: [geo.Clash], c: geo.Clash) -> bool {
+    for o in list {
+        let (a, b, x, y) = (index_of(o.one), index_of(o.other), index_of(c.one), index_of(c.other))
+        if (a == x && b == y || a == y && b == x) && toward(o.facing) == toward(c.facing) { return true }
+    }
+    false
+}
+// `Kit.faces` names its parts by number, and a clash adds the colour: `12 #aabbcc`.
+fn index_of(t: str) -> u64 { std.num.parse_u64(t.split(" ")[0]) ?? 0 }
+fn ink_word(t: str) -> str { t.split(" ")[1].clone() }
+fn toward(n: math.Vec3) -> str {
+    let a = n.abs()
+    if a.y >= a.x && a.y >= a.z { if n.y > 0.0 { "up" } else { "down" } } else if a.x >= a.z { if n.x > 0.0 { "+x" } else { "-x" } } else if n.z > 0.0 { "+z" } else { "-z" }
+}
+/// The parts, stood in the model, in the colours they get before shade and pattern are baked.
+fn Kit.faces(k: Kit, world: [math.Transform]) -> geo.Faces {
+    let f = geo.Faces {}
+    for i in 0..k.parts.len() {
+        f.begin("$i")
+        if k.parts[i].body.faces() == 0 { continue }
+        let h = Hide.of(k.parts[i], k.finishes, k.prints, hash3(i.to_i32(), 3, 1, 77), world[i])
+        let p = [world[i].transform_point3(q) for q in h.pos]
+        for t in 0..h.mat.len() {
+            let v = [h.tri[t * 3].to_u64(), h.tri[t * 3 + 1].to_u64(), h.tri[t * 3 + 2].to_u64()]
+            let look = k.finishes[h.mat[t].to_u64()]
+            let m = look.mat
+            let c = look.rubbed(h.col[v[0]].add(h.col[v[1]]).add(h.col[v[2]]).scale(1.0 / 3.0), (h.bared[v[0]] + h.bared[v[1]] + h.bared[v[2]]) / 3.0).mul(m.albedo)
+            f.tri(p[v[0]], p[v[1]], p[v[2]], geo.Ink { color: v3(geo.to_srgb(c.x), geo.to_srgb(c.y), geo.to_srgb(c.z)), rough: m.rough, metal: m.metal, glow: m.emissive.x.max(m.emissive.y).max(m.emissive.z) })
+        }
+    }
+    f
+}
+fn some(v: [str], most: u64) -> str {
+    let t = ""
+    for i in 0..std.num.min(v.len(), most) { t.push(if i == 0 { v[i].clone() } else if i + 1 == v.len() { " and ${v[i]}" } else { ", ${v[i]}" }) }
+    if v.len() > most { t.push(" and ${v.len() - most} more") }
+    t
+}
+
+/// Names in these files end at a space.
+fn obj_material(m: geo.Model, i: u64) -> str { if m.material_name(i).is_empty() { "m$i" } else { m.material_name(i).replace(" ", "_") } }
+/// Wavefront OBJ text and its material library; write them as `name.obj` and `name.mtl`.
+pub fn obj(m: geo.Model, name: str) -> (str, str) {
+    let o = std.text.Builder.new()
+    let l = std.text.Builder.new()
+    o.push_str("mtllib ${name}.mtl\n")
+    for i in 0..m.materials.len() {
+        let k = m.materials[i]
+        l.push_str("newmtl ${obj_material(m, i)}\nKd ${k.albedo.x} ${k.albedo.y} ${k.albedo.z}\nPr ${k.rough}\nPm ${k.metal}\nKe ${k.emissive.x} ${k.emissive.y} ${k.emissive.z}\nd ${if k.alpha is .Blend { k.opacity } else { 1.0f32 }}\n")
+    }
+    let world = pose(m, "", 0.0)
+    let base: u64 = 1
+    for n in 0..m.nodes.len() {
+        if m.nodes[n].mesh < 0 { continue }
+        let g = m.meshes[m.nodes[n].mesh.to_u64()]
+        // A part of several materials is one object.
+        let up = m.nodes[n].parent
+        if up < 0 || !m.nodes[n].name.starts_with("${m.nodes[up.to_u64()].name} part ") { o.push_str("o ${m.nodes[n].name}\n") }
+        o.push_str("usemtl ${obj_material(m, g.material.to_u64())}\n")
+        let w = if g.joints.len() > 0 { math.Mat4.IDENTITY } else { world[n] }
+        for i in 0..g.vertex_count() {
+            let p = w.transform_point3(g.at(i))
+            o.push_str("v ${p.x} ${p.y} ${p.z}")
+            if g.color.len() > 0 { o.push_str(" ${g.color[i * 4]} ${g.color[i * 4 + 1]} ${g.color[i * 4 + 2]}") }
+            o.push_str("\n")
+        }
+        for i in 0..g.vertex_count() {
+            let q = w.transform_vector3(g.normal_at(i))
+            o.push_str("vn ${q.x} ${q.y} ${q.z}\nvt ${g.uv[i * 2]} ${g.uv[i * 2 + 1]}\n")
+        }
+        for t in 0..g.triangle_count() {
+            o.push_str("f")
+            for c in 0..3u64 {
+                let i = g.idx[t * 3 + c].to_u64() + base
+                o.push_str(" ${i}/${i}/${i}")
+            }
+            o.push_str("\n")
+        }
+        base += g.vertex_count()
+    }
+    (move o.finish(), move l.finish())
+}
+
+/// What each part of a finished model costs: its triangles in every level (the whole model first, then what `lods` gave for `shares`), the most
+/// expensive part first, and the bytes of its textures in memory. Copies of a part count together.
+pub fn cost(levels: [geo.Model], shares: [f32]) -> str {
+    if levels.len() == 0 { return "" }
+    let names: Vec<str> = []
+    // Per name: copies in the whole model, its materials, and the triangles in each level.
+    let copies: Vec<Set<str>> = []
+    let looks: Vec<Vec<u32>> = []
+    let mark: Vec<f32> = []
+    let count: Vec<Vec<u64>> = []
+    let sum: Vec<u64> = Vec.filled(levels.len(), 0u64)
+    for l in 0..levels.len() { for g in levels[l].meshes {
+        let runs = runs_of(g)
+        for r in 0..runs.len() {
+            let end = if r + 1 < runs.len() { runs[r + 1].from.to_u64() } else { g.triangle_count() }
+            let n = end - runs[r].from.to_u64()
+            sum[l] += n
+            let name = stem(runs[r].name)
+            let i: u64 = 0
+            while i < names.len() && names[i] != name { i += 1 }
+            if i == names.len() {
+                names.push(move name)
+                copies.push(Set.new())
+                looks.push([])
+                mark.push(0.0)
+                count.push(Vec.filled(levels.len(), 0u64))
+            }
+            count[i][l] += n
+            mark[i] = fmax(mark[i], runs[r].keep)
+            if l == 0 {
+                let _ = copies[i].insert(runs[r].name.clone())
+                if !looks[i].contains(g.material) { looks[i].push(g.material) }
+            }
+        }
+    } }
+    let m = levels[0]
+    let order = [i for i in 0..names.len()]
+    sorting.by(mut order) { (a: u64, b: u64) -> Ordering => if count[a][0] != count[b][0] { count[b][0].cmp(count[a][0]) } else { a.cmp(b) } }
+    let rows: Vec<Vec<str>> = [["part", "triangles"]]
+    for i in 1..levels.len() { rows[0].push(if i <= shares.len() { "at ${shares[i - 1]}" } else { "level ${i}" }) }
+    rows[0].push("textures")
+    let rest: Vec<u64> = Vec.filled(levels.len(), 0u64)
+    for at in 0..order.len() {
+        let i = order[at]
+        if at >= MOST_ROWS && order.len() > MOST_ROWS + 1 {
+            for l in 0..levels.len() { rest[l] += count[i][l] }
+            continue
+        }
+        let only = if copies[i].len() == 1 { copies[i].items_view()[0].clone() } else { "${names[i]} x${copies[i].len()}" }
+        let row: Vec<str> = ["${only}${if mark[i] >= 1.0 { " (keep)" } else if mark[i] > 0.0 { " (keep=${digits(mark[i])})" } else { "" }}"]
+        for n in count[i] { row.push("${n}") }
+        // Textures belong to materials; parts that share one share its cost.
+        let bytes: u64 = 0
+        let with: u64 = 0
+        for t in textures_of(m, looks[i]) { bytes += m.textures[t].pixels.len() }
+        for k in 0..names.len() { if bytes > 0 && k != i && looks[k].any({ x => looks[i].contains(x) }) { with += 1 } }
+        row.push(if bytes == 0 { "none" } else { "${weight(bytes)}${if with > 0 { ", shared with ${with} more" } else { "" }}" })
+        rows.push(move row)
+    }
+    if order.len() > MOST_ROWS + 1 {
+        let row: Vec<str> = ["${order.len() - MOST_ROWS} more parts"]
+        for n in rest { row.push("${n}") }
+        row.push("")
+        rows.push(move row)
+    }
+    let all: u64 = 0
+    for t in textures_of(m, [g.material for g in m.meshes]) { all += m.textures[t].pixels.len() }
+    let last: Vec<str> = ["all"]
+    for n in sum { last.push("${n}") }
+    last.push(if all == 0 { "none" } else { "${weight(all)}, each counted once" })
+    rows.push(move last)
+    let o: Vec<str> = []
+    for r in rows {
+        let line = ""
+        for c in 0..r.len() {
+            let wide: u64 = 0
+            for q in rows { wide = std.num.max(wide, q[c].len()) }
+            let gap = ""
+            while gap.len() + r[c].len() < wide { gap.push(" ") }
+            if c == 0 { line.push("${r[c]}${gap}") } else if c + 1 == r.len() { if !r[c].is_empty() { line.push("  ${r[c]}") } } else { line.push("  ${gap}${r[c]}") }
+        }
+        o.push(move line)
+    }
+    std.text.join(o, "\n")
+}
+const MOST_ROWS: u64 = 24
+/// A curve that is off by this share of the model's largest side is off by less than a pixel in a picture of 800.
+const SMOOTH: f32 = 0.0012
+/// What to write when small parts are among the heaviest: a distance for `style curve=`, one digit of a thousandth of the model's size. "" when all
+/// heavy parts are large, or as coarse as that would make them.
+pub fn finer(m: geo.Model) -> str {
+    let (lo, hi) = (math.Vec3.splat(std.f32.MAX), math.Vec3.splat(-std.f32.MAX))
+    for g in m.meshes {
+        let b = g.bounds()
+        lo = lo.min(b.min)
+        hi = hi.max(b.max)
+    }
+    let q = hi.sub(lo)
+    let size = fmax(q.x, fmax(q.y, q.z))
+    let (all, small): (u64, u64) = (0, 0)
+    for g in m.meshes {
+        let runs = runs_of(g)
+        all += g.triangle_count()
+        for r in 0..runs.len() {
+            let (from, end) = (runs[r].from.to_u64() * 3, if r + 1 < runs.len() { runs[r + 1].from.to_u64() * 3 } else { g.idx.len() })
+            let (a, b) = (math.Vec3.splat(std.f32.MAX), math.Vec3.splat(-std.f32.MAX))
+            for i in from..end {
+                a = a.min(g.at(g.idx[i].to_u64()))
+                b = b.max(g.at(g.idx[i].to_u64()))
+            }
+            let d = b.sub(a)
+            let r1 = fmax(d.x, fmax(d.y, d.z)) * 0.5
+            // What a ball of this size, the heaviest of the round shapes, would take.
+            let n = if r1 > 0.0 { fmax((std.f32.PI / std.f32.acos(fmax(1.0 - size * SMOOTH / r1, 0.0)) * 0.125).ceil(), 2.0) } else { 2.0 }
+            if r1 < size * 0.05 && ((end - from) / 3).to_f32() > n * n * 48.0 { small += (end - from) / 3 }
+        }
+    }
+    if small * 5 < all || size <= 0.0 { return "" }
+    let step = 10.0f64.pow((size * SMOOTH).log10().floor().to_f64())
+    digits((std.f64.max(((size * SMOOTH).to_f64() / step).round(), 1.0) * step).to_f32())
+}
+/// The parts with the most triangles, as `ball x4 1728 (31 %), rail 640 (12 %)`, at most three and none below a tenth. "" for a single part.
+pub fn heaviest(m: geo.Model) -> str {
+    // Per name: copies and triangles.
+    let of: Map<str, (Set<str>, u64)> = Map.new()
+    let all: u64 = 0
+    for g in m.meshes {
+        let runs = runs_of(g)
+        for r in 0..runs.len() {
+            let n = (if r + 1 < runs.len() { runs[r + 1].from.to_u64() } else { g.triangle_count() }) - runs[r].from.to_u64()
+            all += n
+            let name = stem(runs[r].name)
+            let (copies, sum) = of.remove(name) ?? (Set.new(), 0)
+            let _ = copies.insert(runs[r].name.clone())
+            of.insert(move name, (move copies, sum + n))
+        }
+    }
+    let rows: Vec<(u64, str)> = []
+    of.for_each { name, v => if v.1 * 10 >= all && of.len() > 1 { rows.push((v.1, "$name${times(v.0.len())} ${v.1} (${v.1 * 100 / all} %)")) } }
+    sorting.by(mut rows) { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    std.text.join([r.1.clone() for r in rows[0..std.num.min(rows.len(), 3)]], ", ")
+}
+/// The name of a part without the endings that copies get: `ivory_3` and `leg_a_1` are `ivory` and `leg`.
+fn stem(name: str) -> str {
+    let end = name.len()
+    while true {
+        let i = end
+        while i > 0 && digit(name.byte(i - 1)) { i -= 1 }
+        if i == end && end > 1 && (name.byte(end - 1) == 'a' || name.byte(end - 1) == 'b') { i -= 1 }
+        if i == end || i < 2 || name.byte(i - 1) != '_' { break }
+        end = i - 1
+    }
+    name[0..end].clone()
+}
+/// The pictures that these materials use, each once.
+fn textures_of(m: geo.Model, looks: [u32]) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in looks {
+        if i.to_u64() >= m.materials.len() { continue }
+        let k = m.materials[i.to_u64()]
+        for t in [k.albedo_tex, k.normal_tex, k.orm_tex, k.emissive_tex] { if t >= 0 && t.to_u64() < m.textures.len() && !v.contains(t.to_u64()) { v.push(t.to_u64()) } }
+    }
+    v
+}
+fn weight(bytes: u64) -> str { if bytes < 1048576 { "${(bytes + 1023) / 1024} KB" } else { "${bytes / 1048576}.${bytes % 1048576 * 10 / 1048576} MB" } }

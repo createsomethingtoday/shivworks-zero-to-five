@@ -1,0 +1,108 @@
+namespace vehicle
+
+// What is behind clear windows, `Paint.glass`: skins are seen from one side only, so a cabin without a lining would show the road through its doors.
+
+const PANE: u32 = 11
+const INSIDE: u32 = 12
+const LINING: u32 = 13
+/// What the clear windows add to the palette.
+fn glazing(p: Paint) -> Vec<geo.Material> {
+    let g = std.f32.clamp(p.glass, 0.0, 1.0)
+    [
+        // Real windows are a little green, and never let all light through.
+        geo.Material { albedo: v3(0.80, 0.88, 0.85).scale(0.05 + 0.95 * g), rough: 0.03, transmission: 1.0, opacity: 0.25, alpha: .Blend },
+        geo.Material { albedo: v3(0.055, 0.055, 0.06), rough: 0.85 },
+        geo.Material { albedo: v3(0.34, 0.33, 0.31), rough: 0.95 },
+    ]
+}
+/// The paint of a car: `gloss` takes the haze off it.
+fn glossy(p: Paint) -> geo.Material {
+    let g = std.f32.clamp(p.gloss, 0.0, 1.0)
+    geo.Material { albedo: p.body, rough: 0.38 + (0.30 - 0.38) * g, metal: 0.15 * (1.0 - g), clearcoat: 1.0 }
+}
+/// Lining, floor, seats, dashboard and wheel of a passenger car. `cabin` is the skin over the waist and `glass(section, point)` tells its windows.
+fn inside(mut k: Kit, d: CarDesc, l: Lines, cabin: [Vec<math.Vec3>], glass: |u64, u64| -> bool from {}) {
+    let (half, len) = (d.size.x * 0.5, d.size.z)
+    let cuts = cabin.len() - 1
+    // The skin again, two fingers further in and turned round.
+    let lining: Vec<Vec<math.Vec3>> = []
+    for i in 0..=cuts { lining.push([v3(p.x - std.f32.clamp(p.x, -0.03, 0.03), p.y - 0.025, p.z) for p in cabin[cuts - i]]) }
+    k.loft(lining, false) { i, j => if glass(cuts - 1 - i, j) { HOLE } else { LINING } }
+    // Clear panes are drawn from their front only, and the skin's front is its inside: paint is drawn from both.
+    k.loft([cabin[cuts - i].clone() for i in 0..=cuts], false) { i, j => if glass(cuts - 1 - i, j) { PANE } else { HOLE } }
+    let floor = d.clearance + 0.09
+    let (t0, t1) = (l.roof[0].0 + 0.01, l.roof[l.roof.len() - 1].0 - 0.03)
+    let tub: Vec<Vec<math.Vec3>> = []
+    for i in 0..=24u32 {
+        let t = t0 + (t1 - t0) * i.to_f32() / 24.0
+        let (w, z) = (half * along(l.wide, t), (t - 0.5) * (len - ROUND * 2.0))
+        let (rim, low) = (along(l.top, t) - 0.012, w * 0.84)
+        for a in d.axles { if (z - (a.z - d.middle)).abs() < a.radius + 0.12 { low = std.f32.min(low, a.half - a.width * 0.5 - 0.04) } }
+        tub.push([v3(-w * 0.88, rim, z), v3(-low, std.f32.min(floor + 0.42, rim - 0.05), z), v3(-low, floor, z), v3(low, floor, z), v3(low, std.f32.min(floor + 0.42, rim - 0.05), z), v3(w * 0.88, rim, z)])
+    }
+    // Flat sides, so each is a skin of its own.
+    for j in 0..5u64 { k.loft([[r[j], r[j + 1]] for r in tub], false) { _i, _j => if j == 2 { INSIDE } else { LINING } } }
+    k.cap(INSIDE, tub[0], math.Vec3.Z)
+    k.cap(LINING, tub[24], math.Vec3.NEG_Z)
+    let front = tub[0][0].z
+    let back = tub[24][0].z
+    let w = half * along(l.wide, l.pillar)
+    let dash = along(l.top, t0) - 0.02
+    k.box(INSIDE, v3(0.0, dash - 0.11, front + 0.27), v3(w * 1.66, 0.26, 0.50), 0.07)
+    // The driver's hips lie a good arm's length behind the wheel.
+    let z = std.f32.max((l.pillar - 0.5) * len - 0.22, front + 1.02)
+    let x = w * 0.40
+    for s in [-1.0f32, 1.0f32] { k.seat(v3(s * x, floor, z), 0.50) }
+    // A back seat only where a head fits under the roof; a sports car has a shelf there.
+    let head = std.f32.min(along(l.roof, (z + 1.15) / len + 0.5), along(l.roof, (z + 0.9) / len + 0.5)) - 0.05
+    let shelf = std.f32.max(along(l.top, (back + z + 0.45) * 0.5 / len + 0.5) - 0.06 - floor, 0.3)
+    if back - z > 1.35 && head > floor + 1.02 { for s in [-1.0f32, 0.0f32, 1.0f32] { k.seat(v3(s * w * 0.52, floor, z + 0.86), 0.42) } } else if back - z > 0.45 { k.box(INSIDE, v3(0.0, floor + shelf * 0.5, (back + z + 0.45) * 0.5), v3(w * 1.5, shelf, back - z - 0.45), 0.05) }
+    // Steering wheel on the left, leaning like the arms.
+    let hub = v3(-x, dash + 0.03, z - 0.46)
+    let turn = math.Quat.from_rotation_arc(math.Vec3.X, v3(0.0, 0.42, 0.91))
+    k.put(BLACK, lathe([(-0.014, 0.17), (0.0, 0.185), (0.014, 0.17), (0.0, 0.155), (-0.014, 0.17)], 28), math.Mat4.from_rotation_translation(turn, hub))
+    k.bar(BLACK, hub, hub.add(v3(0.0, -0.13, -0.28)), 0.03)
+    for a in [0.5f32, 2.64f32, 4.71f32] { k.bar(BLACK, hub, hub.add(turn.mul_vec3(v3(0.0, a.sin() * 0.165, a.cos() * 0.165))), 0.013) }
+    // The mirror behind the windscreen.
+    k.box(BLACK, v3(0.0, along(l.roof, l.skin.0) - 0.10, (l.skin.0 - 0.5) * len - 0.02), v3(0.22, 0.06, 0.03), 0.012)
+}
+/// A seat whose middle stands at `at` on the floor.
+fn Kit.seat(mut k: Kit, at: math.Vec3, wide: f32) {
+    k.box(INSIDE, at.add(v3(0.0, 0.20, 0.0)), v3(wide, 0.17, 0.50), 0.06)
+    let lean = math.Quat.from_rotation_x(0.24)
+    let hinge = at.add(v3(0.0, 0.24, 0.22))
+    k.box_turned(INSIDE, hinge.add(lean.mul_vec3(v3(0.0, 0.29, 0.0))), v3(wide * 0.96, 0.60, 0.13), 0.055, lean)
+    k.box_turned(INSIDE, hinge.add(lean.mul_vec3(v3(0.0, 0.67, 0.0))), v3(wide * 0.52, 0.16, 0.09), 0.04, lean)
+}
+
+test "clear windows add a sound cabin, and without them a car is what it was" {
+    for d in garage() {
+        let (dark, clear) = (car_model(d, Paint {}), car_model(d, Paint { glass: 1.0, gloss: 1.0 }))
+        for g in clear.meshes { assert g.problem() == "" }
+        let cabin = d.lean == 0.0 && d.name != "truck" && d.name != "bus"
+        assert clear.materials.any { m => m.transmission > 0.0 } == cabin
+        assert !(dark.materials.any { m => m.transmission > 0.0 })
+        // Panes are drawn from outside only: their corners run the way their light says.
+        for g in clear.meshes {
+            if clear.materials[g.material.to_u64()].transmission <= 0.0 { continue }
+            let mid = g.bounds().min.add(g.bounds().max).scale(0.5)
+            let out: u64 = 0
+            for i in 0..g.idx.len() / 3 {
+                let (p, q, r) = (g.at(g.idx[i * 3].to_u64()), g.at(g.idx[i * 3 + 1].to_u64()), g.at(g.idx[i * 3 + 2].to_u64()))
+                if q.sub(p).cross(r.sub(p)).dot(p.sub(mid)) >= 0.0 { out += 1 }
+            }
+            assert out * 100 > g.idx.len() / 3 * 97
+        }
+        // It stays within the car.
+        let (a, b) = (bounds_of(dark), bounds_of(clear))
+        assert a.min.sub(b.min).length() < 0.001 && a.max.sub(b.max).length() < 0.001
+    }
+}
+fn bounds_of(m: geo.Model) -> math.Aabb {
+    let (lo, hi) = (math.Vec3.splat(1000.0), math.Vec3.splat(-1000.0))
+    for g in m.meshes {
+        lo = lo.min(g.bounds().min)
+        hi = hi.max(g.bounds().max)
+    }
+    math.Aabb { min: lo, max: hi }
+}

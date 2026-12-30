@@ -1,0 +1,96 @@
+namespace gputest
+
+/// A cloud of small lights that lie one over the other.
+const LIGHTS: str = "effect lights\nlayer a sprites\n burst 700\n shape sphere 0.9\n look glow\n lit 0\n cover 0\n soft 0\n speed 0\n life 9\n size 0.05..0.3\n alpha 1\n glow #c04020*0.12\n"
+/// A dark ball of smoke that hides what is behind it.
+const VEIL: str = "effect veil\nlayer a sprites\n burst 40\n shape sphere 0.2\n look smoke\n lit 0\n cover 1\n soft 0\n speed 0\n life 9\n size 0.6\n alpha 1\n color #003000\n"
+
+/// Plays each effect at its place, in this order, and gives the last of five pictures. `more` starts after the second.
+fn sparkle(mut f: gfx.Frame, first: [(str, f32)], more: [(str, f32)]) -> Vec<u8> needs { rhi.Host } { sparkle_in(mut f, dim(), LENS, first, more) }
+const LENS: gfx.Camera = gfx.Camera { eye: math.Vec3 { x: 0.0, y: 0.0, z: 4.0 } }
+fn sparkle_in(mut f: gfx.Frame, env: gfx.Environment, cam: gfx.Camera, first: [(str, f32)], more: [(str, f32)]) -> Vec<u8> needs { rhi.Host } {
+    let fx = vfx.Vfx.new(f, vfx.VfxDesc {})
+    let b = gfx.Batch.new(f)
+    b.push(b.add_mesh(geo.box(math.Vec3.new(0.8, 9.0, 0.8)), geo.Material { albedo: math.Vec3.splat(0.2), rough: 1.0 }), at(1.0, 0.0, 0.0))
+    for i in 0..5u32 {
+        for (text, z) in if i == 0 { first } else if i == 2 { more } else { [] } {
+            let p = vfx.parse(text)
+            assert p.errors == ""
+            let _ = fx.play(fx.define(p.effect), vfx.Place { pos: math.Vec3.new(0.0, 0.0, z), seed: 5 })
+        }
+        let _ = fx.tick()
+        fx.upload()
+        b.upload()
+        f.begin(SIDE, SIDE, i.to_f64() * 0.016, cam, env, [])
+        let c = rhi.Cmd.new()
+        fx.compute(f, mut c, true)
+        f.begin_opaque(mut c)
+        b.draw(mut c)
+        c.end()
+        f.begin_late(mut c)
+        fx.draw_late(mut c)
+        c.end()
+        f.finish(mut c)
+        assert c.submit()
+    }
+    assert rhi.take_error() == ""
+    rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true)
+}
+fn furthest(a: [u8], b: [u8]) -> i32 {
+    let most: i32 = 0
+    for i in 0..a.len() { most = std.num.max(most, (a[i].to_i32() - b[i].to_i32()).abs()) }
+    most
+}
+test "lights that only add up look the same sorted and unsorted, and what hides them brings the order back" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        // The sum of many lights may be rounded another way in another order. Sharpening would make two steps of that one.
+        f.post = gfx.Post { sharpen: 0.0, fxaa: false, fine_edges: false, ..f.post }
+        // Smoke behind the camera is never seen, but everything is sorted for it.
+        let (loose, sorted) = (sparkle(mut f, [(LIGHTS, 0.0)], []), sparkle(mut f, [(LIGHTS, 0.0), (VEIL, 50.0)], []))
+        assert furthest(loose, sorted) <= 1
+        let bright = middle(loose)
+        assert bright.r > 60 && bright.r < 250
+        // Smoke in front of the lights, that lies before them in memory, after them, or comes later.
+        let (before, after) = (sparkle(mut f, [(VEIL, 1.5), (LIGHTS, -0.5)], []), sparkle(mut f, [(LIGHTS, -0.5), (VEIL, 1.5)], []))
+        assert furthest(before, after) <= 1
+        let late = middle(sparkle(mut f, [(LIGHTS, -0.5)], [(VEIL, 1.5)]))
+        for p in [middle(before), late] { assert p.r * 3 < bright.r && p.g > p.r }
+    }
+}
+/// Several looks, each with something of its own: soft before a wall, drawn out along its way, flat, upright, changing in colour, strength and size over its life.
+const SHOW: str = "effect show\nlayer a sprites\n burst 80\n shape sphere 1.4\n look glow\n lit 0\n cover 0\n soft 0.4\n speed 0.5..2\n life 0.1..0.3\n size 0.1..0.3\n alpha 0:0.2 1:1\n glow 0:#ff8020*0.6 1:#2040ff*0.4\n vary 0.5\nlayer b sprites\n burst 60\n shape sphere 1.4\n look spark\n facing motion\n stretch 0.1\n lit 0\n cover 0\n soft 0.1\n speed 2..4\n life 1\n size 0.05\n glow #40ff60*0.5\n flicker 0.5\nlayer c sprites\n burst 12\n shape sphere 1.4\n look star\n facing upright\n lit 0\n cover 0\n speed 0\n life 1\n size 0.3\n erode 0:0 1:0.5\n glow #ff40ff*0.4\nlayer d sprites\n burst 12\n shape sphere 1.4\n look ring\n facing flat\n lit 0\n cover 0\n speed 0\n life 1\n size 0.4\n angle 0..360\n glow #60a0ff*0.4\n"
+/// One light whose colour changes from its middle outwards: the shader for those that only add light leaves that to the other.
+const RAMPED: str = "effect ramped\nlayer a sprites\n burst 1\n look glow\n lit 0\n cover 0\n ramp 0.5\n speed 0\n life 9\n"
+fn same_by_both(mut f: gfx.Frame, env: gfx.Environment, cam: gfx.Camera, show: str) needs { rhi.Host } {
+    // A light behind the camera is never seen, but all are drawn by the shader it needs.
+    let (small, whole) = (sparkle_in(mut f, env, cam, [(show.clone(), 0.0)], []), sparkle_in(mut f, env, cam, [(show.clone(), 0.0), (RAMPED, 50.0)], []))
+    assert furthest(small, whole) <= 1
+    assert furthest(small, sparkle_in(mut f, env, cam, [], [])) > 60
+}
+test "what only adds light looks the same by the shader for it as by the one for everything" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let mist = gfx.Environment { fog_density: 0.15, ..dim() }
+        for foggy in [false, true] {
+            let env = if foggy { mist } else { dim() }
+            same_by_both(mut f, env, LENS, LIGHTS)
+            same_by_both(mut f, env, LENS, SHOW)
+        }
+    }
+}
+test "parallel: what only adds light looks the same by both shaders, from however near the camera looks" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        // One stands before the sparks and one among them: along its line of sight a parallel camera may stand anywhere.
+        let (far, among) = (gfx.Camera { wide: 4.0, near: -8.0, ..LENS }, gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 0.3), wide: 4.0, near: -8.0 })
+        for show in [LIGHTS, SHOW] {
+            same_by_both(mut f, dim(), far, show)
+            same_by_both(mut f, dim(), among, show)
+            assert furthest(sparkle_in(mut f, dim(), far, [(show.clone(), 0.0)], []), sparkle_in(mut f, dim(), among, [(show.clone(), 0.0)], [])) <= 3
+        }
+    }
+}

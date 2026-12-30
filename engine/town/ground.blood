@@ -1,0 +1,48 @@
+namespace town
+
+/// What a cell of a `Ground` holds. A river is none of these: streets cross it.
+pub const FREE: u8 = 0
+/// Sea or a lake.
+pub const WATER: u8 = 1
+/// Too steep to build on.
+pub const STEEP: u8 = 2
+/// Somebody else's.
+pub const TAKEN: u8 = 3
+/// What the land already has, for `Recipe.build_on`: a square grid as `geo.Heights`, one of `FREE` to `TAKEN` for each cell, and the rivers with their middle lines at the
+/// height of the water. `worlds.Chart.town` fills it in.
+pub struct Ground { pub n: u32 = 0, pub cell: f32 = 4.0, pub origin_x: f32 = 0.0, pub origin_z: f32 = 0.0, pub has: Vec<u8> = [], pub rivers: Vec<Water> = [] }
+/// What is at a place; `FREE` beyond the grid.
+pub fn Ground.at(g: Ground, x: f32, z: f32) -> u8 {
+    if g.n == 0 { return FREE }
+    let (i, j) = (((x - g.origin_x) / g.cell).round(), ((z - g.origin_z) / g.cell).round())
+    let top = (g.n - 1).to_f32()
+    if !(i >= 0.0 && j >= 0.0 && i <= top && j <= top) { return FREE }
+    g.has[(j.to_u32() * g.n + i.to_u32()).to_u64()]
+}
+/// The worst that lies under a plot.
+fn Ground.under(g: Ground, p: Plot) -> u8 {
+    if g.n == 0 { return FREE }
+    let worst = FREE
+    let a = Axes.yaw(v3(p.x, 0.0, p.z), p.yaw)
+    let (nx, nz) = ((p.hx * 2.0 / g.cell).ceil().max(1.0).to_i32() + 1, (p.hz * 2.0 / g.cell).ceil().max(1.0).to_i32() + 1)
+    for j in 0..=nz { for i in 0..=nx {
+        let q = a.point(v3(p.hx * (i.to_f32() / nx.to_f32() * 2.0 - 1.0), 0.0, p.hz * (j.to_f32() / nz.to_f32() * 2.0 - 1.0)))
+        worst = std.num.max(worst, g.at(q.x, q.z))
+    } }
+    worst
+}
+/// The part of the nearest river that comes within `reach` of a place, as the settlement's own.
+fn Ground.river(g: Ground, x: f32, z: f32, reach: f32) -> Option<Line> {
+    let (best, out): (f32, Option<Line>) = (reach, .None)
+    for r in g.rivers {
+        let pts: Vec<math.Vec3> = [p for p in r.points if (p.x - x).hypot(p.z - z) < reach + 90.0]
+        if pts.len() < 2 { continue }
+        let l = Line { pts, half: r.width * 0.5 }
+        let d = l.near(x, z).0
+        if d < best {
+            best = d
+            out = .Some(l)
+        }
+    }
+    out
+}

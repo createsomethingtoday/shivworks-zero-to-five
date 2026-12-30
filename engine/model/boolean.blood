@@ -1,0 +1,883 @@
+namespace model
+
+// Two solids become one in the way of the library Manifold (Apache-2.0, see THIRD_PARTY.md; method: Smith 2009, Towards robust inexact geometric
+// computation). Every question is asked of numbers once: does this corner lie before that edge, does this edge pass above that one. Which edges
+// go through which faces, and what is inside, is counted from the answers and never asked of space again, so wrong answers move a corner by a
+// hair but never leave a hole. Places closer than a hair count as equal, and then the first solid is taken as a trifle larger where solids are
+// joined and a trifle smaller where they are cut: so flush faces melt together, and a tool that is flush with a wall goes through.
+// Then flat faces that the cut touched are put together again from their rims, and only what lies on a rim stays a corner.
+
+@derive(Copy, Eq) pub enum Op { Union, Cut, Common }
+
+@derive(Copy) struct D3 { x: f64, y: f64, z: f64 }
+fn d3(v: math.Vec3) -> D3 { D3 { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+@inline fn D3.sub(a: D3, b: D3) -> D3 { D3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline fn D3.add(a: D3, b: D3) -> D3 { D3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline fn D3.scale(a: D3, k: f64) -> D3 { D3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+@inline fn D3.dot(a: D3, b: D3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline fn D3.cross(a: D3, b: D3) -> D3 { D3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+fn D3.unit(a: D3) -> D3 {
+    let l = a.dot(a).sqrt()
+    if l <= 0.0 { a } else { a.scale(1.0 / l) }
+}
+fn D3.vec(a: D3) -> math.Vec3 { v3(a.x.to_f32(), a.y.to_f32(), a.z.to_f32()) }
+
+/// Triangles overlapping a box.
+fn Bvh.touching(t: Bvh, lo: math.Vec3, hi: math.Vec3, mut out: Vec<u32>) {
+    out.clear()
+    if t.lo.len() == 0 { return }
+    let stack: Vec<u32> = [0]
+    while stack.try_pop() is .Some(k0) {
+        let k = k0.to_u64()
+        let (a, b) = (t.lo[k], t.hi[k])
+        if a.x > hi.x || a.y > hi.y || a.z > hi.z || b.x < lo.x || b.y < lo.y || b.z < lo.z { continue }
+        if t.count[k] == 0 {
+            stack.push(t.first[k])
+            stack.push(t.first[k] + 1)
+            continue
+        }
+        for i in t.first[k].to_u64()..(t.first[k] + t.count[k]).to_u64() {
+            let (p, q, r) = (t.a[i], t.a[i].add(t.e1[i]), t.a[i].add(t.e2[i]))
+            let (c, d) = (p.min(q).min(r), p.max(q).max(r))
+            if c.x <= hi.x && c.y <= hi.y && c.z <= hi.z && d.x >= lo.x && d.y >= lo.y && d.z >= lo.z { out.push(t.id[i]) }
+        }
+    }
+}
+
+/// A solid as triangles in which every edge has exactly one neighbour. Half-edge h runs from corner h of triangle h / 3 to the next one.
+priv struct Skin {
+    p: Vec<D3> = []
+    v: Vec<u32> = []
+    twin: Vec<u32> = []
+    /// The face each triangle is cut from. From `sham` on they are the backs that were given to a surface with open edges.
+    face: Vec<u32> = []
+    sham: u32 = 0
+    /// Which corner of `p` a corner of a face became.
+    own: Vec<u32> = []
+    /// Directions in which corners and triangles look.
+    pn: Vec<D3> = []
+    tn: Vec<D3> = []
+}
+@inline fn next3(h: u32) -> u32 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+@inline fn prev3(h: u32) -> u32 { if h % 3 == 0 { h + 2 } else { h - 1 } }
+@inline fn Skin.from(s: Skin, h: u32) -> u32 { s.v[h.to_u64()] }
+@inline fn Skin.to(s: Skin, h: u32) -> u32 { s.v[next3(h).to_u64()] }
+@inline fn Skin.pos(s: Skin, v: u32) -> D3 { s.p[v.to_u64()] }
+/// One of the two halves of each edge speaks for both.
+@inline fn Skin.leads(s: Skin, h: u32) -> bool { h < s.twin[h.to_u64()] }
+@inline fn Skin.lead(s: Skin, h: u32) -> u32 { std.num.min(h, s.twin[h.to_u64()]) }
+
+/// One of many faces at an edge: its half-edge, whether that runs along the edge, and a way from the edge into the face.
+@derive(Copy) struct Fin { h: u32, along: bool, face: u32, into: D3 }
+/// Finds for each of many faces at one edge its neighbour: those that enclose the same piece of the solid belong together.
+fn pair_fins(ring: [Fin], way: D3, mut twin: Vec<u32>) {
+    let e = way.unit()
+    let there: Vec<(f64, Fin)> = []
+    let x = D3 { x: 0.0, y: 0.0, z: 0.0 }
+    for i in 0..ring.len() {
+        let q = ring[i]
+        // The two sides of a cut within one face belong together.
+        for k in i + 1..ring.len() {
+            let o = ring[k]
+            if twin[q.h.to_u64()] == NONE && twin[o.h.to_u64()] == NONE && o.face == q.face && o.along != q.along {
+                twin[q.h.to_u64()] = o.h
+                twin[o.h.to_u64()] = q.h
+            }
+        }
+        if twin[q.h.to_u64()] != NONE { continue }
+        let d = q.into.sub(e.scale(q.into.dot(e)))
+        if there.len() == 0 { x = d.unit() }
+        there.push((around(d.dot(x), d.dot(e.cross(x))), q))
+    }
+    // Going down from a face that runs along the edge one is inside, up to the next that runs against it.
+    sorting.by(mut there) { (a: (f64, Fin), b: (f64, Fin)) -> Ordering => if a.0 != b.0 { if a.0 > b.0 { Ordering.Less } else { Ordering.Greater } } else { a.1.h.cmp(b.1.h) } }
+    let open: Vec<u32> = []
+    for _twice in 0..2 { for q in there {
+        if twin[q.1.h.to_u64()] != NONE { continue }
+        if q.1.along { if !open.contains(q.1.h) { open.push(q.1.h) } } else if open.try_pop() is .Some(o) {
+            twin[o.to_u64()] = q.1.h
+            twin[q.1.h.to_u64()] = o
+        }
+    } }
+}
+fn Skin.of(s: Solid) -> Skin {
+    let k = Skin { sham: s.faces().to_u32() }
+    // Corners of the faces that the corners of the triangles are.
+    let seat: Vec<u32> = []
+    for f in 0..s.faces() {
+        let v = s.face(f)
+        let t = s.cut_face(f)
+        for i in 0..t.len() / 3 {
+            let (a, b, c) = (v[t[i * 3].to_u64()], v[t[i * 3 + 1].to_u64()], v[t[i * 3 + 2].to_u64()])
+            if a == b || b == c || c == a { continue }
+            for q in [t[i * 3], t[i * 3 + 1], t[i * 3 + 2]] {
+                k.v.push(v[q.to_u64()])
+                seat.push(s.at[f] + q)
+            }
+            k.face.push(f.to_u32())
+        }
+    }
+    let at = [d3(q) for q in s.p]
+    let n = k.v.len()
+    k.twin = Vec.filled(n, NONE)
+    let head = Keys.new(n)
+    let chain: Vec<u32> = Vec.filled(n, NONE)
+    let many: Vec<u32> = []
+    for h in 0..n {
+        let key = edge_key(k.v[h], k.v[next3(h.to_u32()).to_u64()])
+        let o = head.find(key)
+        head.put(key, h.to_u32())
+        if o == NONE { continue }
+        chain[h] = o
+        if k.twin[o.to_u64()] == NONE && chain[o.to_u64()] == NONE && k.v[o.to_u64()] != k.v[h] {
+            k.twin[h] = o
+            k.twin[o.to_u64()] = h.to_u32()
+        } else { many.push(h.to_u32()) }
+    }
+    for h0 in many {
+        // More than two faces at an edge.
+        let h = head.find(edge_key(k.v[h0.to_u64()], k.v[next3(h0).to_u64()]))
+        if h == NONE || h < h0 { continue }
+        let (u, w) = (k.v[h0.to_u64()], k.v[next3(h0).to_u64()])
+        let ring: Vec<Fin> = []
+        while h != NONE {
+            k.twin[h.to_u64()] = NONE
+            ring.push(Fin { h, along: k.v[h.to_u64()] == u, face: k.face[h.to_u64() / 3], into: at[k.v[prev3(h).to_u64()].to_u64()].sub(at[u.to_u64()]) })
+            h = chain[h.to_u64()]
+        }
+        pair_fins(ring, at[w.to_u64()].sub(at[u.to_u64()]), mut k.twin)
+    }
+    // A surface with open edges gets a back, sewn on there: that has no inside, and the back is left out in the end.
+    if k.twin.contains(NONE) {
+        for t in 0..k.face.len() {
+            for i in [0u64, 2, 1] {
+                k.v.push(k.v[t * 3 + i])
+                seat.push(NONE)
+            }
+            k.face.push(k.face[t] + k.sham)
+        }
+        for h in 0..n.to_u32() {
+            let (back, t) = (n.to_u32() + h - h % 3 + (2 - h % 3), k.twin[h.to_u64()])
+            k.twin.push(NONE)
+            if t == NONE { k.twin[h.to_u64()] = back }
+        }
+        for h in 0..n.to_u32() {
+            let (back, t) = (n.to_u32() + h - h % 3 + (2 - h % 3), k.twin[h.to_u64()])
+            k.twin[back.to_u64()] = if t == back { h } else { n.to_u32() + t - t % 3 + (2 - t % 3) }
+        }
+    }
+    // Pieces that only touch in a corner get one each.
+    let named: Vec<u32> = Vec.filled(k.v.len(), NONE)
+    k.own = Vec.filled(s.idx.len(), NONE)
+    for t in 0..k.face.len() {
+        let (a, b, c) = (at[k.v[t * 3].to_u64()], at[k.v[t * 3 + 1].to_u64()], at[k.v[t * 3 + 2].to_u64()])
+        k.tn.push(b.sub(a).cross(c.sub(a)).unit())
+    }
+    for h0 in 0..k.v.len() {
+        if named[h0] != NONE { continue }
+        let i = k.p.len().to_u32()
+        let c = k.v[h0]
+        k.p.push(at[c.to_u64()])
+        let sum = D3 { x: 0.0, y: 0.0, z: 0.0 }
+        let h = h0.to_u32()
+        while named[h.to_u64()] == NONE {
+            named[h.to_u64()] = i
+            let (u, w) = (at[k.v[next3(h).to_u64()].to_u64()].sub(at[c.to_u64()]).unit(), at[k.v[prev3(h).to_u64()].to_u64()].sub(at[c.to_u64()]).unit())
+            sum = sum.add(k.tn[h.to_u64() / 3].scale(std.f32.acos(std.f32.clamp(u.dot(w).to_f32(), -1.0, 1.0)).to_f64()))
+            if seat[h.to_u64()] != NONE { k.own[seat[h.to_u64()].to_u64()] = i }
+            h = k.twin[prev3(h).to_u64()]
+        }
+        k.pn.push(sum.unit())
+    }
+    k.v = move named
+    k
+}
+/// Grows with the angle of (x, y), from 0 to 4, without trigonometry.
+fn around(x: f64, y: f64) -> f64 {
+    let s = x.abs() + y.abs()
+    if s <= 0.0 { return 0.0 }
+    if y >= 0.0 { if x >= 0.0 { y / s } else { 1.0 - x / s } } else if x < 0.0 { 2.0 - y / s } else { 3.0 + x / s }
+}
+
+/// The two solids. `out`: 1 when the first is taken as a trifle larger, -1 as a trifle smaller.
+priv struct Meeting { p: Skin, q: Skin, out: f64, tol: f64 }
+@inline fn Meeting.skin(m: Meeting, first: bool) -> view Skin { if first { m.p } else { m.q } }
+@inline fn either(first: bool, a: Solid, b: Solid) -> view Solid { if first { a } else { b } }
+/// An answer with the place it is about: `n` how often and which way, `at` where, `other` the height on the other solid. Not `ok`: they do not meet at all.
+@derive(Copy) priv struct Spot { n: i32 = 0, ok: bool = false, at: D3 = D3 { x: 0.0, y: 0.0, z: 0.0 }, other: f64 = 0.0 }
+/// Whether `p` of the first solid lies before `q` of the second; `dir` is where the first one is moved to when they are level.
+@inline fn Meeting.under(m: Meeting, p: f64, q: f64, dir: f64) -> bool {
+    let d = q - p
+    if d > m.tol { true } else if d < -m.tol { false } else { m.out * dir < 0.0 }
+}
+@inline fn one(b: bool) -> i32 { if b { 1 } else { 0 } }
+/// The point at `x` on the way from a to b.
+fn along_x(a: D3, b: D3, x: f64) -> D3 {
+    let (l, r, d) = (x - a.x, x - b.x, b.sub(a))
+    if d.x == 0.0 { return a }
+    let left = l.abs() < r.abs()
+    let t = (if left { l } else { r }) / d.x
+    if left { a.add(d.scale(t.max(0.0).min(1.0))) } else { b.add(d.scale(t.max(-1.0).min(0.0))) }
+}
+fn Skin.edge_way(s: Skin, h: u32) -> D3 { s.tn[h.to_u64() / 3].add(s.tn[s.twin[h.to_u64()].to_u64() / 3]) }
+/// Corner of the first solid against an edge of the second, seen along z: does it lie below it in y?
+fn Meeting.corner_edge(m: Meeting, c: u32, h: u32) -> Spot {
+    let (p, n) = (m.p.pos(c), m.p.pn[c.to_u64()])
+    let (a, b) = (m.q.pos(m.q.from(h)), m.q.pos(m.q.to(h)))
+    let k = one(m.under(p.x, b.x, n.x)) - one(m.under(p.x, a.x, n.x))
+    if k == 0 { return Spot {} }
+    let at = along_x(a, b, p.x)
+    Spot { n: if m.under(p.y, at.y, n.y) { k } else { 0 }, ok: true, at }
+}
+/// The same for a corner of the second solid and an edge of the first.
+fn Meeting.edge_corner(m: Meeting, h: u32, c: u32) -> Spot {
+    let q = m.q.pos(c)
+    let (i, j) = (m.p.from(h), m.p.to(h))
+    let (a, b) = (m.p.pos(i), m.p.pos(j))
+    let k = one(m.under(a.x, q.x, m.p.pn[i.to_u64()].x)) - one(m.under(b.x, q.x, m.p.pn[j.to_u64()].x))
+    if k == 0 { return Spot {} }
+    let at = along_x(a, b, q.x)
+    Spot { n: if m.under(at.y, q.y, m.p.edge_way(h).y) { k } else { 0 }, ok: true, at }
+}
+/// Two pairs of points, one on each solid, between which these pass each other.
+priv struct Span { k: u32 = 0, hit: bool = false, a: [D3; 2] = [D3 { x: 0.0, y: 0.0, z: 0.0 }; 2], b: [D3; 2] = [D3 { x: 0.0, y: 0.0, z: 0.0 }; 2] }
+@inline fn Span.take(mut s: Span, hit: bool, a: D3, b: D3) {
+    if s.k >= 2 || (s.k == 1 && hit == s.hit) { return }
+    s.hit = hit
+    s.a[s.k.to_u64()] = a
+    s.b[s.k.to_u64()] = b
+    s.k += 1
+}
+/// Where the ways a0-a1 and b0-b1 have the same y: the point on the first, and z on the second.
+fn Span.meet(s: Span) -> (D3, f64) {
+    if s.k < 2 { return (s.a[0], s.b[0].z) }
+    let (l, r) = (s.b[0].y - s.a[0].y, s.b[1].y - s.a[1].y)
+    let left = l.abs() < r.abs()
+    let t = if l == r { 0.0 } else { (if left { l } else { r }) / (l - r) }
+    t = if left { t.max(0.0).min(1.0) } else { t.max(-1.0).min(0.0) }
+    let (a, b) = (s.a[1].sub(s.a[0]), s.b[1].sub(s.b[0]))
+    let (u, v) = if left { (s.a[0], s.b[0]) } else { (s.a[1], s.b[1]) }
+    (D3 { x: u.x + a.x * t, y: if a.y.abs() < b.y.abs() { u.y + a.y * t } else { v.y + b.y * t }, z: u.z + a.z * t }, v.z + b.z * t)
+}
+/// An edge of the first against one of the second, seen along z: does it pass below?
+fn Meeting.edge_edge(m: Meeting, g: u32, h: u32) -> Spot {
+    let n: i32 = 0
+    let s = Span {}
+    for i in 0..2u32 {
+        let c = if i == 0 { m.p.from(g) } else { m.p.to(g) }
+        let r = m.corner_edge(c, h)
+        if !r.ok { continue }
+        n += if i == 0 { -r.n } else { r.n }
+        s.take(r.n != 0, m.p.pos(c), D3 { x: m.p.pos(c).x, ..r.at })
+    }
+    for i in 0..2u32 {
+        let c = if i == 0 { m.q.from(h) } else { m.q.to(h) }
+        let r = m.edge_corner(g, c)
+        if !r.ok { continue }
+        n += if i == 0 { -r.n } else { r.n }
+        s.take(r.n != 0, D3 { x: m.q.pos(c).x, ..r.at }, m.q.pos(c))
+    }
+    if n == 0 { return Spot {} }
+    let (at, z) = s.meet()
+    Spot { n: if m.under(at.z, z, m.p.edge_way(g).z) { n } else { 0 }, ok: true, at, other: z }
+}
+/// A corner of the first against a triangle of the second: does it lie below it in z?
+fn Meeting.corner_face(m: Meeting, c: u32, t: u32) -> Spot {
+    let n: i32 = 0
+    let s = Span {}
+    let p = m.p.pos(c)
+    for i in 0..3u32 {
+        let h = t * 3 + i
+        let e = m.q.lead(h)
+        let r = m.corner_edge(c, e)
+        if !r.ok { continue }
+        n += if e == h { -r.n } else { r.n }
+        s.take(r.n != 0, D3 { x: r.at.y, y: r.at.z, z: 0.0 }, r.at)
+    }
+    if n == 0 { return Spot {} }
+    let z = between_y(s, p.y)
+    Spot { n: if m.under(p.z, z, m.p.pn[c.to_u64()].z) { n } else { 0 }, ok: true, at: D3 { x: p.x, y: p.y, z } }
+}
+/// A triangle of the first against a corner of the second.
+fn Meeting.face_corner(m: Meeting, t: u32, c: u32) -> Spot {
+    let n: i32 = 0
+    let s = Span {}
+    let q = m.q.pos(c)
+    for i in 0..3u32 {
+        let h = t * 3 + i
+        let e = m.p.lead(h)
+        let r = m.edge_corner(e, c)
+        if !r.ok { continue }
+        n += if e == h { r.n } else { -r.n }
+        s.take(r.n != 0, D3 { x: r.at.y, y: r.at.z, z: 0.0 }, r.at)
+    }
+    if n == 0 { return Spot {} }
+    let z = between_y(s, q.y)
+    Spot { n: if m.under(z, q.z, m.p.tn[t.to_u64()].z) { n } else { 0 }, ok: true, at: D3 { x: q.x, y: q.y, z } }
+}
+fn between_y(s: Span, y: f64) -> f64 { if s.k < 2 { s.a[0].y } else { along_x(s.a[0], s.a[1], y).y } }
+@inline fn D3.turned(a: D3) -> D3 { D3 { x: a.x, y: a.z, z: a.y } }
+/// An edge of one solid (`first`: of the first) through a triangle of the other: how often and which way, and where.
+fn Meeting.edge_face(m: Meeting, h: u32, t: u32, first: bool) -> Spot {
+    let n: i32 = 0
+    let s = Span {}
+    let e = m.skin(first)
+    let f = m.skin(!first)
+    for i in 0..2u32 {
+        let c = if i == 0 { e.from(h) } else { e.to(h) }
+        let r = if first { m.corner_face(c, t) } else { m.face_corner(t, c) }
+        if !r.ok { continue }
+        n += if (i == 0) == first { r.n } else { -r.n }
+        let p = e.pos(c)
+        s.take(r.n != 0, p.turned(), D3 { z: r.at.z, ..p }.turned())
+    }
+    for i in 0..3u32 {
+        let g = t * 3 + i
+        let l = f.lead(g)
+        let r = if first { m.edge_edge(h, l) } else { m.edge_edge(l, h) }
+        if !r.ok { continue }
+        n -= if l == g { r.n } else { -r.n }
+        let (own, other) = if first { (r.at.z, r.other) } else { (r.other, r.at.z) }
+        s.take(r.n != 0, D3 { z: own, ..r.at }.turned(), D3 { z: other, ..r.at }.turned())
+    }
+    if n == 0 { return Spot {} }
+    Spot { n, ok: true, at: s.meet().0.turned() }
+}
+
+/// An edge that goes through a face.
+@derive(Copy) priv struct Hit { edge: u32, face: u32, n: i32, at: D3 }
+fn Meeting.hits(m: Meeting, first: bool) -> Vec<Hit> {
+    let e = m.skin(first)
+    let f = m.skin(!first)
+    let (lo, hi) = e.box()
+    let pad = D3 { x: m.tol, y: m.tol, z: m.tol }.scale(4.0)
+    let out: Vec<Hit> = []
+    // Only what lies in the box of the other solid can meet it.
+    let tri: Vec<u32> = []
+    let who: Vec<u32> = []
+    for t in 0..f.face.len() {
+        let (a, b) = f.reach(t.to_u32())
+        if !boxes_meet(a.sub(pad), b.add(pad), lo, hi) { continue }
+        who.push(t.to_u32())
+        for i in 0..3u64 { tri.push(f.v[t * 3 + i]) }
+    }
+    if who.len() == 0 { return out }
+    let flat = [q.vec() for q in f.p]
+    let tree = Bvh.new(flat, tri)
+    let near: Vec<u32> = []
+    let (l, u) = (d3(tree.lo[0]).sub(pad), d3(tree.hi[0]).add(pad))
+    for h in 0..e.v.len().to_u32() {
+        if !e.leads(h) { continue }
+        let (a, b) = (e.pos(e.from(h)), e.pos(e.to(h)))
+        let (c, d) = (a.low(b), a.high(b))
+        if !boxes_meet(c, d, l, u) { continue }
+        tree.touching(c.sub(pad).vec(), d.add(pad).vec(), mut near)
+        sorting.few(mut near)
+        for t in near {
+            let r = m.edge_face(h, who[t.to_u64()], first)
+            if r.n != 0 { out.push(Hit { edge: h, face: who[t.to_u64()], n: r.n, at: r.at }) }
+        }
+    }
+    out
+}
+@inline fn D3.low(a: D3, b: D3) -> D3 { D3 { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) } }
+@inline fn D3.high(a: D3, b: D3) -> D3 { D3 { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) } }
+@inline fn boxes_meet(a: D3, b: D3, c: D3, d: D3) -> bool { a.x <= d.x && a.y <= d.y && a.z <= d.z && b.x >= c.x && b.y >= c.y && b.z >= c.z }
+fn Skin.reach(s: Skin, t: u32) -> (D3, D3) {
+    let (a, b, c) = (s.pos(s.v[t.to_u64() * 3]), s.pos(s.v[t.to_u64() * 3 + 1]), s.pos(s.v[t.to_u64() * 3 + 2]))
+    (a.low(b).low(c), a.high(b).high(c))
+}
+fn Skin.box(s: Skin) -> (D3, D3) {
+    let (lo, hi) = (s.p[0], s.p[0])
+    for q in s.p {
+        lo = lo.low(q)
+        hi = hi.high(q)
+    }
+    (lo, hi)
+}
+fn tied(mut up: Vec<u32>, i: u32) -> u32 {
+    let k = i
+    while up[k.to_u64()] != k {
+        up[k.to_u64()] = up[up[k.to_u64()].to_u64()]
+        k = up[k.to_u64()]
+    }
+    k
+}
+/// How often the other solid wraps around each corner of one of them. Corners tied by edges that go through nothing share the answer.
+fn Meeting.wraps(m: Meeting, first: bool, hits: [Hit]) -> Vec<i32> {
+    let e = m.skin(first)
+    let f = m.skin(!first)
+    let up = [i.to_u32() for i in 0..e.p.len()]
+    let k: u64 = 0
+    for h in 0..e.v.len().to_u32() {
+        if !e.leads(h) { continue }
+        while k < hits.len() && hits[k].edge < h { k += 1 }
+        if k < hits.len() && hits[k].edge == h { continue }
+        let (a, b) = (tied(mut up, e.from(h)), tied(mut up, e.to(h)))
+        if a != b { up[(if a < b { b } else { a }).to_u64()] = std.num.min(a, b) }
+    }
+    let w: Vec<i32> = Vec.filled(e.p.len(), 0i32)
+    let (lo, hi) = f.box()
+    let pad = m.tol * 4.0
+    for c in 0..e.p.len().to_u32() {
+        let r = tied(mut up, c)
+        if r != c {
+            w[c.to_u64()] = w[r.to_u64()]
+            continue
+        }
+        let q = e.pos(c)
+        if q.x < lo.x - pad || q.y < lo.y - pad || q.x > hi.x + pad || q.y > hi.y + pad || q.z < lo.z - pad || q.z > hi.z + pad { continue }
+        let n: i32 = 0
+        for t in 0..f.face.len().to_u32() {
+            let (a, b) = f.reach(t)
+            if q.x < a.x - pad || q.y < a.y - pad || q.x > b.x + pad || q.y > b.y + pad || q.z > b.z + pad && first || q.z < a.z - pad && !first { continue }
+            n += if first { m.corner_face(c, t).n } else { -m.face_corner(t, c).n }
+        }
+        w[c.to_u64()] = n
+    }
+    w
+}
+
+/// An end of a piece of an edge: how far along, which corner, whether the piece begins there.
+@derive(Copy) priv struct End { key: u64, t: f64, v: u32, begins: bool }
+/// The pieces between ends of one edge: the first beginning with the first end, and so on.
+fn pieces(mut e: Vec<End>, mut out: Vec<(u32, u32)>) {
+    out.clear()
+    sorting.by(mut e) { (a: End, b: End) -> Ordering => if a.begins != b.begins { if a.begins { Ordering.Less } else { Ordering.Greater } } else if a.t != b.t { if a.t < b.t { Ordering.Less } else { Ordering.Greater } } else { a.v.cmp(b.v) } }
+    let n = e.len() / 2
+    for i in 0..n { out.push((e[i].v, e[n + i].v)) }
+}
+/// What is being put together: corners, and which faces they are in.
+priv struct Joining { p: Vec<D3> = [], first: [Vec<u32>; 2], count: [Vec<i32>; 2], old: u32 = 0, rims: Vec<(u32, u32, u32)> = [], group: Vec<u32> = [], ways: Vec<D3> = [], look: Vec<u32> = [], mine: u32 = 0 }
+
+//# Solids
+/// Joins, cuts or intersects two closed solids. Faces of `b` that end up on the result keep their own materials. Of a surface with
+/// open edges what lies in the way of the other goes or stays, and nothing is closed.
+pub fn boolean(a: Solid, b: Solid, op: Op) -> Solid {
+    // Pieces of one tool that lie in each other count twice: they are joined first.
+    let tool = b.single()
+    if op is .Union { boolean_two(a.single(), tool, op) } else { boolean_two(a, tool, op) }
+}
+/// The solid with overlapping pieces joined.
+fn Solid.single(s: Solid) -> Solid {
+    let (id, n) = s.shells()
+    if n < 2 { return s.clone() }
+    let parts: Vec<Solid> = Vec.filled(n.to_u64(), Solid { p: s.p.clone() })
+    for f in 0..s.faces() { parts[id[f].to_u64()].add(s.face(f), s.mat[f]) }
+    for q in mut parts { q.clean() }
+    let boxes = [q.bounds() for q in parts]
+    let meet = false
+    for i in 0..parts.len() {
+        // The wall of a hollow belongs to the piece around it.
+        if parts[i].volume() <= 0.0 { return s.clone() }
+        for j in 0..i { if d3(boxes[i].min).before(boxes[j].max) && d3(boxes[j].min).before(boxes[i].max) { meet = true } }
+    }
+    if !meet { return s.clone() }
+    let r = parts[0].clone()
+    for i in 1..parts.len() { r = boolean_two(r, parts[i], .Union) }
+    r
+}
+fn D3.before(a: D3, b: math.Vec3) -> bool { a.x < b.x.to_f64() && a.y < b.y.to_f64() && a.z < b.z.to_f64() }
+fn boolean_two(a: Solid, b: Solid, op: Op) -> Solid {
+    if a.faces() == 0 || b.faces() == 0 { return if op is .Union { if a.faces() == 0 { b.clone() } else { a.clone() } } else if op is .Cut { a.clone() } else { Solid {} } }
+    let (ba, bb) = (a.bounds(), b.bounds())
+    let size = fmax(ba.max.sub(ba.min).length(), bb.max.sub(bb.min).length()).to_f64()
+    let far = fmax(ba.max.abs().max(ba.min.abs()).length(), bb.max.abs().max(bb.min.abs()).length()).to_f64()
+    let m = Meeting { p: Skin.of(a), q: Skin.of(b), out: if op is .Union { 1.0 } else { -1.0 }, tol: (size * 0.000001).max(far * 0.0000004) }
+    if m.p.v.len() == 0 || m.q.v.len() == 0 { return if op is .Common || m.p.v.len() == 0 { Solid {} } else { a.clone() } }
+    let hits = [m.hits(true), m.hits(false)]
+    let wraps = [m.wraps(true, hits[0]), m.wraps(false, hits[1])]
+    // How often each corner stays, below zero when what is around it turns over: a cut shows the inside of its tool.
+    let flip: i32 = if op is .Common { 1 } else { -1 }
+    let base: [i32; 2] = [if op is .Common { 0i32 } else { 1i32 }, if op is .Union { 1i32 } else { 0i32 }]
+    let j = Joining { first: [[], []], count: [[], []] }
+    for k in 0..2u64 {
+        let s = m.skin(k == 0)
+        for c in 0..s.p.len() {
+            let n = base[k] + flip * wraps[k][c]
+            j.count[k].push(n)
+            j.first[k].push(j.p.len().to_u32())
+            for _i in 0..n.abs() { j.p.push(s.p[c]) }
+        }
+        if k == 0 { j.mine = j.p.len().to_u32() }
+    }
+    j.old = j.p.len().to_u32()
+    let fresh: [Vec<u32>; 2] = [[], []]
+    for k in 0..2u64 { for h in hits[k] {
+        fresh[k].push(j.p.len().to_u32())
+        for _i in 0..h.n.abs() { j.p.push(h.at) }
+    } }
+    let np = m.p.face.len().to_u32()
+    // Triangles that are cut, and the flat faces around them.
+    let cut: Vec<bool> = Vec.filled(m.p.face.len() + m.q.face.len(), false)
+    for k in 0..2u64 { for h in hits[k] {
+        let s = m.skin(k == 0)
+        let (own, other) = if k == 0 { (0u32, np) } else { (np, 0u32) }
+        cut[(own + h.edge / 3).to_u64()] = true
+        cut[(own + s.twin[h.edge.to_u64()] / 3).to_u64()] = true
+        cut[(other + h.face).to_u64()] = true
+    } }
+    j.group = Vec.filled(cut.len(), NONE)
+    j.regroup(a, m.p, 0, cut, m.tol)
+    // A cut shows the walls of its tool from the inside.
+    let own = j.ways.len()
+    j.regroup(b, m.q, np, cut, m.tol)
+    if op is .Cut { for i in own..j.ways.len() { j.ways[i] = j.ways[i].scale(-1.0) } }
+    // Edges between the groups: whole ones, pieces of those that go through a face, and new ones where two faces cross.
+    let ends: Vec<End> = []
+    let parts: Vec<(u32, u32)> = []
+    let news: Vec<End> = []
+    for k in 0..2u64 {
+        let s = m.skin(k == 0)
+        let own = if k == 0 { 0u32 } else { np }
+        let i: u64 = 0
+        for h in 0..s.v.len().to_u32() {
+            if !s.leads(h) { continue }
+            let (l, r) = (own + h / 3, own + s.twin[h.to_u64()] / 3)
+            let (gl, gr) = (j.group[l.to_u64()], j.group[r.to_u64()])
+            let (u, w) = (s.from(h), s.to(h))
+            let (nu, nw) = (j.count[k][u.to_u64()], j.count[k][w.to_u64()])
+            let (vu, vw) = (j.first[k][u.to_u64()], j.first[k][w.to_u64()])
+            if i >= hits[k].len() || hits[k][i].edge != h {
+                if gl == gr { continue }
+                for c in 0..std.i32.cast_unsigned(nu.abs()) { if nu > 0 { j.rim(gl, gr, vu + c, vw + c) } else { j.rim(gl, gr, vw + c, vu + c) } }
+                continue
+            }
+            ends.clear()
+            let way = s.pos(w).sub(s.pos(u))
+            for c in 0..std.i32.cast_unsigned(nu.abs()) { ends.push(End { key: 0, t: s.pos(u).dot(way), v: vu + c, begins: nu > 0 }) }
+            for c in 0..std.i32.cast_unsigned(nw.abs()) { ends.push(End { key: 0, t: s.pos(w).dot(way), v: vw + c, begins: nw < 0 }) }
+            while i < hits[k].len() && hits[k][i].edge == h {
+                let x = hits[k][i]
+                let n = flip * x.n
+                let back = n < 0
+                for c in 0..std.i32.cast_unsigned(n.abs()) {
+                    let v = fresh[k][i] + c
+                    ends.push(End { key: 0, t: x.at.dot(way), v, begins: back })
+                    // Two new edges begin or end here, one on each side of this one.
+                    let (near, away) = (h / 3, s.twin[h.to_u64()] / 3)
+                    news.push(End { key: if k == 0 { pair(away, x.face) } else { pair(x.face, away) }, t: 0.0, v, begins: back != (k == 1) })
+                    news.push(End { key: if k == 0 { pair(near, x.face) } else { pair(x.face, near) }, t: 0.0, v, begins: back != (k == 0) })
+                }
+                i += 1
+            }
+            if gl == gr { continue }
+            pieces(mut ends, mut parts)
+            for q in parts { j.rim(gl, gr, q.0, q.1) }
+        }
+    }
+    sorting.by(mut news) { (a: End, b: End) -> Ordering => if a.key != b.key { a.key.cmp(b.key) } else { a.v.cmp(b.v) } }
+    let from: u64 = 0
+    while from < news.len() {
+        let to = from
+        let (lo, hi) = (j.p[news[from].v.to_u64()], j.p[news[from].v.to_u64()])
+        while to < news.len() && news[to].key == news[from].key {
+            lo = lo.low(j.p[news[to].v.to_u64()])
+            hi = hi.high(j.p[news[to].v.to_u64()])
+            to += 1
+        }
+        let d = hi.sub(lo)
+        let one = news[from..to].to_vec()
+        for e in mut one {
+            let q = j.p[e.v.to_u64()]
+            e.t = if d.x > d.y && d.x > d.z { q.x } else if d.y > d.z { q.y } else { q.z }
+        }
+        pieces(mut one, mut parts)
+        let (tp, tq) = ((news[from].key >> 32).to_u32(), (news[from].key & 0xffffffff).to_u32())
+        for q in parts { j.rim(j.group[tp.to_u64()], j.group[(np + tq).to_u64()], q.0, q.1) }
+        from = to
+    }
+    j.close(a, b, m, np)
+}
+fn Joining.rim(mut j: Joining, l: u32, r: u32, u: u32, w: u32) {
+    if l != NONE { j.rims.push((l, u, w)) }
+    if r != NONE { j.rims.push((r, w, u)) }
+}
+/// Gives each cut triangle and the flat face around it a group: the whole face it is from, and triangles of one material in the same plane,
+/// for these are what an earlier cut left of a face with holes.
+fn Joining.regroup(mut j: Joining, s: Solid, k: Skin, base: u32, cut: [bool], tol: f64) {
+    let seeds: Vec<(f64, u32)> = []
+    for t in 0..k.face.len().to_u32() { if cut[(base + t).to_u64()] {
+        let (a, b, c) = (k.pos(k.v[t.to_u64() * 3]), k.pos(k.v[t.to_u64() * 3 + 1]), k.pos(k.v[t.to_u64() * 3 + 2]))
+        let n = b.sub(a).cross(c.sub(a))
+        seeds.push((n.dot(n), t))
+    } }
+    // The largest first: its plane is the surest.
+    sorting.by(mut seeds) { (a: (f64, u32), b: (f64, u32)) -> Ordering => if a.0 != b.0 { if a.0 > b.0 { Ordering.Less } else { Ordering.Greater } } else { a.1.cmp(b.1) } }
+    let todo: Vec<u32> = []
+    for q in seeds {
+        if j.group[(base + q.1).to_u64()] != NONE { continue }
+        let g = j.ways.len().to_u32()
+        let (n, o) = (k.tn[q.1.to_u64()], k.pos(k.v[q.1.to_u64() * 3]))
+        j.ways.push(n)
+        j.look.push(if k.face[q.1.to_u64()] >= k.sham { NONE } else { s.mat[k.face[q.1.to_u64()].to_u64()] })
+        j.group[(base + q.1).to_u64()] = g
+        todo.push(q.1)
+        while todo.try_pop() is .Some(t) {
+            let f = k.face[t.to_u64()]
+            for h in t * 3..t * 3 + 3 {
+                let u = k.twin[h.to_u64()] / 3
+                if j.group[(base + u).to_u64()] != NONE { continue }
+                let e = k.face[u.to_u64()]
+                if e != f {
+                    if e >= k.sham || f >= k.sham || s.mat[e.to_u64()] != s.mat[f.to_u64()] { continue }
+                    if s.at[e.to_u64() + 1] - s.at[e.to_u64()] > 3 || s.at[f.to_u64() + 1] - s.at[f.to_u64()] > 3 { continue }
+                }
+                let m = k.tn[u.to_u64()]
+                if m.dot(n) < 0.9 && m.dot(m) > 0.5 { continue }
+                let level = true
+                for i in u * 3..u * 3 + 3 { if n.dot(k.pos(k.v[i.to_u64()]).sub(o)).abs() > tol * 2.0 { level = false } }
+                if !level { continue }
+                j.group[(base + u).to_u64()] = g
+                todo.push(u)
+            }
+        }
+    }
+}
+/// The faces: those that no cut touched as they were, and the groups from their rims.
+fn Joining.close(mut j: Joining, a: Solid, b: Solid, m: Meeting, np: u32) -> Solid {
+    let up = [i.to_u32() for i in 0..j.p.len()]
+    let n = j.ways.len()
+    let start: Vec<u32> = Vec.filled(n + 1, 0u32)
+    for e in j.rims { start[e.0.to_u64() + 1] += 1 }
+    for g in 0..n { start[g + 1] += start[g] }
+    let at = start.clone()
+    let sorted: Vec<(u32, u32)> = Vec.filled(j.rims.len(), (0u32, 0u32))
+    for e in j.rims {
+        sorted[at[e.0.to_u64()].to_u64()] = (e.1, e.2)
+        at[e.0.to_u64()] += 1
+    }
+    // Corners of one flat face that are a hair apart are the same: so short edges go, and walls without any width.
+    let hair = m.tol * 3.0
+    let line: Vec<(f64, u32)> = []
+    for g in 0..n {
+        line.clear()
+        for e in sorted[start[g].to_u64()..start[g + 1].to_u64()] { line.push((j.p[e.0.to_u64()].dot(D3 { x: 0.61, y: 0.53, z: 0.59 }), e.0)) }
+        sorting.by(mut line) { (a: (f64, u32), b: (f64, u32)) -> Ordering => if a.0 != b.0 { if a.0 < b.0 { Ordering.Less } else { Ordering.Greater } } else { a.1.cmp(b.1) } }
+        for i in 0..line.len() {
+            let k = i + 1
+            while k < line.len() && line[k].0 - line[i].0 <= hair {
+                let (u, w) = (tied(mut up, line[i].1), tied(mut up, line[k].1))
+                k += 1
+                let (l, h) = (std.num.min(u, w), std.num.max(u, w))
+                // Corners that one solid had apart stay apart.
+                if l == h || (h < j.old && (h < j.mine || l >= j.mine)) { continue }
+                let d = j.p[l.to_u64()].sub(j.p[h.to_u64()])
+                if d.dot(d) <= hair * hair { up[h.to_u64()] = l }
+            }
+        }
+    }
+    for e in mut sorted { e = (tied(mut up, e.0), tied(mut up, e.1)) }
+    let o = Solid { p: [q.vec() for q in j.p] }
+    // Loops: group, then corners.
+    let loops: Vec<(u32, Vec<u32>)> = []
+    for g in 0..n { if j.look[g] != NONE { j.walk(g.to_u32(), sorted[start[g].to_u64()..start[g + 1].to_u64()], mut loops) } }
+    // Faces that stay as they were.
+    let whole: Vec<(u32, Vec<u32>)> = []
+    for k in 0..2u64 {
+        let own = if k == 0 { 0u32 } else { np }
+        let s = either(k == 0, a, b)
+        let w = m.skin(k == 0)
+        let last = NONE
+        let split: Vec<bool> = Vec.filled(s.faces(), false)
+        for t in 0..w.face.len() { if j.group[own.to_u64() + t] != NONE && w.face[t] < w.sham { split[w.face[t].to_u64()] = true } }
+        for t in 0..w.face.len() {
+            let f = w.face[t]
+            if f == last || f >= w.sham || j.group[own.to_u64() + t] != NONE { continue }
+            // Of a face that is not flat a cut may have taken a part.
+            let parted = split[f.to_u64()]
+            if !parted { last = f }
+            let c = j.count[k][w.v[t * 3].to_u64()]
+            for i in 0..std.i32.cast_unsigned(c.abs()) {
+                let v = if parted { [j.first[k][w.v[t * 3 + q].to_u64()] + i for q in 0..3u64] } else { [j.first[k][w.own[q.to_u64()].to_u64()] + i for q in s.at[f.to_u64()]..s.at[f.to_u64() + 1] if w.own[q.to_u64()] != NONE] }
+                for q in mut v { q = tied(mut up, q) }
+                if c < 0 { v.reverse() }
+                whole.push((s.mat[f.to_u64()], move v))
+            }
+        }
+    }
+    j.spikes(mut loops, mut whole, hair)
+    leaves(mut loops)
+    // Corners in the middle of a straight edge between two faces go from both.
+    let uses: Vec<u32> = Vec.filled(j.p.len(), 0u32)
+    let bent: Vec<bool> = Vec.filled(j.p.len(), false)
+    for list in [loops.view_of(), whole.view_of()] { for l in list {
+        let v = l.1
+        for i in 0..v.len() {
+            uses[v[i].to_u64()] += 1
+            if v.len() < 4 || !j.straight(v[(i + v.len() - 1) % v.len()], v[i], v[(i + 1) % v.len()], m.tol) { bent[v[i].to_u64()] = true }
+        }
+    } }
+    for l in whole { o.add([c for c in l.1 if bent[c.to_u64()] || uses[c.to_u64()] > 2], l.0) }
+    let from: u64 = 0
+    while from < loops.len() {
+        let g = loops[from].0.to_u64()
+        let to = from
+        while to < loops.len() && loops[to].0.to_u64() == g { to += 1 }
+        let rings: Vec<Vec<u32>> = []
+        for l in loops[from..to] {
+            let v = [c for c in l.1 if bent[c.to_u64()] || uses[c.to_u64()] > 2]
+            if v.len() > 2 { rings.push(move v) }
+        }
+        from = to
+        if rings.len() == 1 { o.add(rings[0], j.look[g]) }
+        if rings.len() < 2 { continue }
+        let ids: Vec<u32> = []
+        let ends: Vec<u32> = []
+        for v in rings {
+            for c in v { ids.push(c) }
+            ends.push(ids.len().to_u32())
+        }
+        let (x, y) = flat_ways(j.ways[g])
+        let zero = j.p[ids[0].to_u64()]
+        let t = facets([P2 { x: j.p[c.to_u64()].sub(zero).dot(x), y: j.p[c.to_u64()].sub(zero).dot(y) } for c in ids], ends)
+        for i in 0..t.len() / 3 { o.tri(ids[t[i * 3].to_u64()], ids[t[i * 3 + 1].to_u64()], ids[t[i * 3 + 2].to_u64()], j.look[g]) }
+    }
+    o.clean()
+    o.part_walls()
+    o
+}
+/// Takes away faces that lie back to back, with nothing between them.
+fn leaves(mut loops: Vec<(u32, Vec<u32>)>) {
+    let seen = Keys.new(loops.len())
+    for i in 0..loops.len() {
+        let n = loops[i].1.len()
+        let k: u64 = 0
+        for c in 1..n { if loops[i].1[c] < loops[i].1[k] { k = c } }
+        // The least corner and its neighbours: the back of this face has them the other way around.
+        let (c, after, before) = (loops[i].1[k], loops[i].1[(k + 1) % n], loops[i].1[(k + n - 1) % n])
+        let o = seen.find(hash64(pair(before, after)) ^ c.to_u64()).to_u64()
+        if o < loops.len() && loops[o].1.len() == n {
+            let first: u64 = 0
+            while first < n && loops[o].1[first] != c { first += 1 }
+            let same = first < n
+            for q in 0..n { if same && loops[o].1[(first + q) % n] != loops[i].1[(k + n - q) % n] { same = false } }
+            if same {
+                loops[o].1.clear()
+                loops[i].1.clear()
+                continue
+            }
+        }
+        seen.put(hash64(pair(after, before)) ^ c.to_u64(), i.to_u32())
+    }
+}
+/// A face that runs along an edge and back over it: the way back is taken off, and the face on the other side of it gets the corner where they part.
+fn Joining.spikes(j: Joining, mut loops: Vec<(u32, Vec<u32>)>, mut whole: Vec<(u32, Vec<u32>)>, hair: f64) {
+    let edges = Keys.new(0)
+    let known = false
+    for f in 0..loops.len() {
+        let i: u64 = 0
+        while i < loops[f].1.len() && loops[f].1.len() > 2 {
+            let n = loops[f].1.len()
+            let (a, b, c) = (loops[f].1[(i + n - 1) % n], loops[f].1[i], loops[f].1[(i + 1) % n])
+            i += 1
+            if a == b || b == c || a == c { continue }
+            let (u, w) = (j.p[a.to_u64()].sub(j.p[b.to_u64()]), j.p[c.to_u64()].sub(j.p[b.to_u64()]))
+            let (lu, lw) = (u.dot(u), w.dot(w))
+            let x = u.cross(w)
+            if u.dot(w) <= 0.0 || x.dot(x) > hair * hair * lu.max(lw) { continue }
+            if !known {
+                known = true
+                let m: u64 = 0
+                for l in loops { m += l.1.len() }
+                for l in whole { m += l.1.len() }
+                edges = Keys.new(m)
+                for k in 0..loops.len() { for q in 0..loops[k].1.len() { edges.put(pair(loops[k].1[q], loops[k].1[(q + 1) % loops[k].1.len()]), k.to_u32()) } }
+                for k in 0..whole.len() { for q in 0..whole[k].1.len() { edges.put(pair(whole[k].1[q], whole[k].1[(q + 1) % whole[k].1.len()]), (loops.len() + k).to_u32()) } }
+            }
+            // The longer way gets the end of the shorter one.
+            let (from, to, mid) = if lu > lw { (b, a, c) } else { (c, b, a) }
+            let g = edges.find(pair(from, to))
+            if g == NONE || g.to_u64() == f { continue }
+            let other = if g.to_u64() < loops.len() { loops[g.to_u64()].1.clone() } else { whole[g.to_u64() - loops.len()].1.clone() }
+            let v: Vec<u32> = []
+            for q in 0..other.len() {
+                v.push(other[q])
+                if other[q] == from && other[(q + 1) % other.len()] == to && !v.contains(mid) { v.push(mid) }
+            }
+            if v.len() != other.len() + 1 { continue }
+            edges.put(pair(from, to), NONE)
+            edges.put(pair(from, mid), g)
+            edges.put(pair(mid, to), g)
+            edges.put(pair(a, b), NONE)
+            edges.put(pair(b, c), NONE)
+            edges.put(pair(a, c), f.to_u32())
+            if g.to_u64() < loops.len() { loops[g.to_u64()].1 = move v } else { whole[g.to_u64() - loops.len()].1 = move v }
+            let _ = loops[f].1.try_remove((i - 1) % n)
+            i = if i > 2 { i - 3 } else { 0 }
+        }
+    }
+}
+fn Joining.straight(j: Joining, a: u32, b: u32, c: u32, tol: f64) -> bool {
+    let (u, w) = (j.p[b.to_u64()].sub(j.p[a.to_u64()]), j.p[c.to_u64()].sub(j.p[b.to_u64()]))
+    let x = u.cross(w)
+    let d = j.p[c.to_u64()].sub(j.p[a.to_u64()])
+    u.dot(w) > 0.0 && x.dot(x) < tol * tol * 4.0 * d.dot(d) && x.dot(x) < 0.0001 * u.dot(u) * w.dot(w)
+}
+/// Two directions in the plane at right angles to `n`.
+fn flat_ways(n: D3) -> (D3, D3) {
+    // Seen along the axis it faces most, so that corners in one line stay in one line.
+    let (x, y, z) = (n.x.abs(), n.y.abs(), n.z.abs())
+    let (ex, ey, ez) = (D3 { x: 1.0, y: 0.0, z: 0.0 }, D3 { x: 0.0, y: 1.0, z: 0.0 }, D3 { x: 0.0, y: 0.0, z: 1.0 })
+    let u = if x >= y && x >= z { ey } else if y >= z { ez } else { ex }
+    u = u.sub(n.scale(n.dot(u))).unit()
+    (u, n.cross(u))
+}
+/// Follows the edges of a group into loops. Where it touches itself in a corner, the way goes on along the same piece.
+fn Joining.walk(j: Joining, g: u32, rims: [(u32, u32)], mut loops: Vec<(u32, Vec<u32>)>) {
+    let e: Vec<(u32, u32)> = [q for q in rims if q.0 != q.1]
+    if e.len() == 0 { return }
+    sorting.by(mut e) { (a: (u32, u32), b: (u32, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let gone: Vec<bool> = Vec.filled(e.len(), false)
+    // An edge there and back again encloses nothing.
+    for i in 0..e.len() {
+        if gone[i] || e[i].0 > e[i].1 { continue }
+        let k = lower(e, e[i].1)
+        while k < e.len() && e[k].0 == e[i].1 {
+            if !gone[k] && e[k].1 == e[i].0 {
+                gone[k] = true
+                gone[i] = true
+                break
+            }
+            k += 1
+        }
+    }
+    let (x, y) = flat_ways(j.ways[g.to_u64()])
+    for i in 0..e.len() {
+        if gone[i] { continue }
+        let v: Vec<u32> = []
+        let at = i
+        while true {
+            gone[at] = true
+            v.push(e[at].0)
+            let (was, here) = (e[at].0, e[at].1)
+            let k = lower(e, here)
+            let (best, turn_) = (e.len(), 9.0f64)
+            let back = j.p[was.to_u64()].sub(j.p[here.to_u64()])
+            while k < e.len() && e[k].0 == here {
+                if !gone[k] {
+                    let d = j.p[e[k].1.to_u64()].sub(j.p[here.to_u64()])
+                    // Clockwise from the way back: the first edge met encloses this piece.
+                    let (p, q) = (d.dot(x) * back.dot(x) + d.dot(y) * back.dot(y), d.dot(x) * back.dot(y) - d.dot(y) * back.dot(x))
+                    let r = around(p, q)
+                    if r < turn_ || best == e.len() {
+                        turn_ = r
+                        best = k
+                    }
+                }
+                k += 1
+            }
+            if best == e.len() { break }
+            at = best
+        }
+        if v.len() > 2 { loops.push((g, move v)) }
+    }
+}
+fn lower(e: [(u32, u32)], v: u32) -> u64 {
+    let (lo, hi) = (0u64, e.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if e[m].0 < v { lo = m + 1 } else { hi = m }
+    }
+    lo
+}

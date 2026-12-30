@@ -1,0 +1,11 @@
+style used version=1
+about Worn by years: dark wood, dull metal, rubbed edges, patchy colour.
+for 3d
+
+# colours by their role; `paint` that names no colour takes main
+ground=#8f958f paper=#d8cfba ink=#23211e main=#8d9288 second=#5f6d63 accent=#a8552f light=#e3dcc8 dark=#2b2926
+contrast=7
+
+# models: narrow edges, matt, worn, the strong colours of materials taken back; round shapes with sides by their size
+normals=smooth bevel=0.8 rough=(0.5,1) pattern=1
+worn=(2.2,1.8) tone=(0.7,0.4) within=0.0004

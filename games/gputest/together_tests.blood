@@ -1,0 +1,27 @@
+namespace gputest
+
+test "a texture that was on the card already is seen, and small things with textures of other sizes keep theirs when they are drawn together" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let (red, blue) = (flat_picture([255, 0, 0, 255]), flat_picture([0, 0, 255, 255]))
+        let look = geo.Material { rough: 0.9 }
+        let cube = geo.box(math.Vec3.splat(0.4))
+        for i in 0..12u32 {
+            let id = match i % 3 { 0 => b.add_mesh(cube, look), 1 => b.add_maps(cube, look, gfx.Maps { size: 128, albedo: red }), _ => b.add_maps(cube, look, gfx.Maps { size: 256, albedo: blue }) }
+            assert b.part_info(i.to_u64()).bare == (b.apart && i % 3 == 0 && rhi.caps().compute && !rhi.caps().software)
+            let _ = b.place(id, [math.Mat4.from_translation(math.Vec3.new((i % 4).to_f32() * 0.6 - 0.9, (i / 4).to_f32() * 0.6 - 0.6, 0.0))], [])
+        }
+        look_through(mut b)
+        let before = shoot(mut f, mut b, day(), [])
+        assert b.gathered() == 0
+        settle(mut b)
+        assert b.gathered() == 12
+        assert shoot(mut f, mut b, day(), []) == before
+        rhi.destroy_texture(red)
+        rhi.destroy_texture(blue)
+        gfx.Batch.free(move b)
+        assert rhi.take_error() == ""
+    }
+}

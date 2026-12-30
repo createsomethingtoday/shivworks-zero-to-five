@@ -1,0 +1,388 @@
+namespace shivworks
+
+// Perception belongs to the HUD. Simulation distances include everyone.
+pub fn displayed_range(r: Rules) -> f32 {
+    let best: f32 = -1.0
+    for c in r.contacts {
+        if !c.spotted { continue }
+        let d = math.Vec3.new(c.pos.x - r.player_pos.x, 0.0, c.pos.z - r.player_pos.z).length()
+        if best < 0.0 || d < best { best = d }
+    }
+    best
+}
+
+pub fn new_best(r: Rules, total: u64, previous: u64) -> bool {
+    let cleared = r.outcome is .ResolvedCleanly | .DisengagedSafely | .ThreatStopped
+    cleared && !r.metrics.unjustified && !r.blind_drill && total > previous
+}
+
+priv fn player_state(r: Rules) -> str {
+    if r.motion.falling { "Falling" }
+    else if r.motion.blocked { "No headroom" }
+    else if r.motion.rising { "Standing up" }
+    else if r.grounded { "Grounded" }
+    else if r.clinched { "In clinch" }
+    else { match r.posture {
+        .Neutral => "Neutral"
+        .Fence => "Fence"
+        .DefaultGuard => "Guard"
+        .Frame2on1 => "Frame"
+        .GroundedGuard => "Ground guard"
+        .OcReady => "OC ready"
+        .Retention2 => "TPI / Extension"
+    } }
+}
+
+priv fn health_tone(v: f32) -> ui.Tone {
+    if v < 35.0 { .Danger } else if v < 65.0 { .Warn } else { .Good }
+}
+
+/// Renders a clean two-line HUD meter (label + value header row ABOVE a slim bar)
+/// so colored bar fills never bisect or clash with typography.
+priv fn hud_meter(mut u: ui.Ui, id: str, label: str, val_text: str, frac: f32, icon: ui.Icon, tone: ui.Tone, w: f32) {
+    u.open("m_$id", ui.Area { gap: 2.0, w: .Px(w) })
+    u.open("mh_$id", ui.Area { dir: .Row, gap: 6.0, align: .Some(.Center), w: .Px(w) })
+    u.small(label)
+    u.open("mv_$id", ui.Area { w: .Grow(1.0), align: .Some(.End) })
+    u.text(val_text)
+    u.close()
+    u.close()
+    u.bar(id, frac.clamp(0.0, 1.0), icon, tone, "", w)
+    u.close()
+}
+
+fn Game.hud(mut g: Game) {
+    let sp = stage_spec(g.rules.stage_idx)
+    let r = g.rules
+    let near = displayed_range(r)
+    let ft = near * FT_PER_M
+    let dist_tone: ui.Tone = if ft <= 5.5 { .Danger } else if ft <= 10.5 { .Warn } else { .Good }
+    let bpm = r.heart_rate.to_u64()
+    let exit_dist = math.Vec3.new(sp.exit_pos.x - r.player_pos.x, 0.0, sp.exit_pos.z - r.player_pos.z).length()
+    let exit_dir = exit_bearing_label(r.player_pos, r.player_yaw, sp.exit_pos)
+    let help = g.k.keys("doctrine")
+    let frame_key = g.k.keys("frame")
+    let rise = g.k.keys("disrupt")
+    let fence = g.k.keys("fence")
+    let guard = g.k.keys("default")
+    let leave = g.k.keys("exit")
+    let scan = "${g.k.keys("scan_l")} / ${g.k.keys("scan_r")}"
+    let voice = "${g.k.keys("v_calm")} ${g.k.keys("v_firm")} ${g.k.keys("v_loud")}"
+    let oc = g.k.keys("oc")
+    let retention = g.k.keys("retention")
+    let prev_stage = g.k.keys("prev_stage")
+    let next_stage = g.k.keys("next_stage")
+    let blind_drill = g.k.keys("blind_drill")
+    let side = g.k.keys("side")
+    let sprint = g.k.keys("run")
+    let u = g.k.ui
+    if g.side_active {
+        u.panel("observer", ui.Area { anchor: .TopLeft, dx: 16.0, dy: 16.0, pad: 12.0, gap: 6.0 })
+        u.text("Side view   ·   ${player_state(r)}")
+        u.text("[$side]  First person")
+        u.close()
+        g.k.ui = u
+        return
+    }
+    let w = (u.w * 0.29).min(308.0)
+    let bar_w = w - 24.0
+    u.panel("tl_hud", ui.Area { anchor: .TopLeft, dx: 16.0, dy: 16.0, pad: 12.0, gap: 6.0, w: .Px(w) })
+    let title_str = if r.blind_drill { "Blind drill" } else { sp.title }
+    u.text(title_str)
+    if near >= 0.0 {
+        // Consistent safety-bar polarity with FOCUS/ENDURANCE/BALANCE: full green = safe range, short crimson = 0-5 ft danger!
+        hud_meter(mut u, "rng", "DISTANCE", "${fmt_ft(near)} ft", (ft / 25.0).clamp(0.06, 1.0), .Target, dist_tone, bar_w)
+    } else { u.small("No contact in sight") }
+    u.text("Posture: ${player_state(r)}   ·   $bpm bpm")
+    u.text("Exit  ${fmt_ft(exit_dist)} ft  $exit_dir")
+    u.close()
+
+    // Consistent top-center stage & compass header across standing, clinched, and grounded states.
+    u.panel("tc_compass", ui.Area { anchor: .Top, dy: 16.0, pad: 10.0, gap: 4.0, max_w: u.w * 0.30, align: .Some(.Center) })
+    let mode = if r.blind_drill { "BLIND" } else { "${r.stage_idx + 1} / $STAGE_COUNT" }
+    u.text("$mode    ·    ${heading_compass(r.player_yaw)}")
+    for c in r.contacts {
+        if !c.spotted && c.speed > 0.35 && !(c.phase is .Incapacitated) && c.pos.sub(r.player_pos).length() <= 9.0 {
+            u.text("Footsteps · ${exit_bearing_label(r.player_pos, r.player_yaw, c.pos)}")
+            break
+        }
+    }
+    u.close()
+
+    u.panel("tr_hud", ui.Area { anchor: .TopRight, dx: 16.0, dy: 16.0, pad: 12.0, gap: 5.0, max_w: w })
+    hud_meter(mut u, "con", "FOCUS", "${r.consciousness.to_u64()}%", r.consciousness / 100.0, .Shield, health_tone(r.consciousness), bar_w)
+    hud_meter(mut u, "int", "ENDURANCE", "${r.integrity.to_u64()}%", r.integrity / 100.0, .Heart, health_tone(r.integrity), bar_w)
+    hud_meter(mut u, "bal", "BALANCE", "${r.balance.to_u64()}%", r.balance / 100.0, .User, health_tone(r.balance), bar_w)
+    if r.grounded || r.clinched {
+        let pct_i = (r.clearance * 100.0).to_u64()
+        let space_txt = if r.motion.rising { "STANDING UP" }
+            else if r.grounded && !r.motion.busy() && r.clearance >= STAND_SPACE { "$pct_i% READY" }
+            else if r.grounded { "$pct_i% / 58%" }
+            else { "$pct_i% / 78%" }
+        hud_meter(mut u, "clr", "SPACE", space_txt, r.clearance, .Bolt, if r.clearance >= STAND_SPACE { .Good } else { .Warn }, bar_w)
+    }
+    let is_blade = r.alert == "BLADE CONTACT · ${region_name(r.body.last)}"
+    let is_head = r.alert == "HEAD IMPACT · BALANCE COMPROMISED"
+    let is_guard = r.alert == "GUARD CONTACT · ${region_name(r.body.last)}"
+    let hit = is_blade || is_guard || is_head
+    if r.body.events > 0 {
+        if hit && r.alert_t > 0.0 {
+            let styled_hit = if is_blade || is_head { "<bad><b>${r.alert}</b></bad>" } else { "<warn><b>${r.alert}</b></warn>" }
+            u.text(styled_hit)
+        } else { u.small("Last contact   ${region_name(r.body.last)}") }
+        u.small("Mobility ${(r.body.mobility() * 100.0).to_u64()}%   ·   Grip ${(r.body.hold_strength() * 100.0).to_u64()}%")
+    }
+    u.close()
+
+    let width = (u.w - 390.0).min(760.0)
+    u.open("bc_hud", ui.Area { anchor: .Bottom, dy: 16.0, gap: 4.0, max_w: width, align: .Some(.Center) })
+    for c in r.contacts {
+        if c.line_timer > 0.0 && !c.last_line.is_empty() {
+            u.panel("say_${c.id}", ui.Area { pad: 8.0, max_w: width, align: .Some(.Center) })
+            let speaker = if r.contacts.len() > 1 {
+                let dir = exit_bearing_label(r.player_pos, r.player_yaw, c.pos)
+                "$dir: "
+            } else { "" }
+            u.text("$speaker\"${c.last_line}\"")
+            u.close()
+        }
+    }
+    if r.player_line_t > 0.0 && !r.player_line.is_empty() {
+        u.panel("pl_say", ui.Area { pad: 8.0, max_w: width })
+        u.text("You   ${r.player_line}")
+        u.close()
+    }
+    if r.alert_t > 0.0 && !r.alert.is_empty() && !r.motion.busy() && !hit {
+        u.panel("alert_bar", ui.Area { pad: 8.0, max_w: width, align: .Some(.Center) })
+        u.text(r.alert)
+        u.close()
+    }
+    if !g.show_doctrine {
+        let prompt = if r.motion.busy() { "${player_state(r)}     ·     [$help]  Controls" }
+            else if r.grounded && r.clearance < STAND_SPACE { "[$frame_key]  Make space    ·    ${(100.0 * r.clearance).to_u64()}% now    ·    Stand at 58%" }
+            else if r.grounded && r.action_cd > 0.0 { "Space ready    ·    Finishing move" }
+            else if r.grounded { "[$rise]  Stand up     ·     Space ready     [$help]  Controls" }
+            else if r.clinched { "[$frame_key]  Frame     [$rise]  Disrupt     [$help]  Controls" }
+            else if r.metrics.stood_up || r.metrics.lethal_confirmed { "[$scan]  Scan     [$leave]  Exit     [$help]  Controls" }
+            else { "[$voice]  Voice     [$fence]  Fence     [$guard]  Guard     [$help]  Controls" }
+        u.panel("keys_bar", ui.Area { pad: 9.0, max_w: width, align: .Some(.Center) })
+        u.text(prompt)
+        u.close()
+    }
+    u.close()
+
+    if g.show_doctrine {
+        // Unified left tactical column cleanly 28px below top-left status card (zero bracket collision,
+        // single-line rows, generous keycap width for [Space], keeps central contact & dialogue unobstructed).
+        let ctrl_w = (u.w * 0.46).min(468.0)
+        u.panel("doctrine_card", ui.Area { anchor: .TopLeft, dx: 16.0, dy: 214.0, pad: 10.0, gap: 5.0, w: .Px(ctrl_w) })
+        u.heading("Controls")
+        u.small("Live drill  ·  [$help] Close  ·  [Esc] Pause")
+        u.open("ctrl_cols", ui.Area { dir: .Row, gap: 14.0, w: .Grow(1.0), align: .Some(.Start) })
+        u.open("ctrl_left", ui.Area { gap: 3.0, w: .Grow(1.0) })
+        control_row(mut u, "WASD", "Move", 84.0)
+        control_row(mut u, sprint, "Sprint", 84.0)
+        control_row(mut u, scan, "Scan 360°", 84.0)
+        control_row(mut u, voice, "Voice (1-3)", 84.0)
+        control_row(mut u, fence, "Verbal fence", 84.0)
+        control_row(mut u, guard, "Default guard", 84.0)
+        control_row(mut u, frame_key, "Frame / 2-on-1", 84.0)
+        u.close()
+        u.open("ctrl_right", ui.Area { gap: 3.0, w: .Grow(1.0) })
+        control_row(mut u, rise, "Disrupt / Get-Up", 80.0)
+        control_row(mut u, oc, "OC spray (${r.oc_left})", 80.0)
+        control_row(mut u, retention, "Draw / Index", 80.0)
+        control_row(mut u, leave, "Break contact", 80.0)
+        control_row(mut u, "$prev_stage / $next_stage", "Change stage", 80.0)
+        control_row(mut u, blind_drill, "Blind drill", 80.0)
+        control_row(mut u, if !r.blind_drill { side } else { "Esc" }, if !r.blind_drill { "Side view" } else { "Pause menu" }, 80.0)
+        u.close()
+        u.close()
+        u.close()
+    }
+
+    // Canvas primitives take physical pixels. Layout anchors use reference units.
+    u.canvas.push(0.0, 0.0, u.scale, 1.0)
+    // Visual target threshold marker notch on the SPACE bar (58% grounded standup / 78% clinch escape)
+    if (r.grounded || r.clinched) && !r.motion.rising {
+        if u.rect_of("clr") is .Some(rc) {
+            let target = if r.grounded { STAND_SPACE } else { 0.78 }
+            let tx = rc.x + rc.w * target
+            u.canvas.line(tx, rc.y + 1.0, tx, rc.y + rc.h - 1.0, 2.5, ui.rgba(0xf2efea, 0.92), ui.rgba(0xf2efea, 0.92))
+        }
+    }
+    draw_tactical_radar(mut u, r)
+    if !g.show_doctrine { draw_body_map(mut u, r.body) }
+    u.canvas.pop()
+    g.k.ui = u
+}
+
+/// Draws a live player-oriented 5ft / 10ft / 21ft ShivWorks spatial radar
+/// showing obstacles, FOV tunnel-vision cone, exit corridor, spotted contacts, and audio ripple cues.
+priv fn draw_tactical_radar(mut u: ui.Ui, r: Rules) {
+    let rad: f32 = 68.0
+    let cx = u.w - rad - 22.0
+    let cy = u.h - rad - 62.0
+    let max_m: f32 = 7.62 // 25 ft radar radius
+    let scale = rad / max_m
+
+    // Dark circular backdrop (ShivWorks Matte Charcoal + Alert Crimson border)
+    u.canvas.circle(
+        cx, cy, rad,
+        ui.Paint {
+            fill: ui.rgba(0x080a0e, 0.94)
+            border: 1.5
+            border_color: ui.rgba(0xd92626, 0.68)
+        },
+    )
+
+    // 5 ft ECQC (1.524m), 10 ft Action/Reaction (3.048m), 21 ft Tueller (6.40m) distance rings
+    u.canvas.arc(cx, cy, 1.524 * scale, 1.6, 0.0, TWO_PI, ui.rgba(0xd92626, 0.90), ui.rgba(0xd92626, 0.90), false)
+    u.canvas.arc(cx, cy, 3.048 * scale, 1.2, 0.0, TWO_PI, ui.rgba(0xe5a50a, 0.65), ui.rgba(0xe5a50a, 0.65), false)
+    u.canvas.arc(cx, cy, 6.40 * scale, 1.0, 0.0, TWO_PI, ui.rgba(0x9ea5ad, 0.42), ui.rgba(0x9ea5ad, 0.42), false)
+
+    // Live FOV cone (bone-white documentary wedge — narrows dynamically with BPM Tunnel Vision)
+    let half_fov = (56.0 - r.tunnel_vision * 24.0) * 0.017453292
+    let fl = rad * 0.94
+    let fl_x = cx - half_fov.sin() * fl
+    let fl_y = cy - half_fov.cos() * fl
+    let fr_x = cx + half_fov.sin() * fl
+    let fr_y = cy - half_fov.cos() * fl
+    u.canvas.polygon([cx, cy, fl_x, fl_y, fr_x, fr_y], ui.Paint { fill: ui.rgba(0xf2efea, 0.12) })
+    u.canvas.line(cx, cy, fl_x, fl_y, 1.0, ui.rgba(0xf2efea, 0.48), ui.rgba(0xf2efea, 0.14))
+    u.canvas.line(cx, cy, fr_x, fr_y, 1.0, ui.rgba(0xf2efea, 0.48), ui.rgba(0xf2efea, 0.14))
+
+    let sy = r.player_yaw.sin()
+    let cy_p = r.player_yaw.cos()
+
+    for b in r.barriers {
+        let dx = b.cx - r.player_pos.x
+        let dz = b.cz - r.player_pos.z
+        let rx = (dx * cy_p - dz * sy) * scale
+        let ry = (dx * sy + dz * cy_p) * scale
+        if (rx * rx + ry * ry).sqrt() < rad - 5.0 {
+            let sz = (b.hw.min(b.hd) * scale).clamp(2.5, 9.0)
+            u.canvas.rect(
+                ui.Rect { x: cx + rx - sz, y: cy + ry - sz, w: sz * 2.0, h: sz * 2.0 },
+                ui.Paint { fill: ui.rgba(0x94a3b8, 0.45), radius: 1.5 },
+            )
+        }
+    }
+
+    // Exit corridor emerald beacon
+    let sp = stage_spec(r.stage_idx)
+    let edx = sp.exit_pos.x - r.player_pos.x
+    let edz = sp.exit_pos.z - r.player_pos.z
+    let erx = (edx * cy_p - edz * sy) * scale
+    let ery = (edx * sy + edz * cy_p) * scale
+    let ed_len = (erx * erx + ery * ery).sqrt()
+    let (ex_pt, ey_pt) = if ed_len > rad - 6.0 {
+        let k = (rad - 6.0) / ed_len
+        (cx + erx * k, cy + ery * k)
+    } else {
+        (cx + erx, cy + ery)
+    }
+    u.canvas.circle(ex_pt, ey_pt, 4.5, ui.Paint { fill: ui.rgba(0x34d399, 0.94), border: 1.2, border_color: ui.rgba(0xffffff, 0.85) })
+
+    for c in r.contacts {
+        let dx = c.pos.x - r.player_pos.x
+        let dz = c.pos.z - r.player_pos.z
+        let rx = (dx * cy_p - dz * sy) * scale
+        let ry = (dx * sy + dz * cy_p) * scale
+        let rlen = (rx * rx + ry * ry).sqrt()
+        let (px, py) = if rlen > rad - 6.0 {
+            let k = (rad - 6.0) / rlen
+            (cx + rx * k, cy + ry * k)
+        } else {
+            (cx + rx, cy + ry)
+        }
+        if c.spotted {
+            let col = if c.phase is .Incapacitated | .Retreating | .Complying {
+                ui.rgba(0x34d399, 0.95)
+            } else if c.blade_visible || (c.phase is .BladeDrawn | .BladeThrust | .GroundMount | .TelegraphStrike) {
+                ui.rgba(0xf87171, 1.0)
+            } else if c.phase is .TargetGlance | .BladingLoad | .WaistCheck | .ClinchGrapple {
+                ui.rgba(0xfbbf24, 1.0)
+            } else {
+                ui.rgba(0xe2e8f0, 0.95)
+            }
+            u.canvas.circle(px, py, 4.2, ui.Paint { fill: col })
+        } else if !r.blind_drill && c.speed > 0.35 && !(c.phase is .Incapacitated) {
+            // Broad directional audio bearing arc on outer rim (no pinpoint spoiler before visual scan!)
+            let bear = std.f32.atan2(ry, rx)
+            let a = 0.55 + 0.35 * ((r.time * 4.0).sin().abs())
+            u.canvas.arc(cx, cy, rad - 3.0, 3.5, bear - 0.42, bear + 0.42, ui.rgba(0xfbbf24, a), ui.rgba(0xfbbf24, a), false)
+        }
+    }
+
+    // Center player chevron
+    u.canvas.polygon([cx, cy - 6.0, cx - 4.2, cy + 4.5, cx + 4.2, cy + 4.5], ui.Paint { fill: ui.rgba(0xf2efea, 1.0) })
+
+    // High-contrast dark pill behind color-coded ring scale so it never washes out over headlights
+    let pill_w = rad * 2.0 + 8.0
+    let pill_x = cx - pill_w * 0.5
+    let pill_y = cy + rad + 6.0
+    u.canvas.rect(
+        ui.Rect { x: pill_x, y: pill_y, w: pill_w, h: 24.0 },
+        ui.Paint { fill: ui.rgba(0x080a0e, 0.94), border: 1.0, border_color: ui.rgba(0xd92626, 0.52), radius: 3.0 },
+    )
+    let third = pill_w / 3.0
+    u.canvas.text("5 ft", pill_x, pill_y + 4.5, ui.TextStyle { size: 13.0, color: ui.rgb(0xff8a8a), align: .Center }, third)
+    u.canvas.text("10 ft", pill_x + third, pill_y + 4.5, ui.TextStyle { size: 13.0, color: ui.rgb(0xfcd34d), align: .Center }, third)
+    u.canvas.text("21 ft", pill_x + third * 2.0, pill_y + 4.5, ui.TextStyle { size: 13.0, color: ui.rgb(0xe2e8f0), align: .Center }, third)
+}
+
+priv fn draw_body_map(mut u: ui.Ui, b: Body) {
+    if b.events == 0 || u.w < 780.0 || u.h < 520.0 { return }
+    let x: f32 = 66.0
+    let bh: f32 = 160.0
+    let by = u.h - bh - 34.0
+    let y = by + 22.0
+    let bx = x - 48.0
+    let bw: f32 = 96.0
+    u.canvas.rect(
+        ui.Rect { x: bx, y: by, w: bw, h: bh },
+        ui.Paint { fill: ui.rgba(0x0b0c0e, 0.92), border: 1.0, border_color: ui.rgba(0xd92626, 0.45), radius: 3.0, cut: true },
+    )
+    // Matching ShivWorks crimson corner brackets
+    let red = ui.rgb(0xd92626)
+    let c: f32 = 9.0
+    u.canvas.line(bx, by, bx + c, by, 2.0, red, red)
+    u.canvas.line(bx, by, bx, by + c, 2.0, red, red)
+    u.canvas.line(bx + bw - c, by, bx + bw, by, 2.0, red, red)
+    u.canvas.line(bx + bw, by, bx + bw, by + c, 2.0, red, red)
+    u.canvas.line(bx, by + bh, bx + c, by + bh, 2.0, red, red)
+    u.canvas.line(bx, by + bh - c, bx, by + bh, 2.0, red, red)
+    u.canvas.line(bx + bw - c, by + bh, bx + bw, by + bh, 2.0, red, red)
+    u.canvas.line(bx + bw, by + bh - c, bx + bw, by + bh, 2.0, red, red)
+
+    let label = ui.TextStyle { size: 11.5, color: ui.rgb(0xf2efea), align: .Center }
+    u.canvas.text("BODY LOAD", bx + 2.0, by + 6.0, label, bw - 4.0)
+    u.canvas.circle(x, y + 13.0, 8.0, ui.Paint { fill: load_color(b.head) })
+    u.canvas.polygon([x - 14.0, y + 24.0, x + 14.0, y + 24.0, x + 10.0, y + 45.0, x + 11.0, y + 57.0, x - 11.0, y + 57.0, x - 10.0, y + 45.0], ui.Paint { fill: load_color(b.trunk) })
+    for d in [-1.0f32, 1.0f32] {
+        let arm = load_color(if d < 0.0 { b.arm_l } else { b.arm_r })
+        let leg = load_color(if d < 0.0 { b.leg_l } else { b.leg_r })
+        u.canvas.line(x + d * 20.0, y + 26.0, x + d * 23.0, y + 44.0, 8.0, arm, arm)
+        u.canvas.line(x + d * 23.0, y + 45.0, x + d * 27.0, y + 64.0, 6.0, arm, arm)
+        u.canvas.circle(x + d * 27.0, y + 67.0, 3.5, ui.Paint { fill: arm })
+        u.canvas.line(x + d * 6.0, y + 60.0, x + d * 8.0, y + 80.0, 10.0, leg, leg)
+        u.canvas.line(x + d * 8.0, y + 81.0, x + d * 10.0, y + 102.0, 7.0, leg, leg)
+        u.canvas.text(if d < 0.0 { "L" } else { "R" }, x + d * 22.0 - 7.0, y + 103.0, label, 14.0)
+    }
+    let hit_tag = ui.TextStyle { size: 11.0, color: load_color(b.load(b.last)), align: .Center }
+    u.canvas.text(region_name(b.last), bx + 2.0, by + bh - 18.0, hit_tag, bw - 4.0)
+}
+
+priv fn load_color(value: f32) -> ui.Color {
+    if value > 0.55 { ui.rgb(0xf34940) } else if value > 0.0 { ui.rgb(0xffb844) } else { ui.rgb(0x979da5) }
+}
+
+priv fn control_row(mut u: ui.Ui, key: str, label: str, key_w: f32) {
+    u.open("line_$label", ui.Area { dir: .Row, gap: 6.0, align: .Some(.Center) })
+    u.open("key_$label", ui.Area { w: .Px(key_w) })
+    u.text("<b>[$key]</b>")
+    u.close()
+    u.small(label)
+    u.close()
+}

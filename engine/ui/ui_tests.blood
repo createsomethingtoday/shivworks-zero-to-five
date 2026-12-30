@@ -1,0 +1,761 @@
+namespace ui
+
+/// A made-up OpenType font with CFF outlines: "A" is a box, "V" a disc of radius 0.3, and the pair AV is kerned by -0.08.
+const TINY_OTF: str = "T1RUTwAKAIAAAwAgQ0ZGIIy2H3EAAAIIAAAAZUdQT1OwAb7DAAACcAAAAFBPUy8yRFlBGwAAARAAAABgY21hcAB9AIkAAAGsAAAAPGhlYWQwD6ZwAAAArAAAADZoaGVhBXoB+AAAAOQAAAAkaG10eAbWAGQAAALAAAAADG1heHAAA1AAAAABCAAAAAZuYW1lAJlcyAAAAXAAAAA8cG9zdAADAAAAAAHoAAAAIAABAAAAAQAAIm+jW18PPPUAAwPoAAAAAOdQsWoAAAAA51CxagAAAAACWAK8AAAAAwACAAAAAAAAAAEAAAMg/zgAAAKKAAAAMgJYAAEAAAAAAAAAAAAAAAAAAAADAABQAAADAAAAAwJHAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAVgMg/zgAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAIAAAAEADYAAQAAAAAAAQABAAAAAQAAAAAAAgABAAEAAwABBAkAAQACAAIAAwABBAkAAgACAARUUgBUAFIAAAACAAAAAwAAABQAAwABAAAAFAAEACgAAAAGAAQAAQACAEEAVv//AAAAQQBW////wP+sAAEAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEABAEAAQEBAlQAAQEBEcACi4v47PlQBa4Pi/ASsxEAAAAAAAAiADcAAwEBBBA3+IgO+OzvFvlQ+CT9UAcO+R73wBb3Ofcb9xv3Ofc5+xv3G/s5+zn7G/sb+zn7Ofcb+xv3OR8OAAAAAAEAAAAKAB4ALAABREZMVAAIAAQAAAAA//8AAQAAAAFrZXJuAAgAAAABAAAAAQAEAAIAAAABAAgAAQAMAAQAAAABABIAAQABAAEAAQAC/7AB9AAAAlgAZAKKAAA="
+fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+fn area_of(o: Outline) -> f32 {
+    let sum: f32 = 0.0
+    let from: u64 = 0
+    for e in o.ends {
+        let n = e.to_u64() - from
+        for k in 0..n {
+            let (i, j) = ((from + k) * 2, (from + (k + 1) % n) * 2)
+            sum += o.pts[i] * o.pts[j + 1] - o.pts[j] * o.pts[i + 1]
+        }
+        from = e.to_u64()
+    }
+    (sum * 0.5).abs()
+}
+test "base64 is read with and without lines, blanks and the signs that fill it up" {
+    for t in ["Qm9uZXM=", "Qm9uZXM", "Qm9u\nZXM=\n", " Qm 9u ZXM"] { assert base64(t) == [66u8, 111, 110, 101, 115] }
+    assert base64("").is_empty()
+}
+test "a blank canvas holds the place of the real one" {
+    let u = Ui.new()
+    let c = std.mem.replace(mut u.canvas, Canvas.blank())
+    assert u.canvas.fonts.faces.is_empty() && c.fonts.faces.len() == 4
+    let _ = std.mem.replace(mut u.canvas, move c)
+    assert u.canvas.fonts.faces.len() == 4
+}
+test "an OpenType font with CFF curves and GPOS kerning reads right" {
+    let f = Font.parse("tiny", base64(TINY_OTF))
+    let .Ok(t) = f else { assert false; return }
+    let (a, v) = (t.glyph(65), t.glyph(86))
+    assert a == 1 && v == 2 && t.glyph(66) == 0
+    assert near(t.advance(a), 0.6, 0.001)
+    assert near(t.kerning(a, v), -0.08, 0.001) && t.kerning(v, a) == 0.0
+    assert near(area_of(t.outline(a)), 0.28, 0.0001)
+    assert near(area_of(t.outline(v)), std.f32.PI * 0.09, 0.003)
+}
+test "a broken font says so and never traps" {
+    assert Font.parse("x", [1, 2, 3]).is_err()
+    let whole = base64(TINY_OTF)
+    for n in 1..30u64 {
+        if Font.parse("cut", whole.slice(0, whole.len() * n / 30)) is .Ok(f) { let _ = f.outline(f.glyph(86)) }
+    }
+}
+test "the shipped fonts cover Latin, Greek and Cyrillic" {
+    let f = Fonts.new()
+    for c in "Aé€ßŁőΩψжЇ…–".chars() { for face in 0..4u32 { assert f.find(face, c).1 != 0 } }
+    let s = TextStyle { size: 100.0 }
+    assert f.layout("AV", s, 0.0, .None).w < f.layout("A", s, 0.0, .None).w + f.layout("V", s, 0.0, .None).w - 2.0
+}
+test "a face that this build does not hold is asked for when it is drawn, and then takes the place of the bold one" {
+    let whole = Fonts.new()
+    let f = Fonts.new()
+    f.faces.truncate(2)
+    f.lent.truncate(2)
+    f.table.truncate(8)
+    f.stand_in("Bones Heavy")
+    f.stand_in("Bones Serif")
+    let (s, own) = (TextStyle { size: 40.0 }, TextStyle { size: 40.0, font: SERIF })
+    let g = f.find(SERIF, 'R').1
+    let _ = f.layout("Rag", own, 0.0, .None)
+    let _ = f.slot(BOLD, g, 40.0)
+    assert f.due == 0
+    assert near(f.layout("Rag", own, 0.0, .None).w, whole.layout("Rag", TextStyle { size: 40.0, font: BOLD }, 0.0, .None).w, 0.01)
+    let bold = f.slot(SERIF, g, 40.0)
+    assert f.due == 1u32 << SERIF
+    // What came is no font: the bold letters stay.
+    assert !f.become(SERIF, [1, 2, 3])
+    assert f.slot(SERIF, g, 40.0) == bold
+    assert f.become(SERIF, SERIF_FILE.clone())
+    assert f.slot(SERIF, f.find(SERIF, 'R').1, 40.0) != bold
+    assert near(f.layout("Rag", own, 0.0, .None).w, whole.layout("Rag", own, 0.0, .None).w, 0.01)
+    assert near(f.layout("Rag", s, 0.0, .None).w, whole.layout("Rag", s, 0.0, .None).w, 0.01)
+}
+test "text wraps, aligns and hides its markup" {
+    let f = Fonts.new()
+    let s = TextStyle { size: 20.0 }
+    let l = f.layout("one two three four five", s, 100.0, .None)
+    assert l.lines > 1 && l.w <= 100.0
+    assert near(l.h, l.lines.to_f32() * 26.0, 0.5)
+    let plain = f.layout("a red word", s, 0.0, .Some(Markup {}))
+    let rich = f.layout("a <bad>red</> word", s, 0.0, .Some(Markup {}))
+    assert rich.glyphs.len() == plain.glyphs.len() && near(rich.w, plain.w, 0.01)
+    assert rich.glyphs[2].color.is_some() && rich.glyphs[7].color.is_none()
+    let right = f.layout("i\nwide", TextStyle { align: .Right, ..s }, 200.0, .None)
+    assert right.glyphs[0].x > 180.0
+}
+test "a long line on the picture is centred and keeps off the edges of a narrow screen" {
+    for wide in [390u32, 1280] {
+        let (u, i, line) = (Ui.new(), app.Input.new(), "Gather 6 stars. Press Dash to slip through glooms")
+        for k in 0..3 {
+            i.clear_edges()
+            u.begin(i, Pad.new(), wide, 844, 0.02)
+            u.open("line", Area { anchor: .Bottom, dy: 30.0 })
+            u.scene_text(line, 20.0)
+            u.close()
+            u.finish()
+        }
+        let r = u.rect_of("line") ?? Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        assert near(r.cx(), u.w * 0.5, 1.0) && r.x >= 16.0 && r.right() <= u.w - 16.0
+        assert (r.h > 40.0) == (wide == 390)
+        for n in u.nodes { if n.name == line { assert n.style.align is .Center } }
+    }
+}
+
+test "a box that yields stands clear of a line of the game, whoever comes first, and stays where there is room" {
+    for n in 0..3 {
+        let (u, i) = (Ui.new(), app.Input.new())
+        i.clear_edges()
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        let plate = Area { anchor: .Bottom, dy: 12.0, pad: 16.0, pad_y: .Some(8.0), look: .Panel, yields: true }
+        if n == 0 {
+            u.open("plate", plate)
+            u.label("Press Enter to join")
+            u.close()
+        }
+        u.within("part", 0.0, 0.0, 1280.0, 720.0)
+        u.open("line", Area { anchor: if n == 2 { .Top } else { .Bottom }, dy: 30.0 })
+        u.scene_text("3 coins to find", 22.0)
+        u.close()
+        u.close()
+        if n > 0 {
+            u.open("plate", plate)
+            u.label("Press Enter to join")
+            u.close()
+        }
+        u.finish()
+        let none = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let (p, l) = (u.rect_of("plate") ?? none, u.rect_of("line") ?? none)
+        assert p.w > 0.0 && l.w > 0.0
+        assert if n == 2 { near(p.bottom(), u.h - 12.0, 1.0) } else { p.bottom() <= l.y && p.bottom() > l.y - 20.0 }
+        for q in u.nodes { if q.name == "Press Enter to join" { assert q.r.y >= p.y && q.r.bottom() <= p.bottom() } }
+    }
+}
+
+test "a language may be written in several parts" {
+    let .Ok(s) = Strings.parse("[en]\na = one\n[en]\nb = two\n[de]\na = eins\n[en]\nc = three") else { assert false; return }
+    assert s.langs.len() == 2
+    assert s.get("a") == "one" && s.get("b") == "two" && s.get("c") == "three"
+    assert s.use_language("de")
+    assert s.get("a") == "eins" && s.get("b") == "two"
+    assert Strings.parse("[en]\na = one\n[en]\na = two") is .Err(_)
+}
+test "strings fill, count and fall back" {
+    let s = Strings.parse("[en]\na = Hi {who}\nn = {n} coin | {n} coins\nonly = here\n[uk]\na = Вітаю, {who}\nn = {n} монета | {n} монети | {n} монет")
+    let .Ok(t) = s else { assert false; return }
+    assert t.fill("a", [("who", "Ada")]) == "Hi Ada"
+    assert t.plural("n", 1) == "1 coin" && t.plural("n", 0) == "0 coins"
+    assert t.use_language("uk")
+    assert t.plural("n", 21) == "21 монета" && t.plural("n", 3) == "3 монети" && t.plural("n", 12) == "12 монет"
+    assert t.get("only") == "here" && t.missing.contains("only")
+    t.pseudo = true
+    let p = t.fill("a", [("who", "Ada")])
+    assert p.contains("Ada") && p.starts_with("[")
+    assert Strings.parse("[en]\nk = 1\nk = 2").is_err()
+    // Without any table the ready screens still speak English.
+    let none = Strings {}
+    assert none.get("ui.loading") == "Loading"
+    assert none.get("shop.title") == "shop.title"
+    // The gamepad's page may bring its words before anybody asked for others.
+    let pads = Strings {}
+    pads.learn_pads()
+    assert pads.get("ui.pad") == "Gamepad" && pads.get("ui.loading") == "Loading"
+}
+test "the letters after a language's code decide nothing about its direction" { assert leftward("ar") && leftward("ar-EG") && !leftward("arn") && !leftward("a") && !leftward("en-ar") }
+test "a game may say what the ready screens say in its own way, and need not repeat the rest" {
+    let .Ok(s) = Strings.parse("[en]\nui.play = Set sail\n[eo]\nui.name = Esperanto\nui.play = Ek\n[xx]\nui.play = X") else { assert false; return }
+    assert s.language() == "en" && s.get("ui.play") == "Set sail" && s.get("ui.quit") == "Quit" && s.missing.is_empty()
+    assert s.use_language("eo") && s.language() == "eo"
+    assert s.get("ui.play") == "Ek" && s.missing.is_empty()
+    assert s.get("ui.quit") == "Quit" && s.missing.contains("ui.quit")
+    // What one language lacks is not held against the next.
+    assert s.use_language("en") && s.get("ui.quit") == "Quit" && s.missing.is_empty()
+    let n = s.names()
+    assert n.len() == 3 && n[0] == "English" && n[1] == "Esperanto" && n[2] == "xx"
+    assert (Strings {}).language() == ""
+}
+test "themes survive being written and read" {
+    let all = themes()
+    assert all.len() == 14
+    for t in all {
+        let .Ok(b) = Theme.parse(t.text()) else { assert false; return }
+        assert b.text() == t.text()
+    }
+    assert Theme.parse("radius wide").is_err() && Theme.parse("nonsense 3").is_err()
+}
+test "each theme has its own stuff or colours, letters that come with the engine, and a dark that carries its title over white" {
+    let all = themes()
+    let known = faces()
+    for i in 0..all.len() {
+        let t = all[i].clone()
+        assert known.contains(t.letters) && !t.sound.is_empty() && !t.old
+        assert contrast(t.mark, t.edge.alpha(veil(t.mark, t.edge, 3.05)).over(WHITE)) >= 3.0
+        for j in 0..i { assert all[j].accent != t.accent || all[j].stuff != t.stuff }
+    }
+    assert Theme.named("Timber").is_some() && Theme.named("timbre").is_none() && Theme.named("old Timber").is_none()
+}
+test "old is the look of Bones 0.7, alone for its first theme and before the name of the other five" {
+    for w in ["old", "old Midnight", "old Parchment", "old Redline", "old Meadow", "old Relay", "old Lagoon"] {
+        let .Some(t) = Theme.named(w) else { assert false; return }
+        assert t.old && t.letters.is_empty() && t.stuff == .Plain && t.sound.is_empty()
+        let .Ok(b) = Theme.parse(t.text()) else { assert false; return }
+        assert b.old && b.text() == t.text()
+    }
+}
+test "a long title breaks into lines and gets smaller, and never leaves the screen" {
+    let out = ""
+    for name in ["Ark", "The Unbelievably Long Voyage of the Lantern Keepers", "Donaudampfschifffahrtsgesellschaft"] { for (w, h) in [(1280u32, 720u32), (844, 390), (390, 844), (3840, 2160)] { for t in [0u64, 4, 11] {
+        let (u, i) = (Ui.new(), app.Input.new())
+        u.set_look(themes()[t], Access {})
+        for k in 0..40u32 {
+            u.begin(i, Pad.new(), w, h, 0.02)
+            let _ = u.title_screen(name, "Every lamp must burn by dawn", ["@ui.play", "Play together", "@ui.settings"], "")
+            u.finish()
+        }
+        for p in u.check() { out.push("$name $w $h $t: ${p.text}\n") }
+    } } }
+    assert out == ""
+}
+test "a menu tells once when the pointer comes to a button, and when it is pressed" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    let heard: Vec<u32> = []
+    for k in 0..40u32 {
+        i.mouse_x = if k < 12 { 5.0 } else { 640.0 }
+        i.mouse_y = if k < 12 { 5.0 } else { 360.0 }
+        i.button_pressed[1] = k == 20
+        i.button[1] = k >= 20 && k < 24
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        u.open("middle", Area { anchor: .Center })
+        let _ = u.button("Play")
+        u.close()
+        let f = u.felt()
+        if f > 0 { heard.push(f) }
+        u.finish()
+    }
+    assert heard == [1u32, 2]
+}
+test "settings survive being written and read" {
+    let s = Settings {}
+    s.bindings.add("jump", "Jump", 44, PAD_A)
+    s.bindings.add("use", "Use", 8, PAD_X)
+    let was = s.text()
+    s.music = 0.25
+    s.access.palette = .RedGreen
+    s.access.text_scale = 1.4
+    assert s.bindings.rebind(0, 8) == "Use"
+    let t = Settings {}
+    t.bindings = Bindings {}
+    t.bindings.add("jump", "Jump", 44, PAD_A)
+    t.bindings.add("use", "Use", 8, PAD_X)
+    t.load("${s.text()}unknown 4\n")
+    assert t.text() == s.text() && t.text() != was
+    t.bindings.reset()
+    assert t.bindings.list[1].key == 8
+}
+
+fn loaded(was: u64, text: str) -> u64 {
+    let s = Settings { quality: was }
+    s.load(text)
+    s.quality
+}
+test "a quality chosen in 0.4 still counts" {
+    assert loaded(AUTOMATIC, "quality 0\n") == 0 && loaded(AUTOMATIC, "quality 1\n") == 1
+    // High was the value nobody had chosen, and 3 the "Auto" of two demos.
+    assert loaded(AUTOMATIC, "quality 2\n") == AUTOMATIC && loaded(AUTOMATIC, "quality 3\n") == AUTOMATIC
+    assert loaded(AUTOMATIC, "tier 2\n") == 2 && loaded(AUTOMATIC, "tier 4\n") == AUTOMATIC && loaded(2, "tier 3\n") == 3
+    // A game with names of its own keeps its numbers.
+    assert loaded(2, "quality 2\n") == 2 && loaded(2, "quality 0\n") == 0
+}
+test "the settings steer the quality" {
+    let q = app.Quality.at(1)
+    let s = Settings { quality: AUTOMATIC }
+    s.steer(mut q)
+    assert q.auto && q.tier == 1
+    s.quality = 3
+    s.steer(mut q)
+    assert !q.auto && q.tier == 3
+    s.quality = AUTOMATIC
+    s.steer(mut q)
+    assert q.auto && q.tier == 3
+    q.fixed = true
+    s.quality = 0
+    s.steer(mut q)
+    assert q.tier == 3
+}
+
+/// Three buttons and a slider; answers which button was clicked, plus one.
+fn small_menu(mut u: Ui, mut x: f32) -> u32 {
+    let hit: u32 = 0
+    u.panel("menu", Area { anchor: .Center, w: .Px(300.0) })
+    if u.button("One") { hit = 1 }
+    if u.button("Two") { hit = 2 }
+    if u.button_as("Off", Button { off: true }) { hit = 9 }
+    let _ = u.slider("Level", mut x, 0.0, 1.0, 0.1)
+    if u.button("Three") { hit = 3 }
+    u.close()
+    hit
+}
+fn step(mut u: Ui, mut i: app.Input, mut x: f32, events: [app.Event]) -> u32 {
+    i.clear_edges()
+    for e in events { i.apply(e) }
+    u.begin(i, Pad.new(), 1280, 720, 1.0 / 60.0)
+    let hit = small_menu(mut u, mut x)
+    u.finish()
+    hit
+}
+fn press(k: u32) -> app.Event { app.Event { kind: app.EV_KEY_DOWN, code: k } }
+fn lift(k: u32) -> app.Event { app.Event { kind: app.EV_KEY_UP, code: k } }
+test "names made for things that are gone do not pile up" {
+    let u = Ui.new()
+    let i = app.Input.new()
+    for t in 0..20000u32 {
+        u.begin(i, Pad.new(), 1280, 720, 0.016)
+        let _ = u.button("Stay")
+        for k in 0..5u32 { u.progress("enemy ${t / 4 + k}", 0.5) }
+        u.finish()
+    }
+    assert u.states.len() < 5000 && u.state_of.len() == u.states.len()
+    for k in 0..u.states.len() { assert u.state_of.lookup(u.states[k].id) == .Some(k) }
+    // A widget that stayed has kept its age.
+    assert u.states[u.state_of.lookup(mix_id(1, "Stay")) ?? 0].age > 300.0
+}
+test "a click needs press and release on the same button" {
+    let (u, i, x) = (Ui.new(), app.Input.new(), 0.5f32)
+    let _ = step(mut u, mut i, mut x, [])
+    let .Some(r) = u.rect_of("Two") else { assert false; return }
+    let at = app.Event { kind: app.EV_MOUSE_MOVE, x: r.cx(), y: r.cy() }
+    assert step(mut u, mut i, mut x, [at, app.Event { kind: app.EV_BUTTON_DOWN, code: 1, x: at.x, y: at.y }]) == 0
+    assert u.busy
+    assert step(mut u, mut i, mut x, [app.Event { kind: app.EV_BUTTON_UP, code: 1, x: at.x, y: at.y }]) == 2
+    // Let go somewhere else and nothing happens.
+    let _ = step(mut u, mut i, mut x, [app.Event { kind: app.EV_BUTTON_DOWN, code: 1, x: at.x, y: at.y }])
+    assert step(mut u, mut i, mut x, [app.Event { kind: app.EV_MOUSE_MOVE, x: 5.0, y: 5.0 }, app.Event { kind: app.EV_BUTTON_UP, code: 1, x: 5.0, y: 5.0 }]) == 0
+}
+fn worded() -> Ui {
+    let u = Ui.new()
+    if Strings.parse(WORDS_EN) is .Ok(s) { u.strings = s }
+    u
+}
+/// Nothing is selected in any field on the screen.
+fn unmarked(u: Ui) -> bool {
+    for n in u.nodes { if n.kind == .Field && u.states[n.state].mark != u.states[n.state].caret { return false } }
+    true
+}
+/// The page of a room: a code to enter, and a button under it.
+fn door(mut u: Ui, mut i: app.Input, mut code: str, events: [app.Event]) -> bool {
+    i.clear_edges()
+    for e in events { i.apply(e) }
+    u.begin(i, Pad.new(), 1688, 780, 1.0 / 60.0)
+    u.panel("door", Area { anchor: .Center, w: .Px(400.0) })
+    let done = u.code_field("Room code", mut code, "ABCDEFGH23456789", 8)
+    let _ = u.button("Join")
+    u.close()
+    u.finish()
+    done
+}
+fn tap(mut u: Ui, mut i: app.Input, mut code: str, name: str) -> bool {
+    let at = Rect {}
+    // The pad comes last and its widgets with it.
+    for n in u.nodes { if n.name == name { at = u.states[n.state].r } }
+    let down = app.Event { kind: app.EV_TOUCH_DOWN, code: 7, x: at.cx() * u.scale, y: at.cy() * u.scale }
+    let a = door(mut u, mut i, mut code, [down])
+    let b = door(mut u, mut i, mut code, [app.Event { kind: app.EV_TOUCH_UP, ..down }])
+    for _ in 0..20u32 { let _ = door(mut u, mut i, mut code, []) }
+    a || b
+}
+test "a finger enters the code of a room" {
+    let (u, i, code) = (worded(), app.Input.new(), "")
+    u.touch = true
+    for _ in 0..3u32 { assert !door(mut u, mut i, mut code, []) }
+    assert !tap(mut u, mut i, mut code, "Room code") && u.rect_of("letters").is_some()
+    // The pad needs no other keyboard.
+    assert !u.wants_keyboard()
+    assert std.text.join([q.text.clone() for q in u.check()], "\n") == ""
+    for l in ["C", "A", "F", "##delete", "F", "E"] { assert !tap(mut u, mut i, mut code, l) && unmarked(u) }
+    assert code == "CAFE"
+    // Not whole yet: Done is deaf, and Back leaves the page behind alone and keeps what was entered.
+    assert !tap(mut u, mut i, mut code, "@ui.done") && u.rect_of("letters").is_some()
+    let _ = door(mut u, mut i, mut code, [press(app.KEY_ESCAPE)])
+    assert !u.back && code == "CAFE"
+    let _ = door(mut u, mut i, mut code, [lift(app.KEY_ESCAPE)])
+    assert u.rect_of("letters").is_none()
+    assert !tap(mut u, mut i, mut code, "Room code")
+    for l in ["2", "3", "4", "5", "6"] { assert !tap(mut u, mut i, mut code, l) }
+    assert code == "CAFE2345"
+    assert tap(mut u, mut i, mut code, "@ui.done") && u.rect_of("letters").is_none()
+    // What was entered stands there plain, not selected.
+    assert unmarked(u)
+}
+test "a gamepad enters the code of a room" {
+    let (u, i, code) = (worded(), app.Input.new(), "")
+    let done = false
+    for _ in 0..3u32 { let _ = door(mut u, mut i, mut code, []) }
+    // Down to the field, A opens the pad on its first letter; right and A give the second, and the last A is for Done.
+    let presses: Vec<u32> = [PAD_DOWN, PAD_A, PAD_A, PAD_RIGHT, PAD_A, PAD_A, PAD_A, PAD_A, PAD_A, PAD_A, PAD_A, PAD_A]
+    for b in presses {
+        let p = Pad.new()
+        p.on = true
+        p.hit[b.to_u64()] = true
+        for k in 0..12u32 {
+            i.clear_edges()
+            u.begin(i, if k == 0 { p } else { Pad.new() }, 1280, 720, 1.0 / 60.0)
+            u.panel("door", Area { anchor: .Center, w: .Px(400.0) })
+            if u.code_field("Room code", mut code, "ABCDEFGH23456789", 8) { done = true }
+            let _ = u.button("Join")
+            u.close()
+            u.finish()
+        }
+    }
+    assert code == "ABBBBBBB" && done && u.rect_of("letters").is_none()
+}
+test "a tap shorter than a frame opens the pad of letters" {
+    let (u, i, code) = (worded(), app.Input.new(), "")
+    u.touch = true
+    for _ in 0..3u32 { let _ = door(mut u, mut i, mut code, []) }
+    let r = u.rect_of("Room code") ?? Rect {}
+    let down = app.Event { kind: app.EV_TOUCH_DOWN, code: 7, x: r.cx() * u.scale, y: r.cy() * u.scale }
+    let _ = door(mut u, mut i, mut code, [down, app.Event { kind: app.EV_TOUCH_UP, ..down }])
+    let _ = door(mut u, mut i, mut code, [])
+    assert u.rect_of("letters").is_some()
+}
+test "a keyboard enters the code of a room, and only signs it can hold" {
+    let (u, i, code) = (worded(), app.Input.new(), "")
+    for _ in 0..3u32 { let _ = door(mut u, mut i, mut code, []) }
+    let r = u.rect_of("Room code") ?? Rect {}
+    let at = app.Event { kind: app.EV_MOUSE_MOVE, x: r.cx() * u.scale, y: r.cy() * u.scale }
+    let _ = door(mut u, mut i, mut code, [at, app.Event { kind: app.EV_BUTTON_DOWN, code: 1, ..at }])
+    let _ = door(mut u, mut i, mut code, [app.Event { kind: app.EV_BUTTON_UP, code: 1, ..at }])
+    assert u.wants_keyboard() && u.rect_of("letters").is_none()
+    let words: Vec<app.Event> = [app.Event { kind: app.EV_TEXT, code: c } for c in [99u32, 97, 45, 102, 48, 101, 50, 51, 32, 52, 53, 54]]
+    assert !door(mut u, mut i, mut code, words)
+    assert code == "CAFE2345"
+    assert door(mut u, mut i, mut code, [press(app.KEY_ENTER)])
+}
+test "the pad of letters fits every screen" {
+    let u = worded()
+    let code = "ABC"
+    let bad: Vec<Problem> = []
+    for s in [(1688u32, 780u32), (2340, 1080), (1334, 750), (1080, 2340), (750, 1334), (640, 1136), (1024, 768), (960, 540)] {
+        for q in check_screen(mut u, [s], { mut u =>
+            u.touch = true
+            let _ = u.code_field("Room code", mut code, "ABCDEFGHJKLMNPQRSTUVWXYZ23456789", 16)
+            u.padded = u.nodes[1].id
+            u.pad_seen = u.frame
+        }) { bad.push(q.clone()) }
+        assert u.rect_of("letters").is_some()
+    }
+    assert std.text.join([q.text.clone() for q in bad], "\n") == ""
+}
+/// One frame of a screen with a name to type.
+fn name_page(mut u: Ui, mut i: app.Input, mut name: str, events: [app.Event]) {
+    i.clear_edges()
+    for e in events { i.apply(e) }
+    u.begin(i, Pad.new(), 1688, 780, 1.0 / 60.0)
+    u.panel("page", Area { anchor: .Center, w: .Px(400.0) })
+    let _ = u.field("Name", mut name, "")
+    u.close()
+    u.finish()
+}
+test "a finger on a text field asks for the phone's keyboard, and one beside it puts it away" {
+    let (u, i, name) = (Ui.new(), app.Input.new(), "")
+    u.touch = true
+    for _ in 0..3u32 { name_page(mut u, mut i, mut name, []) }
+    assert !u.wants_keyboard()
+    let r = u.rect_of("Name") ?? Rect {}
+    let down = app.Event { kind: app.EV_TOUCH_DOWN, code: 1, x: r.cx() * u.scale, y: r.cy() * u.scale }
+    // A word that the keyboard corrects in one go: letters and deletions count in their order.
+    let word: Vec<app.Event> = [app.Event { kind: app.EV_TEXT, code: 84 }, app.Event { kind: app.EV_TEXT, code: 101 }, press(app.KEY_BACKSPACE), lift(app.KEY_BACKSPACE), app.Event { kind: app.EV_TEXT, code: 111 }]
+    name_page(mut u, mut i, mut name, [down])
+    name_page(mut u, mut i, mut name, [app.Event { kind: app.EV_TOUCH_UP, ..down }])
+    assert u.wants_keyboard()
+    name_page(mut u, mut i, mut name, word)
+    assert name == "To"
+    name_page(mut u, mut i, mut name, [app.Event { x: 5.0, y: 5.0, ..down }])
+    assert !u.wants_keyboard()
+}
+fn phone_menu(mut u: Ui, mut i: app.Input) -> Option<u64> {
+    u.begin(i, Pad.new(), 844, 390, 0.016)
+    let out = u.title_screen("Game", "", ["Play", "Quit"], "")
+    u.finish()
+    i.clear_edges()
+    out
+}
+test "the first tap of a finger counts, although the interface then grows for fingers" {
+    let u = Ui.new()
+    let i = app.Input.new()
+    for _ in 0..3u32 { assert phone_menu(mut u, mut i) is .None }
+    let small = u.scale
+    let r = rect(0.0, 0.0, 0.0, 0.0)
+    for t in u.hits { if t.acts && r.w == 0.0 { r = t.r } }
+    i.apply(app.Event { kind: app.EV_TOUCH_DOWN, code: 7, x: (r.x + r.w * 0.5) * small, y: (r.y + r.h * 0.5) * small })
+    for _ in 0..3u32 { assert phone_menu(mut u, mut i) is .None }
+    assert u.touch && u.scale == small
+    i.apply(app.Event { kind: app.EV_TOUCH_UP, code: 7, x: 0.0, y: 0.0 })
+    assert phone_menu(mut u, mut i) is .Some(k) && k == 0
+    let _ = phone_menu(mut u, mut i)
+    assert u.scale > small
+}
+test "keys walk past what is switched off and move sliders" {
+    let (u, i, x) = (Ui.new(), app.Input.new(), 0.5f32)
+    let _ = step(mut u, mut i, mut x, [])
+    for _ in 0..3u32 {
+        let _ = step(mut u, mut i, mut x, [press(app.KEY_DOWN)])
+        let _ = step(mut u, mut i, mut x, [lift(app.KEY_DOWN)])
+    }
+    let _ = step(mut u, mut i, mut x, [press(app.KEY_RIGHT)])
+    assert near(x, 0.6, 0.001)
+    let _ = step(mut u, mut i, mut x, [lift(app.KEY_RIGHT), press(app.KEY_DOWN)])
+    assert step(mut u, mut i, mut x, [press(app.KEY_ENTER)]) == 3
+    // Past the end the focus wraps to the top.
+    let _ = step(mut u, mut i, mut x, [lift(app.KEY_DOWN), lift(app.KEY_ENTER)])
+    let _ = step(mut u, mut i, mut x, [press(app.KEY_DOWN)])
+    assert step(mut u, mut i, mut x, [press(app.KEY_ENTER)]) == 1
+}
+test "Enter and A press the button that was offered, without an arrow key first" {
+    for pad in [false, true] {
+        let (u, i, p) = (Ui.new(), app.Input.new(), Pad.new())
+        for k in 0..4u32 {
+            i.clear_edges()
+            if k == 2 && !pad { i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_ENTER }) }
+            p.on = pad
+            p.hit[PAD_A.to_u64()] = pad && k == 2
+            u.begin(i, p, 1280, 720, 0.016)
+            u.open("own", Area { anchor: .Center })
+            let other = u.button("Back")
+            let hit = u.button("Take off")
+            u.offer_last()
+            u.close()
+            u.finish()
+            assert hit == (k == 2) && !other
+        }
+    }
+}
+test "a dialog keeps the game's buttons out of reach" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    let got = false
+    for k in 0..6u32 {
+        i.clear_edges()
+        if k == 3 { i.apply(app.Event { kind: app.EV_MOUSE_MOVE, x: 60.0, y: 30.0 }) }
+        if k == 4 { i.apply(app.Event { kind: app.EV_BUTTON_DOWN, code: 1, x: 60.0, y: 30.0 }) }
+        if k == 5 { i.apply(app.Event { kind: app.EV_BUTTON_UP, code: 1, x: 60.0, y: 30.0 }) }
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        u.open("corner", Area { anchor: .TopLeft, w: .Px(200.0) })
+        if u.button("Behind") { got = true }
+        u.close()
+        let _ = u.pause_screen()
+        u.finish()
+    }
+    assert !got && u.busy
+}
+test "the check finds what is wrong with a bad screen" {
+    let u = Ui.new()
+    let found = check_screen(mut u, [(1280, 720)]) { v =>
+        v.open("bad", Area { anchor: .TopLeft, dx: 1200.0, look: .Panel, w: .Px(60.0) })
+        v.label("Far too long for sixty units")
+        v.close()
+        v.open("a", Area { anchor: .BottomLeft, look: .Panel, w: .Px(300.0), pad: 10.0 })
+        v.styled("Grey on grey", TextStyle { color: rgb(0x333a4a) }, false)
+        v.close()
+        v.open("b", Area { anchor: .BottomLeft, w: .Px(300.0) })
+        v.label("@no.such.key")
+    }
+    let kinds = [p.kind.clone() for p in found]
+    for k in ["clipped", "contrast", "overlap", "missing text", "structure"] { assert kinds.contains(k) }
+}
+test "an empty line of text is no fault" {
+    let u = Ui.new()
+    let found = check_screen(mut u, [(1280, 720)]) { v =>
+        v.open("later", Area { anchor: .Center, look: .Panel, w: .Px(300.0) })
+        v.label("")
+        v.label("Ready")
+        v.close()
+    }
+    assert found.is_empty()
+}
+test "a finger lifted before any came down makes it a touch screen from the first frame" {
+    for pad in [false, true] {
+        let (u, i) = (Ui.new(), app.Input.new())
+        u.pad = pad
+        i.apply(app.Event { kind: app.EV_TOUCH_UP })
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        u.finish()
+        // Someone who holds a gamepad and lifts a finger keeps their hints.
+        assert u.touch != pad && u.roomy != pad
+    }
+}
+test "a swipe is quick and long, a tap is short" {
+    let (s, i) = (Swiper {}, app.Input.new())
+    i.apply(app.Event { kind: app.EV_TOUCH_DOWN, code: 7, x: 300.0, y: 200.0 })
+    assert s.update(i, 1.0, 0.02) is .None
+    i.clear_edges()
+    i.apply(app.Event { kind: app.EV_TOUCH_UP, code: 7, x: 180.0, y: 210.0 })
+    assert s.update(i, 1.0, 0.1) is .Left
+}
+test "drawing culls what lies outside and batches the rest" {
+    let c = Canvas.new()
+    c.begin(100.0, 100.0)
+    for k in 0..50u32 { c.rect(rect(k.to_f32() * 10.0, 0.0, 8.0, 8.0), Paint {}) }
+    assert c.count() == 11
+}
+test "fingers on buttons are grabbed until they lift" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    let on = false
+    for k in 0..6u32 {
+        i.clear_edges()
+        if k == 0 { i.apply(app.Event { kind: app.EV_TOUCH_DOWN, code: 9, x: 50.0, y: 50.0 }) }
+        if k == 1 { i.apply(app.Event { kind: app.EV_TOUCH_UP, code: 9 }) }
+        // 720 pixels are 480 units under a finger: the button's middle is 150 pixels from the corner.
+        if k == 3 { i.apply(app.Event { kind: app.EV_TOUCH_DOWN, code: 4, x: 1130.0, y: 570.0 }) }
+        if k == 4 { i.apply(app.Event { kind: app.EV_TOUCH_MOVE, code: 4, x: 700.0, y: 300.0 }) }
+        if k == 5 { i.apply(app.Event { kind: app.EV_TOUCH_UP, code: 4 }) }
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        on = u.touch_word("Slow down and brake", .BottomRight, 60.0, 60.0, 80.0)
+        u.finish()
+        assert on == (k == 3) && u.grabbed.contains(4) == (k == 3 || k == 4) && !u.grabbed.contains(9)
+    }
+}
+test "Enter takes the main item of a ready screen, but not of results nobody has read yet" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    for k in 0..80u32 {
+        i.clear_edges()
+        if k % 10 == 5 { i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_ENTER }) }
+        if k % 10 == 7 { i.apply(app.Event { kind: app.EV_KEY_UP, code: app.KEY_ENTER }) }
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        let hit = u.results_screen("Over", 1, [], ["Again", "Menu"]) is .Some(0)
+        u.finish()
+        assert hit == (k % 10 == 5 && k > 30)
+    }
+    i.clear_edges()
+    i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_ENTER })
+    u.begin(i, Pad.new(), 1280, 720, 0.02)
+    assert u.title_screen("Game", "", ["Play", "Settings"], "") is .Some(0)
+    u.finish()
+}
+test "an ending says what happened, and its main button which key goes on" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    u.begin(i, Pad.new(), 1280, 720, 0.02)
+    assert u.ending_screen("Home by dawn", "All nine sheep are in the fold.", .None, [], ["@ui.again", "@ui.menu"]).is_none()
+    u.finish()
+    let caps = [n.more.clone() for n in u.nodes if n.kind is .Button]
+    assert caps.len() == 2 && caps[0] == "Enter" && caps[1] == ""
+    let shown = u.dump()
+    assert shown.contains("All nine sheep") && !shown.contains("rows") && !shown.contains("star")
+    assert u.check().is_empty()
+}
+test "the picture stays in sight behind an ending, on a wide screen and on a phone" {
+    let out = ""
+    for (w, h) in [(1280u32, 720u32), (844, 390), (390, 844)] {
+        let (u, i) = (Ui.new(), app.Input.new())
+        for k in 0..30u32 {
+            u.begin(i, Pad.new(), w, h, 0.02)
+            let _ = u.ending_screen("Home by dawn", "All nine sheep are in the fold.", .Some(2), [Score { label: "Time", value: "1:23", best: true }], ["@ui.again", "@ui.menu"])
+            u.finish()
+        }
+        let (title, panel) = (u.rect_of("results title") ?? Rect {}, u.rect_of("results panel") ?? Rect {})
+        // The hero stands right of the words where those are at the left, else between them.
+        let (cx, cy) = (u.w * (if u.theme.place is .Middle { 0.5 } else if w > h { 0.68 } else { 0.5 }), u.h * 0.5)
+        for r in [title, panel] { if r.has(cx, cy) || r.w <= 0.0 || r.x < 0.0 || r.right() > u.w || r.y < 0.0 || r.bottom() > u.h { out.push("$w $h: ${r.x} ${r.y} ${r.w} ${r.h} of ${u.w} ${u.h}\n") } }
+        for p in u.check() { out.push("$w $h: ${p.text}\n") }
+        assert !u.nodes.any { n => n.area.look is .Scrim | .Backdrop }
+    }
+    assert out == ""
+}
+test "Enter resumes a pause although keys chose something in an earlier menu" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    for k in 0..14u32 {
+        i.clear_edges()
+        if k == 1 { i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_DOWN }) }
+        if k == 2 { i.apply(app.Event { kind: app.EV_KEY_UP, code: app.KEY_DOWN }) }
+        if k == 3 || k == 12 { i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_ENTER }) }
+        if k == 4 { i.apply(app.Event { kind: app.EV_KEY_UP, code: app.KEY_ENTER }) }
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        // A menu, some frames of play, and the pause.
+        if k < 4 { assert u.title_screen("Game", "", ["Play", "Settings"], "").is_some() == (k == 3) }
+        if k > 8 { assert (u.pause_screen() == .Resume) == (k == 12) }
+        u.finish()
+    }
+}
+test "the first finger hits what it aims at, though the layout grows for fingers" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    let hit = false
+    let at = Rect {}
+    for k in 0..8u32 {
+        i.clear_edges()
+        if k == 3 { i.apply(app.Event { kind: app.EV_TOUCH_DOWN, code: 1, x: at.cx() * u.scale, y: at.cy() * u.scale }) }
+        if k == 5 { i.apply(app.Event { kind: app.EV_TOUCH_UP, code: 1 }) }
+        u.begin(i, Pad.new(), 1280, 600, 0.02)
+        u.open("corner", Area { anchor: .TopLeft, dx: 300.0, dy: 300.0 })
+        hit = u.button("Play") || hit
+        u.close()
+        u.finish()
+        at = u.hits[0].r
+        assert hit == (k >= 5) && (u.scale > 1.0) == (k >= 6)
+    }
+}
+test "the Escape that opens the pause screen does not close it" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    let paused = false
+    for k in 0..8u32 {
+        i.clear_edges()
+        if k % 4 == 1 { i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_ESCAPE }) }
+        if k % 4 == 3 { i.apply(app.Event { kind: app.EV_KEY_UP, code: app.KEY_ESCAPE }) }
+        u.begin(i, Pad.new(), 1280, 720, 0.02)
+        if u.back { paused = true }
+        if paused && u.pause_screen() == .Resume { paused = false }
+        u.finish()
+        assert paused == (k >= 1 && k < 5)
+    }
+}
+test "a tap shorter than a frame counts" {
+    let (u, i) = (Ui.new(), app.Input.new())
+    let (hits, holds) = (0u32, 0u32)
+    let (at, pad) = (Rect {}, Rect {})
+    for k in 0..12u32 {
+        i.clear_edges()
+        let to: Option<Rect> = if k == 4 { .Some(at) } else if k == 8 { .Some(pad) } else { .None }
+        if to is .Some(r) { for kind in [app.EV_TOUCH_DOWN, app.EV_TOUCH_UP] { i.apply(app.Event { kind, code: k, x: r.cx() * u.scale, y: r.cy() * u.scale }) } }
+        u.begin(i, Pad.new(), 844, 390, 0.02)
+        u.open("corner", Area { anchor: .TopLeft, dx: 300.0, dy: 200.0 })
+        if u.button("Play") { hits += 1 }
+        u.close()
+        if u.touch_word("Jump", .BottomRight, 30.0, 30.0, 80.0) { holds += 1 }
+        u.finish()
+        for h in u.hits { at = h.r }
+        for n in u.nodes { if n.kind is .Pad { pad = n.r } }
+        assert hits == (if k >= 4 { 1 } else { 0 }) && holds == (if k >= 8 { 1 } else { 0 })
+    }
+}
+test "a hint names what the player holds in the hand" {
+    let (u, i, p, b) = (Ui.new(), app.Input.new(), Pad.new(), Bindings {})
+    b.add("jump", "Jump", app.KEY_SPACE, PAD_A)
+    b.add("map", "Map", app.KEY_M, PAD_NONE)
+    let v: Vec<f32> = Vec.filled(21, 0.0f32)
+    for (k, jump, map) in [(0u32, "Space", "M"), (1, pad_sign(.Xbox, PAD_A), "M"), (2, "Jump", "Map"), (3, pad_sign(.Xbox, PAD_A), "M"), (4, "Space", "M")] {
+        i.clear_edges()
+        if k == 2 { i.apply(app.Event { kind: app.EV_TOUCH_DOWN, code: 7, x: 9.0, y: 9.0 }) }
+        if k == 3 { i.apply(app.Event { kind: app.EV_TOUCH_UP, code: 7 }) }
+        if k == 4 { i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_W }) }
+        v[6] = if k == 1 { 1.0 } else { 0.0 }
+        v[0] = if k == 3 { -0.9 } else { 0.0 }
+        p.set(v)
+        u.begin(i, p, 1280, 720, 0.02)
+        u.finish()
+        assert u.control(b, "jump") == jump && u.control(b, "map") == map && u.control(b, "fly") == ""
+    }
+}
+/// How many letters stand on the first line when the whole does not quite fit.
+fn first_line(mut f: Fonts, t: str) -> u64 {
+    let s = TextStyle { size: 16.0 }
+    let all = f.layout(t, s, 0.0, .None).w
+    let l = f.layout(t, s, all - 1.0, .None)
+    [1u32 for g in l.glyphs if g.y == l.glyphs[0].y].len()
+}
+test "a line does not end behind a slash or a minus that begins a word" {
+    let f = Fonts.new()
+    // Spaces are no letters here.
+    assert first_line(mut f, "say /unmute") == 3 && first_line(mut f, "it is -5") == 4
+    assert first_line(mut f, "and/or") == 4 && first_line(mut f, "well-known") == 5
+}

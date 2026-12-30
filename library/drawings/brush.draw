@@ -1,0 +1,76 @@
+# Eight original parts, MIT. Each fits in 100 units about (0,0).
+picture brush view=(400,200) size=1000 finish=gouache light=(-1,-2)
+
+shape hand skin=#db865f shade=#783e41
+  palm: path "M-10 44 C-11 22 -25 19 -31 8 L-42 -8 Q-43 -17 -34 -13 L-21 -2 Q-17 1 -18 -8 L-25 -31 C-26 -38 -18 -41 -15 -34 L-6 -11 L-8 -40 C-8 -48 2 -48 3 -40 L6 -12 L10 -35 C11 -42 20 -39 20 -33 L16 -8 L23 -23 C27 -29 34 -24 31 -18 L24 7 Q22 20 14 28 L13 44 Z" skin stroke=shade width=1.8 join=round
+  life: line [(-21,-2),(-10,2),(-4,11),(-6,22)] smooth=1 shade width=2.4 taper=(0,1,0)
+  heart: line [(-10,-2),(4,1),(20,-5)] smooth=1 shade width=2 taper=(0,1,0)
+  wrist: line [(-7,29),(3,32),(12,29)] smooth=1 shade width=1.7 taper=(0,1,0)
+  thumb: line [(-38,-8),(-29,-7),(-24,1)] smooth=1 lighter(skin,0.34) width=3 taper=(0,1,0)
+  joint: line [(-7,-20),(-1,-19),(4,-20)] smooth=1 shade width=1.3 taper=(0,1,0)
+  joint: line [(10,-17),(13,-16),(17,-17)] smooth=1 shade width=1.1 taper=(0,1,0)
+shape eye iris=#328881 lash=#292033 gaze=0
+  white: path "M-42 3 Q-6 -39 42 -2 C20 23 -17 29 -42 3 Z" #fff5d9
+  clip white
+    iris: circle 19 at=(gaze,0) iris stroke=lash width=2
+    pupil: circle 11 at=(gaze,-1) lash finish=none light=(0,0)
+    shine: ellipse (4,6) at=(gaze-6,-8) turn=28 #fff finish=none light=(0,0)
+    shine: circle 2 at=(gaze+8,5) #fff
+  lid: line [(-44,5),(-24,-13),(2,-19),(29,-10),(41,-4),(48,-9)] smooth=1 width=7 lash taper=(0,0.55,1,1.1,0)
+  lower: line [(-35,9),(-12,18),(17,16),(40,-1)] smooth=1 width=3 lash taper=(0,0.5,1)
+  arch: line [(-35,-15),(-11,-28),(11,-27),(37,-16)] smooth=1 width=2.7 lash taper=(0,0.9,0)
+shape sprig green=#288477 vein=#bad271
+  stem: line [(-7,46),(1,23),(-2,-9),(2,-21)] smooth=1 darker(green,0.28) width=4 taper=0
+  repeat j 5
+    let side = if(j%2==0,1,-1)
+    group tip at=(side*(14-j),15-j*10) turn=side*(58-j*5) scale=1-j*0.065
+      sheet: leaf (23,44) bend=side*3 mix(green,vein,j*0.113) seed=j+6
+      rib: line [(0,22),(side*3,4),(0,-17)] smooth=1 width=2.2 vein taper=0
+      veinlet: line [(side*3,6),(-side*4,0),(-side*6,-6)] smooth=1 width=1.3 vein taper=0
+shape cloud mist=#ede3da shade=#aca7c1
+  group bank fuse=2.8 shade
+    roll: ellipse (42,10) at=(1,9)
+    top: circle 23 at=(-1,-1)
+    curl: circle 13 at=(23,2)
+    tail: circle 12 at=(-25,4)
+  group billow fuse=1.8 mist
+    head: circle 22 at=(-4,-6)
+    bill: circle 13 at=(-24,0)
+    curl: circle 12 at=(19,-3)
+    flat: ellipse (37,7) at=(-8,6)
+  breeze: line [(-44,20),(-22,18),(6,22),(41,19)] smooth=1 width=4 shade taper=(0,1,0)
+shape flame hot=#de4123 glow=#ffaa29 core=#fff4a4
+  fire: path "M-7 43 C-49 33 -21 -9 -29 -17 Q-15 -13 -17 4 C-2 -8 -20 -23 4 -46 C-4 -23 22 -18 17 4 Q27 -3 26 -14 C51 21 20 45 -7 43 Z" hot
+  tongue: path "M-1 41 Q-29 36 -20 11 Q-15 21 -11 17 C1 6 -9 -1 4 -22 Q4 -6 16 10 Q21 16 25 7 Q27 38 -1 41 Z" glow
+  heart: path "M0 41 C-22 33 4 22 0 6 C5 9 8 17 7 24 L14 20 Q17 36 0 41 Z" core
+  spark: petal (6,13) at=(21,-29) turn=18 glow
+shape wave deep=#22608b crest=#44b6ad foam=#fff5db
+  swell: path "M-47 29 C-24 27 -22 -26 11 -29 Q38 -32 44 -9 C21 -24 8 -4 25 11 Q36 21 48 18 Q27 35 -14 30 Z" deep
+  curl: path "M-44 29 C-16 22 -23 -17 8 -26 Q30 -30 41 -14 C13 -25 1 -3 18 16 C6 12 2 7 -2 2 Q-9 20 -44 29 Z" crest
+  spray: path "M-20 -5 Q6 -53 40 -22 Q48 -13 43 -6 Q36 -17 30 -12 Q24 -17 14 -15 Q7 -12 1 -12 Q-4 -21 -20 -5 Z" foam
+  foam: line [(-47,32),(-19,26),(12,30),(46,19)] smooth=1 foam width=4 taper=(0,1,0.6,0)
+  drop: petal (5,11) at=(38,-32) turn=129 foam
+  drop: circle 2 at=(29,-38) foam
+shape drape silk=#b83f52 braid=#eebe62
+  hem: path "M-38 -35 Q-4 -18 36 -36 L44 30 C25 26 22 42 6 35 C-5 29 -17 48 -27 36 L-45 38 Z" silk form=folds
+  binding: line [(-44,30),(-29,28),(-17,32),(0,26),(16,29),(34,22),(43,22)] smooth=1 braid width=3
+  tuck: line [(-38,-35),(-4,-25),(36,-36)] smooth=1 darker(silk,0.28) width=7
+  rope: line [(-38,-36),(-4,-27),(36,-37)] smooth=1 braid width=3
+shape finial metal=#e6a449 gem=#3a9392
+  mirror x at=0
+    stem: line [(0,19),(-13,3),(-32,-5),(-41,4),(-34,10),(-29,7)] smooth=1 width=5 taper=(0.65,1,0.8,0.4) metal
+    petal: path "M-5 6 Q-19 -19 -35 -11 C-30 -23 -9 -20 -5 6 Z" metal
+    bell: circle 3 at=(-30,7) metal
+    lower: leaf (9,28) at=(-14,20) bend=-2 turn=56 metal
+  spear: leaf (18,45) at=(0,-22) metal
+  drop: petal (11,24) at=(0,31) turn=180 metal
+  jewel: polygon 4 12 at=(0,6) gem stroke=metal width=3 form=facets
+
+a: hand at=(50,50)
+b: eye at=(150,50)
+c: sprig at=(250,50)
+d: cloud at=(350,50)
+e: flame at=(50,150)
+f: wave at=(150,150)
+g: drape at=(250,150)
+h: finial at=(350,150)

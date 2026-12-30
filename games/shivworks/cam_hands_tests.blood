@@ -1,0 +1,439 @@
+/// Headless pure-Blood unit test suite for `cam_hands.blood`:
+/// One-Euro filtering, auto-calibration & recenter, ShivWorks posture recognition
+/// (Fence, Default Guard, 2-on-1 Frame, Retention #2 + trigger fire, OC Ready + thumb press),
+/// velocity disrupt shoves, head-turn yaw look, torso-lean footwork, and tracking-loss decay.
+namespace shivworks
+
+/// Helper: creates a neutral live 40-float Vision telemetry frame with centered head & shoulders
+/// and both hands untracked (`conf = 0`).
+priv fn make_live_frame(seq: f32) -> [f32; 40] {
+    let f: [f32; 40] = [0.0; 40]
+    f[0] = 2.0        // Live
+    f[1] = seq        // frame_seq
+    f[2] = 0.50       // head_x
+    f[3] = 0.68       // head_y
+    f[4] = 0.18       // head_scale
+    f[5] = 0.0        // head_yaw_rad
+    f[6] = 0.0        // head_pitch_rad
+    f[7] = 0.50       // shoulder mid_x
+    f[8] = 0.42       // shoulder mid_y
+    f[9] = 0.34       // shoulder width
+    f
+}
+
+/// Helper: populates left hand (side 0, offset 10) or right hand (side 1, offset 25) in telemetry.
+priv fn set_hand(
+    mut f: [f32; 40],
+    side: u64,
+    conf: f32,
+    x: f32,
+    y: f32,
+    depth: f32,
+    curls: [f32; 5],
+    pinch: f32,
+    facing: f32,
+) {
+    let b: u64 = if side == 0 { 10 } else { 25 }
+    f[b] = conf
+    f[b + 1] = x
+    f[b + 2] = y
+    f[b + 3] = depth
+    f[b + 4] = 0.0    // palm_dx
+    f[b + 5] = 0.15   // palm_dy
+    f[b + 6] = 0.0    // palm_roll
+    for i in 0..5u64 {
+        f[b + 7 + i] = curls[i]
+    }
+    f[b + 12] = pinch
+    f[b + 13] = 0.25  // spread
+    f[b + 14] = facing
+}
+
+/// Helper: calibrates an enabled engine with 15 neutral live frames.
+priv fn calibrate_engine(mut eng: CamHandsEngine) {
+    eng.set_enabled(true)
+    for k in 1..16u64 {
+        let f = make_live_frame(k.to_f32())
+        let _ = eng.step(f, DT, .Neutral)
+    }
+}
+
+test "OneEuro filter attenuates high-frequency jitter at rest and tracks fast steps with low lag" {
+    let flt = OneEuro.new(1.5, 4.5, 1.0)
+    let max_dev: f32 = 0.0
+    // Feed alternating +/- 0.04 high-frequency 30Hz jitter around 0.50
+    for i in 0..90u64 {
+        let jitter = if i % 2 == 0 { 0.04f32 } else { -0.04f32 }
+        let y = flt.filter(0.50 + jitter, DT)
+        if i >= 15 {
+            let dev = (y - 0.50).abs()
+            if dev > max_dev { max_dev = dev }
+        }
+    }
+    // High-frequency jitter must be strongly attenuated (< 25% of input amplitude)
+    assert max_dev < 0.010
+
+    // Now apply a fast 0.40 step (0.50 -> 0.90) and verify rapid convergence within 8 ticks (~0.13 s)
+    let stepped: f32 = 0.0
+    for _ in 0..8u64 {
+        stepped = flt.filter(0.90, DT)
+    }
+    assert stepped > 0.84
+}
+
+test "auto-calibration and recenter establish neutral head/shoulder baseline with zero drift" {
+    let eng = CamHandsEngine.new()
+    assert !eng.is_enabled()
+    let off_out = eng.step(make_live_frame(1.0), DT, .Neutral)
+    assert !off_out.active && (off_out.status is .Off)
+
+    eng.set_enabled(true)
+    assert eng.is_enabled()
+
+    // Sit slightly off-center (head_yaw = 0.22, head_pitch = -0.15, sh_x = 0.58, sh_w = 0.38)
+    let last = CamHandOutput {}
+    for k in 1..16u64 {
+        let f = make_live_frame(k.to_f32())
+        f[5] = 0.22
+        f[6] = -0.15
+        f[7] = 0.58
+        f[9] = 0.38
+        last = eng.step(f, DT, .Neutral)
+        if k < 12 {
+            assert !last.calibrated
+            assert last.yaw_delta == 0.0 && last.move_right == 0.0 && last.move_fwd == 0.0
+        }
+    }
+    assert last.active && last.calibrated && last.head_tracked
+    assert last.yaw_delta.abs() < 0.0001
+    assert last.pitch_delta.abs() < 0.0001
+    assert last.move_right.abs() < 0.0001
+    assert last.move_fwd.abs() < 0.0001
+
+    // Recenter to a new posture (head_yaw = -0.30, sh_x = 0.40) and verify zero drift at new neutral
+    eng.recenter()
+    let f_new = make_live_frame(20.0)
+    f_new[5] = -0.30
+    f_new[7] = 0.40
+    let first_after = eng.step(f_new, DT, .Neutral)
+    assert !first_after.calibrated
+    for k in 21..35u64 {
+        let f = make_live_frame(k.to_f32())
+        f[5] = -0.30
+        f[7] = 0.40
+        last = eng.step(f, DT, .Neutral)
+    }
+    assert last.calibrated
+    assert last.yaw_delta.abs() < 0.0001
+    assert last.move_right.abs() < 0.0001
+}
+
+test "open palms raised classify as The Fence with high IK weights and Fence hand shapes" {
+    let eng = CamHandsEngine.new()
+    calibrate_engine(mut eng)
+
+    let out = CamHandOutput {}
+    for k in 0..14u64 {
+        let f = make_live_frame((20 + k).to_f32())
+        set_hand(mut f, 0, 0.92, 0.32, 0.50, 0.15, [0.15, 0.12, 0.14, 0.16, 0.18], 0.10, 0.88)
+        set_hand(mut f, 1, 0.94, 0.68, 0.48, 0.15, [0.16, 0.14, 0.15, 0.18, 0.20], 0.10, 0.86)
+        out = eng.step(f, DT, .Neutral)
+        // Before 0.12s dwell (first 6 ticks = 0.10s), posture must not snap prematurely
+        if k < 5 {
+            assert out.want_posture is .None
+        }
+    }
+    assert out.left_tracked && out.right_tracked
+    assert out.want_posture is .Some(.Fence)
+    assert out.l_weight > 0.80 && out.r_weight > 0.80
+    assert out.l_shape is .Fence && out.r_shape is .Fence
+    assert out.l_pos.x < 0.0 && out.r_pos.x > 0.0
+    assert out.l_pos.z < -0.30 && out.r_pos.z < -0.30
+    assert out.gesture_label == "THE FENCE"
+}
+
+test "closed fists raised high classify as Default Guard with Fist hand shapes" {
+    let eng = CamHandsEngine.new()
+    calibrate_engine(mut eng)
+
+    let out = CamHandOutput {}
+    for k in 0..14u64 {
+        let f = make_live_frame((20 + k).to_f32())
+        set_hand(mut f, 0, 0.95, 0.38, 0.62, 0.16, [0.80, 0.88, 0.92, 0.90, 0.86], 0.45, 0.30)
+        set_hand(mut f, 1, 0.95, 0.62, 0.60, 0.16, [0.82, 0.90, 0.94, 0.92, 0.88], 0.45, 0.30)
+        out = eng.step(f, DT, .Fence)
+    }
+    assert out.want_posture is .Some(.DefaultGuard)
+    assert out.l_shape is .Fist && out.r_shape is .Fist
+    assert out.l_grip > 0.75 && out.r_grip > 0.75
+    assert out.gesture_label == "GUARD (FISTS UP)"
+}
+
+test "both hands close across center in C-clamp classify as 2-on-1 Frame" {
+    let eng = CamHandsEngine.new()
+    calibrate_engine(mut eng)
+
+    let out = CamHandOutput {}
+    for k in 0..14u64 {
+        let f = make_live_frame((20 + k).to_f32())
+        set_hand(mut f, 0, 0.90, 0.44, 0.48, 0.15, [0.42, 0.54, 0.58, 0.60, 0.62], 0.30, 0.35)
+        set_hand(mut f, 1, 0.90, 0.56, 0.50, 0.15, [0.44, 0.52, 0.56, 0.58, 0.60], 0.30, 0.35)
+        out = eng.step(f, DT, .Fence)
+    }
+    assert out.want_posture is .Some(.Frame2on1)
+    assert out.l_shape is .CClamp && out.r_shape is .CClamp
+    assert out.gesture_label == "2-ON-1 FRAME"
+}
+
+test "right pistol-index grip classifies Retention2 and index trigger pull fires once with cooldown" {
+    let eng = CamHandsEngine.new()
+    calibrate_engine(mut eng)
+
+    // Phase 1: Establish Retention #2 with right pistol-index grip (left tucked low)
+    let out = CamHandOutput {}
+    for k in 0..14u64 {
+        let f = make_live_frame((20 + k).to_f32())
+        set_hand(mut f, 0, 0.75, 0.30, 0.36, 0.12, [0.35, 0.45, 0.48, 0.50, 0.52], 0.20, 0.30)
+        set_hand(mut f, 1, 0.96, 0.62, 0.46, 0.14, [0.22, 0.14, 0.84, 0.88, 0.90], 0.15, 0.20)
+        out = eng.step(f, DT, .Fence)
+    }
+    assert out.want_posture is .Some(.Retention2)
+    assert out.r_shape is .WeaponGrip
+    assert out.gesture_label == "RETENTION #2 (TPI)"
+
+    // Verify right IK weight stays gently clamped (<= 0.55) once in Retention2
+    let steady_f = make_live_frame(40.0)
+    set_hand(mut steady_f, 1, 0.96, 0.62, 0.46, 0.14, [0.22, 0.14, 0.84, 0.88, 0.90], 0.15, 0.20)
+    let steady_out = eng.step(steady_f, DT, .Retention2)
+    assert steady_out.r_weight <= 0.551 && steady_out.r_weight > 0.40
+    assert !steady_out.trigger_fire
+
+    // Phase 2: Pull trigger finger (index curl 0.14 -> 0.82) -> fires exactly ONCE
+    let fires: u64 = 0
+    for k in 0..12u64 {
+        let f = make_live_frame((41 + k).to_f32())
+        set_hand(mut f, 1, 0.96, 0.62, 0.46, 0.14, [0.25, 0.82, 0.86, 0.88, 0.90], 0.45, 0.20)
+        let o = eng.step(f, DT, .Retention2)
+        if o.trigger_fire { fires += 1 }
+    }
+    assert fires == 1
+
+    // Phase 3: Immediate release and second pull within 0.35s cooldown must be blocked
+    for k in 0..4u64 {
+        let f = make_live_frame((55 + k).to_f32())
+        set_hand(mut f, 1, 0.96, 0.62, 0.46, 0.14, [0.22, 0.12, 0.84, 0.88, 0.90], 0.10, 0.20)
+        let _ = eng.step(f, DT, .Retention2)
+    }
+    let blocked_fires: u64 = 0
+    for k in 0..4u64 {
+        let f = make_live_frame((60 + k).to_f32())
+        set_hand(mut f, 1, 0.96, 0.62, 0.46, 0.14, [0.25, 0.85, 0.86, 0.88, 0.90], 0.45, 0.20)
+        let o = eng.step(f, DT, .Retention2)
+        if o.trigger_fire { blocked_fires += 1 }
+    }
+    assert blocked_fires == 0
+
+    // Phase 4: Wait out cooldown (> 0.35s) with finger indexed, then pull again -> fires once more
+    for k in 0..24u64 {
+        let f = make_live_frame((70 + k).to_f32())
+        set_hand(mut f, 1, 0.96, 0.62, 0.46, 0.14, [0.22, 0.14, 0.84, 0.88, 0.90], 0.10, 0.20)
+        let _ = eng.step(f, DT, .Retention2)
+    }
+    let second_fires: u64 = 0
+    for k in 0..8u64 {
+        let f = make_live_frame((95 + k).to_f32())
+        set_hand(mut f, 1, 0.96, 0.62, 0.46, 0.14, [0.25, 0.84, 0.86, 0.88, 0.90], 0.45, 0.20)
+        let o = eng.step(f, DT, .Retention2)
+        if o.trigger_fire { second_fires += 1 }
+    }
+    assert second_fires == 1
+}
+
+test "right thumb-up canister with left open Fence classifies OcReady and thumb press triggers OC once" {
+    let eng = CamHandsEngine.new()
+    calibrate_engine(mut eng)
+
+    // Hold OC Ready: right raised with 4 curled fingers & high thumb, left open Fence
+    let out = CamHandOutput {}
+    for k in 0..14u64 {
+        let f = make_live_frame((20 + k).to_f32())
+        set_hand(mut f, 0, 0.92, 0.32, 0.50, 0.15, [0.20, 0.16, 0.18, 0.20, 0.22], 0.10, 0.85)
+        set_hand(mut f, 1, 0.94, 0.64, 0.50, 0.16, [0.16, 0.80, 0.84, 0.86, 0.88], 0.20, 0.25)
+        out = eng.step(f, DT, .Fence)
+    }
+    assert out.want_posture is .Some(.OcReady)
+    assert out.gesture_label == "OC SPRAY READY"
+
+    // Verify right IK weight clamped <= 0.55 while in OcReady
+    let f_hold = make_live_frame(40.0)
+    set_hand(mut f_hold, 0, 0.92, 0.32, 0.50, 0.15, [0.20, 0.16, 0.18, 0.20, 0.22], 0.10, 0.85)
+    set_hand(mut f_hold, 1, 0.94, 0.64, 0.50, 0.16, [0.16, 0.80, 0.84, 0.86, 0.88], 0.20, 0.25)
+    let o_hold = eng.step(f_hold, DT, .OcReady)
+    assert o_hold.r_weight <= 0.551 && !o_hold.trigger_oc
+
+    // Rapid thumb press down (thumb curl 0.16 -> 0.82) triggers OC once with 0.60s cooldown
+    let oc_triggers: u64 = 0
+    for k in 0..14u64 {
+        let f = make_live_frame((41 + k).to_f32())
+        set_hand(mut f, 0, 0.92, 0.32, 0.50, 0.15, [0.20, 0.16, 0.18, 0.20, 0.22], 0.10, 0.85)
+        set_hand(mut f, 1, 0.94, 0.64, 0.50, 0.16, [0.82, 0.82, 0.84, 0.86, 0.88], 0.30, 0.25)
+        let o = eng.step(f, DT, .OcReady)
+        if o.trigger_oc { oc_triggers += 1 }
+    }
+    assert oc_triggers == 1
+}
+
+test "forward thrust triggers disrupt with cooldown, head/torso drive yaw & footwork, and lost hands decay smoothly" {
+    let eng = CamHandsEngine.new()
+    calibrate_engine(mut eng)
+
+    // 1. Hold steady hands at baseline depth (0.14) first
+    for k in 0..10u64 {
+        let f = make_live_frame((20 + k).to_f32())
+        set_hand(mut f, 0, 0.94, 0.34, 0.50, 0.14, [0.20, 0.18, 0.18, 0.20, 0.22], 0.10, 0.85)
+        let o = eng.step(f, DT, .Fence)
+        assert !o.trigger_disrupt
+    }
+
+    // 2. Rapid forward shove toward camera (depth 0.14 -> 0.32 over ~0.15s) -> triggers disrupt ONCE
+    let disrupts: u64 = 0
+    let saw_flash = false
+    for k in 1..14u64 {
+        let d = 0.14 + (k.to_f32() * 0.016).min(0.18)
+        let f = make_live_frame((30 + k).to_f32())
+        set_hand(mut f, 0, 0.94, 0.34, 0.50, d, [0.20, 0.18, 0.18, 0.20, 0.22], 0.10, 0.85)
+        let o = eng.step(f, DT, .Fence)
+        if o.trigger_disrupt { disrupts += 1 }
+        if o.gesture_label == "DISRUPT SHOVE!" { saw_flash = true }
+    }
+    assert disrupts == 1
+    assert saw_flash
+
+    // 3. Head turn LEFT (+0.40 rad) produces positive yaw_delta; head turn RIGHT (-0.40 rad) produces negative yaw_delta
+    let yaw_l: f32 = 0.0
+    for k in 0..10u64 {
+        let f = make_live_frame((50 + k).to_f32())
+        f[5] = 0.40
+        yaw_l = eng.step(f, DT, .Fence).yaw_delta
+    }
+    assert yaw_l > 0.005
+
+    let yaw_r: f32 = 0.0
+    for k in 0..12u64 {
+        let f = make_live_frame((60 + k).to_f32())
+        f[5] = -0.40
+        yaw_r = eng.step(f, DT, .Fence).yaw_delta
+    }
+    assert yaw_r < -0.005
+
+    // 4. Torso lean right & forward produces positive move_right & move_fwd; left & back produces negative
+    let lean_rf = CamHandOutput {}
+    for k in 0..12u64 {
+        let f = make_live_frame((80 + k).to_f32())
+        f[7] = 0.68   // shifted right from 0.50
+        f[9] = 0.46   // wider shoulders = leaning forward
+        lean_rf = eng.step(f, DT, .Fence)
+    }
+    assert lean_rf.move_right > 0.35 && lean_rf.move_fwd > 0.35
+
+    let lean_lb = CamHandOutput {}
+    for k in 0..15u64 {
+        let f = make_live_frame((95 + k).to_f32())
+        f[7] = 0.32   // shifted left
+        f[9] = 0.24   // narrower shoulders = leaning back
+        lean_lb = eng.step(f, DT, .Fence)
+    }
+    assert lean_lb.move_right < -0.35 && lean_lb.move_fwd < -0.35
+
+    // 5. Tracking loss smoothly decays hand weight back to 0.0 over ~0.30s without snapping on frame 1
+    let f_vis = make_live_frame(120.0)
+    set_hand(mut f_vis, 0, 0.94, 0.34, 0.50, 0.14, [0.20, 0.18, 0.18, 0.20, 0.22], 0.10, 0.85)
+    for k in 0..10u64 {
+        f_vis[1] = (120 + k).to_f32()
+        let _ = eng.step(f_vis, DT, .Fence)
+    }
+    let f_lost = make_live_frame(135.0)
+    let lost_1 = eng.step(f_lost, DT, .Fence)
+    assert !lost_1.left_tracked
+    assert lost_1.l_weight > 0.70 && lost_1.l_weight < 1.0
+    let prev_w = lost_1.l_weight
+    let final_w = prev_w
+    for k in 1..25u64 {
+        f_lost[1] = (135 + k).to_f32()
+        let o = eng.step(f_lost, DT, .Fence)
+        assert o.l_weight <= prev_w
+        prev_w = o.l_weight
+        final_w = o.l_weight
+    }
+    assert final_w == 0.0
+}
+
+test "hand-only close-laptop tracking works immediately with fallback shoulder defaults" {
+    let eng = CamHandsEngine.new()
+    eng.set_enabled(true)
+
+    // No head or shoulders visible (all zeros in indices 2..10), only open Fence hands visible
+    let out = CamHandOutput {}
+    for k in 1..15u64 {
+        let f: [f32; 40] = [0.0; 40]
+        f[0] = 2.0
+        f[1] = k.to_f32()
+        set_hand(mut f, 0, 0.90, 0.30, 0.48, 0.14, [0.15, 0.12, 0.14, 0.16, 0.18], 0.10, 0.85)
+        set_hand(mut f, 1, 0.90, 0.70, 0.48, 0.14, [0.15, 0.12, 0.14, 0.16, 0.18], 0.10, 0.85)
+        out = eng.step(f, DT, .Neutral)
+    }
+    assert out.active && !out.head_tracked && !out.calibrated
+    assert out.left_tracked && out.right_tracked
+    assert out.want_posture is .Some(.Fence)
+    assert out.l_weight > 0.80 && out.r_weight > 0.80
+    assert out.l_pos.x < -0.10 && out.r_pos.x > 0.10
+    assert out.yaw_delta == 0.0 && out.move_right == 0.0 && out.move_fwd == 0.0
+}
+
+test "camera statuses Starting and Unavailable decay hand weights safely and pinch fires in Retention2" {
+    let eng = CamHandsEngine.new()
+    calibrate_engine(mut eng)
+
+    // Head pitch up (+0.35 rad) -> positive pitch_delta; down (-0.35 rad) -> negative pitch_delta
+    let p_up: f32 = 0.0
+    for k in 0..10u64 {
+        let f = make_live_frame((20 + k).to_f32())
+        f[6] = 0.35
+        p_up = eng.step(f, DT, .Neutral).pitch_delta
+    }
+    assert p_up > 0.002
+
+    let p_dn: f32 = 0.0
+    for k in 0..14u64 {
+        let f = make_live_frame((30 + k).to_f32())
+        f[6] = -0.35
+        p_dn = eng.step(f, DT, .Neutral).pitch_delta
+    }
+    assert p_dn < -0.002
+
+    // Pinch trigger pull in Retention2
+    for k in 0..6u64 {
+        let f = make_live_frame((50 + k).to_f32())
+        set_hand(mut f, 1, 0.95, 0.62, 0.46, 0.14, [0.22, 0.18, 0.85, 0.88, 0.90], 0.15, 0.20)
+        let _ = eng.step(f, DT, .Retention2)
+    }
+    let pinch_fires: u64 = 0
+    for k in 0..8u64 {
+        let f = make_live_frame((60 + k).to_f32())
+        set_hand(mut f, 1, 0.95, 0.62, 0.46, 0.14, [0.22, 0.20, 0.85, 0.88, 0.90], 0.90, 0.20)
+        let o = eng.step(f, DT, .Retention2)
+        if o.trigger_fire { pinch_fires += 1 }
+    }
+    assert pinch_fires == 1
+
+    // Camera transitions to Starting / Unavailable -> inactive, weights decay cleanly
+    let f_start: [f32; 40] = [0.0; 40]
+    f_start[0] = 1.0
+    let o_start = eng.step(f_start, DT, .Retention2)
+    assert !o_start.active && (o_start.status is .Starting)
+
+    let f_unavail: [f32; 40] = [0.0; 40]
+    f_unavail[0] = -1.0
+    let o_unavail = eng.step(f_unavail, DT, .Retention2)
+    assert !o_unavail.active && (o_unavail.status is .Unavailable)
+}

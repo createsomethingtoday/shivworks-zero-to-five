@@ -1,0 +1,121 @@
+/// Puts a floor on the screen: stone, furniture, figures, lamps, the map in the corner.
+namespace start_rogue
+
+/// Whether a wall shows its front: the cell below it is open.
+fn faced(l: gen.Level, x: i32, y: i32) -> bool { wall(l, x, y) && l.has(x, y + 1) && !wall(l, x, y + 1) }
+/// Rock. A shut gate counts as open here: light falls through its bars.
+fn wall(l: gen.Level, x: i32, y: i32) -> bool { !l.has(x, y) || l.at(x, y) == '#' && !l.doors.any { d => (d.x, d.y) == (x, y) } }
+/// What stops light: rock, but for the lower half of its front, so that lamps shine on it.
+pub fn shade_map(l: gen.Level) -> sprite.Tiles {
+    let t = sprite.Tiles.new(l.w, l.h * 2, .Square, CELL, CELL * 0.5)
+    let (free, rock) = (t.add(sprite.Kind {}), t.add(sprite.Kind { opaque: true }))
+    for y in 0..l.h { for x in 0..l.w { if wall(l, x, y) { t.set(x, y * 2, rock); t.set(x, y * 2 + 1, if faced(l, x, y) { free } else { rock }) } } }
+    t
+}
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// Where number `i` of `Game.was` is between the last two ticks.
+fn between(was: [(f32, f32)], i: u64, x: f32, y: f32, ease: f32) -> (f32, f32) { if i < was.len() { (mix(was[i].0, x, ease), mix(was[i].1, y, ease)) } else { (x, y) } }
+/// The middle of the lower edge of a cell, and one of several pictures by a number from 0 to 1.
+fn foot(x: i32, y: i32) -> (f32, f32) { ((x.to_f32() + 0.5) * CELL, (y.to_f32() + 1.0) * CELL) }
+fn one(list: [u32], n: f32) -> u32 { list[(n * list.len().to_f32()).to_u64() % list.len()] }
+fn soft(mut b: sprite.Batch, x: f32, y: f32, size: f32) { b.put(sprite.Sprite { cell: sprite.SOFT, x, y, py: 0.5, sx: size, sy: size * 0.5, tint: ui.rgba(0x000008, 0.6), glow: 1.0, layer: 1 }) }
+
+fn Game.picture(mut g: Game) {
+    let (t, ease) = (g.k.app.time.to_f32(), g.k.ease())
+    let r: view Run = g.run
+    let look: view Look = g.look
+    // Everything that moves stands between the last two ticks.
+    let cam = g.camera
+    let eye = between(g.was, 1, cam.x, cam.y, ease)
+    cam.x = eye.0
+    cam.y = eye.1
+    if g.k.app.w < g.k.app.h { cam.min_w = 330.0 }
+    let view = cam.view(g.k.app.w, g.k.app.h)
+    let b = g.batch
+    b.begin(view)
+    let l: view gen.Level = r.level
+    let (x0, y0) = cell(view.left / CELL, view.top / CELL)
+    let (x1, y1) = cell((view.left + view.w) / CELL, (view.top + view.h) / CELL)
+    for y in y0..=y1 { for x in x0..=x1 {
+        let n = sprite.noise(x, y, 8)
+        let (px, py) = (x.to_f32() * CELL + CELL * 0.5, (y + 1).to_f32() * CELL)
+        if wall(l, x, y) {
+            if faced(l, x, y) { b.put(sprite.Sprite { cell: one(look.face, n), x: px, y: py }); continue }
+            b.put(sprite.Sprite { cell: one(look.top, n), x: px, y: py, glow: 0.35 })
+            // A bright edge where the wall ends.
+            for s in gen.SIDES { if s.2 >= 0 && !wall(l, x + s.1, y + s.2) || s.2 < 0 && !wall(l, x, y - 1) || s.1 != 0 && faced(l, x + s.1, y) { b.rect(ui.rect(px - 14.0 + (if s.1 > 0 { 26.0 } else { 0.0 }), py - 28.0, if s.1 == 0 { 28.0 } else { 2.0 }, if s.1 == 0 { 2.0 } else { 28.0 }), c(0x5a5268), 1, 0.3) } }
+            continue
+        }
+        let kind = l.at(x, y)
+        b.put(sprite.Sprite { cell: if kind == '~' { look.water[(t * 3.0 + n * 6.0).to_u64() % 6] } else if kind == ',' { one(look.rubble, n) } else if kind == '+' { look.slab } else { one(look.floor, n) }, x: px, y: py })
+        // Walls darken the ground at their foot.
+        if faced(l, x, y - 1) { b.rect(ui.rect(px - 14.0, py - 28.0, 28.0, 4.0), ui.rgba(0x08060e, 0.4), 0, 0.5) }
+    } }
+    let (sx, sy) = foot(l.start.0, l.start.1)
+    b.put(sprite.Sprite { cell: look.up, x: sx, y: sy, layer: 1 })
+    let (gx, gy) = foot(l.goal.0, l.goal.1)
+    if r.me.floor < FLOORS { b.put(sprite.Sprite { cell: look.down, x: gx, y: gy, layer: 1 }); b.lights.push(sprite.Light { x: gx, y: gy - 10.0, r: 60.0, color: c(0x8fb8ff), power: 0.9, size: 8.0 }) } else if r.end != .Won {
+        soft(mut b, gx, gy - 8.0, 0.7)
+        b.put(sprite.Sprite { cell: look.thing("crown"), x: gx, y: gy - 8.0 + (t * 2.0).sin() * 2.0, layer: 2, order: gy, glow: 0.7 })
+        b.blob(gx, gy - 18.0, 26.0, c(0xffc84a).alpha(0.3), 3, 1.4)
+        b.lights.push(sprite.Light { x: gx, y: gy - 8.0, r: 120.0, color: c(0xffc860), power: 1.6, size: 8.0 })
+    }
+    for d in r.gates { if !d.open { let (px, py) = foot(d.x, d.y); b.put(sprite.Sprite { cell: look.bars, x: px, y: py, layer: 2, order: py, upright: true, tint: if d.key.is_empty() { c(0xb8c0d0) } else { ui.WHITE } }) } }
+    for s in l.spots { if s.role == "light" {
+        // On a wall's front, or at the edge towards the room.
+        let (px, py) = foot(s.x, s.y)
+        let open: (f32, f32) = if !wall(l, s.x, s.y + 1) { (0.0f32, 0.0f32) } else if !wall(l, s.x - 1, s.y) { (-15.0, 0.0) } else if !wall(l, s.x + 1, s.y) { (15.0, 0.0) } else { (0.0, -24.0) }
+        let (fx, fy) = (px + open.0, py - 6.0 + open.1)
+        let f = 1.0 + 0.08 * (t * 9.0 + s.x.to_f32() * 2.0).sin() + 0.05 * (t * 23.0 + s.y.to_f32()).sin()
+        b.put(sprite.Sprite { cell: look.thing("torch"), x: fx, y: fy, layer: 2, order: py - 20.0, glow: 1.3 })
+        b.blob(fx, fy - 20.0, 13.0 * f, c(0xffa040).alpha(0.5), 3, 1.8)
+        b.lights.push(sprite.Light { x: fx + open.0 * 0.4, y: fy + (if open.0 == 0.0 { 8.0 } else { -8.0 }), r: 112.0 * f, color: c(0xff9a4a), power: 1.25 * f, size: 6.0 })
+    } }
+    for q in r.things {
+        let (px, py) = (q.x * CELL, q.y * CELL + 9.0)
+        if px < view.left - 40.0 || px > view.left + view.w + 40.0 || q.taken && q.name != "altar" && q.name != "chest" { continue }
+        soft(mut b, px, py - 2.0, 0.6)
+        let floats = q.name != "altar" && q.name != "chest"
+        b.put(sprite.Sprite { cell: look.thing(q.name), x: px, y: py - (if floats { 3.0 + (t * 2.6 + q.x).sin() * 2.0 } else { 0.0 }), layer: 2, order: py, upright: true, tint: if q.taken { c(0x6a6474) } else { ui.WHITE }, glow: if floats { 0.6 } else { 0.0 } })
+        if !q.taken { b.lights.push(sprite.Light { x: px, y: py - 6.0, r: 46.0, color: c(match q.name { "potion" => 0xe28af0, "altar" => 0x8fe8ff, _ => 0xffd070 }), power: 0.8, size: 4.0, shadows: false }) }
+    }
+    for i in 0..r.foes.len() {
+        let f: view Foe = r.foes[i]
+        let (x, y) = between(g.was, i + 2, f.x, f.y, ease)
+        let (px, py) = (x * CELL, y * CELL + 6.0)
+        if f.kind == 0 { soft(mut b, px, py + 1.0, 0.7); b.put(sprite.Sprite { cell: look.thing("barrel"), x: px, y: py + 4.0, layer: 2, order: py, upright: true }); continue }
+        let size: f32 = if f.kind == 4 { 1.35 } else { 1.0 }
+        soft(mut b, px, py, 0.8 * size)
+        let (pic, flip) = walk_of(look.foes[f.kind], f.turn, f.walk)
+        // A foe that is about to leap trembles and glows: the moment to step aside.
+        let warn: f32 = if f.act == .Aims { 0.5 + 0.5 * (t * 40.0).sin() } else { 0.0 }
+        b.put(sprite.Sprite { cell: pic, x: px + warn * 1.5, y: py + 10.0, sx: flip * size, sy: size, layer: 2, order: py, upright: true, flash: if f.hurt > 0 { 0.8 } else { warn * 0.35 } })
+        if f.act != .Rests { b.lights.push(sprite.Light { x: px, y: py - 10.0, r: if warn > 0.0 { 56.0 } else { 34.0 }, color: c(0xff5040), power: 0.5 + warn, size: 4.0, shadows: false }) }
+        if f.hearts < BREEDS[f.kind].hearts { let w = 20.0 * size; b.rect(ui.rect(px - w * 0.5, py - 37.0 * size * size, w, 3.0), ui.rgba(0x100a14, 0.8), 5, 1.0); b.rect(ui.rect(px - w * 0.5, py - 37.0 * size * size, w * f.hearts.to_f32() / BREEDS[f.kind].hearts.to_f32(), 3.0), c(0xff5d6c), 5, 1.0) }
+    }
+    for s in r.shots { soft(mut b, s.x * CELL, s.y * CELL + 8.0, 0.3); b.put(sprite.Sprite { cell: look.bone, x: s.x * CELL, y: s.y * CELL - 6.0, py: 0.5, angle: t * 14.0, layer: 3, glow: 0.7 }) }
+    let (x, y) = between(g.was, 0, r.me.x, r.me.y, ease)
+    let (px, py) = (x * CELL, y * CELL + 6.0)
+    if r.end != .Lost || r.after < 25 {
+        soft(mut b, px, py, 0.7)
+        let (pic, flip) = walk_of(look.hero, r.turn, r.walk)
+        if r.safe % 12 < 7 || r.end != .None { b.put(sprite.Sprite { cell: pic, x: px, y: py + 10.0, sx: flip, layer: 2, order: py, upright: true, flash: if r.safe + 8 > SAFE { 0.8 } else { 0.0 } }) }
+        if r.blow > 5 { let k = (BLOW_FOR - r.blow).to_f32() / 11.0; b.put(sprite.Sprite { cell: look.arc, x: px + r.turn.cos() * 6.0, y: py - 10.0 + r.turn.sin() * 6.0, px: 0.1, py: 0.5, angle: r.turn - 0.5 + k, sx: 0.95, sy: if r.turn.cos() < 0.0 { -0.95 } else { 0.95 }, layer: 4, glow: 1.4, tint: ui.WHITE.alpha(1.0 - k) }) }
+    }
+    b.lights.push(sprite.Light { x: px, y: py, r: 180.0 + r.me.lamp.to_f32() * 34.0, color: c(0xffd6a0), power: (1.35 + 0.05 * (t * 7.0).sin()) * (if r.end == .Lost { (1.0 - r.after.to_f32() / 60.0).max(0.0) } else { 1.0 }), size: 6.0 })
+    let back = g.k.back()
+    for m in r.motes { b.put(sprite.Sprite { cell: sprite.DOT, x: (m.x - m.vx * back) * CELL, y: (m.y - m.vy * back - m.z.max(0.0)) * CELL, py: 0.5, sx: 1.8, sy: 1.8, tint: c(m.color).alpha((m.life * 4.0).min(1.0)), glow: 1.5, layer: 6 }) }
+    if g.k.playing() {
+        // The map: what was seen so far, with the way down and the shut gates.
+        let ui_size = g.k.ui.scale
+        let s = 2.6 * ui_size / view.scale
+        let (right, top) = view.to_world(g.k.app.w.to_f32() - 22.0 * ui_size, (g.k.corner() + if g.k.ui.narrow() { 90.0 } else { 58.0 }) * ui_size)
+        let left = right - l.w.to_f32() * s
+        for y in 0..l.h { for x in 0..l.w { if r.seen[(y * l.w + x).to_u64()] && !wall(l, x, y) { b.rect(ui.rect(left + x.to_f32() * s, top + y.to_f32() * s, s, s), c(if l.at(x, y) == '#' { 0xffb040 } else if (x, y) == l.goal { 0x7fb8ff } else { 0x7d7696 }).alpha(0.75), 8, 1.0) } } }
+        b.rect(ui.rect(left + (r.me.x - 0.9) * s, top + (r.me.y - 0.9) * s, s * 1.8, s * 1.8), ui.WHITE, 9, 1.0)
+    }
+    // Dark between two floors.
+    let dark = if r.end == .Down { r.after.to_f32() / 24.0 } else { 1.0 - r.tick.to_f32() / 24.0 }
+    if dark > 0.0 && g.k.ticks > 0 { b.rect(ui.rect(view.left, view.top, view.w, view.h), c(0x05040a).alpha(dark.min(1.0)), 12, 1.0) }
+    g.batch = b
+}

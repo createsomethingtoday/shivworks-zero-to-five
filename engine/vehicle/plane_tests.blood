@@ -1,0 +1,116 @@
+namespace vehicle
+
+test "planes take off, cruise, turn and reach their published speeds" {
+    let designs = [trainer_plane(), jet_plane()]
+    // Take-off run in m, top speed in m/s: a four-seat trainer lifts off after about 300 m and tops out near 63 m/s, a light jet 600 m and 280 m/s.
+    let run = [(180.0f32, 380.0f32), (450.0f32, 850.0f32)]
+    let top = [(57.0f32, 72.0f32), (235.0f32, 300.0f32)]
+    for k in 0..2u64 {
+        let d = designs[k]
+        assert d.problem() == ""
+        let b = d.body(math.Vec3.ZERO, 0.0)
+        let p = Plane.new(d.clone())
+        let off: f32 = -1.0
+        for _i in 0..7200 {
+            let s = if p.airspeed < d.stall * 1.15 && b.pos.y < 6.0 { Stick { throttle: 1.0, yaw: (-b.heading() * 3.0).clamp(-1.0, 1.0) } } else { p.fly(b, Hold { altitude: 300.0, speed: d.cruise, climb: d.cruise * 0.08 }, TICK) }
+            p.step(mut b, s, math.Vec3.ZERO, TICK) { a, c, m => flat(a, c, m, geo.ASPHALT) }
+            if off < 0.0 && b.pos.y > 5.0 { off = -b.pos.z }
+        }
+        assert off > run[k].0 && off < run[k].1
+        assert (b.pos.y - 300.0).abs() < 3.0 && (p.airspeed - d.cruise).abs() < 2.0 && !p.stalled
+        for _i in 0..3000 {
+            let s = p.fly(b, Hold { heading: 1.57, altitude: 300.0, speed: d.cruise }, TICK)
+            p.step(mut b, s, math.Vec3.ZERO, TICK) { a, c, m => flat(a, c, m, geo.ASPHALT) }
+        }
+        assert (b.heading() - 1.57).abs() < 0.05 && (b.pos.y - 300.0).abs() < 5.0
+        for _i in 0..5400 {
+            let s = p.fly(b, Hold { heading: 1.57, altitude: 300.0, speed: 400.0 }, TICK)
+            p.step(mut b, s, math.Vec3.ZERO, TICK) { a, c, m => flat(a, c, m, geo.ASPHALT) }
+        }
+        assert p.airspeed > top[k].0 && p.airspeed < top[k].1
+    }
+}
+test "pulling too hard stalls the wing and the nose drops" {
+    let d = trainer_plane()
+    let b = Body { vel: v3(0.0, 0.0, -34.0), ..d.body(v3(0.0, 900.0, 0.0), 0.0) }
+    let p = Plane.new(move d)
+    let stalled = false
+    let high: f32 = -1.0
+    let drop: f32 = 0.0
+    for _i in 0..1200 {
+        p.step(mut b, Stick { pitch: 1.0 }, math.Vec3.ZERO, TICK) { _a, _c, _m => .None }
+        if p.stalled { stalled = true }
+        high = std.f32.max(high, b.attitude().0)
+        if stalled { drop = std.f32.max(drop, high - b.attitude().0) }
+    }
+    assert stalled && drop > 0.25 && b.pos.y < 880.0
+}
+test "a plane flown down onto the runway stops on its wheels" {
+    let d = trainer_plane()
+    let b = Body { vel: v3(0.0, 0.0, -33.0), ..d.body(v3(0.0, 40.0, 0.0), 0.0) }
+    let p = Plane.new(move d)
+    for _i in 0..3600 {
+        let low = b.pos.y < 5.0
+        let s = if b.pos.y < 1.6 { Stick { brake: 0.6 } } else { p.guide(b, 0.0, if low { -0.5 } else { -2.0 }, TICK) }
+        let gas: f32 = if low { 0.0 } else { ((33.0 - p.airspeed) * 0.2 + 0.3).clamp(0.0, 1.0) }
+        p.step(mut b, Stick { throttle: gas, flaps: 1.0, ..s }, math.Vec3.ZERO, TICK) { a, c, m => flat(a, c, m, geo.ASPHALT) }
+    }
+    assert b.vel.length() < 0.5 && b.up().y > 0.99 && (b.pos.y - 1.14).abs() < 0.2
+}
+test "a saved plane and helicopter go on bit for bit" {
+    let (d, e) = (trainer_plane(), helicopter())
+    let (b, h) = (d.body(math.Vec3.ZERO, 0.0), e.body(v3(50.0, 0.0, 0.0), 0.4))
+    let (p, c) = (Plane.new(d.clone()), Copter.new(e.clone()))
+    let (kept, at): (Vec<f32>, Body) = ([], b)
+    let (kept_c, at_c): (Vec<f32>, Body) = ([], h)
+    for i in 0..900 {
+        if i == 500 {
+            kept = p.state()
+            at = b
+            kept_c = c.state()
+            at_c = h
+        }
+        p.step(mut b, Stick { throttle: 1.0, ..p.guide(b, 0.2, 2.0, TICK) }, math.Vec3.ZERO, TICK) { a, q, m => flat(a, q, m, geo.ASPHALT) }
+        c.step(mut h, Sticks { climb: 0.4, pitch: 0.3 }, math.Vec3.ZERO, TICK) { a, q, m => flat(a, q, m, geo.GRASS) }
+    }
+    let (p2, c2) = (Plane.new(move d), Copter.new(move e))
+    p2.set_state([1.0])
+    p2.set_state(kept)
+    c2.set_state(kept_c)
+    for _i in 500..900 {
+        p2.step(mut at, Stick { throttle: 1.0, ..p2.guide(at, 0.2, 2.0, TICK) }, math.Vec3.ZERO, TICK) { a, q, m => flat(a, q, m, geo.ASPHALT) }
+        c2.step(mut at_c, Sticks { climb: 0.4, pitch: 0.3 }, math.Vec3.ZERO, TICK) { a, q, m => flat(a, q, m, geo.GRASS) }
+    }
+    assert at.pos.x.to_bits() == b.pos.x.to_bits() && at.pos.y.to_bits() == b.pos.y.to_bits() && at_c.pos.z.to_bits() == h.pos.z.to_bits()
+    let (x, y) = (p.state(), p2.state())
+    for i in 0..x.len() { assert x[i].to_bits() == y[i].to_bits() }
+}
+test "the autopilot flies over hills the same way twice, and a plane restored on the way goes on the same" {
+    let g = geo.Heights.from_fn(129, 40.0) { x, z => (x * 0.004).sin() * (z * 0.005).cos() * 60.0 }
+    let d = trainer_plane()
+    let start = Body { vel: v3(0.0, 0.0, -50.0), ..d.body(v3(0.0, 90.0, 1200.0), 0.0) }
+    let (b, p, half) = (start, Plane.new(d.clone()), (start, Plane.new(d.clone()).state()))
+    let was: Vec<Body> = []
+    // From the start, from the start again, and from what was kept in the first flight, on a new plane:
+    // while it flies steadily, as with the throttle at its stop the autopilot's lever does not matter.
+    for run in 0..3u32 {
+        b = start
+        p = Plane.new(d.clone())
+        if run == 2 {
+            b = half.0
+            p.set_state(half.1)
+        }
+        for i in if run == 2 { 1300u32 } else { 0 }..3000 {
+            if run == 0 && i == 1300 { half = (b, p.state()) }
+            // Weaves along, close over the land and at two speeds, so that every part of the autopilot has work.
+            let floor = g.height(b.pos.x, b.pos.z).max(g.height(b.pos.x + b.vel.x * 3.0, b.pos.z + b.vel.z * 3.0))
+            let s = p.fly(b, Hold { heading: (i.to_f32() * 0.004).sin(), altitude: floor + 60.0, speed: if i % 900 < 450 { 48.0 } else { 60.0 }, climb: 8.0 }, TICK)
+            p.step(mut b, s, v3(-2.5, 0.0, 1.0), TICK) { a, c, m => g.ray(a, c, m) }
+            assert b.pos.y > g.height(b.pos.x, b.pos.z) + 15.0
+            // All the way and not only at the end, where a wrong lever has evened out.
+            if run == 0 { was.push(b) }
+            let w = was[i.to_u64()]
+            assert b.pos == w.pos && b.vel == w.vel && b.rot == w.rot
+        }
+    }
+}

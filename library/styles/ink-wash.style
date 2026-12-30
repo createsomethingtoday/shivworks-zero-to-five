@@ -1,0 +1,13 @@
+style ink-wash version=1
+about Washes of ink that pool at their edge and fade into the paper with distance; dry brush lines.
+for 3d
+needs shader
+
+ground=#ece5d4 paper=#f0eadb ink=#1c1c20 main=#b8402c second=#5c6f78 accent=#c98a3a light=#ffffff dark=#1c1c20
+normals=smooth pattern=0 steps=3 line=3 inner=0
+
+# in a running game
+own hue=0.55 0 1 how much of a thing's own colour is in the wash
+own mist=60 5 2000 metres after which a thing is half paper
+own dry=0.45 0 1 gaps where the brush runs dry
+game shader=ink-wash calm=120 line=4 inner=1.6 thin=0.5 swell=1 breath=1.2 sheet=0.8 paper=#f0eadb ink=#1c1c20 reach=140 air=1

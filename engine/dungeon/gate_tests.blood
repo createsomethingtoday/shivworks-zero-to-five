@@ -1,0 +1,195 @@
+namespace dungeon
+
+test "in steps as at once" {
+    for k in [3u32, 40, 77, 121, 500] {
+        let r = any_recipe(k)
+        let (b, n) = (r.builder(), 0u32)
+        while b.step() { n += 1 }
+        let (d, e) = (b.finish(), r.build())
+        assert n > 30 && d.summary() == e.summary() && d.map(0) == e.map(0) && std.text.join(d.notes, "") == std.text.join(e.notes, "")
+        assert d.placed.len() == e.placed.len() && d.boxes.len() == e.boxes.len() && d.lamps.len() == e.lamps.len()
+        for i in 0..d.placed.len() { assert d.placed[i].at == e.placed[i].at && d.placed[i].part == e.placed[i].part }
+    }
+    assert Recipe {}.builder().finish().notes.len() == 1
+}
+test "no seed begins with the second try of another" {
+    // Until 0.7 seed 7920 began with the second throw of seed 1.
+    for s in [1u32, 2, 3] {
+        let a = Recipe { seed: s, rooms: 30 }
+        let maps: Vec<str> = [Recipe { seed: s + 7919 * t, rooms: 30 }.build().map(0) for t in 1..6u32]
+        assert !maps.contains(a.build().map(0))
+    }
+    let root = seed.Seed.new(1).of("dungeon", 0)
+    assert root.of("throw", 1).of("rooms", 0).n != seed.Seed.new(7920).of("dungeon", 0).of("throw", 0).of("rooms", 0).n
+}
+test "what a style is said to have it has" {
+    for s in STYLES {
+        let have = [p.name.clone() for p in make(s)]
+        for n in furniture(s) {
+            if !have.contains(n) { dbg("$s has no $n") }
+            assert have.contains(n)
+        }
+    }
+}
+test "a recipe with a gate and drawn rooms survives being written and read" {
+    for k in 1..60u32 {
+        let r = any_recipe(k)
+        match Recipe.parse(r.text()) {
+            .Ok(q) => {
+                if q.text() != r.text() { dbg("${r.text()}\n---\n${q.text()}") }
+                assert q.text() == r.text() && q.pieces.len() == r.pieces.len()
+                assert r.gate is .Some(_) || q.gate is .None
+            }
+            .Err(e) => { dbg("$k $e\n${r.text()}"); assert e == "" }
+        }
+    }
+}
+test "mistakes in drawn rooms and gates are answered in words" {
+    let room = "\n  #####\n  #...#\n  #...#\n  #...#\n  #++##\n"
+    for q in [
+        ("room vault fro=treasury$room", "'for'"), ("room far$room", "needs a name"), ("room vault at=3$room", "two whole numbers"), ("room vault\n", "no drawing")
+        ("room vault A=alter\n  ######\n  #A...#\n  #....#\n  #....#\n  ######\n", "'altar'"), ("room vault\n  ######\n  #A...#\n  #....#\n  #....#\n  ######\n", "row 2, column 2: 'A' is not a sign")
+        ("room vault\n  ######\n  #..#.#\n  #..#.#\n  #..#.#\n  ######\n", "do not touch"), ("room vault\n  ####\n  #..#\n  #..#\n  ####\n", "smaller than 3 by 3")
+        ("room vault\n  #######\n  #.....#\n  #..+..#\n  #.....#\n  #######\n", "the + in row 3, column 4"), ("room vault behind=5,0$room", "has none"), ("room vault storey=1$room", "storey 1 is not there")
+        ("room a$room\nroom a$room", "Two drawn rooms"), ("room a for=goal$room\nroom b for=goal$room", "both want"), ("gate stair up=2", "too little for a stair"), ("gate dor", "'door'"), ("gate up=99", "outside 0 to 24"), ("gate turn=x", "not a number")
+    ] {
+        let said = match Recipe.parse(q.0) { .Ok(_r) => "nothing", .Err(e) => e.clone() }
+        if !said.contains(q.1) { dbg("${q.0}\nsaid: $said") }
+        assert said.contains(q.1)
+    }
+}
+test "a drawn room has its floor, its doors and its things, and lies where it was asked" {
+    let vault = "
+#########
+#A.....$#
+#..o.o..#
++.......#
++..o.o..#
+#k.....!#
+####++###"
+    for i in 1..30u32 {
+        let r = Recipe { seed: i, rooms: 14, gate: .Some(GateDesc { kind: .Stair, up: 6.0 }), pieces: [Piece { name: "vault", role: "treasury", drawing: vault.clone(), things: "A=altar o=pillar", place: .Behind(24, 6) }, Piece { name: "far", drawing: BARE, place: .Far }, Piece { name: "here", drawing: BARE, place: .At(3, 4) }] }
+        let d = r.build()
+        assert d.check().len() == 0
+        let (v, far, here) = (d.area_named("vault"), d.area_named("far"), d.area_named("here"))
+        if v >= 0 {
+            let a = d.areas[v.to_u64()]
+            // Its middle, 24 m in and 6 to the right of one who goes in.
+            let .Some(m) = d.mouth else { assert false; return }
+            let p = m.point(-24.0, -6.0, 0.0)
+            assert ((a.x0 + a.x1).to_f32() * 0.5 - p.x).abs() <= 1.0 && ((a.z0 + a.z1).to_f32() * 0.5 - p.z).abs() <= 1.0
+            assert a.role == "treasury" && a.x1 - a.x0 == 7 && a.z1 - a.z0 == 5
+            let (doors, pillars, altars) = (0u32, 0u32, 0u32)
+            for g in d.gates { if g.a.to_i32() == v || g.b.to_i32() == v {
+                doors += 1
+                // West beside its third row, or south.
+                let q = d.areas[g.area.to_u64()]
+                assert (q.x0 == a.x0 - 1 && q.z0 == a.z0 + 2) || (q.z0 == a.z1 && q.x0 == a.x0 + 3)
+            } }
+            for q in d.placed { if q.area.to_i32() == v { if d.parts[q.part.to_u64()].name == "pillar" { pillars += 1 }; if d.parts[q.part.to_u64()].name == "altar" { altars += 1 } } }
+            assert doors >= 1 && doors <= 2 && pillars == 4 && altars == 1
+            assert d.chests.any { c => c.area.to_i32() == v } && d.foes.any { c => c.area.to_i32() == v }
+        } else { assert d.notes.any { n => n.contains("'vault'") } }
+        if far >= 0 && !(d.notes.any { n => n.contains("'far'") }) {
+            let more: u32 = 0
+            for a in d.areas { if a.kind is .Room && a.depth > d.areas[far.to_u64()].depth { more += 1 } }
+            assert more <= 5
+        }
+        // The first sign of `here` lies on 3, 4.
+        if here >= 0 { assert d.areas[here.to_u64()].x0 == 4 && d.areas[here.to_u64()].z0 == 5 && d.area_of(0, 4, 5) == here } else { assert d.notes.any { n => n.contains("'here'") } }
+    }
+}
+test "a broken wish is left out in words, the rest is built" {
+    let d = Recipe { rooms: 12, gate: .Some(GateDesc { kind: .Stair, up: 1.0 }), pieces: [Piece { name: "good", drawing: BARE }, Piece { name: "bad", drawing: "###" }] }.build()
+    assert d.mouth is .None && d.area_named("good") >= 0 && d.area_named("bad") < 0 && d.check().len() == 0
+    assert d.notes.any { n => n.contains("no gate") } && d.notes.any { n => n.contains("'bad'") }
+    // Too large for where it is wanted: beside the rim.
+    let e = Recipe { rooms: 12, gate: .Some(GateDesc { kind: .Stair, up: 8.0 }), pieces: [Piece { name: "inside", drawing: BARE, place: .Behind(3, 0) }] }.build()
+    assert e.area_named("inside") < 0 && e.notes.any { n => n.contains("'inside'") } && e.mouth is .Some(_)
+}
+test "a gate stands where the land wants it, and says what the land leaves open" {
+    for i in 1..25u32 {
+        let yaw = (i.to_f32() - 12.0) * 0.25
+        let door = i % 2 == 0
+        let r = Recipe { seed: i, style: STYLES[(i % 5).to_u64()].clone(), rooms: 9, storeys: 1 + i % 2, gate: .Some(GateDesc { kind: if door { Way.Door } else { Way.Stair }, up: if door { (i % 4).to_f32() } else { 6.5 }, yaw }) }
+        let d = r.build()
+        let .Some(m) = d.mouth.clone() else { assert false; return }
+        let p = v3(100.0, 2.0, -40.0)
+        let at = m.put(p)
+        assert at.transform_point3(m.pos).distance(p) < 0.001
+        let out = at.transform_vector3(v3(m.yaw.sin(), 0.0, m.yaw.cos()))
+        assert out.distance(v3(yaw.sin(), 0.0, yaw.cos())) < 0.001
+        // A steep hill behind a door, a plain round a stair.
+        let land = d.opening(at) { x, z => let s = (x - p.x) * yaw.sin() + (z - p.z) * yaw.cos(); if door { p.y + (-s * 1.2).clamp(0.0, 14.0) } else { p.y } }
+        for w in land.problems { dbg("$i $w") }
+        assert land.problems.len() == 0 && land.hole.len() == 4 && land.frame.len() == (if door { 5u64 } else { 4 })
+        // Against the clock from above, so its normal points up.
+        assert land.hole[1].sub(land.hole[0]).cross(land.hole[2].sub(land.hole[0])).y > 0.0
+        // Its edge lies inside the stones that frame it, on every side.
+        for k in 0..4u64 { for t in [0.1f32, 0.5, 0.9] {
+            let e = land.hole[k].mix(land.hole[(k + 1) % 4], t)
+            let hid = false
+            for f in land.frame { let q = math.Quat.from_rotation_y(-f.yaw).mul_vec3(e.sub(f.pos)); if q.x.abs() <= f.half.x + 0.03 && q.z.abs() <= f.half.z + 0.03 { hid = true } }
+            assert hid
+        } }
+        // Flat ground does for no door, and a hill that is too low is told.
+        if door { assert d.opening(at, { _x, _z => p.y }).problems.len() > 0 } else { assert d.opening(at, { _x, _z => p.y - 3.0 }).problems.len() > 1 }
+    }
+}
+test "the way in is sound and faces those who walk in it" {
+    for s in STYLES { for k in 0..2u32 {
+        let r = few(s, k * 40 + 5)
+        r.gate = .Some(if k == 0 { GateDesc { up: 2.0, yaw: 1.5 } } else { GateDesc { kind: .Stair, up: 7.0 } })
+        let d = r.build()
+        for cut in [0.0f32, 1.3f32] {
+            let q = d.shape(Look { cut })
+            for m in q.model.meshes {
+                let out = faces_out(m)
+                if m.problem() != "" || out < 0.96 { dbg("$s cut $cut material ${m.material}: ${m.problem()} $out") }
+                assert m.problem() == "" && out > 0.96
+            }
+            assert q.solid.problem() == ""
+        }
+    } }
+}
+test "the recipe in the README is had as it is written" {
+    let text = """
+dungeon The Undercroft
+style crypt
+gate stair up=6 turn=20
+room vault for=treasury behind=26,9 A=altar o=pillar
+  #########
+  #A.....$#
+  #..o.o..#
+  +.......#
+  +..o.o..#
+  #k.....!#
+  ####++###
+room hall for=goal far turns o=pillar
+  ###########
+  #.o..*..o.#
+  #.........#
+  #.o.....o.#
+  ####++#####
+"""
+    let d = match Recipe.parse(text) {
+        .Ok(r) => r.build()
+        .Err(e) => { dbg(e); assert false; return }
+    }
+    for n in d.notes { dbg("$n") }
+    let hall = d.area_named("hall")
+    assert d.notes.len() == 0 && d.check().len() == 0 && hall >= 0 && d.goal.area.to_i32() == hall && d.area_named("vault") >= 0 && d.mouth is .Some(_)
+}
+test "the rock of a mine meets round a corner at every height" {
+    // Beside a door a wall has corners at the door's height, and the wall round the corner has not: both must follow the same line.
+    let d = Recipe { style: "mine", rooms: 6, seed: 3 }.build()
+    let b = Build { d, look: Look {}, zones: [], zone_at: [], meshes: [], side: 1, solid: geo.Mesh {}, rough: true, wall: math.Vec3.ONE, trim: math.Vec3.ONE, bends: [0.0, 0.35, 0.9, 1.45, 2.2, 3.0] }
+    for k in 0..200u32 {
+        let at = v2(k.to_f32() * 0.7, k.to_f32() * 0.31)
+        for i in 1..b.bends.len() {
+            let (lo, hi) = (b.bends[i - 1], b.bends[i])
+            let (x, y) = (b.bulge_at(at, -4.6, lo), b.bulge_at(at, -4.6, hi))
+            for t in [0.2f32, 0.5, 0.9] { assert (b.bulge_at(at, -4.6, lo + (hi - lo) * t) - (x + (y - x) * t)).abs() < 0.0001 }
+        }
+    }
+}

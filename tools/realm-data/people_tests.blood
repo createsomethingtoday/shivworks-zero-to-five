@@ -1,0 +1,115 @@
+namespace realm_data
+
+test "an export cut short after its header makes no world" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.SystemStdio } {
+        std.sys.write_text("/short", "$EXPORT\n")?
+        let result: Option<()> = try import("/short", "/world")
+        assert result is .None
+        assert !std.sys.Fs.exists("/world")? && !std.sys.Fs.exists("/world.part")?
+    }
+}
+
+/// A world with two records.
+fn small_world() needs { std.sys.Fs } fails { realm.Trouble } {
+    let d = realm.Disk.open("/w")?
+    let went = try d.write([realm.Write { key: "a", value: [65u8] }, realm.Write { key: "b", value: [66u8] }])
+    realm.Disk.close(move d)?
+    if went is .Err(e) { fail realm.Trouble { why: e.why.clone() } }
+}
+fn records(folder: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let n: u64 = 0
+    try {
+        look(folder) { _k, _v => n += 1 }?
+        "$n records"
+    } catch {
+        realm.Trouble { why, .. } => why
+        std.sys.IoError { path, .. } => path
+    }
+}
+test "what export and import have reported is there after a power cut" {
+    let lost: Vec<str> = []
+    for seed in 1..41u64 {
+        provide { std.sys.Host } { provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/safe")?
+            small_world()?
+            export("/w", "/safe/world.jsonl")?
+            std.sim.Disk.crash(seed)
+            import("/safe/world.jsonl", "/safe/back")?
+            std.sim.Disk.crash(seed)
+            if records("/safe/back") != "2 records" { lost.push("$seed: ${records("/safe/back")}") }
+        } }
+    }
+    assert lost.is_empty()
+}
+/// The disk refuses its `at`th write; at 0 it is well.
+fn ail(at: u64) needs { std.sim.Disk } { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 }) }
+fn names(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.join([e.name.clone() for e in std.sys.Fs.list(dir)?], " ") }
+test "an export or an import that fails leaves nothing behind and can be repeated" {
+    let (cuts, wrong): (u64, Vec<str>) = (0, [])
+    for at in 1..60u64 {
+        provide { std.sys.Host } { provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/safe")?
+            small_world()?
+            let none: Option<()> = try export("/nowhere", "/safe/world.jsonl")
+            assert none is .None && names("/safe")? == ""
+            ail(at)
+            let one: Option<()> = try export("/w", "/safe/world.jsonl")
+            ail(0)
+            // The very last thing that can fail is the sync of the folder: then the file is whole and stays.
+            if one is .None && names("/safe")? == "" {
+                cuts += 1
+                export("/w", "/safe/world.jsonl")?
+            }
+            let whole = std.sys.Fs.read("/safe/world.jsonl")?
+            let twice: Option<()> = try export("/w", "/safe/world.jsonl")
+            assert twice is .None && std.sys.Fs.read("/safe/world.jsonl")? == whole
+            ail(at)
+            let two: Option<()> = try import("/safe/world.jsonl", "/safe/back")
+            ail(0)
+            if two is .None && !std.sys.Fs.exists("/safe/back")? {
+                cuts += 1
+                if names("/safe")? != "world.jsonl" { wrong.push("$at: ${names("/safe")?}") }
+                import("/safe/world.jsonl", "/safe/back")?
+            }
+            if records("/safe/back") != "2 records" { wrong.push("$at: ${records("/safe/back")}") }
+        } }
+    }
+    for w in wrong { dbg(w.clone()) }
+    assert wrong.is_empty() && cuts > 4
+}
+
+test "secrets are hidden, all of them, and the rest is shown" {
+    assert hide("{\"name\":\"Alice\",\"secret\":\"abc\",\"tickets\":[{\"secret\":\"def\",\"until\":3},{\"secret\":\"\",\"until\":4}]}") == "{\"name\":\"Alice\",\"secret\":\"hidden\",\"tickets\":[{\"secret\":\"hidden\",\"until\":3},{\"secret\":\"hidden\",\"until\":4}]}"
+    assert hide("{\"a\":1}") == "{\"a\":1}" && hide("{\"secret\":\"abc") == "{\"secret\":\"hidden"
+    assert as_json(b"5") == "\"5\"" && as_json(b"\x00\x01") == "{\"base64\":\"AAE=\"}"
+}
+test "an account is kept out, let in, made admin and given a password, while no server runs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("people")?
+        defer std.r#test.TempDir.close(move dir)?
+        let folder = "${dir.path()}/world"
+        let first = realm.Disk.open(folder)?
+        let went = try first.write([realm.Write { key: "name/bob", value: b"7".to_vec() }, realm.Write { key: "account/7", value: b"{\"name\":\"Bob\",\"tickets\":[{\"secret\":\"x\",\"until\":9}]}".to_vec() }])
+        realm.Disk.close(move first)?
+        assert went is .Ok(_)
+        ban(folder, "B0B", "5", "Shouting")?
+        role(folder, "Bob", "admin")?
+        let tickets = ""
+        look(folder) { _k, v => tickets.push(as_json(v)) }?
+        log_out(folder, "Bob")?
+        look(folder) { _k, v => tickets.push(as_json(v)) }?
+        assert tickets.contains("\"until\":9") && tickets.contains("\"tickets\":[]")
+        password(folder, "Bob")?
+        ban(folder, "203.0.113.5", "", "")?
+        let words = ""
+        look(folder) { k, v => words.push("$k ${as_json(v)} ") }?
+        assert words.contains("\"banned_why\":\"Shouting\"") && words.contains("\"role\":\"admin\"") && words.contains("\"secret\":\"hidden\"") && words.contains("ban/203.0.113.5 {")
+        ban(folder, "Bob", "0", "")?
+        ban(folder, "203.0.113.5", "0", "")?
+        let after = ""
+        look(folder) { k, v => after.push("$k ${as_json(v)} ") }?
+        assert after.contains("\"banned\":0") && !after.contains("ban/")
+        let nobody: Option<()> = try role(folder, "Carl", "admin")
+        assert nobody is .None
+    }
+}

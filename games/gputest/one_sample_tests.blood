@@ -1,0 +1,240 @@
+namespace gputest
+
+/// `Post.taa` from four samples a pixel or from one.
+fn timed(one: bool) -> gfx.Frame needs { rhi.Host } {
+    let f = plain()
+    f.post.taa = true
+    f.post.one_sample = one
+    f
+}
+/// Slanted boxes of every kind of brightness in front of a wall: nothing but edges.
+fn slats(mut b: gfx.Batch) needs { rhi.Host } {
+    b.push(b.add_mesh(geo.box(math.Vec3.new(9.0, 9.0, 0.1)), glowing(math.Vec3.new(0.05, 0.1, 0.3))), placed_at(0.0, 0.0, -1.0))
+    let slat = b.add_mesh(geo.box(math.Vec3.new(0.16, 5.0, 0.1)), glowing(math.Vec3.new(0.9, 0.6, 0.2)))
+    for i in 0..7u32 { b.push(slat, placed_at(i.to_f32() * 0.5 - 1.5, 0.0, 0.0).mul(math.Mat4.from_rotation_z(0.21))) }
+}
+fn held_still(mut f: gfx.Frame, mut b: gfx.Batch, from: u32, to: u32) -> Vec<u8> needs { rhi.Host } {
+    let px: Vec<u8> = []
+    for i in from..to { px = taken(mut f, mut b, i, facing(0.0)) }
+    px
+}
+test "one sample: without taa it does nothing, and switched off it leaves no bit behind" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        slats(mut b)
+        let bare = held_still(mut f, mut b, 0, 6)
+        f.post.one_sample = true
+        assert far_apart(bare, held_still(mut f, mut b, 6, 12)) == 0
+        f.post.taa = true
+        assert far_apart(bare, held_still(mut f, mut b, 12, 40)) > 0
+        // Both at once, then one after the other.
+        f.post.taa = false
+        assert far_apart(bare, held_still(mut f, mut b, 40, 46)) == 0
+        f.post.taa = true
+        let _ = held_still(mut f, mut b, 46, 60)
+        f.post.one_sample = false
+        let _ = held_still(mut f, mut b, 60, 70)
+        f.post.taa = false
+        assert far_apart(bare, held_still(mut f, mut b, 70, 76)) == 0
+    }
+}
+test "one sample: edges that stand still are as smooth as from four, and stand still" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let pics: Vec<Vec<u8>> = []
+        for way in 0..3u32 {
+            let f = if way == 0 { plain() } else { timed(way == 2) }
+            let b = gfx.Batch.new(f)
+            slats(mut b)
+            if way == 0 { f.post.fxaa = false }
+            pics.push(held_still(mut f, mut b, 0, 80))
+            // Its places within a pixel come again after sixteen pictures.
+            if way == 2 { for i in 80..96u32 {
+                let off = mean_off(pics[2], taken(mut f, mut b, i, facing(0.0)))
+                assert off < 1.5
+            } }
+        }
+        let (four, one) = (mean_off(pics[0], pics[1]), mean_off(pics[0], pics[2]))
+        app.log("one sample: off the plain picture by $one, four samples by $four")
+        assert one < four + 2.0
+        // Bare steps would hold two colours in a row; smooth edges have many between.
+        let between: Vec<u32> = [0, 0]
+        for k in 0..2u64 { for x in 0..SIDE {
+            let g = pixel(pics[k + 1], x, SIDE / 2).r
+            if g > 90 && g < 200 { between[k] += 1 }
+        } }
+        app.log("one sample: pixels between the two colours ${between[1]}, with four ${between[0]}")
+        assert between[1] * 2 >= between[0] && between[1] > 0
+    }
+}
+test "one sample: bars thinner than a pixel, its worst case, jump by less than half while the camera stands" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let all: Vec<i32> = []
+        for one in [false, true] {
+            let f = timed(one)
+            let b = gfx.Batch.new(f)
+            railing(mut b)
+            let last = held_still(mut f, mut b, 0, 64)
+            let most: i32 = 0
+            for i in 64..80u32 {
+                let now = taken(mut f, mut b, i, facing(0.0))
+                most = std.num.max(most, far_apart(last, now))
+                last = now
+            }
+            all.push(most)
+        }
+        app.log("one sample: thin bars jump by ${all[1]} of 255, with four samples by ${all[0]}")
+        assert all[1] < 128
+    }
+}
+test "one sample: switched while a thing moves, either way leaves no error and no trail" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = timed(false)
+        f.post.sharpen = 0.0
+        let b = gfx.Batch.new(f)
+        let wall = b.add_mesh(geo.box(math.Vec3.new(8.0, 8.0, 0.1)), glowing(math.Vec3.new(0.02, 0.1, 0.4)))
+        let brick = b.add_mesh(geo.box(math.Vec3.splat(0.7)), glowing(math.Vec3.new(1.0, 0.25, 0.02)))
+        for i in 0..60u32 {
+            f.post.one_sample = i / 7 % 2 == 1
+            f.post.scale = if i > 40 { 0.75 } else { 1.0 }
+            let x = (i % 20).to_f32() * 0.09 - 1.0
+            b.clear()
+            b.push(wall, placed_at(0.0, 0.0, -1.0))
+            b.push(brick, placed_at(x, 0.0, 0.4))
+            let px = taken(mut f, mut b, i, facing(0.0))
+            if i % 20 < 12 { continue }
+            // Pixels for a metre at the face of the brick, and one well behind it.
+            let wide = SIDE.to_f32() / (2.0 * 3.25 * (f.camera.fov * 0.5).tan())
+            let tail = (SIDE.to_f32() * 0.5 + (x - 0.35 - 0.09) * wide - 2.0).to_u32()
+            let (free, left) = (pixel(px, 4, 4), pixel(px, tail, SIDE / 2))
+            assert (left.r - free.r).abs() <= 6 && (left.b - free.b).abs() <= 6
+        }
+    }
+}
+fn lamp_at(n: f32) -> Vec<gfx.Light> { [gfx.Light { pos: math.Vec3.new(0.0, 0.0, 2.0), range: 20.0, color: math.Vec3.splat(n), shadow: false }] }
+test "one sample: a light that goes out in a place that stands still goes out in the picture" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let left: Vec<f32> = []
+        for one in [false, true] {
+            let f = timed(one)
+            let b = gfx.Batch.new(f)
+            b.push(b.add_mesh(geo.box(math.Vec3.new(8.0, 8.0, 0.1)), geo.Material { rough: 0.9 }), placed_at(0.0, 0.0, -1.0))
+            slats(mut b)
+            let dark: Vec<u8> = []
+            for i in 0..40u32 { dark = taken_in(mut f, mut b, i, facing(0.0), dim(), lamp_at(0.0)) }
+            for i in 40..80u32 { let _ = taken_in(mut f, mut b, i, facing(0.0), dim(), lamp_at(12.0)) }
+            let px: Vec<u8> = []
+            let most: Vec<f32> = []
+            for i in 80..96u32 {
+                px = taken_in(mut f, mut b, i, facing(0.0), dim(), lamp_at(0.0))
+                most.push(mean_off(px, dark))
+            }
+            app.log("one sample $one: off the dark by $most")
+            assert most[0] < 18.0 && most[15] < most[0] * 0.7
+            left.push(most[15])
+        }
+        assert left[1] < left[0] + 3.0
+    }
+}
+/// What `draw` shows from four samples and from one must be about the same, and more than nothing.
+fn alike(name: str, most: f32, draw: |mut gfx.Frame| -> Vec<u8>) needs { rhi.Host, plat.Plat } {
+    let pics: Vec<Vec<u8>> = []
+    for one in [false, true] {
+        let f = timed(one)
+        pics.push(draw(mut f))
+        let e = rhi.take_error()
+        if e != "" { app.log("$name: $e") }
+        assert e == ""
+    }
+    let (off, flat) = (mean_off(pics[0], pics[1]), mean_off(pics[1], Vec.filled(pics[1].len(), 0u8)))
+    app.log("one sample, $name: apart by $off, brightness $flat")
+    assert off < most && flat > 0.5
+}
+test "one sample: sky, clouds, decals, glass, cut-outs, ponds and particles draw as from four" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        alike("sky and clouds", 6.0) { f =>
+            let s = sky.Sky.new(mut f, sky.SkyDesc {})
+            let px: Vec<u8> = []
+            for i in 0..12u32 { px = heaven_in(mut f, mut s, SIDE, i, 0.0, sky.Weather.FAIR) }
+            px
+        }
+        alike("decals", 4.0) { f =>
+            let b = gfx.Batch.new(f)
+            wall_of(mut f, mut b, 1)
+            let _ = f.decals.add(on_wall(f.decals.picture([halves()], 0), 0.0, 1.5))
+            let px: Vec<u8> = []
+            for i in 0..20u32 { px = taken_in(mut f, mut b, i, facing(0.0), dim(), front()) }
+            assert red(pixel(px, SIDE / 2 - 8, SIDE / 2)) && green(pixel(px, SIDE / 2 + 8, SIDE / 2))
+            px
+        }
+        alike("glass", 4.0) { f =>
+            let b = gfx.Batch.new(f)
+            slats(mut b)
+            b.push(b.add_mesh(geo.box(math.Vec3.new(8.0, 0.8, 0.01)), geo.Material { albedo: math.Vec3.ZERO, emissive: math.Vec3.splat(0.6), opacity: 0.6, alpha: .Blend }), placed_at(0.0, 0.0, 0.5))
+            held_still(mut f, mut b, 0, 24)
+        }
+        alike("pond", 6.0) { f =>
+            let w = kit.Pools.new(f)
+            w.set([kit.Pool { at: math.Vec3.new(0.0, -1.0, 0.0), size: math.Vec2.new(40.0, 40.0), waves: 0.02 }])
+            pond(mut f, w, [gfx.Light { pos: math.Vec3.new(0.0, 1.0, -4.0), range: 16.0, color: math.Vec3.new(8.0, 5.0, 2.0) }])
+        }
+        // Half of every hole of this net is open, and its edges are softer than a pixel.
+        alike("cut-outs", 8.0) { f =>
+            let b = gfx.Batch.new(f)
+            let net = geo.Image { w: 64, h: 64, pixels: [if i % 4 != 3 { 200 } else { (((i / 4 % 64).to_f32() * 0.39).sin() * 127.0 + 128.0).to_u8() } for i in 0..64 * 64 * 4u64] }
+            b.push(b.add_textured(geo.box(math.Vec3.new(3.0, 3.0, 0.05)), geo.Material { albedo: math.Vec3.ONE, emissive: math.Vec3.splat(0.2), alpha: .Mask, albedo_tex: 0 }, [net]), math.Mat4.IDENTITY)
+            held_still(mut f, mut b, 0, 60)
+        }
+    }
+}
+test "one sample: grass, trees and an ink look draw as from four, chosen in the kit" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        for name in ["lawn", "grove"] {
+            let pics: Vec<Vec<u8>> = []
+            for one in [false, true] {
+                let k = kit.Kit.open(kit.KitDesc { title: "t", assets: "games/gputest/assets", sky: false, pause_away: false, taa: true, one_sample: one })
+                k.menu = .Play
+                let l = kit.Level.open(k, name)
+                let n: u32 = 0
+                while n < 40 {
+                    assert k.begin()
+                    let _ = l.follow(mut k)
+                    if l.ready { n += 1 }
+                    k.view = seq.View { eye: math.Vec3.new(0.0, 4.0, 8.0), rot: math.Quat.from_rotation_x(-0.5) }
+                    if !k.drawing() { continue }
+                    l.draw(mut k)
+                    k.show()
+                }
+                assert rhi.take_error() == ""
+                pics.push(rhi.read_pixels(rhi.SCREEN, k.app.w, k.app.h, true))
+                if one {
+                    k.draw_as("cel line=3")
+                    for _ in 0..4 {
+                        assert k.begin()
+                        let _ = l.follow(mut k)
+                        if k.drawing() { l.draw(mut k) }
+                        k.show()
+                    }
+                    assert rhi.take_error() == ""
+                }
+            }
+            let off = mean_off(pics[0], pics[1])
+            app.log("one sample, $name: apart by $off")
+            assert off < 6.0
+        }
+    }
+}
+test "one sample: bars thinner than a pixel flicker less than four times as much in a pan as from four" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let (bare, four, one) = (flicker(false, 1.0), flicker(true, 1.0), flicker_from(true, 1.0, true))
+        app.log("one sample: thin bars in a pan flicker by $one, from four samples by $four, without taa by $bare")
+        assert one < four * 4.0
+    }
+}

@@ -1,0 +1,334 @@
+/// One plain map of a finite land that every maker reads and writes: height, slope, water, who has claimed what, and the roads.
+namespace worlds
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn flat(a: math.Vec3, b: math.Vec3) -> f32 { (a.x - b.x).hypot(a.z - b.z) }
+/// A place as people read it, without decimals.
+fn spot(x: f32, z: f32) -> str { "${x.round().to_i32()}, ${z.round().to_i32()}" }
+
+/// Metres to water that is not there.
+pub const FAR: f32 = 1000000.0
+
+/// A place with a name: `radius` metres round its middle. A box has the radius of its corners.
+pub struct Claim { pub name: str, pub x: f32, pub z: f32, pub radius: f32 }
+/// Why somebody cannot have a place, and what would help.
+pub struct Refused { pub why: str }
+
+/// A square grid; the lists hold one number for each cell, row by row along z, as `geo.Heights` does. Read them as you like. To change what is claimed, use the calls.
+pub struct Chart {
+    pub n: i32
+    /// Metres from cell to cell.
+    pub cell: f32
+    pub origin_x: f32
+    pub origin_z: f32
+    pub h: Vec<f32>
+    /// Metres up for each metre ahead, the steepest way.
+    pub slope: Vec<f32>
+    /// Metres to the nearest sea, river and lake: 0 in it, `FAR` when there is none.
+    pub sea: Vec<f32>
+    pub river: Vec<f32>
+    pub lake: Vec<f32>
+    /// Height of the surface of the nearest river.
+    pub level: Vec<f32>
+    /// Height of the sea.
+    pub tide: f32
+    /// Who has a cell: 0 nobody, else the number of a claim plus one.
+    pub who: Vec<u16>
+    pub claims: Vec<Claim>
+    /// Nothing may lead through here: walls, pits.
+    pub shut: Vec<bool>
+    pub rivers: Vec<terrain.Stream> = []
+    pub roads: Vec<Road> = []
+}
+
+/// The chart of a land with nothing but the sea, for heights that any maker made. Cells are `about` so wide: 4 m is right for a land one walks over. `tide`: below -9000 there is no sea.
+pub fn Chart.over(g: geo.Heights, tide: f32, about: f32) -> Chart {
+    let n = ((g.n - 1).to_f32() * g.cell / about.max(g.cell * 0.5) + 0.5).floor().to_i32() + 1
+    let size = (n * n).to_u64()
+    let cell = (g.n - 1).to_f32() * g.cell / (n - 1).to_f32()
+    let c = Chart { n, cell, origin_x: g.origin_x, origin_z: g.origin_z, tide, h: Vec.filled(size, 0.0f32), slope: Vec.filled(size, 0.0f32), sea: Vec.filled(size, FAR), river: Vec.filled(size, FAR), lake: Vec.filled(size, FAR), level: Vec.filled(size, 0.0f32), who: Vec.filled(size, 0u16), claims: [], shut: Vec.filled(size, false) }
+    c.look(g)
+    for q in 0..size { if c.h[q] <= tide { c.sea[q] = 0.0 } }
+    let none: Vec<f32> = Vec.filled(size, 0.0f32)
+    spread(mut c.sea, mut none, n, cell)
+    c
+}
+/// The chart of a land that `terrain` made, with its rivers and lakes.
+pub fn Chart.of(m: terrain.Map, cell: f32) -> Chart {
+    let c = Chart.over(m.heights, m.water.sea, cell)
+    for r in m.water.rivers { c.draw(r.line(), r.widths()) }
+    if m.water.rivers.len() > 0 { spread(mut c.river, mut c.level, c.n, c.cell) }
+    let lakes = false
+    let g = m.heights
+    for q in 0..c.h.len() {
+        let p = c.place(q)
+        let at = ((p.z - g.origin_z) / g.cell + 0.5).to_u64() * g.n.to_u64() + ((p.x - g.origin_x) / g.cell + 0.5).to_u64()
+        if m.pool[at] > 0.25 && c.sea[q] > 0.0 {
+            c.lake[q] = 0.0
+            lakes = true
+        }
+    }
+    if lakes {
+        let none: Vec<f32> = Vec.filled(c.h.len(), 0.0f32)
+        spread(mut c.lake, mut none, c.n, c.cell)
+    }
+    c
+}
+/// Reads the heights again, after somebody changed the land. Water stays where it was.
+pub fn Chart.look(mut c: Chart, g: geo.Heights) {
+    for q in 0..c.h.len() {
+        let p = c.place(q)
+        c.h[q] = g.height(p.x, p.z)
+    }
+    let n = c.n
+    for j in 0..n { for i in 0..n {
+        let (l, r, u, d) = (std.num.max(i - 1, 0), std.num.min(i + 1, n - 1), std.num.max(j - 1, 0), std.num.min(j + 1, n - 1))
+        let (x, z) = ((c.h[(j * n + r).to_u64()] - c.h[(j * n + l).to_u64()]) / ((r - l).to_f32() * c.cell), (c.h[(d * n + i).to_u64()] - c.h[(u * n + i).to_u64()]) / ((d - u).to_f32() * c.cell))
+        c.slope[(j * n + i).to_u64()] = (x * x + z * z).sqrt()
+    } }
+}
+/// Adds a river that somebody else made: its middle line at the height of the water, and metres from bank to bank at each point.
+pub fn Chart.add_river(mut c: Chart, line: [math.Vec3], widths: [f32]) {
+    c.draw(line, widths)
+    spread(mut c.river, mut c.level, c.n, c.cell)
+}
+fn Chart.draw(mut c: Chart, line: [math.Vec3], widths: [f32]) {
+    if line.len() == 0 || widths.len() == 0 { return }
+    c.rivers.push(terrain.Stream { points: [terrain.RiverPoint { x: line[k].x, z: line[k].z, y: line[k].y, width: widths[std.num.min(k, widths.len() - 1)], discharge: 0.0 } for k in 0..line.len()] })
+    for k in 1..line.len() {
+        let (a, b) = (line[k - 1], line[k])
+        let (wa, wb) = (widths[std.num.min(k - 1, widths.len() - 1)], widths[std.num.min(k, widths.len() - 1)])
+        let steps = (flat(a, b) / c.cell * 2.0).ceil().max(1.0).to_u32()
+        for s in 0..=steps {
+            let t = s.to_f32() / steps.to_f32()
+            let (p, half) = (a.mix(b, t), (wa + (wb - wa) * t) * 0.5)
+            let reach = (half / c.cell).ceil().to_i32() + 1
+            let (ci, cj) = c.cell_of(p.x, p.z)
+            for j in std.num.max(cj - reach, 0)..std.num.min(cj + reach + 1, c.n) { for i in std.num.max(ci - reach, 0)..std.num.min(ci + reach + 1, c.n) {
+                let q = (j * c.n + i).to_u64()
+                let d = (flat(c.place(q), p) - half).max(0.0)
+                if d < c.river[q] {
+                    c.river[q] = d
+                    c.level[q] = p.y
+                }
+            } }
+        }
+    }
+}
+/// Distances from the cells that have one to all others, once there and once back (chamfer distances, Borgefors 1986): at most a twelfth too long. `v` goes along.
+fn spread(mut d: Vec<f32>, mut v: Vec<f32>, n: i32, cell: f32) {
+    for pass in 0..2u32 { for a in 0..n { for b in 0..n {
+        let s: i32 = if pass == 0 { -1 } else { 1 }
+        let (i, j) = if pass == 0 { (b, a) } else { (n - 1 - b, n - 1 - a) }
+        let q = (j * n + i).to_u64()
+        for e in [(s, 0i32, 1.0f32), (0i32, s, 1.0f32), (s, s, 1.4142135f32), (-s, s, 1.4142135f32)] {
+            let (x, z) = (i + e.0, j + e.1)
+            if x < 0 || z < 0 || x >= n || z >= n { continue }
+            let o = (z * n + x).to_u64()
+            if d[o] + e.2 * cell < d[q] {
+                d[q] = d[o] + e.2 * cell
+                v[q] = v[o]
+            }
+        }
+    } } }
+}
+
+pub fn Chart.cell_of(c: Chart, x: f32, z: f32) -> (i32, i32) {
+    let top = (c.n - 1).to_f32()
+    (((x - c.origin_x) / c.cell).round().clamp(0.0, top).to_i32(), ((z - c.origin_z) / c.cell).round().clamp(0.0, top).to_i32())
+}
+/// The number of the cell nearest to a place, for the lists.
+pub fn Chart.at(c: Chart, x: f32, z: f32) -> u64 {
+    let (i, j) = c.cell_of(x, z)
+    (j * c.n + i).to_u64()
+}
+/// The middle of a cell, on the ground.
+pub fn Chart.place(c: Chart, q: u64) -> math.Vec3 { v3(c.origin_x + (q.to_i32() % c.n).to_f32() * c.cell, c.h[q], c.origin_z + (q.to_i32() / c.n).to_f32() * c.cell) }
+/// Metres to the nearest water of any kind.
+pub fn Chart.water(c: Chart, x: f32, z: f32) -> f32 {
+    let q = c.at(x, z)
+    c.sea[q].min(c.river[q]).min(c.lake[q])
+}
+/// Who has a place; "" when nobody has.
+pub fn Chart.owner(c: Chart, x: f32, z: f32) -> str { c.holder(c.at(x, z)) }
+fn Chart.holder(c: Chart, q: u64) -> str { if c.who[q] == 0 { "" } else { c.claims[c.who[q].to_u64() - 1].name.clone() } }
+/// Metres from a place to the edge of the nearest claim of that name; `FAR` when there is none.
+pub fn Chart.from(c: Chart, x: f32, z: f32, name: str) -> f32 {
+    let best = FAR
+    for k in c.claims { if k.name == name { best = best.min(((k.x - x).hypot(k.z - z) - k.radius).max(0.0)) } }
+    best
+}
+/// Calls `f` with every cell of a turned box, and at least with the one in its middle. Turned as `town.Plot`.
+fn Chart.cells(c: Chart, b: town.Plot, round: bool, f: (u64) -> ()) {
+    let far = b.hx.hypot(b.hz)
+    let ((i0, j0), (i1, j1)) = (c.cell_of(b.x - far, b.z - far), c.cell_of(b.x + far, b.z + far))
+    let mid = c.at(b.x, b.z)
+    for j in j0..=j1 { for i in i0..=i1 {
+        let q = (j * c.n + i).to_u64()
+        let p = c.place(q)
+        if q == mid || (if round { (p.x - b.x).hypot(p.z - b.z) <= b.hx } else { b.holds(p.x, p.z) }) { f(q) }
+    } }
+}
+/// Takes a round place. Others are kept out from then on, whoever has the same name is not. Refused when somebody else has part of it.
+pub fn Chart.claim(mut c: Chart, name: str, x: f32, z: f32, radius: f32) fails { Refused } { c.take(name, town.Plot { x, z, hx: radius, hz: radius }, true)? }
+/// The same for a turned box, such as a house (`town.Town.plots`) or a court.
+pub fn Chart.claim_box(mut c: Chart, name: str, b: town.Plot) fails { Refused } { c.take(name, b, false)? }
+fn Chart.take(mut c: Chart, name: str, b: town.Plot, round: bool) fails { Refused } {
+    let radius = if round { b.hx } else { b.hx.hypot(b.hz) }
+    if name.is_empty() || !(radius >= 0.0 && radius < FAR) { fail Refused { why: "a claim needs a name and a size in metres" } }
+    if c.claims.len() >= 65000 { fail Refused { why: "the chart holds 65,000 claims and no more" } }
+    let top = (c.n - 1).to_f32() * c.cell
+    if !(b.x >= c.origin_x && b.z >= c.origin_z && b.x <= c.origin_x + top && b.z <= c.origin_z + top) { fail Refused { why: "'$name' wants ${spot(b.x, b.z)}, which is not on the map" } }
+    let (all, held, by): (u32, u32, u64) = (0, 0, 0)
+    c.cells(b, round) { q =>
+        all += 1
+        if c.who[q] > 0 && c.claims[c.who[q].to_u64() - 1].name != name {
+            held += 1
+            by = c.who[q].to_u64() - 1
+        }
+    }
+    if held > 0 {
+        let o = c.claims[by]
+        fail Refused { why: "'$name' wants ${radius.round().to_i32()} m round ${spot(b.x, b.z)}, but '${o.name}' has $held of the $all cells; stay ${(radius + o.radius + c.cell).round().to_i32()} m from ${spot(o.x, o.z)}, where it has its middle" }
+    }
+    c.enter(name, b, round)
+}
+/// Writes a claim down for all cells that nobody else has.
+fn Chart.enter(mut c: Chart, name: str, b: town.Plot, round: bool) {
+    let mine: Vec<u64> = []
+    c.cells(b, round) { q => if c.who[q] == 0 || c.claims[c.who[q].to_u64() - 1].name == name { mine.push(q) } }
+    c.claims.push(Claim { name: name.clone(), x: b.x, z: b.z, radius: if round { b.hx } else { b.hx.hypot(b.hz) } })
+    let id = c.claims.len().to_u16()
+    for q in mine { c.who[q] = id }
+}
+/// Gives back all that has this name. Its roads stay.
+pub fn Chart.let_go(mut c: Chart, name: str) {
+    let to: Vec<u16> = [0]
+    let left: Vec<Claim> = []
+    for k in c.claims {
+        if k.name != name { left.push(k.clone()) }
+        to.push(if k.name == name { 0 } else { left.len().to_u16() })
+    }
+    for w in mut c.who { w = to[w.to_u64()] }
+    c.claims = left
+}
+/// Nothing may lead through a box from now on: a house, a pit. Whose it is does not change.
+pub fn Chart.close(mut c: Chart, b: town.Plot) {
+    let all: Vec<u64> = []
+    c.cells(b, false) { q => all.push(q) }
+    for q in all { c.shut[q] = true }
+}
+
+/// Metres from `lo` to `hi`.
+@derive(Copy) pub struct Span { pub lo: f32 = 0.0, pub hi: f32 = FAR }
+fn Span.has(s: Span, x: f32) -> bool { x >= s.lo && x <= s.hi }
+/// A question for a place: "flat, 40 m round, near water, far from the village" is `Wish { radius: 40.0, relief: 3.0, water: Span { hi: 60.0 }, far: [("village", 150.0)] }`.
+/// All distances are from the edge of the place. It is always dry and nobody else's.
+pub struct Wish {
+    pub radius: f32 = 20.0
+    /// Metres between its lowest and its highest ground.
+    pub relief: f32 = 4.0
+    /// Above the sea.
+    pub height: Span = Span { lo: 1.0, hi: FAR }
+    pub sea: Span = Span {}
+    pub river: Span = Span {}
+    pub lake: Span = Span {}
+    /// The nearest of the three.
+    pub water: Span = Span {}
+    /// Claims by name: at most, and at least, so many metres away.
+    pub near: Vec<(str, f32)> = []
+    pub far: Vec<(str, f32)> = []
+    /// Of all that fit, rather one near here: (x, z).
+    pub toward: Option<(f32, f32)> = Option.None
+}
+/// What `Chart.find` gives: the middle on the ground, the height at which as much is cut as is filled, and metres from the lowest to the highest ground.
+@derive(Copy) pub struct Place { pub pos: math.Vec3, pub level: f32, pub relief: f32 }
+/// The best place for a wish. Refused with how many places each part of the wish cost, and which part to loosen first.
+pub fn Chart.find(c: Chart, w: Wish) -> Place fails { Refused } { c.find_by(w) { _p => 0.0 }? }
+/// The same with a taste of your own: `more` gives points on top, and a point is worth what one metre of relief costs.
+pub fn Chart.find_by(c: Chart, w: Wish, more: (Place) -> f32) -> Place fails { Refused } {
+    let (n, r) = (c.n, w.radius.max(0.0))
+    let edge = (r / c.cell).ceil().to_i32()
+    // Large places need no search of every single cell.
+    let step = std.num.clamp((r / c.cell / 6.0).to_i32(), 1, 4)
+    let what: Vec<str> = ["height above the sea", "sea", "river", "lake", "water", "relief", "claimed by others"]
+    for k in w.near { what.push("near '${k.0}'") }
+    for k in w.far { what.push("far from '${k.0}'") }
+    for k in w.near { if !c.claims.any({ o => o.name == k.0 }) { fail Refused { why: "nobody called '${k.0}' has claimed anything yet, so nothing can be near it" } } }
+    let lost: Vec<u32> = Vec.filled(what.len(), 0u32)
+    let alone: Vec<u32> = Vec.filled(what.len(), 0u32)
+    let (all, most, best): (u32, f32, Option<Place>) = (0, -1.0e12, .None)
+    let j = edge
+    while j < n - edge {
+        let i = edge
+        while i < n - edge {
+            let q = (j * n + i).to_u64()
+            i += step
+            all += 1
+            let p = c.place(q)
+            let up = p.y - (if c.tide > -9000.0 { c.tide } else { 0.0 })
+            let (sea, river, lake) = (c.sea[q] - r, c.river[q] - r, c.lake[q] - r)
+            let (bad, last): (u32, u64) = (0, 0)
+            let miss = [c.tide > -9000.0 && !w.height.has(up) || c.tide <= -9000.0 && up > w.height.hi, !w.sea.has(sea), !w.river.has(river), !w.lake.has(lake), !w.water.has(sea.min(river).min(lake))]
+            for k in 0..5u64 { if miss[k] {
+                bad += 1
+                last = k
+                lost[k] += 1
+            } }
+            for k in 0..w.near.len() { if c.from(p.x, p.z, w.near[k].0) - r > w.near[k].1 {
+                bad += 1
+                last = 7 + k
+                lost[last] += 1
+            } }
+            for k in 0..w.far.len() { if c.from(p.x, p.z, w.far[k].0) - r < w.far[k].1 {
+                bad += 1
+                last = 7 + w.near.len() + k
+                lost[last] += 1
+            } }
+            if bad > 1 { continue }
+            // What costs most is looked at last.
+            let (lo, hi, sum, count, held) = (1.0e9f32, -1.0e9f32, 0.0f32, 0.0f32, false)
+            for b in -4..=4i32 { for a in -4..=4i32 {
+                let (dx, dz) = (a.to_f32() * 0.25, b.to_f32() * 0.25)
+                if dx * dx + dz * dz > 1.01 { continue }
+                let o = c.at(p.x + dx * r, p.z + dz * r)
+                lo = lo.min(c.h[o])
+                hi = hi.max(c.h[o])
+                sum += c.h[o]
+                count += 1.0
+                if c.who[o] > 0 || c.shut[o] { held = true }
+            } }
+            if hi - lo > w.relief {
+                bad += 1
+                last = 5
+                lost[5] += 1
+            }
+            if held {
+                bad += 1
+                last = 6
+                lost[6] += 1
+            }
+            if bad == 1 { alone[last] += 1 }
+            if bad > 0 { continue }
+            let it = Place { pos: p, level: sum / count, relief: hi - lo }
+            let score = more(it) - it.relief - (if w.toward is .Some(t) { 0.1 * (p.x - t.0).hypot(p.z - t.1) } else { 0.0 })
+            if score > most {
+                most = score
+                best = .Some(it)
+            }
+        }
+        j += step
+    }
+    if best is .Some(b) { return b }
+    let why = "no place of ${r.round().to_i32()} m: of $all places"
+    let (first, worst): (bool, u64) = (true, 0)
+    for k in 0..what.len() {
+        if lost[k] > 0 {
+            why.push("${if first { "" } else { "," }} ${lost[k]} fail on ${what[k]}")
+            first = false
+        }
+        if alone[k] > alone[worst] { worst = k }
+    }
+    why.push(if alone[worst] > 0 { "; loosen ${what[worst]} first, ${alone[worst]} fail there and nowhere else" } else { "; every place fails on two or more of them" })
+    fail Refused { why }
+}

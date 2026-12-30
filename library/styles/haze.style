@@ -1,0 +1,15 @@
+style haze version=1
+about Digital painting in quiet planes: things far away sink into bright air, light runs along their rims.
+for 3d
+needs shader
+
+ground=#8fa3a0 paper=#dfe6e2 ink=#1d2528 main=#b5543a second=#3f6a78 accent=#e6b566 light=#fff1d2 dark=#26343c
+normals=smooth pattern=0
+
+# in a running game
+own clear=11 0 200 metres before the haze begins
+own veil=1 0.3 1.6 how bright the haze is
+own shine=1 0 2 how much light the haze holds around the sun
+own planes=1.6 0 4 how large the calm planes are that the brush leaves, in pixels
+own frame=1 0 1.5 how much darker the corners of the picture are
+game shader=haze calm=30 warm=#fff2d8 cool=#76909c rim=1 relief=0.6 grain=1 nights=0.45 air=1 glow=0.25

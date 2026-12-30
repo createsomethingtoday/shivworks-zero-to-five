@@ -1,0 +1,237 @@
+/// A station on a dusty moon, on a grid of squares: decks with rails, round and boxed modules, pipes that go on from roof to roof.
+namespace pieces
+
+pub const STATION: str = """
+// A station on a dusty moon: decks with rails on trusses, round and boxed modules, pipes over the roofs, greenhouses, a mast.
+pieces station cell=4 high=3 levels=7
+
+side deck open
+side hatch open meets=deck
+side rail
+side truss
+side hull
+side flank                      // of a stair
+side head meets=truss           // the high end of a stair, under its landing
+side pipe joins
+side roof
+
+pick shape
+  3 terraces
+  3 crater
+  3 long
+pick skin
+  3 white
+  3 ochre
+  2 graphite
+pick mark
+  3 mast
+  3 dish
+  2 reactor
+
+paint shell #f2f2ee,#e4e8ea,#dfe3e0 if=white
+paint shell #d9a05a,#e0b070,#c98a4a,#e8d8b8 if=ochre
+paint shell #6a7078,#7c838c,#5c626c,#b8bcc0 if=graphite
+paint trim #e6761f,#2a62c0,#1f8f8a,#c4242b per=quarter
+
+look
+  style mat=paint soft=0 seed=5
+  material shell = paint color=#f0f0ec
+  material trim = paint color=#f0f0ec
+  material frame = paint color=#4a525c
+  material floor = steel color=#9aa0a6 rough=0.6
+  material pane = darkglass
+  material lamp = glow color=#a8e4ff
+  material plant = leaf color=#4f9a3a
+  shape plate
+    s: box (4,0.12,4) at=(0,0.06,0) floor bevel=0
+  shape fence
+    a: box (4,0.08,0.1) at=(0,0.95,-1.92) trim bevel=0
+    b: box (4,0.05,0.06) at=(0,0.55,-1.92) frame bevel=0
+    repeat i 3
+      p: box (0.1,0.85,0.1) at=(i*1.9-1.9,0.52,-1.92) frame bevel=0
+  shape tubes
+    a: cylinder 0.22 from=(-0.5,0.55,0) to=(-0.5,0.55,-2) frame
+    b: cylinder 0.22 from=(0.5,0.55,0) to=(0.5,0.55,-2) shell
+  shape port r=0.45
+    f: cylinder r+0.12 0.1 rot=(90,0,0) frame
+    g: cylinder r 0.16 rot=(90,0,0) pane
+  shape door
+    f: box (1.7,2.4,0.14) at=(0,1.2,-1.96) trim bevel=0
+    d: box (1.2,2.0,0.2) at=(0,1.1,-1.96) frame bevel=0
+    l: box (0.8,0.1,0.24) at=(0,2.25,-1.96) lamp bevel=0
+
+piece pillar for=base all=truss on=ground,plinth top=plinth weight=3
+  b: box (4,0.3,4) at=(0,0.15,0) frame bevel=0
+  t: box (4,0.3,4) at=(0,2.85,0) frame bevel=0
+  c: box (3.4,2.4,3.4) at=(0,1.5,0) shell bevel=0
+  ring i 4
+    p: box (0.3,3,0.3) at=(1.85,1.5,1.85) frame bevel=0
+piece lattice for=base all=truss on=ground,plinth top=plinth
+  b: box (4,0.3,4) at=(0,0.15,0) frame bevel=0
+  t: box (4,0.3,4) at=(0,2.85,0) frame bevel=0
+  c: cylinder 0.9 2.6 at=(0,1.5,0) floor
+  ring i 4
+    p: box (0.3,3,0.3) at=(1.85,1.5,1.85) frame bevel=0
+    x: box (0.12,0.16,4.4) at=(1.85,1.5,0) rot=(35,0,0) frame bevel=0
+
+piece stop for=way front=deck rest=rail on=ground,plinth
+  s: plate
+  a: fence rot=(0,90,0)
+  b: fence rot=(0,-90,0)
+  c: fence rot=(0,180,0)
+piece straight for=way front=deck back=deck rest=rail on=ground,plinth
+  s: plate
+  a: fence rot=(0,90,0)
+  b: fence rot=(0,-90,0)
+piece elbow for=way front=deck right=deck rest=rail on=ground,plinth
+  s: plate
+  a: fence rot=(0,180,0)
+  b: fence rot=(0,90,0)
+piece fork for=way front=deck right=deck back=deck left=rail on=ground,plinth
+  s: plate
+  a: fence rot=(0,90,0)
+piece hub for=way all=deck on=ground,plinth
+  s: plate
+piece planter for=square all=deck on=ground,plinth
+  s: plate
+  t: cylinder 1.1 0.5 at=(0,0.3,0) shell
+  p: ball (0.9,0.8,0.9) at=(0,0.9,0) plant
+piece holo for=square all=deck on=ground,plinth weight=0.6
+  s: plate
+  b: cylinder 0.8 0.4 at=(0,0.3,0) frame
+  l: cone 0.6 1.8 top=0.05 at=(0,1.4,0) lamp
+piece ramp for=stair tall=2 front=deck back=head rest=flank up.back=deck on=ground,plinth
+  repeat i 12
+    s: box (4,0.25*(i+1),0.3334) at=(0,0.125*(i+1),-1.8333+i*0.3333) floor bevel=0
+  mirror x
+    r: box (0.1,0.12,4.85) at=(1.95,2.45,0) rot=(-36.9,0,0) trim bevel=0
+piece gantry for=bridge front=deck back=deck rest=air on=air
+  d: box (2.6,0.3,4) at=(0,-0.03,0) floor bevel=0
+  mirror x
+    a: box (0.1,0.08,4) at=(1.25,0.95,0) trim bevel=0
+    repeat i 3
+      p: box (0.1,0.9,0.1) at=(1.25,0.5,i*1.9-1.9) frame bevel=0
+piece tunnel for=passage front=deck back=deck rest=truss on=ground,plinth top=plinth
+  s: plate
+  mirror x
+    w: box (0.7,3,4) at=(1.65,1.5,0) shell bevel=0
+  t: box (4,0.5,4) at=(0,2.75,0) frame bevel=0
+  l: box (0.3,0.06,3.6) at=(0,2.48,0) lamp bevel=0
+
+piece lab for=house kin=boxed all=hull on=ground,plinth,module top=module weight=2
+  b: box (3.9,3,3.9) at=(0,1.5,0) shell bevel=0
+  ring i 4
+    p: box (0.24,3,0.24) at=(1.88,1.5,1.88) frame bevel=0
+    w: box (0.12,0.9,2.4) at=(1.94,1.7,0) pane bevel=0
+    t: box (0.12,0.2,3.6) at=(1.94,0.6,0) trim bevel=0
+piece lock for=house kin=boxed front=hatch rest=hull on=ground,plinth,module top=module
+  b: box (3.9,3,3.9) at=(0,1.5,0) shell bevel=0
+  ring i 4
+    p: box (0.24,3,0.24) at=(1.88,1.5,1.88) frame bevel=0
+  d: door
+  ring i 3 start=0
+    w: box (0.12,0.9,2.4) at=(1.94,1.7,0) pane bevel=0
+piece drum for=house kin=round all=hull on=ground,plinth,module top=module weight=2
+  c: cylinder 1.98 3 at=(0,1.5,0) shell
+  a: cylinder 2.0 0.2 at=(0,2.85,0) trim
+  b: cylinder 2.0 0.2 at=(0,0.15,0) frame
+  ring i 4
+    w: port at=(1.95,1.6,0) rot=(0,90,0)
+piece airlock for=house kin=round front=hatch rest=hull on=ground,plinth,module top=module
+  c: cylinder 1.98 3 at=(0,1.5,0) shell
+  a: cylinder 2.0 0.2 at=(0,2.85,0) trim
+  b: cylinder 2.0 0.2 at=(0,0.15,0) frame
+  e: box (2.0,2.6,1) at=(0,1.3,-1.5) shell bevel=0
+  d: door
+piece flat for=cap all=roof on=module
+  r: box (4,0.2,4) at=(0,0.1,0) frame bevel=0
+  a: box (1.4,0.7,1.0) at=(0.6,0.5,0.5) shell bevel=0
+  f: cylinder 0.4 0.2 at=(-1,0.3,-0.8) floor
+piece dome for=cap kin=round all=roof on=module weight=2
+  r: cylinder 2.0 0.2 at=(0,0.1,0) frame
+  d: ball (1.8,1.5,1.8) at=(0,0.1,0) pane
+piece solar for=cap kin=boxed all=roof on=module
+  r: box (4,0.2,4) at=(0,0.1,0) frame bevel=0
+  m: cylinder 0.15 1.2 at=(0,0.8,0) floor
+  p: box (3.6,0.08,2.6) at=(0,1.4,0) rot=(25,0,0) pane
+piece pipe1 for=cap front=pipe rest=roof on=module
+  r: box (4,0.2,4) at=(0,0.1,0) frame bevel=0
+  a: tubes
+  t: cylinder 0.75 0.9 at=(0,0.6,0) shell
+piece pipe2 for=cap front=pipe back=pipe rest=roof on=module
+  r: box (4,0.2,4) at=(0,0.1,0) frame bevel=0
+  a: tubes
+  b: tubes rot=(0,180,0)
+piece pipe3 for=cap front=pipe right=pipe rest=roof on=module
+  r: box (4,0.2,4) at=(0,0.1,0) frame bevel=0
+  a: tubes
+  b: tubes rot=(0,-90,0)
+  k: box (1.6,0.6,1.6) at=(0,0.5,0) shell bevel=0
+piece pipe4 for=cap front=pipe right=pipe back=pipe left=roof on=module
+  r: box (4,0.2,4) at=(0,0.1,0) frame bevel=0
+  a: tubes
+  b: tubes rot=(0,-90,0)
+  c: tubes rot=(0,180,0)
+  k: box (1.6,0.6,1.6) at=(0,0.5,0) shell bevel=0
+piece pipe5 for=cap all=pipe on=module
+  r: box (4,0.2,4) at=(0,0.1,0) frame bevel=0
+  ring i 4
+    a: tubes
+  k: cylinder 0.9 0.8 at=(0,0.6,0) shell
+
+piece garden for=garden front=deck rest=rail on=ground,plinth
+  s: plate
+  b: box (3.6,0.5,2.6) at=(0,0.3,0.5) shell bevel=0
+  repeat i 4
+    p: ball (0.4,0.5,1.2) at=(i*0.85-1.275,0.7,0.5) plant
+  g: box (3.7,1.8,2.7) at=(0,1.0,0.5) glass bevel=0
+piece rubble for=wild all=rail on=ground,plinth
+  a: rock 0.9 at=(0.6,0.3,0.4) stone color=#8a5a40
+  b: rock 0.5 at=(-0.9,0.2,-0.7) stone color=#8a5a40
+piece tank for=wild all=rail on=ground,plinth weight=0.5
+  c: cylinder 0.9 from=(-1.4,1.0,0) to=(1.4,1.0,0) shell
+  mirror x
+    l: box (0.2,0.6,1.4) at=(0.9,0.3,0) frame bevel=0
+
+piece mast for=landmark tall=4 front=hatch rest=hull on=ground,plinth if=mast
+  b: box (3.9,3,3.9) at=(0,1.5,0) shell bevel=0
+  d: door
+  ring i 4 r=1.2 start=45
+    l: box (0.16,8,0.16) at=(0,7,0) frame bevel=0
+  repeat i 4
+    h: box (2,0.12,2) at=(0,4+i*2,0) trim bevel=0
+  a: cylinder 0.08 1.6 at=(0,11.2,0) frame
+  l: ball 0.3 at=(0,11.7,0) lamp
+piece dish for=landmark tall=3 front=hatch rest=hull on=ground,plinth if=dish
+  b: cylinder 1.9 3 at=(0,1.5,0) shell
+  e: box (2.0,2.6,1) at=(0,1.3,-1.5) shell bevel=0
+  d: door
+  m: cone 0.8 2.4 top=0.4 at=(0,4.2,0) frame
+  s: lathe [(0,0),(1.0,0.15),(1.9,0.7),(1.95,0.75),(1.0,0.3),(0,0.12)] at=(0,5.6,0) rot=(-35,0,0) shell
+  f: cylinder 0.05 1.6 at=(0,6.4,-0.5) rot=(-35,0,0) lamp
+piece reactor for=landmark tall=3 front=hatch rest=hull on=ground,plinth if=reactor
+  b: box (3.9,2.8,3.9) at=(0,1.4,0) shell bevel=0
+  d: door
+  c: cylinder 1.7 5 at=(0,5.0,0) frame
+  repeat i 3
+    r: torus 1.7 0.16 at=(0,3.8+i*1.4,0) lamp
+  t: ball (1.7,1.2,1.7) at=(0,7.5,0) shell
+
+plan
+  grid square size=12x11
+  land slope high=2..3 if=terraces
+  land crater high=2..3 if=crater
+  land ridge high=2..3 if=long
+  way start -> top
+  square 1..2 size=5..9
+  landmark 1 at=square
+  branch 3..5
+  high 1..2
+  quarters 2..3
+  houses share=0.6 tall=1..3 lot=1..3
+  gardens share=0.6
+  passages share=0.3
+prove top
+prove all ways
+prove landmark
+"""

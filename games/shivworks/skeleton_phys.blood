@@ -1,0 +1,1286 @@
+/// 19-segment de Leva (1996) / ANSUR II anatomical Blood skeleton, asymmetric ISB
+/// joint biomechanics, and single shared `CombatWorld` active-ragdoll solver.
+///
+/// Key upgrades over isolated per-contact `anim.Doll`:
+/// 1. Full 19-segment anatomical chain adding sternoclavicular clavicles (L/R) and
+///    cervical neck, matching `body.blood`'s de Leva (1996) mass fractions exactly (sum = 1.0).
+/// 2. True asymmetric ISB anatomical joint ranges constructed around each joint's
+///    range midpoint (one-way elbow 0..145 deg & knee 0..142 deg hinges with zero
+///    hyperextension, forearm pronation/supination, clavicle elevation/protraction,
+///    glenohumeral cone + twist).
+/// 3. One shared `phys.World` (`CombatWorld`) containing BOTH the player's full
+///    19-segment articulated body and all active contacts + stage barriers + floor,
+///    enabling real limb-to-limb collisions, active-ragdoll PD muscle drives during
+///    live stances, physical 2-on-1 wrist/clinch joint locks, and solver-driven
+///    contact trauma + joint-torque stress extraction.
+namespace shivworks
+
+/// Shared-world collision layers.
+/// Environment owns bit 0; each fighter slot owns a private trunk bit and distal-limb bit
+/// so a fighter's own limbs never explode against each other while physically colliding with
+/// every opponent's trunk and limbs, static barriers, and the floor.
+const CW_LAYER_ENV: u32 = 1u32 << 0
+const CW_MAX_SLOTS: u32 = 8
+
+fn cw_trunk_layer(slot: u32) -> u32 { 1u32 << (4u32 + (slot % CW_MAX_SLOTS) * 2u32) }
+fn cw_limb_layer(slot: u32) -> u32 { 1u32 << (5u32 + (slot % CW_MAX_SLOTS) * 2u32) }
+
+@derive(Copy, Eq)
+pub enum BodyMode {
+    /// Lower body anchored to locomotion/stance; full upper body (lumbar, thorax,
+    /// neck, head, clavicles, arms, forearms, hands) runs as continuous .Dynamic
+    /// active-ragdoll muscles driven toward the live ShivWorks posture.
+    ActiveStand
+    /// Grounded combat / Modified Turkish Get-Up: pelvis tracks grounded support
+    /// height while full upper body + framing arms run as .Dynamic active-ragdoll.
+    ActiveGrounded
+    /// Loss of balance / stagger fall: all 19 segments are .Dynamic with protective
+    /// bracing muscle tone decaying toward floor contact.
+    Falling
+    /// Support lost / incapacitated: all 19 segments .Dynamic, limp settling onto
+    /// asphalt/barriers with zero self-righting restart.
+    Incapacitated
+}
+
+/// Anatomical joint socket in the character's midpoint-pose frame.
+@derive(Copy)
+pub struct AnatSocket {
+    /// Twist / primary flexion axis X in character frame at midpoint pose.
+    pub axis: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    /// Secondary axis Y (longitudinal / lateral) perpendicular to `axis`.
+    pub side: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// Asymmetric lower/upper angular limits (radians) about (axis, side, axis x side).
+    pub lo: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub hi: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// If > 0, `axis` swings inside this cone angle (radians) and lo.x/hi.x bound twist.
+    pub cone: f32 = 0.0
+    /// Peak human isometric joint torque at 75 kg reference body mass (N*m).
+    pub torque: f32 = 80.0
+    /// Ligament injury torque threshold (N*m) for joint-stress monitoring.
+    pub strain_torque: f32 = 140.0
+}
+
+/// One physical impact or joint-stress reading extracted from `CombatWorld.step()`.
+@derive(Copy)
+pub struct CombatImpact {
+    pub victim_slot: u32
+    pub attacker_slot: i32 = -1 // -1 for environment/floor
+    pub zone: Region = .Trunk
+    pub impulse: f32 = 0.0
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub nrm: math.Vec3 = math.Vec3.ZERO
+    pub is_env: bool = false
+}
+
+/// Physical 2-on-1 wrist / clinch joint lock binding defender hands to attacker forearm.
+@derive(Copy)
+pub struct ClinchLock {
+    pub active: bool = false
+    pub defender_slot: u32 = 0
+    pub attacker_slot: u32 = 1
+    pub joint_l: u32 = phys.NONE
+    pub joint_r: u32 = phys.NONE
+    pub broken: bool = false
+}
+
+/// Physical strike/guard interception summary observed in `CombatWorld.step()` between fighters.
+@derive(Copy)
+pub struct StrikeContact {
+    pub guard_intercepted: bool = false
+    pub head_struck: bool = false
+    pub torso_struck: bool = false
+    pub peak_impulse: f32 = 0.0
+    pub from_left: bool = false
+}
+
+/// Complete 19-segment anatomical active-ragdoll fighter inside a shared `CombatWorld`.
+pub struct CombatBody {
+    pub slot: u32
+    pub weight_kg: f32
+    pub mode: BodyMode = .ActiveStand
+    pub bones: Vec<anim.Bone> = []
+    pub roles: Vec<u32> = []
+    pub regions: Vec<Region> = []
+    pub sockets: Vec<AnatSocket> = []
+    pub middle: Vec<anim.Xf> = []
+    pub bodies: Vec<u32> = []
+    pub joints: Vec<u32> = []
+    pub shapes: Vec<u32> = []
+    pub loose: Vec<bool> = []
+    pub at: Vec<anim.Xf> = []
+    pub old: Vec<anim.Xf> = []
+    pub world_pose: Vec<anim.Xf> = []
+    pub goal: Vec<math.Quat> = []
+    pub strength: Vec<f32> = []
+    pub kick: Vec<math.Vec3> = []
+    pub place: anim.Xf = anim.Xf {}
+    pub prev_place: anim.Xf = anim.Xf {}
+    pub fall_time: f32 = 0.0
+    pub ready: bool = false
+    pub seen_events: u64 = 0
+    /// Cached bone indices for fast regional targeting & wrist locks.
+    pub head_idx: u64 = 0
+    pub neck_idx: u64 = 0
+    pub chest_idx: u64 = 0
+    pub clav_l_idx: u64 = 0
+    pub clav_r_idx: u64 = 0
+    pub fore_l_idx: u64 = 0
+    pub fore_r_idx: u64 = 0
+    pub hand_l_idx: u64 = 0
+    pub hand_r_idx: u64 = 0
+    pub leg_l_idx: u64 = 0
+    pub leg_r_idx: u64 = 0
+    pub foot_l_idx: u64 = 0
+    pub foot_r_idx: u64 = 0
+    /// Peak normalized joint torque stress (0..1) recorded in the last tick.
+    pub peak_joint_strain: f32 = 0.0
+    /// Live 19-segment physical Center-of-Mass stability margin (metres; < 0 = tipping outside feet).
+    pub com_margin: f32 = 0.16
+    /// Live Takhounts (2013) BrIC cranial rotational shock metric read from simulated head angular velocity.
+    pub head_bric: f32 = 0.0
+    /// Live Pratt (2006) Capture Point + Yin (2007) SIMBICON balance control state.
+    pub balance_ctrl: BalanceControl = BalanceControl {}
+    /// Live surface traction under this fighter's feet (0.56 oil .. 1.0 dry asphalt).
+    pub foot_grip: f32 = 1.0
+    /// Live physical pelvis horizontal/vertical offset from commanded root (metres) showing true weight & recoil!
+    pub hip_offset: math.Vec3 = math.Vec3.ZERO
+    /// Live hand deflection (simulated hand minus commanded hand, world metres) for FP arms.
+    pub hand_deflect_l: math.Vec3 = math.Vec3.ZERO
+    pub hand_deflect_r: math.Vec3 = math.Vec3.ZERO
+    /// Active physical reaction timer (seconds) from real impulses, limb clashes, or wrist locks.
+    pub react_t: f32 = 0.0
+}
+
+/// Single shared 60 Hz deterministic physics world for all fighters + stage geometry.
+pub struct CombatWorld {
+    pub world: phys.World
+    pub fighters: Vec<CombatBody> = []
+    pub lock: ClinchLock = ClinchLock {}
+    pub impacts: Vec<CombatImpact> = []
+    pub player_contact: StrikeContact = StrikeContact {}
+}
+
+priv fn rad(deg: f32) -> f32 { deg * (PI / 180.0) }
+
+priv fn rot_v(q: math.Quat, v: math.Vec3) -> math.Vec3 { q.mul_vec3(v) }
+
+priv fn unit_q(q: math.Quat) -> math.Quat {
+    let l = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+    if l < 1.0e-6 { math.Quat.IDENTITY } else { math.Quat { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l } }
+}
+
+/// Builds the anatomical range-midpoint pose for any humanoid `anim.Rig`.
+/// Placing joint creation frames at the exact midpoint of asymmetric ISB ranges
+/// guarantees zero elbow/knee hyperextension and zero +-180 deg branch-cut wraps.
+pub fn anatomical_midpoint_pose(r: anim.Rig) -> Vec<anim.Xf> {
+    let c = anim.Controls.stand()
+    c.c[anim.HIP_Y] = 0.0
+    // Spine flexion [-15..+40 deg] -> midpoint +12.5 deg forward
+    c.c[anim.SPINE_LEAN] = 12.5
+    // Cervical + head nod [-30..+35 deg] -> midpoint +2.5 deg
+    c.c[anim.HEAD_NOD] = 2.5
+    for s in 0..2u64 {
+        // Clavicle elevation [-8..+30 deg] -> midpoint +11 deg; protraction [-18..+22 deg] -> +2 deg
+        c.c[anim.arm(s, anim.SHRUG)] = 11.0
+        c.c[anim.arm(s, anim.REACH)] = 2.0
+        // Glenohumeral functional combat workspace center
+        c.c[anim.arm(s, anim.ARM_FWD)] = 44.0
+        c.c[anim.arm(s, anim.ARM_OUT)] = 40.0
+        c.c[anim.arm(s, anim.ARM_ROLL)] = -5.0
+        // Elbow one-way flexion [0..145 deg] -> midpoint 72.5 deg (strictly blocks hyperextension < 0 deg!)
+        c.c[anim.arm(s, anim.ELBOW)] = 72.5
+        c.c[anim.arm(s, anim.FORE_ROLL)] = 0.0
+        // Wrist palmar/dorsal [-65..+75 deg] -> +5 deg, ulnar/radial [-20..+35 deg] -> +7.5 deg
+        c.c[anim.arm(s, anim.WRIST)] = 5.0
+        c.c[anim.arm(s, anim.WRIST_SIDE)] = 7.5
+        // Hip flexion [-22..+120 deg] -> midpoint +49 deg; abd/add [-25..+45 deg] -> +10 deg
+        c.c[anim.leg(s, anim.LEG_FWD)] = 49.0
+        c.c[anim.leg(s, anim.LEG_OUT)] = 10.0
+        // Knee one-way flexion [0..142 deg] -> midpoint 71 deg (strictly blocks forward hyperextension!)
+        c.c[anim.leg(s, anim.KNEE)] = 71.0
+        // Ankle plantar/dorsiflex [-45..+25 deg] -> midpoint -10 deg (10 deg point)
+        c.c[anim.leg(s, anim.FOOT_POINT)] = 10.0
+    }
+    let pose = r.rest.clone()
+    let world = r.rest.clone()
+    anim.solve(r, c, mut pose, mut world)
+    pose
+}
+
+/// Maps any humanoid role to its canonical ShivWorks anatomical `Region`.
+pub fn role_to_region(role: u32) -> Region {
+    if role == anim.HEAD || role == anim.NECK { return .Head }
+    if role == anim.HIPS || role == anim.SPINE || role == anim.CHEST
+        || role == anim.CLAVICLE || role == anim.CLAVICLE + anim.RIGHT {
+        return .Trunk
+    }
+    if role == anim.ARM || role == anim.FORE || role == anim.HAND { return .LeftArm }
+    if role == anim.ARM + anim.RIGHT || role == anim.FORE + anim.RIGHT || role == anim.HAND + anim.RIGHT {
+        return .RightArm
+    }
+    if role == anim.THIGH || role == anim.SHIN || role == anim.FOOT || role == anim.TOE { return .LeftLeg }
+    if role == anim.THIGH + anim.RIGHT || role == anim.SHIN + anim.RIGHT
+        || role == anim.FOOT + anim.RIGHT || role == anim.TOE + anim.RIGHT {
+        return .RightLeg
+    }
+    .Trunk
+}
+
+fn is_upper_role(role: u32) -> bool {
+    let base = if role >= anim.CLAVICLE + anim.RIGHT && role < anim.FINGERS { role - anim.RIGHT } else { role }
+    base == anim.SPINE || base == anim.CHEST || base == anim.NECK || base == anim.HEAD
+        || base == anim.CLAVICLE || base == anim.ARM || base == anim.FORE || base == anim.HAND
+}
+
+fn is_distal_limb_role(role: u32) -> bool {
+    let base = if role >= anim.CLAVICLE + anim.RIGHT && role < anim.FINGERS { role - anim.RIGHT } else { role }
+    base == anim.FORE || base == anim.HAND || base == anim.SHIN || base == anim.FOOT
+}
+
+/// Builds the 19-segment de Leva (1996) anatomical bone chain + asymmetric ISB sockets
+/// directly on top of Bones' 84-joint humanoid `anim.Rig`.
+pub fn build_anatomical_bones(r: anim.Rig, weight_kg: f32) -> (Vec<anim.Bone>, Vec<u32>, Vec<Region>, Vec<AnatSocket>, Vec<anim.Xf>) fails { anim.Bad } {
+    if !r.is_humanoid() {
+        fail anim.Bad { why: "anatomical rig requires a humanoid skeleton" }
+    }
+    let k = (r.hip_height / 0.93).clamp(0.65, 1.35)
+    let bones: Vec<anim.Bone> = []
+    let roles: Vec<u32> = []
+    let regions: Vec<Region> = []
+
+    // Exact de Leva (1996) adult male mass shares summing to 1.0000:
+    //   Axial: Pelvis 0.1117 + Lumbar 0.1633 + Thorax 0.1416 + Neck 0.0154 + Head 0.0540 = 0.4860
+    //   Arms x2: 2 * (Clavicle 0.0090 + Arm 0.0271 + Forearm 0.0162 + Hand 0.0061) = 0.1168
+    //   Legs x2: 2 * (Thigh 0.1416 + Shin 0.0433 + Foot 0.0137) = 0.3972
+    //   Total = 1.0000; Trunk+Clavicles = 0.4346, Head+Neck = 0.0694, Arm = 0.0494, Leg = 0.1986.
+    let axial: [(u32, u32, f32, f32); 5] = [
+        (anim.HIPS, anim.SPINE, 0.120, 0.1117)
+        (anim.SPINE, anim.CHEST, 0.116, 0.1633)
+        (anim.CHEST, anim.NECK, 0.128, 0.1416)
+        (anim.NECK, anim.HEAD, 0.056, 0.0154)
+        (anim.HEAD, anim.HEAD, 0.096, 0.0540)
+    ]
+    for spec in axial {
+        push_anat_bone(mut bones, mut roles, mut regions, r, spec.0, spec.1, spec.2, spec.3, k, weight_kg)
+    }
+    for s in [0u32, anim.RIGHT] {
+        let sided: [(u32, u32, f32, f32); 7] = [
+            (anim.CLAVICLE + s, anim.ARM + s, 0.042, 0.0090)
+            (anim.ARM + s, anim.FORE + s, 0.047, 0.0271)
+            (anim.FORE + s, anim.HAND + s, 0.036, 0.0162)
+            (anim.HAND + s, anim.HAND + s, 0.034, 0.0061)
+            (anim.THIGH + s, anim.SHIN + s, 0.074, 0.1416)
+            (anim.SHIN + s, anim.FOOT + s, 0.048, 0.0433)
+            (anim.FOOT + s, anim.TOE + s, 0.038, 0.0137)
+        ]
+        for spec in sided {
+            push_anat_bone(mut bones, mut roles, mut regions, r, spec.0, spec.1, spec.2, spec.3, k, weight_kg)
+        }
+    }
+
+    // Renormalize mass to exact `weight_kg` if a simplified test rig lacked neck/clavicles.
+    let sum_m: f32 = 0.0
+    for b in bones { sum_m += b.mass }
+    if sum_m > 0.01 && (sum_m - weight_kg).abs() > 0.001 {
+        let scale = weight_kg / sum_m
+        for b in mut bones { b.mass *= scale }
+    }
+
+    let mid_pose = anatomical_midpoint_pose(r)
+    let mid_world = r.rest.clone()
+    anim.to_world(r, mid_pose, mut mid_world)
+    let mass_scale = weight_kg / 75.0
+    let sockets: Vec<AnatSocket> = []
+    let middle: Vec<anim.Xf> = []
+
+    for i in 0..bones.len() {
+        let j = bones[i].joint.to_u64()
+        middle.push(mid_world[j])
+        let frame = mid_world[j].q.mul(r.stand[j].conjugate())
+        let role = roles[i]
+        let base = if role >= anim.CLAVICLE + anim.RIGHT && role < anim.FINGERS { role - anim.RIGHT } else { role }
+        let fx = rot_v(frame, math.Vec3.X)
+        let fy = rot_v(frame, math.Vec3.Y)
+        let sock = if base == anim.ARM {
+            // Glenohumeral + scapular functional combat cone (115 deg) + [-75..+65 deg] humeral twist
+            AnatSocket {
+                axis: fy
+                side: fx
+                lo: math.Vec3.new(rad(-75.0), 0.0, 0.0)
+                hi: math.Vec3.new(rad(65.0), 0.0, 0.0)
+                cone: rad(115.0)
+                torque: 115.0 * mass_scale
+                strain_torque: 170.0 * mass_scale
+            }
+        } else if base == anim.CLAVICLE {
+            // Sternoclavicular shoulder girdle: elevation [-8..+30 deg], protraction [-18..+22 deg]
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-10.0), rad(-18.0), rad(-16.0))
+                hi: math.Vec3.new(rad(10.0), rad(18.0), rad(16.0))
+                torque: 150.0 * mass_scale
+                strain_torque: 210.0 * mass_scale
+            }
+        } else if base == anim.FORE {
+            // Humero-ulnar + radio-ulnar: TRUE ONE-WAY HINGE [0..145 deg] around 72.5 deg mid,
+            // forearm pronation/supination +-80 deg, valgus/varus lock +-3 deg
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-72.5), rad(-80.0), rad(-3.0))
+                hi: math.Vec3.new(rad(72.5), rad(80.0), rad(3.0))
+                torque: 76.0 * mass_scale
+                strain_torque: 120.0 * mass_scale
+            }
+        } else if base == anim.HAND {
+            // Radiocarpal wrist: palmar/dorsal [-70..+70] around +5 mid => [-65..+75 deg],
+            // radial/ulnar [-27.5..+27.5] around +7.5 mid => [-20..+35 deg]
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-70.0), rad(-8.0), rad(-27.5))
+                hi: math.Vec3.new(rad(70.0), rad(8.0), rad(27.5))
+                torque: 24.0 * mass_scale
+                strain_torque: 45.0 * mass_scale
+            }
+        } else if base == anim.THIGH {
+            // Coxofemoral hip: flexion [-71..+71] around +49 mid => [-22..+120 deg],
+            // twist +-40 deg, abd/add [-35..+35] around +10 mid => [-25..+45 deg]
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-71.0), rad(-40.0), rad(-35.0))
+                hi: math.Vec3.new(rad(71.0), rad(40.0), rad(35.0))
+                torque: 260.0 * mass_scale
+                strain_torque: 380.0 * mass_scale
+            }
+        } else if base == anim.SHIN {
+            // Tibiofemoral knee: TRUE ONE-WAY HINGE [0..142 deg] around 71 deg mid,
+            // axial rotation +-8 deg, varus/valgus lock +-2 deg
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-71.0), rad(-8.0), rad(-2.0))
+                hi: math.Vec3.new(rad(71.0), rad(8.0), rad(2.0))
+                torque: 230.0 * mass_scale
+                strain_torque: 310.0 * mass_scale
+            }
+        } else if base == anim.FOOT {
+            // Talocrural ankle: [-35..+35] around -10 mid => [-45..+25 deg], inv/ev +-22 deg
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-35.0), rad(-12.0), rad(-22.0))
+                hi: math.Vec3.new(rad(35.0), rad(12.0), rad(22.0))
+                torque: 140.0 * mass_scale
+                strain_torque: 210.0 * mass_scale
+            }
+        } else if base == anim.NECK {
+            // Cervical spine (C1-C7): flex/ext [-35..+40], axial yaw +-45, lateral +-25
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-37.5), rad(-45.0), rad(-25.0))
+                hi: math.Vec3.new(rad(37.5), rad(45.0), rad(25.0))
+                torque: 55.0 * mass_scale
+                strain_torque: 85.0 * mass_scale
+            }
+        } else if base == anim.HEAD {
+            // Atlanto-occipital joint: nod [-27.5..+27.5], yaw +-35, tilt +-15
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-27.5), rad(-35.0), rad(-15.0))
+                hi: math.Vec3.new(rad(27.5), rad(35.0), rad(15.0))
+                torque: 42.0 * mass_scale
+                strain_torque: 70.0 * mass_scale
+            }
+        } else if base == anim.CHEST {
+            // Thoracic trunk: flex/ext [-20..+20], twist +-28, lateral +-18
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-20.0), rad(-28.0), rad(-18.0))
+                hi: math.Vec3.new(rad(20.0), rad(28.0), rad(18.0))
+                torque: 260.0 * mass_scale
+                strain_torque: 380.0 * mass_scale
+            }
+        } else {
+            // Lumbar spine (SPINE on HIPS): flex/ext [-27.5..+27.5] around +12.5 mid => [-15..+40 deg]
+            AnatSocket {
+                axis: fx
+                side: fy
+                lo: math.Vec3.new(rad(-27.5), rad(-15.0), rad(-18.0))
+                hi: math.Vec3.new(rad(27.5), rad(15.0), rad(18.0))
+                torque: 280.0 * mass_scale
+                strain_torque: 400.0 * mass_scale
+            }
+        }
+        sockets.push(sock)
+    }
+    (bones, roles, regions, sockets, middle)
+}
+
+priv fn push_anat_bone(
+    mut bones: Vec<anim.Bone>,
+    mut roles: Vec<u32>,
+    mut regions: Vec<Region>,
+    r: anim.Rig,
+    role: u32,
+    end_role: u32,
+    base_radius: f32,
+    share: f32,
+    k: f32,
+    weight_kg: f32,
+) {
+    let ji = r.of(role)
+    if ji < 0 { return }
+    let j = ji.to_u64()
+    let radius = base_radius * k
+    let end = if role != end_role && r.of(end_role) >= 0 {
+        r.world[r.of(end_role).to_u64()].p
+    } else if role == anim.HEAD {
+        r.world[j].p.add(rot_v(r.world[j].q, rot_v(r.stand[j].conjugate(), math.Vec3.new(0.0, 0.17 * k, 0.0))))
+    } else {
+        r.world[j].p.add(rot_v(r.world[j].q, rot_v(r.stand[j].conjugate(), math.Vec3.new(0.0, -0.11 * k, 0.0))))
+    }
+    let local = r.world[j].inverse().point(end)
+    let len = local.length()
+    let safe_local = if len > 0.008 { local } else { math.Vec3.new(0.0, 0.06 * k, 0.0) }
+    let parent: i32 = -1
+    let up = r.parent[j]
+    while up >= 0 && parent < 0 {
+        for i in 0..bones.len() {
+            if bones[i].joint.to_i32() == up { parent = i.to_i32() }
+        }
+        up = r.parent[up.to_u64()]
+    }
+    let half = (safe_local.length() * 0.5 - radius * 0.45).max(0.012)
+    bones.push(anim.Bone {
+        joint: j.to_u32()
+        parent
+        centre: anim.Xf {
+            p: safe_local.scale(0.5)
+            q: math.Quat.from_rotation_arc(math.Vec3.Y, safe_local.normalize_or_zero())
+        }
+        half
+        radius
+        mass: share * weight_kg
+        limit: anim.Limit { swing: rad(60.0), twist: rad(45.0) }
+    })
+    roles.push(role)
+    regions.push(role_to_region(role))
+}
+
+/// Whether segment `i` is `.Dynamic` in the current `BodyMode`.
+/// In `.ActiveStand`, ALL 19 segments (pelvis, legs, feet, spine, clavicles, arms, neck, head)
+/// run as `.Dynamic` rigid bodies supported by bounded foot-friction COM/balance forces!
+pub fn CombatBody.is_loose(cb: CombatBody, i: u64) -> bool {
+    match cb.mode {
+        .ActiveStand => true
+        .ActiveGrounded => i > 0 && is_upper_role(cb.roles[i])
+        .Falling | .Incapacitated => true
+    }
+}
+
+pub fn CombatBody.bone_for(cb: CombatBody, z: Region) -> u64 {
+    match z {
+        .Head => cb.head_idx
+        .Trunk => cb.chest_idx
+        .LeftArm => cb.fore_l_idx
+        .RightArm => cb.fore_r_idx
+        .LeftLeg => cb.leg_l_idx
+        .RightLeg => cb.leg_r_idx
+    }
+}
+
+pub fn CombatBody.bone_of_body(cb: CombatBody, body_id: u32) -> i32 {
+    for i in 0..cb.bodies.len() {
+        if cb.bodies[i] == body_id { return i.to_i32() }
+    }
+    -1
+}
+
+pub fn CombatBody.new(mut w: phys.World, r: anim.Rig, slot: u32, weight_kg: f32) -> CombatBody fails { anim.Bad } {
+    let (bones, roles, regions, sockets, middle) = build_anatomical_bones(r, weight_kg)?
+    let n = bones.len()
+    let cb = CombatBody {
+        slot
+        weight_kg
+        bones
+        roles
+        regions
+        sockets
+        middle: middle.clone()
+        bodies: Vec.filled(n, phys.NONE)
+        joints: Vec.filled(n, phys.NONE)
+        shapes: Vec.filled(n, phys.NONE)
+        loose: Vec.filled(n, false)
+        at: middle.clone()
+        old: middle.clone()
+        world_pose: r.rest.clone()
+        goal: Vec.filled(n, math.Quat.IDENTITY)
+        strength: Vec.filled(n, 1.0f32)
+        kick: Vec.filled(n, math.Vec3.ZERO)
+    }
+    for i in 0..n {
+        let b = cb.bones[i]
+        let total_len = (b.half + b.radius) * 2.0
+        let raw_cap = w.capsule(b.radius, total_len)
+        // Assign exact de Leva (1996) principal radii of gyration (r_sag^2, r_long^2, r_trans^2) via ballast!
+        let inertia_sq = de_leva_inertia_sq(cb.roles[i], total_len)
+        cb.shapes[i] = w.ballast(raw_cap, math.Vec3.ZERO, .Some(inertia_sq))
+        let role = cb.roles[i]
+        if role == anim.CHEST { cb.chest_idx = i }
+        if role == anim.NECK { cb.neck_idx = i }
+        if role == anim.HEAD { cb.head_idx = i }
+        if role == anim.CLAVICLE { cb.clav_l_idx = i }
+        if role == anim.CLAVICLE + anim.RIGHT { cb.clav_r_idx = i }
+        if role == anim.FORE { cb.fore_l_idx = i }
+        if role == anim.FORE + anim.RIGHT { cb.fore_r_idx = i }
+        if role == anim.HAND { cb.hand_l_idx = i }
+        if role == anim.HAND + anim.RIGHT { cb.hand_r_idx = i }
+        if role == anim.THIGH { cb.leg_l_idx = i }
+        if role == anim.THIGH + anim.RIGHT { cb.leg_r_idx = i }
+        if role == anim.FOOT { cb.foot_l_idx = i }
+        if role == anim.FOOT + anim.RIGHT { cb.foot_r_idx = i }
+    }
+    if cb.chest_idx == 0 && n > 1 { cb.chest_idx = 1 }
+    if cb.neck_idx == 0 { cb.neck_idx = cb.head_idx }
+    if cb.fore_l_idx == 0 { cb.fore_l_idx = cb.chest_idx }
+    if cb.fore_r_idx == 0 { cb.fore_r_idx = cb.chest_idx }
+    if cb.hand_l_idx == 0 { cb.hand_l_idx = cb.fore_l_idx }
+    if cb.hand_r_idx == 0 { cb.hand_r_idx = cb.fore_r_idx }
+    if cb.leg_l_idx == 0 { cb.leg_l_idx = cb.chest_idx }
+    if cb.leg_r_idx == 0 { cb.leg_r_idx = cb.chest_idx }
+    if cb.foot_l_idx == 0 { cb.foot_l_idx = cb.leg_l_idx }
+    if cb.foot_r_idx == 0 { cb.foot_r_idx = cb.leg_r_idx }
+    cb
+}
+
+/// Computes the true mass-weighted 3D Center of Mass (position, velocity) across all 19 segments.
+pub fn CombatBody.center_of_mass(cb: CombatBody, w: phys.World) -> (math.Vec3, math.Vec3) {
+    let sum_m: f32 = 0.0
+    let sum_p = math.Vec3.ZERO
+    let sum_v = math.Vec3.ZERO
+    for i in 0..cb.bodies.len() {
+        let id = cb.bodies[i]
+        if id == phys.NONE || !w.alive(id) { continue }
+        let m = cb.bones[i].mass
+        sum_m += m
+        sum_p = sum_p.add(w.position(id).scale(m))
+        sum_v = sum_v.add(w.velocity(id).scale(m))
+    }
+    if sum_m < 0.01 { return (cb.place.p, math.Vec3.ZERO) }
+    let inv = 1.0 / sum_m
+    (sum_p.scale(inv), sum_v.scale(inv))
+}
+
+/// Hof (2005) dynamic Base-of-Support stability margin computed directly from the simulated
+/// 19-segment Center of Mass & extrapolated COM velocity relative to planted feet (`foot_l`, `foot_r`).
+/// Positive metres = stable inside support base; negative metres = tipping outside support.
+pub fn CombatBody.com_stability(cb: CombatBody, w: phys.World) -> f32 {
+    if cb.bodies.is_empty() || cb.bodies[0] == phys.NONE { return 0.16 }
+    let (com_p, com_v) = cb.center_of_mass(w)
+    let fl = cb.at[cb.foot_l_idx].p
+    let fr = cb.at[cb.foot_r_idx].p
+    let mid_x = 0.5 * (fl.x + fr.x)
+    let mid_z = 0.5 * (fl.z + fr.z)
+    let floor_y = fl.y.min(fr.y)
+    let com_h = (com_p.y - floor_y).clamp(0.35, 1.35)
+    let omega_inv = (com_h / 9.81).sqrt()
+    // Extrapolated COM (XCoM) projected onto the horizontal plane
+    let xcom_x = com_p.x + com_v.x * omega_inv
+    let xcom_z = com_p.z + com_v.z * omega_inv
+    // Transform horizontal offset into the fighter's facing frame
+    let dx = xcom_x - mid_x
+    let dz = xcom_z - mid_z
+    let inv_q = cb.place.q.conjugate()
+    let local = inv_q.mul_vec3(math.Vec3.new(dx, 0.0, dz))
+    let stance_half_w = (0.5 * fl.distance(fr)).max(0.16) + 0.06
+    let stance_half_d: f32 = 0.16
+    (stance_half_w - local.x.abs()).min(stance_half_d - local.z.abs())
+}
+
+priv fn vel_between(a: anim.Xf, b: anim.Xf) -> (math.Vec3, math.Vec3) {
+    (b.p.sub(a.p).scale(60.0), anim.quat_log(b.q.mul(a.q.conjugate())).scale(60.0))
+}
+
+/// Rebuilds rigid bodies & anatomical ISB joints cleanly when dynamic membership changes.
+fn CombatBody.rebuild(mut cb: CombatBody, mut w: phys.World, place: anim.Xf) {
+    let n = cb.bodies.len()
+    let fresh = cb.bodies[0] == phys.NONE
+    let (here, vel, spin): (Vec<anim.Xf>, Vec<math.Vec3>, Vec<math.Vec3>) = ([], [], [])
+    for i in 0..n {
+        let c = cb.bones[i].centre
+        here.push(cb.at[i].mul(c))
+        let (v, s) = vel_between(cb.old[i].mul(c), here[i])
+        if cb.loose[i] && cb.bodies[i] != phys.NONE && w.alive(cb.bodies[i]) {
+            v = w.velocity(cb.bodies[i])
+            s = w.spin_of(cb.bodies[i])
+        }
+        vel.push(if fresh { math.Vec3.ZERO } else { v })
+        spin.push(if fresh { math.Vec3.ZERO } else { s })
+    }
+    if !fresh {
+        for i in 0..n {
+            if cb.joints[i] != phys.NONE { w.remove_joint(cb.joints[i]) }
+            if cb.bodies[i] != phys.NONE { w.remove(cb.bodies[i]) }
+        }
+    }
+    let t_layer = cw_trunk_layer(cb.slot)
+    let l_layer = cw_limb_layer(cb.slot)
+    for i in 0..n {
+        let b = cb.bones[i]
+        let distal = is_distal_limb_role(cb.roles[i])
+        let m = place.mul(cb.middle[i]).mul(b.centre)
+        cb.loose[i] = cb.is_loose(i)
+        let layer = if distal { l_layer } else { t_layer }
+        let mask = ~layer
+        let role = cb.roles[i]
+        let base_r = if role >= anim.CLAVICLE + anim.RIGHT && role < anim.FINGERS { role - anim.RIGHT } else { role }
+        let light_link = base_r == anim.CLAVICLE || base_r == anim.NECK || base_r == anim.HAND
+        cb.bodies[i] = w.add(phys.BodyDesc {
+            shape: cb.shapes[i]
+            kind: if cb.loose[i] { .Dynamic } else { .Kinematic }
+            pos: m.p
+            rot: m.q
+            mass: b.mass
+            friction: 0.82
+            ground: geo.DIRT
+            layer
+            mask
+            damping: if light_link { 0.14 } else { 0.05 }
+            spin_damping: if light_link { 1.6 } else { 0.65 }
+            can_sleep: false
+            steady: true
+            events: true
+            user: cb.slot * 64u32 + i.to_u32()
+        })
+    }
+    // Create asymmetric ISB joints at the exact anatomical midpoint pose.
+    for i in 1..n {
+        cb.joints[i] = phys.NONE
+        if !cb.loose[i] { continue }
+        let up = cb.bones[i].parent
+        if up < 0 { continue }
+        let u = up.to_u64()
+        let s = cb.sockets[i]
+        let pivot = place.mul(cb.middle[u]).mul(cb.at[u].inverse().mul(cb.at[i])).p
+        let is_cone = s.cone > 0.0
+        cb.joints[i] = w.join(phys.JointDesc {
+            a: cb.bodies[u]
+            b: cb.bodies[i]
+            at: pivot
+            at_b: .Some(place.mul(cb.middle[i]).p)
+            axis: place.q.mul_vec3(s.axis)
+            side: place.q.mul_vec3(s.side)
+            cone: if is_cone { s.cone } else { -1.0 }
+            ang_lo: if is_cone { math.Vec3.new(s.lo.x, 1.0, 1.0) } else { s.lo }
+            ang_hi: if is_cone { math.Vec3.new(s.hi.x, -1.0, -1.0) } else { s.hi }
+        })
+    }
+    for i in 0..n {
+        w.teleport(cb.bodies[i], here[i].p, here[i].q)
+        if !cb.loose[i] { continue }
+        w.set_velocity(cb.bodies[i], vel[i].add(cb.kick[i]))
+        w.set_spin(cb.bodies[i], spin[i])
+        cb.kick[i] = math.Vec3.ZERO
+    }
+}
+
+/// Applies an anatomical impulse to a specific body region on this fighter.
+pub fn CombatBody.apply_impulse(mut cb: CombatBody, mut w: phys.World, zone: Region, impulse: math.Vec3, knock_down: bool) {
+    let idx = cb.bone_for(zone)
+    let j_len = impulse.length()
+    if j_len > 0.2 { cb.react_t = cb.react_t.max(0.75) }
+    if knock_down && !(cb.mode is .Incapacitated) {
+        cb.mode = .Incapacitated
+        cb.fall_time = 0.0
+    }
+    if j_len < 0.001 { return }
+    let dv = impulse.scale(1.0 / cb.weight_kg.max(1.0))
+    if cb.bodies[idx] != phys.NONE && cb.loose[idx] && w.alive(cb.bodies[idx]) {
+        // Direct physical impulse on the live .Dynamic segment + coupled neighbor response!
+        w.wake(cb.bodies[idx])
+        w.kick(cb.bodies[idx], impulse.scale(0.65))
+        let parent = cb.bones[idx].parent
+        if parent >= 0 {
+            let p_idx = parent.to_u64()
+            if cb.loose[p_idx] && w.alive(cb.bodies[p_idx]) {
+                w.kick(cb.bodies[p_idx], impulse.scale(0.35))
+            }
+        }
+    } else {
+        // Queue impulse for the rebuild step when transitioning to loose fall.
+        let n = cb.bones.len()
+        for i in 0..n {
+            let share = if i == idx { 1.4 } else if cb.bones[i].parent == idx.to_i32() || cb.bones[idx].parent == i.to_i32() { 0.85 } else { 0.45 }
+            let extra = dv.scale(share)
+            let el = extra.length()
+            cb.kick[i] = cb.kick[i].add(if el > 4.2 { extra.scale(4.2 / el) } else { extra })
+        }
+    }
+}
+
+/// Updates target PD muscle drives and kinematic root anchors before `CombatWorld.step()`.
+/// `muscle_tone` in 0..1 scales available joint torque (reflecting grip strength, stamina, and regional load).
+pub fn CombatBody.before(
+    mut cb: CombatBody,
+    mut w: phys.World,
+    r: anim.Rig,
+    pose: [anim.Xf],
+    place: anim.Xf,
+    body: Body,
+    muscle_tone: f32,
+) {
+    let n = cb.bodies.len()
+    let need_rebuild = cb.bodies[0] == phys.NONE
+    for i in 0..n {
+        if cb.is_loose(i) != cb.loose[i] { need_rebuild = true }
+    }
+    if cb.mode is .ActiveStand | .ActiveGrounded {
+        cb.prev_place = if cb.ready { cb.place } else { place }
+        cb.place = place
+    }
+    anim.to_world(r, pose, mut cb.world_pose)
+    if cb.bodies[0] == phys.NONE {
+        for i in 0..n {
+            let j = cb.bones[i].joint.to_u64()
+            cb.at[i] = place.mul(cb.world_pose[j])
+            cb.old[i] = cb.at[i]
+        }
+    }
+    if need_rebuild {
+        cb.rebuild(mut w, cb.place)
+    }
+
+    // Full-body .Dynamic standing balance controller (bhubbard/active-ragdoll-rs + SIMBICON + Capture Point):
+    // Applies bounded vertical leg support & traction-capped horizontal braking force on the dynamic pelvis
+    // ONLY while at least one foot is in ground contact — so heavy shoves, oil slicks, and damaged legs
+    // physically rock, skid, or buckle the fighter!
+    if (cb.mode is .ActiveStand) && cb.bodies[0] != phys.NONE && w.alive(cb.bodies[0]) && cb.loose[0] {
+        let hips_id = cb.bodies[0]
+        let fl_y = if cb.bodies[cb.foot_l_idx] != phys.NONE && w.alive(cb.bodies[cb.foot_l_idx]) { w.position(cb.bodies[cb.foot_l_idx]).y } else { 0.08 }
+        let fr_y = if cb.bodies[cb.foot_r_idx] != phys.NONE && w.alive(cb.bodies[cb.foot_r_idx]) { w.position(cb.bodies[cb.foot_r_idx]).y } else { 0.08 }
+        let grounded_feet = fl_y < 0.36 || fr_y < 0.36
+        if grounded_feet {
+            let mob = body.mobility().clamp(0.35, 1.0)
+            let mu = cb.foot_grip.clamp(0.42, 1.0)
+            let tgt_hips = place.mul(cb.world_pose[cb.bones[0].joint.to_u64()]).mul(cb.bones[0].centre)
+            let cur_p = w.position(hips_id)
+            let cur_v = w.velocity(hips_id)
+            let cmd_v = place.p.sub(cb.prev_place.p).scale(60.0)
+            let cmd_v_len = cmd_v.length()
+            let safe_cmd_v = if cmd_v_len > 6.5 { cmd_v.scale(6.5 / cmd_v_len) } else { cmd_v }
+
+            // Gravity compensation + vertical leg spring-damper capped at 2.4 * m * g * mobility
+            let mg = cb.weight_kg * 9.81
+            let pos_err = tgt_hips.p.sub(cur_p)
+            let vel_err = safe_cmd_v.sub(cur_v)
+            let fy = (mg + cb.weight_kg * (260.0 * pos_err.y + 30.0 * vel_err.y)).clamp(0.0, 2.4 * mg * mob)
+            // Horizontal balance/locomotion force capped by real pavement friction (mu * m * g)
+            let fx_raw = cb.weight_kg * (190.0 * pos_err.x + 24.0 * vel_err.x)
+            let fz_raw = cb.weight_kg * (190.0 * pos_err.z + 24.0 * vel_err.z)
+            let fh = (fx_raw * fx_raw + fz_raw * fz_raw).sqrt()
+            let max_fh = 1.45 * mu * mg * mob
+            let h_scale = if fh > max_fh && fh > 0.001 { max_fh / fh } else { 1.0 }
+            w.wake(hips_id)
+            w.push(hips_id, math.Vec3.new(fx_raw * h_scale, fy, fz_raw * h_scale))
+
+            // Pelvis uprighting & yaw-tracking torque reinforced (+35%) for rock-solid upright clinch stance
+            let mass_k = cb.weight_kg / 75.0
+            let cur_q = w.rotation(hips_id)
+            let q_err = anim.quat_log(unit_q(tgt_hips.q.mul(cur_q.conjugate())))
+            let spin = w.spin_of(hips_id)
+            let raw_t = q_err.scale(432.0 * mass_k).sub(spin.scale(46.0 * mass_k))
+            let t_len = raw_t.length()
+            let max_t = 432.0 * mass_k * mob
+            let torque = if t_len > max_t && t_len > 0.001 { raw_t.scale(max_t / t_len) } else { raw_t }
+            w.twist(hips_id, torque)
+
+            // Anchor foot grounding stiffness during ActiveStand: keeps both planted soles flat on
+            // the floor (preventing 45 deg toe-tip tilts or floating rear feet under clinch pulls)
+            // while scaling horizontal grip by `mu` so oil slicks still skid authentically.
+            let foot_ids: [u64; 2] = [cb.foot_l_idx, cb.foot_r_idx]
+            for fi in foot_ids {
+                if fi >= n { continue }
+                let f_id = cb.bodies[fi]
+                if f_id == phys.NONE || !cb.loose[fi] || !w.alive(f_id) { continue }
+                let tgt_f = place.mul(cb.world_pose[cb.bones[fi].joint.to_u64()]).mul(cb.bones[fi].centre)
+                if tgt_f.p.y >= 0.24 { continue }
+                let cur_fp = w.position(f_id)
+                let cur_fv = w.velocity(f_id)
+                let f_err = tgt_f.p.sub(cur_fp)
+                let f_mass = cb.bones[fi].mass.max(0.8)
+                let foot_k = (cb.weight_kg * 0.12).max(f_mass)
+                let fy_g = (foot_k * (280.0 * f_err.y - 30.0 * cur_fv.y)).clamp(-0.85 * mg, 0.35 * mg)
+                let fx_g = (f_mass * (110.0 * f_err.x - 16.0 * cur_fv.x)) * mu * mob
+                let fz_g = (f_mass * (110.0 * f_err.z - 16.0 * cur_fv.z)) * mu * mob
+                let fh_g = (fx_g * fx_g + fz_g * fz_g).sqrt()
+                let max_fh_g = 0.22 * mu * mg * mob
+                let gh_s = if fh_g > max_fh_g && fh_g > 0.001 { max_fh_g / fh_g } else { 1.0 }
+                w.push(f_id, math.Vec3.new(fx_g * gh_s, fy_g, fz_g * gh_s))
+
+                let fq_err = anim.quat_log(unit_q(tgt_f.q.mul(w.rotation(f_id).conjugate())))
+                let f_spin = w.spin_of(f_id)
+                let ft_raw = fq_err.scale(72.0 * mass_k).sub(f_spin.scale(9.0 * mass_k))
+                let ft_len = ft_raw.length()
+                let max_ft = 85.0 * mass_k * mob
+                let ft = if ft_len > max_ft && ft_len > 0.001 { ft_raw.scale(max_ft / ft_len) } else { ft_raw }
+                w.twist(f_id, ft)
+            }
+
+            // Guard against teleports across stages (> 2.2 m jump snaps cleanly)
+            if pos_err.length() > 2.2 {
+                cb.rebuild(mut w, cb.place)
+            }
+        }
+    }
+
+    // Compute per-joint relative targets & regionally degraded isometric muscle strengths.
+    let base_tone = muscle_tone.clamp(0.05, 1.0)
+    for i in 0..n {
+        let b = cb.bones[i]
+        let j = b.joint.to_u64()
+        let q = cb.world_pose[j].q
+        cb.goal[i] = if b.parent < 0 {
+            q
+        } else {
+            let pq = cb.world_pose[cb.bones[b.parent.to_u64()].joint.to_u64()].q
+            unit_q(pq.conjugate().mul(q))
+        }
+        let reg_impair = body.load(cb.regions[i])
+        let local_str = match cb.mode {
+            .ActiveStand => (base_tone * (1.0 - 0.42 * reg_impair)).clamp(0.18, 1.0)
+            .ActiveGrounded => (base_tone * (1.0 - 0.35 * reg_impair)).clamp(0.22, 1.0)
+            .Falling => {
+                // Protective bracing tone decays smoothly over 0.65 s as the fighter hits the ground.
+                let brace = (1.0 - (cb.fall_time / 0.65).clamp(0.0, 1.0)) * 0.55
+                (brace * (1.0 - 0.3 * reg_impair) + 0.015).clamp(0.015, 0.65)
+            }
+            .Incapacitated => {
+                // Brief neuromuscular flinch then limp anatomical settle.
+                let fade = (1.0 - (cb.fall_time / 0.38).clamp(0.0, 1.0)) * 0.14
+                (fade + 0.010).clamp(0.010, 0.16)
+            }
+        }
+        cb.strength[i] = local_str
+
+        if !cb.loose[i] {
+            let m = place.mul(cb.world_pose[j]).mul(b.centre)
+            w.move_to(cb.bodies[i], m.p, m.q)
+            continue
+        }
+        if cb.joints[i] == phys.NONE || b.parent < 0 { continue }
+        let s = cb.strength[i]
+        let p_idx = b.parent.to_u64()
+        let rel_goal = cb.bones[p_idx].centre.q.conjugate().mul(cb.goal[i]).mul(b.centre.q)
+
+        // Tan et al. (2011) Stable-PD implicit look-ahead + Rajagopal/Hill angle-velocity torque scaling
+        let drive_rel = rel_goal
+        let hill_k: f32 = 1.0
+        if cb.bodies[i] != phys.NONE && cb.bodies[p_idx] != phys.NONE && w.alive(cb.bodies[i]) && w.alive(cb.bodies[p_idx]) {
+            let qa = w.rotation(cb.bodies[p_idx])
+            let qb = w.rotation(cb.bodies[i])
+            let cur_rel = unit_q(qa.conjugate().mul(qb))
+            let wa = w.spin_of(cb.bodies[p_idx])
+            let wb = w.spin_of(cb.bodies[i])
+            let rel_spin = qa.conjugate().mul_vec3(wb.sub(wa))
+            if cb.mode is .ActiveStand | .ActiveGrounded {
+                drive_rel = spd_lookahead_target(cur_rel, rel_goal, rel_spin, DT, 0.65)
+            }
+            // Normalized joint displacement from optimal mid-range + contraction velocity ratio
+            let (_, j_ang) = w.joint_state(cb.joints[i])
+            let half_rom = (cb.sockets[i].hi.x - cb.sockets[i].lo.x).abs().max(0.4) * 0.5
+            let norm_a = (j_ang.x / half_rom).clamp(-1.1, 1.1)
+            let err_axis = anim.quat_log(unit_q(cur_rel.conjugate().mul(rel_goal)))
+            let dir_len = err_axis.length()
+            let vel_ratio = if dir_len > 0.02 {
+                (rel_spin.dot(err_axis.scale(1.0 / dir_len)) / 10.0).clamp(-1.0, 1.0)
+            } else { 0.0 }
+            hill_k = hill_torque_scale(norm_a, vel_ratio)
+        }
+        let lower_stand = (cb.mode is .ActiveStand) && !is_upper_role(cb.roles[i])
+        let hz = match cb.mode {
+            .ActiveStand => if is_upper_role(cb.roles[i]) { 9.0 + 10.0 * s } else { 14.5 + 11.5 * s }
+            .ActiveGrounded => 8.0 + 10.0 * s
+            .Falling => 1.5 + 5.0 * s
+            .Incapacitated => 1.2
+        }
+        let damp = match cb.mode {
+            .ActiveStand => if lower_stand { 1.45 } else { 1.30 }
+            .ActiveGrounded => 1.30
+            _ => 1.0
+        }
+        let stand_boost: f32 = if lower_stand { 1.35 } else { 1.0 }
+        w.drive_to(cb.joints[i], drive_rel, phys.Drive {
+            hertz: hz
+            damping: damp
+            most: cb.sockets[i].torque * s * hill_k * stand_boost
+        })
+    }
+}
+
+/// Reads back simulated segment transforms, joint torque strain, and FP hand deflections
+/// after `CombatWorld.step()`, then blends them into the visual 84-joint `pose`.
+pub fn CombatBody.after(
+    mut cb: CombatBody,
+    w: phys.World,
+    r: anim.Rig,
+    place: anim.Xf,
+    mut pose: [anim.Xf],
+    blend_upper: f32,
+) -> anim.Xf {
+    let n = cb.bodies.len()
+    let max_strain: f32 = 0.0
+    for i in 0..n {
+        cb.old[i] = cb.at[i]
+        if cb.bodies[i] != phys.NONE && w.alive(cb.bodies[i]) {
+            cb.at[i] = anim.Xf {
+                p: w.position(cb.bodies[i])
+                q: w.rotation(cb.bodies[i])
+            }.mul(cb.bones[i].centre.inverse())
+        }
+        if cb.joints[i] != phys.NONE && w.joint_alive(cb.joints[i]) {
+            let (_, tq) = w.joint_load(cb.joints[i])
+            let ratio = (tq / cb.sockets[i].strain_torque.max(1.0)).clamp(0.0, 2.0)
+            if ratio > max_strain { max_strain = ratio }
+        }
+    }
+
+    // In ActiveStand, clamp the readback pelvis/root tilt (<= 8 deg from vertical Vec3.Y)
+    // and pelvis height (within +-0.12 m of standing hip height), propagating the rigid
+    // uprighting correction cleanly across readback segments so upper-body/arm physics stay
+    // intact while preventing forward-falling diagonal leans and peeling rear shoes. Falling/
+    // Incapacitated knockdowns remain 100% untouched.
+    if (cb.mode is .ActiveStand) && n > 0 {
+        let hips_j = cb.bones[0].joint.to_u64()
+        let stand_hips = r.stand[hips_j]
+        let p_orig = cb.at[0].p
+        let q_orig = unit_q(cb.at[0].q)
+        let q_char = unit_q(q_orig.mul(stand_hips.conjugate()))
+        let up = rot_v(q_char, math.Vec3.Y)
+        let tilt = up.y.clamp(-1.0, 1.0).acos()
+        let max_tilt = rad(8.0)
+
+        let corr_q = math.Quat.IDENTITY
+        if tilt > max_tilt {
+            let ylen2 = q_char.y * q_char.y + q_char.w * q_char.w
+            let q_yaw = if ylen2 > 1.0e-6 {
+                unit_q(math.Quat { x: 0.0, y: q_char.y, z: 0.0, w: q_char.w })
+            } else {
+                place.q
+            }
+            let q_upright_root = unit_q(q_yaw.mul(stand_hips))
+            let alpha = (max_tilt / tilt).clamp(0.0, 1.0)
+            let q_rel = unit_q(q_orig.mul(q_upright_root.conjugate()))
+            let q_clamped = unit_q(anim.quat_exp(anim.quat_log(q_rel).scale(alpha)).mul(q_upright_root))
+            corr_q = unit_q(q_clamped.mul(q_orig.conjugate()))
+        }
+
+        let stand_hip_y = place.p.y + r.hip_height
+        let clamped_y = p_orig.y.clamp(stand_hip_y - 0.12, stand_hip_y + 0.12)
+        let dy = clamped_y - p_orig.y
+
+        if tilt > max_tilt || dy.abs() > 1.0e-5 {
+            let shift = math.Vec3.new(0.0, dy, 0.0)
+            for i in 0..n {
+                let rel_p = cb.at[i].p.sub(p_orig)
+                cb.at[i].p = p_orig.add(rot_v(corr_q, rel_p)).add(shift)
+                cb.at[i].q = unit_q(corr_q.mul(cb.at[i].q))
+            }
+        }
+    }
+
+    cb.peak_joint_strain = max_strain.clamp(0.0, 1.0)
+    cb.com_margin = cb.com_stability(w)
+    // Takhounts et al. (2013) BrIC from simulated 3D cranial angular velocity in head-local coordinates
+    let head_id = cb.bodies[cb.head_idx]
+    if head_id != phys.NONE && w.alive(head_id) {
+        let head_spin_local = w.rotation(head_id).conjugate().mul_vec3(w.spin_of(head_id))
+        cb.head_bric = compute_bric(head_spin_local)
+    } else {
+        cb.head_bric = 0.0
+    }
+    cb.react_t = (cb.react_t - DT).max(0.0)
+    if cb.mode is .Falling | .Incapacitated {
+        cb.fall_time += DT
+    } else {
+        cb.fall_time = 0.0
+        cb.place = place
+    }
+
+    // Track live hand deflection relative to commanded kinematic hands (feeds FP arms!).
+    let cmd_l = place.mul(cb.world_pose[cb.bones[cb.hand_l_idx].joint.to_u64()]).p
+    let cmd_r = place.mul(cb.world_pose[cb.bones[cb.hand_r_idx].joint.to_u64()]).p
+    let raw_dl = cb.at[cb.hand_l_idx].p.sub(cmd_l)
+    let raw_dr = cb.at[cb.hand_r_idx].p.sub(cmd_r)
+    let dl_len = raw_dl.length()
+    let dr_len = raw_dr.length()
+    let clamped_l = if dl_len > 0.14 { raw_dl.scale(0.14 / dl_len) } else { raw_dl }
+    let clamped_r = if dr_len > 0.14 { raw_dr.scale(0.14 / dr_len) } else { raw_dr }
+    cb.hand_deflect_l = cb.hand_deflect_l.mix(clamped_l, 0.35)
+    cb.hand_deflect_r = cb.hand_deflect_r.mix(clamped_r, 0.35)
+
+    // Track live pelvis physical recoil/compression offset relative to commanded root
+    let cmd_hips = place.mul(cb.world_pose[cb.bones[0].joint.to_u64()]).p
+    let raw_hip_off = cb.at[0].p.sub(cmd_hips)
+    let ho_len = raw_hip_off.length()
+    let clamped_ho = if ho_len > 0.24 { raw_hip_off.scale(0.24 / ho_len) } else { raw_hip_off }
+    cb.hip_offset = cb.hip_offset.mix(clamped_ho, 0.40)
+
+    // Blend simulated .Dynamic 19-segment body directly into the visual 84-joint skeleton!
+    // With 8 substeps + de Leva ballast + Tan SPD, arms/torso/legs carry real physical weight
+    // at high blend weights while keeping head gaze & clavicles crisp during calm idle.
+    let react_k = (cb.react_t / 0.55).clamp(0.0, 1.0)
+    let w_blend: Vec<f32> = Vec.filled(n, 0.0f32)
+    for i in 0..n {
+        if !cb.loose[i] { continue }
+        let role = cb.roles[i]
+        let base_r = if role >= anim.CLAVICLE + anim.RIGHT && role < anim.FINGERS { role - anim.RIGHT } else { role }
+        w_blend[i] = match cb.mode {
+            .Falling | .Incapacitated => 1.0
+            .ActiveStand => {
+                if i == 0 {
+                    // Pelvis translation & tilt physically rock under strikes/clinches!
+                    (0.22 + 0.58 * react_k) * blend_upper.clamp(0.0, 1.0)
+                } else if base_r == anim.NECK || base_r == anim.HEAD {
+                    (0.10 + 0.65 * react_k) * blend_upper.clamp(0.0, 1.0)
+                } else if base_r == anim.CLAVICLE {
+                    (0.18 + 0.58 * react_k) * blend_upper.clamp(0.0, 1.0)
+                } else if !is_upper_role(role) {
+                    // Dynamic legs absorb real weight & recoil while staying planted cleanly
+                    (0.22 + 0.30 * react_k) * blend_upper.clamp(0.0, 1.0)
+                } else {
+                    // Arms & torso carry heavy active-ragdoll physical presence
+                    (0.42 + 0.48 * react_k) * blend_upper.clamp(0.0, 1.0)
+                }
+            }
+            .ActiveGrounded => {
+                let cap: f32 = if base_r == anim.NECK || base_r == anim.HEAD {
+                    0.08 + 0.54 * react_k
+                } else if base_r == anim.CLAVICLE {
+                    0.14 + 0.50 * react_k
+                } else {
+                    0.32 + 0.55 * react_k
+                }
+                blend_upper.clamp(0.0, 1.0) * cap
+            }
+        }
+    }
+    anim.mix_bodies(r, cb.bones, cb.at, cb.place, mut pose, w_blend)
+    cb.ready = true
+    cb.place
+}
+
+/// Creates a shared `CombatWorld` populated with the exact floor and stage barriers.
+pub fn CombatWorld.new(barriers: [Barrier], origin: math.Vec3) -> CombatWorld {
+    let w = phys.World.new()
+    w.substeps = 8
+    let _ = w.add(phys.BodyDesc {
+        shape: w.box(math.Vec3.new(80.0, 1.0, 80.0))
+        kind: .Static
+        pos: origin.add(math.Vec3.new(0.0, -0.5, 0.0))
+        friction: 0.85
+        layer: CW_LAYER_ENV
+        mask: 0xffffffff
+    })
+    for b in barriers {
+        let _ = w.add(phys.BodyDesc {
+            shape: w.box(math.Vec3.new(2.0 * b.hw, 2.2, 2.0 * b.hd))
+            kind: .Static
+            pos: math.Vec3.new(b.cx, 1.1, b.cz)
+            friction: 0.78
+            layer: CW_LAYER_ENV
+            mask: 0xffffffff
+        })
+    }
+    CombatWorld { world: w }
+}
+
+/// Adds a 19-segment anatomical fighter to the shared `CombatWorld` and returns its fighter index.
+pub fn CombatWorld.add_fighter(mut cw: CombatWorld, r: anim.Rig, weight_kg: f32) -> u64 fails { anim.Bad } {
+    let slot = cw.fighters.len().to_u32()
+    let cb = CombatBody.new(mut cw.world, r, slot, weight_kg)?
+    cw.fighters.push(cb)
+    slot.to_u64()
+}
+
+/// Engages a real physical 2-on-1 wrist / forearm lock connecting the defender's
+/// left & right dynamic hands to the attacker's weapon forearm in `CombatWorld`.
+pub fn CombatWorld.engage_wrist_lock(mut cw: CombatWorld, defender_slot: u64, attacker_slot: u64, grip_strength: f32) {
+    if defender_slot >= cw.fighters.len() || attacker_slot >= cw.fighters.len() { return }
+    if cw.lock.active && cw.lock.defender_slot == defender_slot.to_u32() && cw.lock.attacker_slot == attacker_slot.to_u32() {
+        // Keep active lock unless either joint broke under excess force.
+        let alive_l = cw.lock.joint_l != phys.NONE && cw.world.joint_alive(cw.lock.joint_l)
+        let alive_r = cw.lock.joint_r != phys.NONE && cw.world.joint_alive(cw.lock.joint_r)
+        if alive_l || alive_r { return }
+        cw.lock.broken = true
+        cw.lock.active = false
+    }
+    cw.release_wrist_lock()
+    let def = cw.fighters[defender_slot]
+    let atk = cw.fighters[attacker_slot]
+    let hl = def.bodies[def.hand_l_idx]
+    let hr = def.bodies[def.hand_r_idx]
+    let target = atk.bodies[atk.fore_r_idx]
+    if hl == phys.NONE || hr == phys.NONE || target == phys.NONE { return }
+    if !cw.world.alive(hl) || !cw.world.alive(hr) || !cw.world.alive(target) { return }
+
+    // Bounded wrist-lock spring coupling: keeps defender hands physically coupled to attacker's
+    // forearm WITHOUT yanking a 90 kg fighter off his heels into a forward nose-dive!
+    let max_force = (75.0 + 105.0 * grip_strength.clamp(0.15, 1.0))
+    // Maintain non-penetrating outer cylindrical wrist/forearm clearance while seating tightly
+    // inside close chest-to-chest clinch range (`MIN_BODY_SEP = 0.74 m`).
+    let grip_drive = phys.Drive { mode: .Spring, target: 0.056, hertz: 6.5, damping: 1.20, most: max_force }
+    let none_drive = phys.Drive {}
+    let p_target = cw.world.position(target)
+    let q_target = cw.world.rotation(target)
+    let fore_dir = q_target.mul_vec3(math.Vec3.Y).normalize_or_zero()
+    let p_distal = p_target.add(fore_dir.scale(0.050))
+    let p_proximal = p_target.sub(fore_dir.scale(0.050))
+    let jl = cw.world.join(phys.JointDesc {
+        a: hl
+        b: target
+        at: cw.world.position(hl)
+        at_b: .Some(p_distal)
+        distance: true
+        lin_lo: math.Vec3.new(0.048, 0.0, 0.0)
+        lin_hi: math.Vec3.new(0.28, 0.0, 0.0)
+        drives: [grip_drive, none_drive, none_drive, none_drive, none_drive, none_drive]
+        collide: true
+        break_force: max_force * 1.85
+    })
+    let jr = cw.world.join(phys.JointDesc {
+        a: hr
+        b: target
+        at: cw.world.position(hr)
+        at_b: .Some(p_proximal)
+        distance: true
+        lin_lo: math.Vec3.new(0.048, 0.0, 0.0)
+        lin_hi: math.Vec3.new(0.24, 0.0, 0.0)
+        drives: [grip_drive, none_drive, none_drive, none_drive, none_drive, none_drive]
+        collide: true
+        break_force: max_force * 1.85
+    })
+    cw.lock = ClinchLock {
+        active: true
+        defender_slot: defender_slot.to_u32()
+        attacker_slot: attacker_slot.to_u32()
+        joint_l: jl
+        joint_r: jr
+        broken: false
+    }
+}
+
+pub fn CombatWorld.release_wrist_lock(mut cw: CombatWorld) {
+    if cw.lock.joint_l != phys.NONE { cw.world.remove_joint(cw.lock.joint_l) }
+    if cw.lock.joint_r != phys.NONE { cw.world.remove_joint(cw.lock.joint_r) }
+    cw.lock.joint_l = phys.NONE
+    cw.lock.joint_r = phys.NONE
+    cw.lock.active = false
+}
+
+/// Advances the shared `CombatWorld` by one deterministic 60 Hz tick and extracts
+/// real limb-to-limb, barrier-slam, and floor-landing impacts across all fighters.
+pub fn CombatWorld.step(mut cw: CombatWorld) needs { std.tasks.Tasks } {
+    cw.world.step()
+    cw.impacts.clear()
+    cw.player_contact = StrikeContact {}
+
+    // Check if an active 2-on-1 wrist lock was torn apart by excessive separation force.
+    if cw.lock.active {
+        let alive_l = cw.lock.joint_l != phys.NONE && cw.world.joint_alive(cw.lock.joint_l)
+        let alive_r = cw.lock.joint_r != phys.NONE && cw.world.joint_alive(cw.lock.joint_r)
+        if !alive_l && !alive_r {
+            cw.lock.active = false
+            cw.lock.broken = true
+        }
+    }
+
+    for e in cw.world.events {
+        if e.trigger || e.impulse < 0.12 { continue }
+        let is_enter = e.phase is .Enter
+        let (fa, ba) = cw.locate_body(e.a)
+        let (fb, bb) = cw.locate_body(e.b)
+        if fa >= 0 && fb >= 0 && fa != fb {
+            if !is_enter && e.impulse < 0.85 { continue }
+            // Wake active physical reaction blending on both colliding fighters!
+            cw.fighters[fa.to_u64()].react_t = cw.fighters[fa.to_u64()].react_t.max(0.55)
+            cw.fighters[fb.to_u64()].react_t = cw.fighters[fb.to_u64()].react_t.max(0.55)
+            // Real fighter-vs-fighter anatomical body collision!
+            let reg_a = cw.fighters[fa.to_u64()].regions[ba.to_u64()]
+            let reg_b = cw.fighters[fb.to_u64()].regions[bb.to_u64()]
+            // Record physical strike/guard interception telemetry on fighter 0 (Player)
+            if fa == 0 {
+                if reg_a is .LeftArm | .RightArm { cw.player_contact.guard_intercepted = true }
+                if reg_a is .Head { cw.player_contact.head_struck = true }
+                if reg_a is .Trunk { cw.player_contact.torso_struck = true }
+                if e.impulse > cw.player_contact.peak_impulse {
+                    cw.player_contact.peak_impulse = e.impulse
+                    cw.player_contact.from_left = reg_a is .LeftArm
+                }
+            } else if fb == 0 {
+                if reg_b is .LeftArm | .RightArm { cw.player_contact.guard_intercepted = true }
+                if reg_b is .Head { cw.player_contact.head_struck = true }
+                if reg_b is .Trunk { cw.player_contact.torso_struck = true }
+                if e.impulse > cw.player_contact.peak_impulse {
+                    cw.player_contact.peak_impulse = e.impulse
+                    cw.player_contact.from_left = reg_b is .LeftArm
+                }
+            }
+            cw.impacts.push(CombatImpact {
+                victim_slot: fa.to_u32()
+                attacker_slot: fb
+                zone: reg_a
+                impulse: e.impulse
+                pos: e.pos
+                nrm: e.nrm.neg()
+                is_env: false
+            })
+            cw.impacts.push(CombatImpact {
+                victim_slot: fb.to_u32()
+                attacker_slot: fa
+                zone: reg_b
+                impulse: e.impulse
+                pos: e.pos
+                nrm: e.nrm
+                is_env: false
+            })
+        } else if is_enter && fa >= 0 && (cw.world.kind_of(e.b) is .Static) {
+            if cw.fighters[fa.to_u64()].loose[ba.to_u64()] && e.impulse >= 1.5 {
+                cw.impacts.push(CombatImpact {
+                    victim_slot: fa.to_u32()
+                    attacker_slot: -1
+                    zone: cw.fighters[fa.to_u64()].regions[ba.to_u64()]
+                    impulse: e.impulse
+                    pos: e.pos
+                    nrm: e.nrm.neg()
+                    is_env: true
+                })
+            }
+        } else if is_enter && fb >= 0 && (cw.world.kind_of(e.a) is .Static) {
+            if cw.fighters[fb.to_u64()].loose[bb.to_u64()] && e.impulse >= 1.5 {
+                cw.impacts.push(CombatImpact {
+                    victim_slot: fb.to_u32()
+                    attacker_slot: -1
+                    zone: cw.fighters[fb.to_u64()].regions[bb.to_u64()]
+                    impulse: e.impulse
+                    pos: e.pos
+                    nrm: e.nrm
+                    is_env: true
+                })
+            }
+        }
+    }
+}
+
+priv fn CombatWorld.locate_body(cw: CombatWorld, body_id: u32) -> (i32, i32) {
+    for f in 0..cw.fighters.len() {
+        let b = cw.fighters[f].bone_of_body(body_id)
+        if b >= 0 { return (f.to_i32(), b) }
+    }
+    (-1, -1)
+}

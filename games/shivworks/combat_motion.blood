@@ -1,0 +1,365 @@
+/// Pure-Blood biomechanical strike, blade-thrust, clinch, and ground-mount upper-body kinematics.
+/// Drives authentic hip/shoulder/forearm arcs into each contact's 84-joint skeleton before
+/// `CombatWorld` solves continuous 19-segment active-ragdoll dynamics and limb collisions.
+namespace shivworks
+
+/// Two-bone arm reach with an explicit chest-space elbow pole, 1-DOF anatomical elbow hinge
+/// alignment, and twist-split forearm pronation/supination so MPFB2 `game_engine` rigs
+/// (which lack a `fore_twist` bone) absorb forearm roll onto `fore` (`lowerarm`) while keeping
+/// `hand` axial twist strictly minimal (`<= 15 deg`) — eliminating LBS wrist-cuff pinch.
+pub fn reach_arm_neutral_wrist(
+    r: anim.Rig,
+    mut pose: [anim.Xf],
+    mut world: [anim.Xf],
+    side: u32,
+    goal: math.Vec3,
+    pole_local: math.Vec3,
+    fore_roll_deg: f32,
+    wrist_deg: f32,
+    weight: f32,
+) {
+    let o = side * anim.RIGHT
+    let out: f32 = if side == 0 { -1.0 } else { 1.0 }
+    let root_raw = r.of(anim.ARM + o)
+    let mid_raw = r.of(anim.FORE + o)
+    let tip_raw = r.of(anim.HAND + o)
+    if root_raw < 0 || mid_raw < 0 || tip_raw < 0 {
+        return
+    }
+    let root = root_raw.to_u64()
+    let mid = mid_raw.to_u64()
+    let tip = tip_raw.to_u64()
+    let chest_raw = if r.of(anim.CHEST) >= 0 { r.of(anim.CHEST) } else { r.of(anim.HIPS) }
+    let up = if chest_raw >= 0 {
+        world[chest_raw.to_u64()].q.mul(r.stand[chest_raw.to_u64()].conjugate())
+    } else {
+        math.Quat.IDENTITY
+    }
+    anim.reach(r, mut pose, mut world, root, mid, tip, goal, anim.rot(up, pole_local), weight)
+
+    // Derive exact live upper-arm and forearm directions from the solved 2-bone triangle.
+    let u_dir = world[mid].p.sub(world[root].p).normalize_or_zero()
+    let f_dir = world[tip].p.sub(world[mid].p).normalize_or_zero()
+    let arm_q0 = anim.unit(world[root].q.mul(r.stand[root].conjugate()))
+    let arm_q = arm_q0
+    if u_dir.length_sq() > 0.5 && f_dir.length_sq() > 0.5 {
+        let hinge_raw = u_dir.cross(f_dir)
+        let bend_sin = hinge_raw.length()
+        if bend_sin > 0.08 {
+            let hinge_x = hinge_raw.scale(1.0 / bend_sin)
+            // Keep hinge +X aligned with chest right (+X) for normal forward elbow flexion
+            // so upper-arm humeral twist aligns cleanly with the anatomical elbow hinge plane.
+            let chest_x = anim.rot(up, math.Vec3.X)
+            if hinge_x.dot(chest_x) > 0.0 {
+                let y_arm = u_dir.neg()
+                let z_arm = hinge_x.cross(y_arm).normalize_or_zero()
+                let arm_hinge_q = anim.unit(anim.quat_of(hinge_x, y_arm, z_arm))
+                let hinge_w = anim.smooth(0.08, 0.28, bend_sin) * weight.clamp(0.0, 1.0)
+                arm_q = anim.unit(anim.mix_q(arm_q0, arm_hinge_q, hinge_w))
+                anim.turn_to(r, mut pose, mut world, root, anim.unit(arm_q.mul(r.stand[root])))
+            }
+        }
+    }
+
+    // Build zero-twist forearm orientation via pure elbow hinge swing from `u_dir` to `f_dir`
+    // (preserves `world[tip].p == goal` identically while clearing arbitrary mocap/ragdoll twist).
+    let fore_zero_q = if u_dir.length_sq() > 0.5 && f_dir.length_sq() > 0.5 {
+        anim.unit(math.Quat.from_rotation_arc(u_dir, f_dir).mul(arm_q))
+    } else {
+        anim.unit(world[mid].q.mul(r.stand[mid].conjugate()))
+    }
+
+    // Split desired forearm pronation/supination: absorb 75% onto `fore` (`lowerarm`, clamped
+    // safely inside [-35, +35] deg so the elbow sleeve never pinches) and keep `hand` axial twist
+    // strictly minimal (<= 15 deg, well under the 18 deg LBS candy-wrapper threshold).
+    let total_roll = out * rad(fore_roll_deg)
+    let fore_roll = (total_roll * 0.75).clamp(-rad(35.0), rad(35.0))
+    let hand_roll = (total_roll - fore_roll).clamp(-rad(15.0), rad(15.0))
+
+    let fore_q = anim.unit(fore_zero_q.mul(math.Quat.from_rotation_y(fore_roll)))
+    anim.turn_to(r, mut pose, mut world, mid, anim.unit(fore_q.mul(r.stand[mid])))
+
+    let hand_roll_q = math.Quat.from_rotation_y(hand_roll)
+    // `wrist_deg`: radial/ulnar deviation in the hand's sagittal thrust plane (rotates `hand`
+    // forward/downward via `rotation_x` so ulnar deviation tilts the entire 4-finger fist + knife
+    // forward along the saber thrust line without breaking the 4-finger handle enclosure!).
+    let wrist_q = math.Quat.from_rotation_x(rad(wrist_deg))
+    let straight_hand_q = anim.unit(fore_q.mul(hand_roll_q).mul(wrist_q).mul(r.stand[tip]))
+    anim.turn_to(r, mut pose, mut world, tip, straight_hand_q)
+}
+
+/// Gently drops both clavicles downward (~6.8 deg in chest space) so shoulders slope naturally
+/// instead of reading as boxy horizontal "coat-hanger" pads, then adducts both upper arms cleanly
+/// inward toward the torso (up to `tuck_deg`) until each upper arm hangs near ~2.5 deg beside
+/// the ribs, while aligning forearms cleanly down beside the hips and preserving live `ARM_FWD`.
+pub fn tuck_walking_arms(r: anim.Rig, mut pose: [anim.Xf], mut world: [anim.Xf], tuck_deg: f32) {
+    let chest_raw = if r.of(anim.CHEST) >= 0 { r.of(anim.CHEST) } else { r.of(anim.HIPS) }
+    let chest_q = if chest_raw >= 0 {
+        world[chest_raw.to_u64()].q.mul(r.stand[chest_raw.to_u64()].conjugate())
+    } else {
+        math.Quat.IDENTITY
+    }
+    let max_pull = tuck_deg.max(0.0)
+    let clav_drop_deg = max_pull.min(6.8)
+    for side in 0..2u64 {
+        let clav_raw = r.of(anim.CLAVICLE + (side * 8).to_u32())
+        let arm_raw = r.of(anim.ARM + (side * 8).to_u32())
+        let fore_raw = r.of(anim.FORE + (side * 8).to_u32())
+        if arm_raw < 0 || fore_raw < 0 { continue }
+        let arm_i = arm_raw.to_u64()
+        let fore_i = fore_raw.to_u64()
+        let out: f32 = if side == 0 { -1.0 } else { 1.0 }
+
+        // Gently drop each clavicle (~4.5 deg downward in chest space: right-handed rz(-out * drop)
+        // rotates (+out * L, 0, 0) -> (+out * L * cos, -L * sin, 0), strictly lowering world[arm_i].p.y
+        // on BOTH left and right sides so shoulders slope naturally instead of football pads).
+        if clav_raw >= 0 && clav_drop_deg > 0.1 {
+            let clav_i = clav_raw.to_u64()
+            let drop = chest_q.mul(math.Quat.from_rotation_z(-out * rad(clav_drop_deg))).mul(chest_q.conjugate())
+            anim.turn_to(r, mut pose, mut world, clav_i, drop.mul(world[clav_i].q))
+        }
+
+        // Measure live chest-space outward abduction of upper arm (`u_chest.x * out > 0` = outward).
+        let u_chest = anim.rot(chest_q.conjugate(), world[fore_i].p.sub(world[arm_i].p))
+        let cur_out_deg = std.f32.atan2(u_chest.x * out, (-u_chest.y).max(0.08)) * (180.0 / PI)
+        let target_out_deg: f32 = 2.5
+        let adduct_deg = if cur_out_deg > target_out_deg {
+            (cur_out_deg - target_out_deg).min(max_pull)
+        } else {
+            0.0
+        }
+        if adduct_deg > 0.1 {
+            // Right-handed rz(-out * beta) maps (out*sin(a), -cos(a), 0) -> (out*sin(a - beta), -cos(a - beta), 0),
+            // strictly pulling BOTH left (side 0, -X) and right (side 1, +X) elbows INWARD toward ribs.
+            let tuck = chest_q.mul(math.Quat.from_rotation_z(-out * rad(adduct_deg))).mul(chest_q.conjugate())
+            anim.turn_to(r, mut pose, mut world, arm_i, tuck.mul(world[arm_i].q))
+        }
+
+        // Gently neutralize exaggerated inward/outward coronal forearm bow so hands hang cleanly beside hips.
+        let hand_raw = r.of(anim.HAND + (side * 8).to_u32())
+        if hand_raw >= 0 {
+            let hand_i = hand_raw.to_u64()
+            let f_chest = anim.rot(chest_q.conjugate(), world[hand_i].p.sub(world[fore_i].p))
+            let fore_out_deg = std.f32.atan2(f_chest.x * out, (-f_chest.y).max(0.08)) * (180.0 / PI)
+            let fore_delta = (0.0 - fore_out_deg).clamp(-10.0, 10.0)
+            if fore_delta.abs() > 0.25 {
+                let align = chest_q.mul(math.Quat.from_rotation_z(out * rad(fore_delta))).mul(chest_q.conjugate())
+                anim.turn_to(r, mut pose, mut world, fore_i, align.mul(world[fore_i].q))
+            }
+        }
+    }
+}
+
+/// Applies realistic phase-driven combat hand & torso kinematics onto a contact's skeleton
+/// in actor-local space (+Y up, -Z forward toward opponent, +X right).
+/// When `mocap_active` is true, full-body motion-capture clips (`fight_idle`, `jab_cross`,
+/// `clinch_knee`) drive the standing strike/guard/clinch arcs and IK only refines weapon
+/// retention, 2-on-1 wrist locks, and ground-mount entanglement.
+pub fn apply_combat_kinematics(mut actor: cast.Actor, c: ContactState, player_low: f32, mocap_active: bool) {
+    let t = c.phase_t
+    match c.phase {
+        .Approaching | .Interviewing | .TargetGlance => {
+            if (c.archetype is .EdgedWeaponPredator) && !c.blade_visible {
+                // Authentic ShivWorks EWO pre-assault concealment indicator ("The Concealed Blade"):
+                // right hand tucked subtly back/close against right jacket waistband/hip while
+                // left hand gestures neutrally forward before drawing.
+                let sway = (t * 1.9).sin() * 0.012
+                let l_nat = math.Vec3.new(-0.22, 1.09 + sway, -0.22)
+                let r_tuck = math.Vec3.new(0.24, 0.93, -0.05)
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 0, l_nat, .None, 0.66)
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 1, r_tuck, .None, 0.78)
+            } else if !mocap_active && c.speed < 0.35 {
+                // First pull any jacket-Shell-flared elbows cleanly inward beside the ribs so stationary
+                // or just-stopped conversational contacts (e.g. P06 at 9.5 ft) never display bowed
+                // gorilla arms, then blend a gentle natural relaxed hand posture with rib-tucked poles.
+                tuck_walking_arms(actor.cast.rig, mut actor.pose, mut actor.world, 10.5)
+                let sway = (t * 1.9).sin() * 0.015
+                let l_nat = math.Vec3.new(-0.22, 0.94 + sway, -0.14)
+                let r_nat = math.Vec3.new(0.22, 0.96 - sway, -0.16)
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 0, l_nat, math.Vec3.new(-0.16, -0.92, 0.36), 8.0, 2.0, 0.32)
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 1, r_nat, math.Vec3.new(0.16, -0.92, 0.36), 8.0, 2.0, 0.32)
+            } else if !mocap_active && c.speed >= 0.35 {
+                // Pull walking contact's elbows gently inward beside the ribs without kinking deltoids.
+                tuck_walking_arms(actor.cast.rig, mut actor.pose, mut actor.world, 10.5)
+            }
+        }
+        .WaistCheck => {
+            // Subtle pre-assault EWO cue: right hand drops toward concealed waistband carry
+            anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.20, 0.96, -0.14), .None, 0.85)
+        }
+        .BladingLoad => {
+            if !mocap_active {
+                // Bladed pre-strike weight shift: rear fist chambers back, lead hand measures range
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 0, math.Vec3.new(-0.18, 1.34, -0.36), .None, 0.80)
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.28, 1.32, 0.10), .None, 0.88)
+            }
+        }
+        .TelegraphStrike => {
+            if !mocap_active {
+                // Two-phase biomechanical sucker-punch arc:
+                //   0.00..0.36 s: shoulder/hip wind-up chambering rear fist behind jawline
+                //   0.36..0.65 s: explosive forward extension driving dynamic forearm through guard plane
+                let wind = (t / 0.36).clamp(0.0, 1.0)
+                let drive = ((t - 0.34) / 0.28).clamp(0.0, 1.0)
+                let ease_d = drive * drive * (3.0 - 2.0 * drive)
+                let chamber = math.Vec3.new(0.32, 1.36, 0.14)
+                let impact = math.Vec3.new(0.05, 1.46, -0.68)
+                let r_goal = if drive > 0.0 {
+                    chamber.lerp(impact, ease_d)
+                } else {
+                    math.Vec3.new(0.24, 1.24, -0.18).lerp(chamber, wind)
+                }
+                let l_guard = math.Vec3.new(-0.20, 1.36, -0.34 + 0.16 * ease_d)
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 0, l_guard, .None, 0.82)
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 1, r_goal, .None, 0.94)
+            }
+        }
+        .LungeClinch | .ClinchGrapple => {
+            // Athletic grounded Greco-Roman / ShivWorks Vertical Fight OS clinch base over BOTH
+            // flat-planted boots during engaged ClinchGrapple: chin tucked with lateral head offset,
+            // forward upper-body pressure, and compact balanced foot split so neither heel hovers.
+            if c.phase is .ClinchGrapple {
+                let rig = actor.cast.rig
+                let stance = anim.Controls.stand()
+                stance.c[anim.HIP_Y] = -0.10
+                stance.c[anim.HIP_Z] = -0.015
+                stance.c[anim.HIP_LEAN] = 4.0
+                stance.c[anim.HIP_TURN] = 14.0
+                stance.c[anim.SPINE_LEAN] = 10.0
+                stance.c[anim.SPINE_TURN] = -8.0
+                stance.c[anim.HEAD_NOD] = 13.0
+                stance.c[anim.HEAD_TILT] = 8.0
+                stance.c[anim.HEAD_TURN] = -8.0
+                stance.c[anim.leg(0, anim.FOOT_X)] = 0.065
+                stance.c[anim.leg(0, anim.FOOT_Y)] = 0.0
+                stance.c[anim.leg(0, anim.FOOT_Z)] = 0.095
+                stance.c[anim.leg(0, anim.FOOT_ROLL)] = 0.0
+                stance.c[anim.leg(0, anim.KNEE_OUT)] = 9.0
+                stance.c[anim.leg(1, anim.FOOT_X)] = 0.065
+                stance.c[anim.leg(1, anim.FOOT_Y)] = 0.0
+                stance.c[anim.leg(1, anim.FOOT_Z)] = -0.105
+                stance.c[anim.leg(1, anim.FOOT_ROLL)] = 0.0
+                stance.c[anim.leg(1, anim.KNEE_OUT)] = 9.0
+                for side in 0..2u64 {
+                    stance.c[anim.leg(side, anim.LEG_IK)] = 1.0
+                }
+                let base_pose = rig.rest.clone()
+                let base_world = rig.rest.clone()
+                anim.solve(rig, stance, mut base_pose, mut base_world)
+                let base_w: f32 = if c.speed < 0.45 { 1.0 } else { 0.72 }
+                anim.blend(mut actor.pose, base_pose, base_w)
+                anim.to_world(rig, actor.pose, mut actor.world)
+            }
+            // Vertical Fight OS chest-to-chest entanglement: left hand clamps cleanly onto
+            // defender's outer clavicle/shoulder trap (y=1.25, z=-0.46 — strictly below jaw/cheek,
+            // zero facial clipping), right hand grips defender's left forearm/wrist (y=1.14, z=-0.44).
+            let sway = (t * 4.2).sin() * 0.012
+            let l_tie = math.Vec3.new(-0.22 + sway, 1.25, -0.46)
+            let r_hook = math.Vec3.new(0.16 - sway, 1.14, -0.44)
+            reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 0, l_tie, math.Vec3.new(-0.30, -0.82, 0.48), 24.0, 4.0, 0.98)
+            reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 1, r_hook, math.Vec3.new(0.30, -0.82, 0.48), 22.0, 4.0, 0.98)
+        }
+        .BladeDrawn => {
+            // Authentic 4-finger-enclosed Saber Grip (`yEjtLhZEbZ0` + `source/Knife.fbx` wrist
+            // deviation): chest-high above subtitles (`y=1.38`), `-18 deg` forearm roll & `-20 deg`
+            // ulnar wrist cant so all 4 fingers stay locked around the handle while the blade angles forward.
+            let sway = (t * 3.2).sin() * 0.010
+            reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 0, math.Vec3.new(-0.15, 1.26, -0.35), math.Vec3.new(-0.24, -0.84, 0.48), 22.0, 0.0, 0.92)
+            reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.23, 1.38 + sway, -0.37), math.Vec3.new(0.20, -0.76, 0.62), -18.0, -24.0, 0.96)
+        }
+        .BladeThrust => {
+            if c.weapon_controlled {
+                // Weapon wrist pinned tight at chest-line with locked 4-finger saber grip
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 0, math.Vec3.new(-0.15, 1.26, -0.35), math.Vec3.new(-0.24, -0.84, 0.48), 22.0, 0.0, 0.92)
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.22, 1.38, -0.36), math.Vec3.new(0.20, -0.76, 0.62), -18.0, -24.0, 0.96)
+            } else {
+                // Aggressive ECQC forward saber-thrust cycle driving blade straight toward defender's
+                // chest cleanly above the bottom subtitle bar with locked 4-finger grip.
+                let cyc = (0.5 - 0.5 * (t * 7.5).cos()).clamp(0.0, 1.0)
+                let r_thrust = math.Vec3.new(0.23, 1.38, -0.36).lerp(math.Vec3.new(0.18, 1.40, -0.45), cyc)
+                let l_check = math.Vec3.new(-0.15, 1.26, -0.35)
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 0, l_check, math.Vec3.new(-0.24, -0.84, 0.48), 22.0, 0.0, 0.92)
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 1, r_thrust, math.Vec3.new(0.20, -0.76, 0.62), -18.0, -24.0, 0.96)
+            }
+        }
+        .GroundMount => {
+            // Top-pressure ground entanglement adapting smoothly as player executes Modified Turkish Get-Up
+            let k = player_low.clamp(0.0, 1.0)
+            let cyc = (0.5 - 0.5 * (t * 5.2).cos()).clamp(0.0, 1.0)
+            let l_post = math.Vec3.new(-0.20, 1.32 - 0.54 * k, -0.46)
+            let r_hi = math.Vec3.new(0.22, 1.22 - 0.24 * k, -0.34)
+            let r_lo = math.Vec3.new(0.08, 1.18 - 0.50 * k, -0.56)
+            let r_goal = if c.weapon_controlled {
+                math.Vec3.new(0.30, 1.18 - 0.34 * k, -0.38)
+            } else {
+                r_hi.lerp(r_lo, cyc)
+            }
+            anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 0, l_post, .None, 0.84)
+            anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 1, r_goal, .None, 0.90)
+        }
+        .Disrupted => {
+            // Off-balanced defensive flail; when carrying a visible blade keep left guard tucked
+            // cleanly inward and right saber blade hand authoritative with locked 4-finger grip.
+            if c.blade_visible {
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 0, math.Vec3.new(-0.15, 1.26, -0.35), math.Vec3.new(-0.24, -0.84, 0.48), 22.0, 0.0, 0.92)
+                reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.23, 1.38, -0.37), math.Vec3.new(0.20, -0.76, 0.62), -18.0, -24.0, 0.96)
+            } else {
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 0, math.Vec3.new(-0.34, 1.40, -0.24), .None, 0.72)
+                anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.34, 1.38, -0.24), .None, 0.72)
+            }
+        }
+        _ => {}
+    }
+
+    // Whenever an active standing contact carries a visible blade in any other combat phase,
+    // keep left check hand tucked cleanly inward and right saber blade hand driving forward
+    // cleanly above subtitles with locked 4-finger grip.
+    if c.blade_visible && !(c.phase is .BladeDrawn | .BladeThrust | .Disrupted | .GroundMount | .Incapacitated | .Complying | .Retreating) {
+        reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 0, math.Vec3.new(-0.15, 1.26, -0.35), math.Vec3.new(-0.24, -0.84, 0.48), 22.0, 0.0, 0.92)
+        reach_arm_neutral_wrist(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.23, 1.38, -0.37), math.Vec3.new(0.20, -0.76, 0.62), -18.0, -20.0, 0.96)
+    }
+
+    // Apply geometry-derived anatomical MMA/wrestling finger conformations for ALL phases
+    // (including Approaching, Interviewing, Complying, Retreating -> .Relaxed, and covert
+    // EWO waistband tuck -> (.Relaxed, .CClamp)) so neither procedural nor adopted MPFB2
+    // characters ever display splayed mannequin/zombie claws.
+    let (l_shape, r_shape) = if (c.archetype is .EdgedWeaponPredator) && (c.phase is .Approaching | .Interviewing) && !c.blade_visible {
+        (HandShape.Relaxed, HandShape.CClamp)
+    } else if c.phase is .LungeClinch | .ClinchGrapple {
+        // Tight closed gripping clamps in clinch (zero splayed/open mannequin fingers in mid-air).
+        (HandShape.Fist, if c.blade_visible { HandShape.BladeGrip } else { HandShape.Fist })
+    } else {
+        contact_hand_shapes(c.phase, c.blade_visible)
+    }
+    shape_mma_hands(actor.cast.rig, mut actor.pose, mut actor.world, l_shape, r_shape)
+    if actor.skin.len() == actor.cast.rig.skin.len() {
+        actor.cast.rig.palette(actor.world, mut actor.skin)
+    }
+}
+
+/// Computes the exact world-space center of a contact's right fist palm directly from live
+/// `hand_r` + middle-finger MCP/PIP phalanges so both procedural `look real` rigs and adopted
+/// MPFB2 T-pose `.glb` rigs anchor the 23 cm blade cleanly inside the closed grip cavity.
+pub fn contact_blade_palm(actor: cast.Actor) -> math.Vec3 {
+    let rig = actor.cast.rig
+    let h_raw = rig.of(anim.HAND + anim.RIGHT)
+    let m_raw = rig.digits[1][6]
+    let p_raw = rig.digits[1][7]
+    if h_raw >= 0 && m_raw >= 0 {
+        let hw = actor.world[h_raw.to_u64()].p
+        let mw = actor.world[m_raw.to_u64()].p
+        let palm_local = hw.lerp(mw, 0.72)
+        if p_raw >= 0 {
+            let pw = actor.world[p_raw.to_u64()].p
+            return actor.at().point(palm_local.lerp(pw, 0.28))
+        }
+        return actor.at().point(palm_local)
+    }
+    actor.joint("grip_r").p
+}
+
+/// Computes the world-space transform for `knife.txt` seated inside the attacker's right fist
+/// by delegating directly to the pure-geometry `solve_blade_grip_xform` single source of truth.
+pub fn contact_blade_transform(actor: cast.Actor, c: ContactState) -> math.Mat4 {
+    solve_blade_grip_xform(actor.cast.rig, actor.world, actor.at().to_mat4(), c.phase is .GroundMount)
+}

@@ -1,0 +1,181 @@
+namespace foliage
+
+/// A rolling land without an end, a road along it, and a house.
+fn wild_ground(x: f32, z: f32) -> Soil {
+    let (a, b) = ((x * 0.021).sin(), (z * 0.017).cos())
+    Soil { y: 20.0 + 12.0 * a * b, up: 1.0 / (1.0 + 0.05 * a * a + 0.05 * b * b).sqrt(), kind: if (x * 0.05).sin() > 0.9 { geo.ROCK } else { geo.GRASS }, room: std.f32.min((z - 30.0 * (x * 0.01).sin()).abs() - 2.0, (x + 70.0).hypot(z - 40.0) - 9.0), share: if x > 400.0 { 0.3 } else { 1.0 } }
+}
+fn wild_plan() -> Planting {
+    Planting {
+        seed: 7
+        kinds: [oak().kind(), spruce().kind(), fern().kind(), bush().kind()]
+        rules: [
+            Rule { species: [Share { species: 0 }, Share { species: 1, weight: 0.4 }], spacing: 5.0, bare: 0.3, patch: 60.0, verge: 2.0, fade: 5.0, height_max: 30.0 }
+            Rule { species: [Share { species: 3 }], spacing: 3.0, density: 0.4, clear: 1.2 }
+            Rule { species: [Share { species: 2 }], spacing: 0.9, near: 0, near_max: 5.0, clear: 0.5 }
+        ]
+    }
+}
+/// Plants the four squares of 64 m round a corner of the world, in the order given, `most` places a step.
+fn four(order: [u64], most: u32, rules: [u64]) -> Woods {
+    let w = Woods.new(wild_plan(), Changes {})
+    for k in order {
+        let s = w.sow(Area.square(-64.0 + (k % 2).to_f32() * 64.0, -64.0 + (k / 2).to_f32() * 64.0, 64.0), rules)
+        while !s.step(w, most, { x, z, _r => wild_ground(x, z) }) {}
+        assert w.put(k, s)
+    }
+    w
+}
+fn alive(w: Woods) -> Vec<Stem> { w.near(0.0, 0.0, 100000.0) }
+fn alike(a: [Stem], b: [Stem]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id || a[i].species != b[i].species || a[i].pos != b[i].pos || a[i].yaw != b[i].yaw || a[i].scale != b[i].scale { return false } }
+    true
+}
+/// What the card gets for every living plant, by id.
+fn on_card(w: Woods) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    for k in w.plots.keys_view() { if w.plots.get_view(k) is .Some(p) { for i in 0..p.stems.len() { if p.stems[i].scale > 0.0 { out.push((p.stems[i].id, p.words[i * 4 + 3])) } } } }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+test "squares of an endless land made in any order fit together" {
+    let a = four([0, 1, 2, 3], 1000000, [0, 1, 2])
+    let b = four([3, 1, 0, 2], 37, [0, 1, 2])
+    assert alike(alive(a), alive(b)) && on_card(a) == on_card(b)
+    // One square as large as the four has the same plants, and so have trees and ferns planted apart.
+    let c = Woods.new(wild_plan(), Changes {})
+    let s = c.sow(Area.square(-64.0, -64.0, 128.0), [0, 1, 2])
+    while !s.step(c, 5000, { x, z, _r => wild_ground(x, z) }) {}
+    assert c.put(9, s)
+    assert alike(alive(a), alive(c)) && on_card(a) == on_card(c)
+    let d = four([2, 3, 0, 1], 500, [0])
+    for k in 0..4u64 {
+        let s = d.sow(Area.square(-64.0 + (k % 2).to_f32() * 64.0, -64.0 + (k / 2).to_f32() * 64.0, 64.0), [2, 1])
+        while !s.step(d, 500, { x, z, _r => wild_ground(x, z) }) {}
+        assert d.put(10 + k, s)
+    }
+    assert alike(alive(a), alive(d)) && on_card(a) == on_card(d)
+    assert alive(a).len() > 2000
+}
+test "rules hold across the edge of a square" {
+    let w = four([2, 0, 3, 1], 1000, [0, 1, 2])
+    let all = alive(w)
+    let n: [u64; 3] = [0; 3]
+    for p in all {
+        n[p.rule()] += 1
+        let q = w.plan.rules[p.rule()]
+        let g = wild_ground(p.pos.x, p.pos.z)
+        assert p.pos.y == g.y && g.kind == geo.GRASS && g.room >= q.verge
+        let host = false
+        for o in w.near(p.pos.x, p.pos.z, 5.0) {
+            let d = (o.pos.x - p.pos.x).hypot(o.pos.z - p.pos.z)
+            if o.rule() == p.rule() && o.id != p.id { assert d > q.spacing * 0.9999 }
+            if o.rule() < p.rule() { assert d >= q.clear }
+            if o.rule() == 0 { host = true }
+        }
+        // Whoever stands under it may be beyond the last square.
+        if p.rule() == 2 && p.pos.x.abs() < 58.0 && p.pos.z.abs() < 58.0 { assert host }
+        assert (w.find(p.id) ?? all[0]).pos == p.pos
+    }
+    assert n[0] > 100 && n[1] > 50 && n[2] > 2000
+}
+test "ground is never asked beyond its reach" {
+    let w = Woods.new(wild_plan(), Changes {})
+    for rules in [[0u64], [2u64]] {
+        let far = w.plan.reach(rules)
+        assert far < 80.0
+        let a = Area.square(1024.0, -4096.0, 64.0)
+        let s = w.sow(a, rules)
+        while !s.step(w, 1000, { x, z, _r =>
+            assert a.away(x, z) <= far
+            wild_ground(x, z)
+        }) {}
+        assert s.asked > 100
+    }
+}
+test "what was felled, cleared and planted lasts when its square goes and comes" {
+    let w = four([0, 1, 2, 3], 1000, [0, 1, 2])
+    let whole = alive(w).len()
+    // One under way while the changes are made.
+    let late = w.sow(Area.square(-64.0, -64.0, 64.0), [0, 1, 2])
+    while late.stage < 3 { let _ = late.step(w, 1000) { x, z, _r => wild_ground(x, z) } }
+    let trees = [p for p in w.near(-5.0, -5.0, 40.0) if p.rule() == 0]
+    assert trees.len() > 20
+    for i in 0..trees.len() { if i % 3 == 0 { assert w.fell(trees[i].id).is_some() && w.fell(trees[i].id).is_none() } }
+    let own = w.add(0, 1, math.Vec3.new(-3.0, 20.0, -3.0), 0.0, 1.0)
+    let two = w.add(0, 0, math.Vec3.new(20.0, 20.0, 1.0), 0.0, 1.0)
+    w.clear(20.0, 0.0, 9.0)
+    assert w.find(own).is_some() && w.find(two).is_none() && w.near(20.0, 0.0, 8.9).len() == 0
+    let mine = w.add(0, 0, math.Vec3.new(21.0, 20.0, 1.0), 0.0, 1.0)
+    assert w.trunks(21.0, 1.0, 1.0).len() == 1 && w.near(20.0, 0.0, 8.9).len() == 1
+    let (now, card) = (alive(w), on_card(w))
+    assert now.len() < whole
+    while !late.step(w, 1000, { x, z, _r => wild_ground(x, z) }) {}
+    assert w.put(0, late)
+    assert alike(alive(w), now) && on_card(w) == card
+    // The same from nothing but what is saved.
+    let v = Woods.new(wild_plan(), Changes { felled: w.log.felled.clone(), planted: w.log.planted.clone(), cleared: w.log.cleared.clone() })
+    for k in [1u64, 3, 2, 0] {
+        let s = v.sow(Area.square(-64.0 + (k % 2).to_f32() * 64.0, -64.0 + (k / 2).to_f32() * 64.0, 64.0), [0, 1, 2])
+        while !s.step(v, 700, { x, z, _r => wild_ground(x, z) }) {}
+        assert v.put(k, s)
+    }
+    assert alike(alive(v), now) && on_card(v) == card
+    assert w.fell(mine).is_some() && w.near(20.0, 0.0, 8.9).len() == 0 && w.log.planted.len() == 1
+    for k in 0..4u64 { assert w.drop(k) && !w.drop(k) }
+    assert w.count() == (0, 0)
+}
+test "many squares at once are the same as one after the other" {
+    provide { std.tasks.PoolTasks } {
+        let w = Woods.new(wild_plan(), Changes {})
+        let jobs = [w.sow(Area.square(-64.0 + (k % 2).to_f32() * 64.0, -64.0 + (k / 2).to_f32() * 64.0, 64.0), [0, 1, 2]) for k in 0..4u64]
+        par.chunks(mut jobs, 1) { _i, mut c => while !c[0].step(w, 100000, { x, z, _r => wild_ground(x, z) }) {} }
+        let k: u64 = 0
+        for j in move jobs {
+            assert w.put(k, j)
+            k += 1
+        }
+        assert on_card(w) == on_card(four([0, 1, 2, 3], 1000, [0, 1, 2]))
+    }
+}
+test "shade is even across the origin and across edges, and is that of the crowns" {
+    let w = four([0, 1, 2, 3], 5000, [0, 1, 2])
+    let (dark, light): (f32, f32) = (0.0, 1.0)
+    for j in -20i32..20 { for i in -200i32..200 {
+        let (x, z) = (i.to_f32() * 0.3, j.to_f32() * 3.0 + 0.1)
+        let (a, b) = (w.cover_at(x, z), w.cover_at(x + 0.02, z))
+        // Cells are 6 m wide, so 2 cm change nearly nothing, also where the sign changes or another square begins.
+        assert (a - b).abs() < 0.01 && a >= 0.0 && a <= 1.0
+        dark = std.f32.max(dark, a)
+        light = std.f32.min(light, a)
+    } }
+    assert dark > 0.6 && light < 0.1
+    // Dark places have trees about them, light ones none.
+    for j in -9i32..=9 { for i in -9i32..=9 {
+        let (x, z) = (i.to_f32() * 6.0 + 3.0, j.to_f32() * 6.0 + 3.0)
+        let trees: u64 = 0
+        for p in w.near(x, z, 9.0) { if p.rule() == 0 { trees += 1 } }
+        if w.cover_at(x, z) > 0.5 { assert trees > 0 }
+        if trees >= 7 { assert w.cover_at(x, z) > 0.3 }
+    } }
+}
+
+test "ninety kilometres out squares still fit together and plants keep their distance" {
+    let all: Vec<Vec<Stem>> = []
+    for (order, most) in [([0u64, 1, 2, 3], 100000u32), ([2, 3, 1, 0], 61)] {
+        let w = Woods.new(wild_plan(), Changes {})
+        for k in order {
+            let s = w.sow(Area.square(90048.0 + (k % 2).to_f32() * 64.0, -90048.0 + (k / 2).to_f32() * 64.0, 64.0), [0, 1])
+            while !s.step(w, most, { x, z, _r => wild_ground(x, z) }) {}
+            assert w.put(k, s)
+        }
+        all.push(w.near(90112.0, -89984.0, 200.0))
+    }
+    assert alike(all[0], all[1])
+    let trees = [s for s in all[0] if s.rule() == 0]
+    assert trees.len() > 20
+    // A number of 32 bits is right to 8 mm out there.
+    for i in 0..trees.len() { for j in 0..i { assert (trees[i].pos.x - trees[j].pos.x).hypot(trees[i].pos.z - trees[j].pos.z) > 5.0 - 0.05 } }
+}

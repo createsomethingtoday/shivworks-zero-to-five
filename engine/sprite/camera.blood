@@ -1,0 +1,119 @@
+namespace sprite
+
+/// What of the world is on the screen. World units are art pixels, y down.
+@derive(Copy) pub struct View {
+    /// World position of the picture's top left corner, on a whole unit in pixel mode.
+    pub left: f32 = 0.0
+    pub top: f32 = 0.0
+    /// World units across and down the picture.
+    pub w: f32 = 320.0
+    pub h: f32 = 180.0
+    /// Screen pixels per world unit.
+    pub scale: f32 = 4.0
+    pub pixel: bool = true
+    pub glide: bool = false
+    /// Pixels of the picture per world unit, 0 for as many as the mode asks for. Less than `scale` with `Camera.share`; the rest is enlargement.
+    fine: f32 = 0.0
+    /// How much of the first world unit lies off the screen, in pixel mode.
+    fx: f32 = 0.0
+    fy: f32 = 0.0
+    sw: f32 = 1280.0
+    sh: f32 = 720.0
+}
+/// A camera that follows, stays inside the level and shakes. Step it in the fixed tick.
+@derive(Copy) pub struct Camera {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// The least world to show; the rest of the screen shows more. In pixel mode the scale is a whole number.
+    pub min_w: f32 = 256.0
+    pub min_h: f32 = 180.0
+    /// 2 shows everything twice as large.
+    pub zoom: f32 = 1.0
+    /// Draw at one pixel per art pixel, then enlarge by a whole number.
+    pub pixel: bool = true
+    /// In pixel mode: everything moves by pixels of the screen, not by whole art pixels. While the camera moves, far layers and the hero then
+    /// glide instead of trembling by one art pixel. The art stays sharp, but it is drawn at the full size of the screen, which costs more.
+    pub glide: bool = false
+    /// Give it `app.Quality.scale`: the share of the screen's width and height that gliding or smooth art is drawn at. Pixel art keeps its size and its sharp edges:
+    /// things then glide in steps of a half or a third of an art pixel, or of a whole one, whichever comes nearest. The camera glides as before.
+    pub share: f32 = 1.0
+    /// The picture shows nothing outside this, unless this is smaller than the picture: then it lies in the middle, see `fill`. No size means no bounds.
+    pub bounds: ui.Rect = ui.Rect {}
+    /// Comes closer than `min_w` and `min_h` ask for, where the bounds would not fill the screen.
+    pub fill: bool = false
+    /// The target may move this far from the middle before the camera follows.
+    pub slack_x: f32 = 16.0
+    pub slack_y: f32 = 24.0
+    /// Shake from 0 to 1. It fades by itself.
+    pub trauma: f32 = 0.0
+    /// Largest shake, in world units. Set it to 0 for reduced motion.
+    pub shake: f32 = 6.0
+    ticks: u32 = 0
+}
+/// Moves towards a target; `quick` is how much of the way is covered in a second (4 is gentle, 12 is tight).
+pub fn Camera.follow(mut c: Camera, x: f32, y: f32, quick: f32, dt: f32) {
+    let k = 1.0 - (-quick * dt).exp()
+    let (dx, dy) = (x - c.x, y - c.y)
+    c.x += (dx - dx.clamp(-c.slack_x, c.slack_x)) * k
+    c.y += (dy - dy.clamp(-c.slack_y, c.slack_y)) * k
+    c.trauma = std.f32.max(c.trauma - dt * 1.6, 0.0)
+    c.ticks += 1
+}
+/// Adds shake: 0.2 for a landing, 0.6 for a blast.
+pub fn Camera.kick(mut c: Camera, amount: f32) { c.trauma = std.f32.min(c.trauma + amount, 1.0) }
+/// The view for a screen of `w` x `h` pixels, inside the bounds and with shake.
+pub fn Camera.view(c: Camera, w: u32, h: u32) -> View {
+    let (sw, sh) = (w.to_f32(), h.to_f32())
+    let fit = std.f32.min(sw / c.min_w, sh / c.min_h) * c.zoom
+    let scale = if c.pixel { std.f32.max((fit + 0.01).floor(), 1.0) } else { fit }
+    if c.fill && c.bounds.w > 0.0 && c.bounds.h > 0.0 {
+        let least = std.f32.max(sw / c.bounds.w, sh / c.bounds.h)
+        scale = std.f32.max(scale, if c.pixel { least.ceil() } else { least })
+    }
+    let (vw, vh) = (sw / scale, sh / scale)
+    let t = c.ticks.to_i32()
+    let k = c.trauma * c.trauma * c.shake
+    let x = c.x + (smooth(t, 1) * 2.0 - 1.0) * k
+    let y = c.y + (smooth(t, 2) * 2.0 - 1.0) * k
+    let b = c.bounds
+    if b.w > 0.0 { x = if b.w <= vw { b.cx() } else { x.clamp(b.x + vw * 0.5, b.right() - vw * 0.5) } }
+    if b.h > 0.0 { y = if b.h <= vh { b.cy() } else { y.clamp(b.y + vh * 0.5, b.bottom() - vh * 0.5) } }
+    let (l, u) = (x - vw * 0.5, y - vh * 0.5)
+    if !c.pixel { return View { left: l, top: u, w: vw, h: vh, scale, fine: scale * c.share.clamp(0.1, 1.0), pixel: false, sw, sh } }
+    if c.glide {
+        let (x, y, f) = ((l * scale).round() / scale, (u * scale).round() / scale, steps(scale, c.share))
+        if f == scale { return View { left: x, top: y, w: vw, h: vh, scale, fine: f, glide: true, sw, sh } }
+        // As without gliding, only finer: drawn from a whole pixel of the picture on, one more than fits, and the rest of the way is left to the enlargement.
+        let (a, b) = ((x * f + 0.001).floor() / f, (y * f + 0.001).floor() / f)
+        return View { left: a, top: b, w: ((vw * f - 0.001).ceil() + 1.0) / f, h: ((vh * f - 0.001).ceil() + 1.0) / f, scale, fine: f, glide: true, fx: x - a, fy: y - b, sw, sh }
+    }
+    View { left: l.floor(), top: u.floor(), w: vw.ceil() + 1.0, h: vh.ceil() + 1.0, scale, fine: 1.0, pixel: true, fx: l - l.floor(), fy: u - u.floor(), sw, sh }
+}
+/// The whole number of pixels per art pixel that divides `scale` and comes nearest to this share of it.
+fn steps(scale: f32, share: f32) -> f32 {
+    let n = scale.to_u32()
+    let best = n
+    for d in 1..n {
+        let k = n - d
+        // Nearest by ratio, not by difference.
+        if n % k == 0 && (k * best).to_f32().sqrt() > scale * share { best = k }
+    }
+    best.to_f32()
+}
+/// Pixels of the picture per world unit: what glides stands on whole ones, counted from `left` and `top`.
+pub fn View.grain(v: View) -> f32 { if v.fine > 0.0 { v.fine } else if v.pixel && !v.glide { 1.0 } else { v.scale } }
+/// The middle of the screen, in the world.
+pub fn View.middle(v: View) -> (f32, f32) { if v.glide { (v.left + v.fx + v.sw / v.scale * 0.5, v.top + v.fy + v.sh / v.scale * 0.5) } else { (v.left + v.w * 0.5, v.top + v.h * 0.5) } }
+/// Noise that changes smoothly over three ticks.
+fn smooth(t: i32, seed: u32) -> f32 { std.f32.lerp(noise(t / 3, 0, seed), noise(t / 3 + 1, 0, seed), (t % 3).to_f32() / 3.0) }
+/// Screen pixel of a world point, for interface drawn over the game.
+pub fn View.to_screen(v: View, x: f32, y: f32) -> (f32, f32) { ((x - v.left - v.fx) * v.scale, (y - v.top - v.fy) * v.scale) }
+/// World point under a screen pixel, for mouse and touch.
+pub fn View.to_world(v: View, x: f32, y: f32) -> (f32, f32) { (x / v.scale + v.left + v.fx, y / v.scale + v.top + v.fy) }
+/// How the points of the art lie on the screen: how many pixels each covers, and where the first whole one begins. For `mat.Screen.upload_flat`.
+pub fn View.points(v: View) -> [f32; 3] {
+    let k = v.scale.max(1.0)
+    let (x, y) = (v.to_screen(v.left.floor(), v.top.floor()).0, v.to_screen(v.left.floor(), v.top.floor()).1)
+    [k, (x - (x / k).floor() * k).round(), (y - (y / k).floor() * k).round()]
+}
+pub fn View.sees(v: View, r: ui.Rect) -> bool { r.right() >= v.left && r.x <= v.left + v.w && r.bottom() >= v.top && r.y <= v.top + v.h }

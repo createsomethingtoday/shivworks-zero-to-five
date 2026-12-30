@@ -1,0 +1,62 @@
+namespace gltf
+
+priv fn stood(x: f32) -> math.Mat4 { math.Mat4.from_translation(math.Vec3.new(x, 0.0, 0.0)) }
+/// A lantern of two parts, as a recipe makes it: glass in a frame.
+priv fn lantern() -> geo.Model {
+    let m = geo.Model { name: "lantern", meshes: [geo.box(math.Vec3.new(0.3, 0.5, 0.3)), geo.sphere(0.1, 8)], materials: [geo.Material { albedo: math.Vec3.new(0.5, 0.4, 0.2) }, geo.Material { emissive: math.Vec3.new(4.0, 3.0, 1.0) }], material_names: ["brass", "glass"] }
+    m.meshes[1].material = 1
+    m.nodes = [geo.Node { name: "frame", local: math.Transform.IDENTITY, mesh: 0 }, geo.Node { name: "flame", parent: 0, local: math.Transform.from_translation(math.Vec3.new(0.0, 0.1, 0.0)), mesh: 1 }]
+    m
+}
+test "things on a stage keep names, parents and pivots, and a model that stands often is there once" {
+    let s = Stage {}
+    s.model.name = "street"
+    let post = s.node("post", -1, stood(5.0))
+    let _ = s.show(7, lantern(), "lantern", post, math.Mat4.from_translation(math.Vec3.new(0.0, 3.0, 0.0)))
+    for x in [10.0f32, 15.0] { let _ = s.show(7, lantern(), "lantern", -1, stood(x)) }
+    assert s.model.meshes.len() == 2 && s.model.materials.len() == 2
+    // In another colour its meshes are there twice, their corners once.
+    let plain = s.write()?.len()
+    let _ = s.show(7, lantern(), "red", -1, stood(20.0), math.Vec3.new(1.0, 0.25, 0.25))
+    assert s.model.meshes.len() == 4 && s.model.materials.len() == 4
+    s.light(Light { name: "bulb", node: 0, kind: .Point, pos: math.Vec3.ZERO, dir: math.Vec3.NEG_Y, color: math.Vec3.new(8.0, 4.0, 2.0), power: 1.0, cone: 0.0, range: 9.0 }, post, math.Mat4.from_translation(math.Vec3.new(0.0, 3.1, 0.0)))
+    let spot = math.Mat4.from_rotation_translation(math.Quat.from_rotation_arc(math.Vec3.NEG_Z, math.Vec3.NEG_Y), math.Vec3.new(1.0, 4.0, 2.0))
+    s.light(Light { name: "stage light", node: 0, kind: .Spot, pos: math.Vec3.ZERO, dir: math.Vec3.NEG_Y, color: math.Vec3.ONE, power: 30.0, cone: 0.5 }, -1, spot)
+    let file = s.write()?
+    assert file.len() < plain + 2600
+    assert report(check(file, [])) == ""
+    let r = read(file, Options {})?
+    assert r.model.name == "street" && r.warnings.is_empty()
+    let hung = for n in r.model.nodes { if n.name == "lantern" && n.parent >= 0 { break r.model.nodes[n.parent.to_u64()].name.clone() } } else { "" }
+    assert hung == "post"
+    let flames = [g.bounds().center() for g in baked(r.model) if g.name == "flame"]
+    assert flames.len() == 4
+    for x in [5.0f32, 10.0, 15.0, 20.0] { assert flames.any { p => (p.x - x).abs() < 0.001 && (p.y - (if x == 5.0 { 3.1 } else { 0.1 })).abs() < 0.001 } }
+    assert r.model.materials.any { k => (k.albedo.y - 0.1).abs() < 0.001 }
+    assert r.lights.len() == 2
+    let (a, b) = (r.lights[0].clone(), r.lights[1].clone())
+    assert a.name == "bulb" && a.kind == .Point && a.pos.distance(math.Vec3.new(5.0, 3.1, 0.0)) < 0.001 && (a.power - 8.0).abs() < 0.001 && (a.color.y - 0.5).abs() < 0.001 && a.range == 9.0
+    assert b.kind == .Spot && b.dir.distance(math.Vec3.NEG_Y) < 0.001 && b.power == 30.0 && (b.cone - 0.5).abs() < 0.001 && b.range == 0.0
+}
+priv fn refused(m: geo.Model, lights: [Light]) -> str {
+    let _ = write_lit(m, lights) catch { e => return e.message }
+    ""
+}
+test "a light needs a node of its own" {
+    let m = lantern()
+    let l = Light { name: "a", node: 1, kind: .Point, pos: math.Vec3.ZERO, dir: math.Vec3.NEG_Y, color: math.Vec3.ONE, power: 1.0, cone: 0.0 }
+    assert refused(m, [Light { node: 9, ..l.clone() }]).contains("does not exist")
+    assert refused(m, [l.clone(), l.clone()]).contains("one already")
+    assert refused(m, [l]) == ""
+}
+test "a dark ground under a bright grain keeps its colour: vertex colours take what the picture has no room for" {
+    let m = geo.Model { name: "ground", meshes: [geo.box(math.Vec3.ONE)], materials: [geo.Material { albedo: math.Vec3.splat(5.0), albedo_tex: 0 }], textures: [geo.Image { w: 2, h: 1, pixels: [100, 100, 100, 255, 200, 200, 200, 255] }] }
+    for _i in 0..m.meshes[0].vertex_count() { for c in [0.05f32, 0.1, 0.02, 1.0] { m.meshes[0].color.push(c) } }
+    within_white(mut m)
+    let k = m.materials[0].albedo
+    let pixel = m.textures[0].pixels[4].to_f32()
+    let shown = k.y * m.meshes[0].color[1] * std.f32.pow(pixel / 255.0, 2.2)
+    let meant = 5.0f32 * 0.1 * std.f32.pow(200.0f32 / 255.0, 2.2)
+    assert (shown - meant).abs() < meant * 0.02
+    assert (m.meshes[0].color[1] / m.meshes[0].color[0] - 2.0).abs() < 0.01
+}

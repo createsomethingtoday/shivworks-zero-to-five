@@ -1,0 +1,249 @@
+namespace kit
+
+// Ground in flat facets, `terrain facets=4`: a few large triangles instead of a smooth land. Everything else stands and walks on the very same planes.
+
+/// A triangle of the ground, and the facet it is a part of.
+@derive(Copy) struct Shard { a: u32, b: u32, c: u32, facet: u32 }
+struct Facets { p: Vec<math.Vec3> = [], t: Vec<Shard> = [], facets: u32 = 0 }
+
+/// Lays facets about as wide as `land.facets` over the ground, smaller ones where water is dug into it, and puts the samples of `g` onto them.
+fn Facets.of(mut g: geo.Heights, land: Land, basins: [Basin]) -> Facets {
+    let o = Facets {}
+    let n = (land.size / land.facets.max(g.cell * 2.0)).round().clamp(2.0, 192.0).to_u32()
+    let side = land.size / n.to_f32()
+    for j in 0..=n { for i in 0..=n {
+        // Pushed about, so that nobody sees a grid; what lies on the rim stays there.
+        let (x, z) = (if i == 0 || i == n { 0.0 } else { scene.chance(i, j, land.seed + 91) - 0.5 }, if j == 0 || j == n { 0.0 } else { scene.chance(i, j, land.seed + 92) - 0.5 })
+        let q = math.Vec3.new(g.origin_x + (i.to_f32() + x * 0.46) * side, 0.0, g.origin_z + (j.to_f32() + z * 0.46) * side)
+        q.y = g.height(q.x, q.z)
+        o.p.push(q)
+    } }
+    for j in 0..n { for i in 0..n {
+        let a = j * (n + 1) + i
+        let (b, c, d) = (a + 1, a + n + 1, a + n + 2)
+        // The fold runs where the ground differs less.
+        let (up, down) = ((o.p[a.to_u64()].y - o.p[d.to_u64()].y).abs(), (o.p[b.to_u64()].y - o.p[c.to_u64()].y).abs())
+        if up < down || up == down && scene.chance(i, j, land.seed + 93) < 0.5 {
+            o.t.push(Shard { a, b: c, c: d, facet: 0 })
+            o.t.push(Shard { a, b: d, c: b, facet: 0 })
+        } else {
+            o.t.push(Shard { a, b: c, c: b, facet: 0 })
+            o.t.push(Shard { a: b, b: c, c: d, facet: 0 })
+        }
+    } }
+    o.refine() { mid, long => basins.any { b => long > (b.half.x.min(b.half.y) * 0.5).max(1.0) && b.half.x.max(b.half.y) < land.size * 0.4 && (mid.x - b.at.x).abs() < b.half.x * 1.2 + long && (mid.z - b.at.z).abs() < b.half.y * 1.2 + long } }
+    for i in (n + 1) * (n + 1)..o.p.len().to_u32() { o.p[i.to_u64()].y = g.height(o.p[i.to_u64()].x, o.p[i.to_u64()].z) }
+    for i in 0..o.t.len() { o.t[i].facet = i.to_u32() }
+    o.facets = o.t.len().to_u32()
+    for t in o.t { o.press(mut g, t) }
+    o
+}
+/// Puts the samples of the map that lie in a triangle onto its plane.
+fn Facets.press(o: Facets, mut g: geo.Heights, t: Shard) {
+    let (a, b, c) = (o.p[t.a.to_u64()], o.p[t.b.to_u64()], o.p[t.c.to_u64()])
+    let twice = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
+    if twice == 0.0 { return }
+    let last = (g.n - 1).to_f32()
+    let (i0, i1) = (((a.x.min(b.x).min(c.x) - g.origin_x) / g.cell).floor().clamp(0.0, last).to_u32(), ((a.x.max(b.x).max(c.x) - g.origin_x) / g.cell).ceil().clamp(0.0, last).to_u32())
+    let (j0, j1) = (((a.z.min(b.z).min(c.z) - g.origin_z) / g.cell).floor().clamp(0.0, last).to_u32(), ((a.z.max(b.z).max(c.z) - g.origin_z) / g.cell).ceil().clamp(0.0, last).to_u32())
+    for j in j0..=j1 { for i in i0..=i1 {
+        let (x, z) = (g.origin_x + i.to_f32() * g.cell - a.x, g.origin_z + j.to_f32() * g.cell - a.z)
+        let (u, v) = ((x * (c.z - a.z) - (c.x - a.x) * z) / twice, ((b.x - a.x) * z - x * (b.z - a.z)) / twice)
+        if u > -0.001 && v > -0.001 && u + v < 1.001 { g.h[(j * g.n + i).to_u64()] = a.y + (b.y - a.y) * u + (c.y - a.y) * v }
+    } }
+}
+/// Metres of an edge on the plane, squared.
+fn Facets.edge(o: Facets, a: u32, b: u32) -> f32 {
+    let (p, q) = (o.p[a.to_u64()], o.p[b.to_u64()])
+    (p.x - q.x) * (p.x - q.x) + (p.z - q.z) * (p.z - q.z)
+}
+fn both(a: u32, b: u32) -> u64 { std.num.min(a, b).to_u64() << 32 | std.num.max(a, b).to_u64() }
+fn longer(p: (f32, u64), q: (f32, u64)) -> bool { p.0 > q.0 || p.0 == q.0 && p.1 > q.1 }
+/// The triangle turned so that its longest edge comes first. Of two as long both neighbours take the same one.
+fn Facets.turned(o: Facets, t: Shard) -> Shard {
+    let (x, y, z) = ((o.edge(t.a, t.b), both(t.a, t.b)), (o.edge(t.b, t.c), both(t.b, t.c)), (o.edge(t.c, t.a), both(t.c, t.a)))
+    if longer(x, y) && longer(x, z) { t } else if longer(y, z) { Shard { a: t.b, b: t.c, c: t.a, facet: t.facet } } else { Shard { a: t.c, b: t.a, c: t.b, facet: t.facet } }
+}
+/// Halves triangles at their longest edge while `more(middle, metres of that edge)` says so, and with them every neighbour that would else have a corner in
+/// the middle of an edge. (Rivara 1984.) New points lie on the old edges.
+fn Facets.refine(mut o: Facets, more: |math.Vec3, f32| -> bool from {}) {
+    for _round in 0..24u32 {
+        let cut: Map<u64, u32> = Map.new()
+        o.t = [o.turned(t) for t in o.t]
+        let open: Vec<(u32, u32)> = []
+        for t in o.t {
+            let mid = o.p[t.a.to_u64()].add(o.p[t.b.to_u64()]).add(o.p[t.c.to_u64()]).scale(1.0 / 3.0)
+            if more(mid, o.edge(t.a, t.b).sqrt()) && !cut.contains(both(t.a, t.b)) { cut.insert(both(t.a, t.b), 0) }
+        }
+        if cut.len() == 0 { return }
+        let grew = true
+        while grew {
+            grew = false
+            for t in o.t { if !cut.contains(both(t.a, t.b)) && (cut.contains(both(t.b, t.c)) || cut.contains(both(t.c, t.a))) {
+                cut.insert(both(t.a, t.b), 0)
+                grew = true
+            } }
+        }
+        for e in cut.keys_view().to_vec() {
+            open.push(((e >> 32).to_u32(), (e & 0xffffffff).to_u32()))
+            cut.insert(e, (o.p.len() + open.len() - 1).to_u32())
+        }
+        for e in open { o.p.push(o.p[e.0.to_u64()].add(o.p[e.1.to_u64()]).scale(0.5)) }
+        let next: Vec<Shard> = []
+        for t in o.t {
+            let .Some(m) = cut.lookup(both(t.a, t.b)) else {
+                next.push(t)
+                continue
+            }
+            for q in [Shard { a: t.b, b: t.c, c: m, facet: t.facet }, Shard { a: t.c, b: t.a, c: m, facet: t.facet }] {
+                if cut.lookup(both(q.a, q.b)) is .Some(k) {
+                    next.push(Shard { a: q.a, b: k, c: m, facet: q.facet })
+                    next.push(Shard { a: k, b: q.b, c: m, facet: q.facet })
+                } else { next.push(q) }
+            }
+        }
+        o.t = move next
+    }
+}
+/// The ground to look at: every facet has one colour. Where paths run it is cut finer, without leaving its planes, so that their edges stay where they are.
+fn Facets.meshes(mut o: Facets, a: math.Vec3, b: math.Vec3, trails: [Trail]) -> (geo.Mesh, geo.Mesh) {
+    let looks: Vec<(math.Vec3, math.Vec3)> = [o.look(t, a, b) for t in o.t]
+    if trails.len() > 0 { o.refine() { mid, long => trails.any { t => long > (t.width * 0.3).clamp(0.35, 1.2) && t.off(mid) < t.width * 0.5 + 0.6 + long } } }
+    let m = geo.Mesh { name: "ground" }
+    for t in o.t {
+        let (n, c) = looks[t.facet.to_u64()]
+        let v = m.pos.len().to_u32() / 3
+        for k in [t.a, t.b, t.c] {
+            let p = o.p[k.to_u64()]
+            let _ = m.add(p, n, p.x, p.z)
+            for x in [c.x, c.y, c.z, 1.0f32] { m.color.push(x) }
+        }
+        m.tri(v, v + 1, v + 2)
+    }
+    if trails.len() == 0 { return (m, geo.Mesh { name: "ground" }) }
+    let (over, bare) = part_paths(m, trails, 0.0)
+    // Trodden ground has the second colour, a little uneven from facet to facet.
+    for v in 0..bare.vertex_count() {
+        let c = b.scale(0.9 + 0.2 * scene.chance((bare.nrm[v * 3] * 4096.0 + 8192.0).to_u32(), (bare.nrm[v * 3 + 2] * 4096.0 + 8192.0).to_u32(), 94))
+        for (x, k) in [(c.x, 0u64), (c.y, 1u64), (c.z, 2u64)] { bare.color[v * 4 + k] = x }
+    }
+    (over, bare)
+}
+/// Which way a facet looks, and its colour.
+fn Facets.look(o: Facets, t: Shard, a: math.Vec3, b: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let (p, q, r) = (o.p[t.a.to_u64()], o.p[t.b.to_u64()], o.p[t.c.to_u64()])
+    let n = q.sub(p).cross(r.sub(p)).normalize_or_zero()
+    (n, ground_color(p.add(q).add(r).scale(1.0 / 3.0), n, a, b, []))
+}
+/// One mesh of two.
+fn fused(move a: geo.Mesh, b: geo.Mesh) -> geo.Mesh {
+    let from = a.vertex_count().to_u32()
+    for x in b.pos { a.pos.push(x) }
+    for x in b.nrm { a.nrm.push(x) }
+    for x in b.uv { a.uv.push(x) }
+    for x in b.color { a.color.push(x) }
+    for i in b.idx { a.idx.push(from + i) }
+    a
+}
+
+/// Square metres of a mesh, seen from above.
+fn spread(m: geo.Mesh) -> f64 {
+    let sum: f64 = 0.0
+    for t in 0..m.idx.len() / 3 {
+        let (a, b, c) = (m.at(m.idx[t * 3].to_u64()), m.at(m.idx[t * 3 + 1].to_u64()), m.at(m.idx[t * 3 + 2].to_u64()))
+        sum += ((b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)).to_f64() * 0.5
+    }
+    sum
+}
+test "ground in facets: no gaps, all of it looks up, feet are on what is seen, and a pond keeps its depth" {
+    let land = Land { on: true, size: 80.0, relief: 9.0, scale: 24.0, flat: 6.0, seed: 4, facets: 5.0 }
+    let pond = Basin { at: math.Vec3.new(8.0, -0.2, -3.0), half: math.Vec2.new(6.0, 5.0), depth: 1.5 }
+    let g = land.map()
+    dig(mut g, pond)
+    let (was, o) = (g.clone(), Facets.of(mut g, land, [pond]))
+    let way = [Trail { a: math.Vec3.new(-40.0, 0.0, 12.0), b: math.Vec3.new(30.0, 0.0, 20.0), width: 2.0 }]
+    let (over, bare) = o.meshes(math.Vec3.ONE, math.Vec3.new(0.4, 0.3, 0.2), way)
+    assert over.problem() == "" && bare.problem() == ""
+    assert (spread(over) + spread(bare) - 6400.0).abs() < 1.0 && spread(bare) > 110.0 && spread(bare) < 230.0
+    // Every edge inside belongs to two triangles, also where some were cut finer: `meshes` leaves the pieces in `o`.
+    let sides: Map<u64, u32> = Map.new()
+    for t in o.t { for e in [both(t.a, t.b), both(t.b, t.c), both(t.c, t.a)] { sides.insert(e, (sides.lookup(e) ?? 0) + 1) } }
+    for e in sides.keys_view() {
+        let (p, q) = (o.p[e >> 32], o.p[e & 0xffffffff])
+        let rim = p.x == q.x && p.x.abs() > 39.99 || p.z == q.z && p.z.abs() > 39.99
+        assert (sides.lookup(e) ?? 0) == (if rim { 1u32 } else { 2u32 })
+    }
+    for m in [over, bare] { for v in 0..m.vertex_count() {
+        let p = m.at(v)
+        // Between two samples the map cuts the edges of the facets a little.
+        assert m.normal_at(v).y > 0.3 && (g.height(p.x, p.z) - p.y).abs() < 0.3
+    } }
+    assert (g.height(8.0, -3.0) - was.height(8.0, -3.0)).abs() < 0.35 && g.height(8.0, -3.0) < -1.3
+    let far: f32 = 0.0
+    for i in 0..g.h.len() { far = far.max((g.h[i] - was.h[i]).abs()) }
+    assert far > 0.1 && far < 3.0
+}
+/// Height of a mesh of the ground under a point.
+fn drawn_at(m: geo.Mesh, x: f32, z: f32) -> f32 {
+    for t in 0..m.idx.len() / 3 {
+        let (a, b, c) = (m.at(m.idx[t * 3].to_u64()), m.at(m.idx[t * 3 + 1].to_u64()), m.at(m.idx[t * 3 + 2].to_u64()))
+        let twice = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
+        let (u, v) = (((x - a.x) * (c.z - a.z) - (c.x - a.x) * (z - a.z)) / twice, ((b.x - a.x) * (z - a.z) - (x - a.x) * (b.z - a.z)) / twice)
+        if u > -0.0001 && v > -0.0001 && u + v < 1.0001 { return a.y + (b.y - a.y) * u + (c.y - a.y) * v }
+    }
+    std.f32.INFINITY
+}
+test "facets are one thing for the eye, for the map, for feet and for who finds a way" { provide { std.tasks.PoolTasks } {
+    let land = Land { on: true, size: 80.0, relief: 5.0, scale: 24.0, flat: 6.0, seed: 4, facets: 4.0 }
+    let g = land.map()
+    let o = Facets.of(mut g, land, [])
+    let (seen, _) = o.meshes(math.Vec3.ONE, math.Vec3.ONE, [])
+    let w = phys.World.new()
+    let _ = w.add(phys.BodyDesc { shape: w.heights(g), kind: .Static, ground: geo.GRASS, friction: 0.8 })
+    w.refresh()
+    // In the middle of every facet the map's own triangle, which `nav` measures and `phys` stands on, is the drawn one.
+    let sure: u32 = 0
+    for t in o.t {
+        let (a, b, c) = (o.p[t.a.to_u64()], o.p[t.b.to_u64()], o.p[t.c.to_u64()])
+        let (n, mid) = (b.sub(a).cross(c.sub(a)), a.add(b).add(c).scale(1.0 / 3.0))
+        let long = b.sub(a).length().max(c.sub(b).length()).max(a.sub(c).length())
+        // Room for a whole triangle of the map round the middle.
+        if n.y / long / 3.0 < g.cell * 1.5 { continue }
+        sure += 1
+        let (h, up) = g.facet(mid.x, mid.z)
+        assert (h - mid.y).abs() < 0.002 && up.distance(n.normalize_or_zero()) < 0.005
+        // Where a ray meets nothing, the next line fails.
+        let hit = w.ray(math.Vec3.new(mid.x, 50.0, mid.z), math.Vec3.NEG_Y, 100.0, phys.Filter {}) ?? geo.Hit { t: 0.0, pos: math.Vec3.ZERO, nrm: math.Vec3.ZERO, ground: 0 }
+        assert (hit.pos.y - mid.y).abs() < 0.005 && hit.nrm.distance(up) < 0.005
+    }
+    assert sure > 500
+    // Somebody follows a way over the hills: never in the air, never in the ground that is seen.
+    let me = phys.CharacterDesc {}
+    let places = nav.World.new()
+    places.ground(g)
+    let mesh = nav.Mesh.bake(places, nav.Bake { walker: nav.Walker.of(me.stride(), 0.0) })
+    let find = nav.Search.new()
+    let (from, to) = (math.Vec3.new(-30.0, g.facet(-30.0, -24.0).0, -24.0), math.Vec3.new(29.0, g.facet(29.0, 27.0).0, 27.0))
+    let way = mesh.path(mut find, from, to, nav.Filter {})
+    assert way.found()
+    let c = w.character(me)
+    c.teleport(mut w, from)
+    let (at, high, low): (u64, f32, f32) = (0, -9.0, 9.0)
+    for tick in 0..2400u32 {
+        if at >= way.turns.len() { break }
+        let d = way.turns[at].pos.sub(c.pos)
+        d.y = 0.0
+        if d.length() < 0.3 {
+            at += 1
+            continue
+        }
+        c.step(mut w, phys.Walk { go: d.normalize_or_zero().scale(3.0) })
+        w.step()
+        if tick < 20 { continue }
+        assert c.grounded
+        let off = c.pos.y - drawn_at(seen, c.pos.x, c.pos.z)
+        high = high.max(off)
+        low = low.min(off)
+    }
+    assert at == way.turns.len() && high < 0.15 && low > -0.1
+} }

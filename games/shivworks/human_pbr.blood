@@ -1,0 +1,1349 @@
+/// Pure-Blood high-resolution (512x512) procedural PBR micro-detail texture synthesizer
+/// and material calibration for close-quarters (0-5 ft) realistic humans.
+///
+/// Generates and caches multi-scale tangent-space normal maps, albedo breakup, and ORM
+/// (occlusion / roughness / metalness) maps entirely in Blood:
+/// - Living skin (`skin == 1.0`): fine dermal pores + knuckle/forearm micro-creases
+/// - Hero first-person multi-material tactical gloves:
+///   - Matte fine-grain synthetic leather fingers & thumb (`rough ~0.64`)
+///   - Textured matte suede palm grip & heel pad (`rough ~0.78`) with thumb-web/palm-heel contrast stitching
+///   - Ballistic Cordura nylon back-of-hand basket weave (`rough ~0.72`)
+///   - Reinforced molded carbon/polymer MCP knuckle-guard panel (`rough ~0.42`, subtle satin clearcoat)
+/// - Distressed leather (`LEATHER`): multi-scale pebble pores + organic jacket creases + top-stitching
+/// - Woven ripstop / waxed-canvas diagonal twill (`LINEN`, `WOOL`): isotropic twill ribs + 32 px ripstop grid
+/// - Face material (`skin == 2.0`): preserves Bones' special UV shine/openness shader while
+///   calibrating roughness & subsurface translucency to eliminate night-lamp waxiness.
+namespace shivworks
+
+pub struct HumanPbrCache {
+    pub ready: bool = false
+    pub skin_alb: geo.Image = geo.Image { w: 1, h: 1, srgb: true, pixels: [255, 255, 255, 255] }
+    pub skin_nrm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [128, 128, 255, 255] }
+    pub skin_orm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [255, 160, 0, 255] }
+    pub glove_alb: geo.Image = geo.Image { w: 1, h: 1, srgb: true, pixels: [255, 255, 255, 255] }
+    pub glove_nrm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [128, 128, 255, 255] }
+    pub glove_orm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [255, 165, 0, 255] }
+    pub glove_nylon_alb: geo.Image = geo.Image { w: 1, h: 1, srgb: true, pixels: [255, 255, 255, 255] }
+    pub glove_nylon_nrm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [128, 128, 255, 255] }
+    pub glove_nylon_orm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [255, 184, 0, 255] }
+    pub glove_knuckle_alb: geo.Image = geo.Image { w: 1, h: 1, srgb: true, pixels: [255, 255, 255, 255] }
+    pub glove_knuckle_nrm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [128, 128, 255, 255] }
+    pub glove_knuckle_orm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [255, 107, 0, 255] }
+    pub glove_suede_alb: geo.Image = geo.Image { w: 1, h: 1, srgb: true, pixels: [255, 255, 255, 255] }
+    pub glove_suede_nrm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [128, 128, 255, 255] }
+    pub glove_suede_orm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [255, 199, 0, 255] }
+    pub leather_nrm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [128, 128, 255, 255] }
+    pub leather_orm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [255, 175, 0, 255] }
+    pub twill_alb: geo.Image = geo.Image { w: 1, h: 1, srgb: true, pixels: [255, 255, 255, 255] }
+    pub twill_nrm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [128, 128, 255, 255] }
+    pub twill_orm: geo.Image = geo.Image { w: 1, h: 1, srgb: false, pixels: [255, 220, 0, 255] }
+}
+
+const PBR_SIDE: u32 = 512
+
+@inline(always) @overflow(wrap) fn pbr_hash(x: i32, y: i32, seed: i32) -> f32 {
+    let h = std.i32.cast_unsigned(x) * 0x8da6b343u32
+        + std.i32.cast_unsigned(y) * 0xd8163841u32
+        + std.i32.cast_unsigned(seed) * 0xcb1ab31fu32
+    h = (h ^ (h >> 15)) * 0x2c1b3c6du32
+    h = (h ^ (h >> 12)) * 0x297a2d39u32
+    ((h ^ (h >> 15)) >> 8).to_f32() / 16777216.0
+}
+
+@inline(always) fn pbr_byte(x: f32) -> u8 { (x.clamp(0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8() }
+
+@inline(always) fn pbr_smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Seamless tileable 2D value noise on a `side x side` texture with `nx x ny` cells.
+fn tile_noise(side: u32, nx: i32, ny: i32, seed: i32) -> Vec<f32> {
+    let s = side.to_u64()
+    let grid = [pbr_hash(i % nx, i / nx, seed) for i in 0..nx * ny]
+    let cx: Vec<(u64, u64, f32)> = []
+    let cy: Vec<(u64, u64, f32)> = []
+    for k in 0..side {
+        let fx = k.to_f32() / side.to_f32() * nx.to_f32()
+        let ix = fx.floor()
+        let tx = fx - ix
+        cx.push((ix.to_u64(), ((ix.to_i32() + 1) % nx).to_u64(), tx * tx * (3.0 - 2.0 * tx)))
+        let fy = k.to_f32() / side.to_f32() * ny.to_f32()
+        let iy = fy.floor()
+        let ty = fy - iy
+        cy.push((iy.to_u64(), ((iy.to_i32() + 1) % ny).to_u64(), ty * ty * (3.0 - 2.0 * ty)))
+    }
+    let out: Vec<f32> = Vec.filled(s * s, 0.0f32)
+    let n_u = nx.to_u64()
+    for y in 0..s {
+        let (j0, j1, v) = cy[y]
+        let (r0, r1) = (j0 * n_u, j1 * n_u)
+        for x in 0..s {
+            let (i0, i1, u) = cx[x]
+            let a = grid[r0 + i0] + (grid[r0 + i1] - grid[r0 + i0]) * u
+            let b = grid[r1 + i0] + (grid[r1 + i1] - grid[r1 + i0]) * u
+            out[y * s + x] = a + (b - a) * v
+        }
+    }
+    out
+}
+
+/// Converts a tileable `(height, roughness)` buffer into tangent-space Normal + ORM `geo.Image`s.
+fn pack_normal_orm(side: u32, height: [f32], rough: [f32], relief: f32, ao_floor: f32) -> (geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let mask = n - 1
+    let nrm: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    let orm: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    for y in 0..n {
+        let ym = (y + mask) & mask
+        let yp = (y + 1) & mask
+        for x in 0..n {
+            let xm = (x + mask) & mask
+            let xp = (x + 1) & mask
+            let dx = (height[y * n + xp] - height[y * n + xm]) * relief
+            let dy = (height[yp * n + x] - height[ym * n + x]) * relief
+            let l = 0.5 / (dx * dx + dy * dy + 1.0).sqrt()
+            let i = (y * n + x) * 4
+            nrm[i] = pbr_byte(0.5 - dx * l)
+            nrm[i + 1] = pbr_byte(0.5 + dy * l)
+            nrm[i + 2] = pbr_byte(0.5 + l)
+            let h = height[y * n + x].clamp(0.0, 1.0)
+            orm[i] = pbr_byte(ao_floor + (1.0 - ao_floor) * h)
+            orm[i + 1] = pbr_byte(rough[y * n + x].clamp(0.04, 1.0))
+            orm[i + 2] = 0u8
+        }
+    }
+    (
+        geo.Image { w: side, h: side, srgb: false, pixels: nrm },
+        geo.Image { w: side, h: side, srgb: false, pixels: orm },
+    )
+}
+
+/// Synthesizes 512x512 dermal mottle albedo + pore/micro-crease normal & ORM maps for hands, forearms, and neck.
+fn synth_skin_maps(side: u32) -> (geo.Image, geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let pores = tile_noise(side, 128, 128, 17)
+    let fine = tile_noise(side, 64, 64, 23)
+    let crease_a = tile_noise(side, 24, 96, 31)
+    let crease_b = tile_noise(side, 96, 24, 37)
+    let macro_n = tile_noise(side, 12, 12, 41)
+    let cap_n = tile_noise(side, 20, 20, 43)
+    let h: Vec<f32> = Vec.filled(n * n, 0.5f32)
+    let r: Vec<f32> = Vec.filled(n * n, 0.62f32)
+    let alb: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    for i in 0..n * n {
+        // Subtle, fine realistic dermal pores + delicate directional micro-lines (smooth at close-up range)
+        let p = pores[i]
+        let pit = if p < 0.24 { (0.24 - p) * 1.4 } else { 0.0 }
+        let ridge = (crease_a[i] * 0.55 + crease_b[i] * 0.45) * 0.28
+        h[i] = (0.60 - pit * 0.16 + ridge * 0.55 + fine[i] * 0.08 + macro_n[i] * 0.04).clamp(0.0, 1.0)
+        // Calibrated night-scene skin roughness (0.64..0.78) so close streetlights don't blow out bare skin
+        r[i] = (0.64 + 0.10 * macro_n[i] + 0.05 * fine[i]).clamp(0.64, 0.78)
+        // Subtle organic dermal melanin + capillary mottle multiplying vertex skin color (0.84..0.95)
+        let shade = 0.89 + 0.05 * macro_n[i] - 0.03 * pit
+        let flush = (cap_n[i] - 0.5) * 0.05
+        let pi = i * 4
+        alb[pi] = pbr_byte((shade + flush).clamp(0.82, 0.96))
+        alb[pi + 1] = pbr_byte((shade - flush * 0.4).clamp(0.80, 0.94))
+        alb[pi + 2] = pbr_byte((shade - flush * 0.7).clamp(0.78, 0.93))
+    }
+    let (nrm, orm) = pack_normal_orm(side, h, r, 1.45, 0.82)
+    (geo.Image { w: side, h: side, srgb: true, pixels: alb }, nrm, orm)
+}
+
+/// Synthesizes 512x512 crisp matte synthetic-leather tactical glove finger/panel maps:
+/// fine anatomical micro-grain + subtle transverse finger-flexion micro-wrinkles (eliminating
+/// coarse orange-peel bump at 200% FP macro), crisp contrast stitch seam, and matte leather
+/// roughness (`~0.68`, `relief = 1.45`).
+fn synth_glove_maps(side: u32) -> (geo.Image, geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let grain_fine = tile_noise(side, 128, 128, 101)
+    let grain_mid = tile_noise(side, 64, 64, 103)
+    let flex_wrinkle = tile_noise(side, 16, 96, 109)
+    let micro_fold = tile_noise(side, 24, 24, 107)
+    let h: Vec<f32> = Vec.filled(n * n, 0.5f32)
+    let r: Vec<f32> = Vec.filled(n * n, 0.68f32)
+    let alb: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    for y in 0..n {
+        let d_seam = if y >= 256 { y - 256 } else { 256 - y }
+        for x in 0..n {
+            let i = y * n + x
+            // Fine tactile leather grain + subtle transverse flexion wrinkles (zero coarse orange peel)
+            let fine_g = 1.0 - (grain_fine[i] * 2.0 - 1.0).abs()
+            let mid_g = 1.0 - (grain_mid[i] * 2.0 - 1.0).abs()
+            let wrinkle = flex_wrinkle[i] - 0.5
+            let pore = if grain_fine[i] < 0.18 { (0.18 - grain_fine[i]) * 1.1 } else { 0.0 }
+            let base_h = 0.46 + fine_g * 0.14 + mid_g * 0.09 + wrinkle * 0.18 - pore * 0.14 + (micro_fold[i] - 0.5) * 0.06
+
+            // Crisp heavy-gauge tactical contrast seam stitch
+            let seam_d = 0.0f32
+            let stitch_hi = 0.0f32
+            if d_seam <= 1 {
+                seam_d = -0.28
+            } else if d_seam >= 5 && d_seam <= 8 {
+                let st = x % 14
+                if st >= 2 && st <= 8 {
+                    seam_d = if d_seam == 6 || d_seam == 7 { 0.26f32 } else { 0.15f32 }
+                    stitch_hi = if d_seam == 6 || d_seam == 7 { 1.0f32 } else { 0.62f32 }
+                } else if st == 0 || st == 11 {
+                    seam_d = -0.15
+                }
+            }
+
+            let fh = (base_h + seam_d).clamp(0.0, 1.0)
+            h[i] = fh
+            let rr = 0.68 - 0.04 * fine_g + 0.04 * pore - 0.03 * wrinkle + (micro_fold[i] - 0.5) * 0.04
+                - stitch_hi * 0.06 + (if d_seam <= 1 { 0.08 } else { 0.0 })
+            r[i] = rr.clamp(0.62, 0.76)
+
+            let tone = 0.70 + 0.18 * fh + 0.04 * (micro_fold[i] - 0.5) - 0.05 * pore
+            let thread = stitch_hi * 0.30 - (if d_seam <= 1 { 0.15 } else { 0.0 })
+            let v = (tone + thread).clamp(0.54, 1.0)
+            let pi = i * 4
+            alb[pi] = pbr_byte(v)
+            alb[pi + 1] = pbr_byte(v)
+            alb[pi + 2] = pbr_byte((v + stitch_hi * 0.03).clamp(0.54, 1.0))
+        }
+    }
+    let (nrm, orm) = pack_normal_orm(side, h, r, 1.45, 0.66)
+    (geo.Image { w: side, h: side, srgb: true, pixels: alb }, nrm, orm)
+}
+
+/// Synthesizes 512x512 matte ballistic Cordura nylon back-of-hand weave maps:
+/// taut macro-readable 16x16 px Cordura basket weave + 64 px ripstop grid + dead-matte
+/// Cordura roughness centered at `0.86` (`0.82..0.90`, `relief = 2.35`, zero plastic gloss!).
+fn synth_glove_nylon_maps(side: u32) -> (geo.Image, geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let fiber = tile_noise(side, 64, 64, 131)
+    let micro = tile_noise(side, 32, 32, 137)
+    let h: Vec<f32> = Vec.filled(n * n, 0.5f32)
+    let r: Vec<f32> = Vec.filled(n * n, 0.86f32)
+    let alb: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    for y in 0..n {
+        let by = (y / 16) & 1
+        let ty = y & 15
+        let rip_y = (y & 63) <= 1
+        for x in 0..n {
+            let i = y * n + x
+            let bx = (x / 16) & 1
+            let tx = x & 15
+            let is_h = (bx ^ by) == 0
+            let cross = (if is_h { ty } else { tx }).to_f32() / 15.0
+            let along = (if is_h { tx } else { ty }).to_f32() / 15.0
+            // Taut woven Cordura bundle profile with crisp inter-bundle shadows
+            let c_arch = 1.0 - (cross * 2.0 - 1.0).abs()
+            let cord_arch = (c_arch * 1.40).clamp(0.0, 1.0)
+            let cord_end = 0.56 + 0.44 * (1.0 - (along * 2.0 - 1.0).abs() * 0.78)
+            let strand = 0.88 + 0.12 * ((cross * 12.566).sin())
+            let weave = cord_arch * cord_arch * cord_end * strand
+            let rip = if rip_y || (x & 63) <= 1 { 0.16f32 } else { 0.0f32 }
+            let fh = (0.06 + weave * 0.80 + rip + (fiber[i] - 0.5) * 0.06 + (micro[i] - 0.5) * 0.04).clamp(0.0, 1.0)
+            h[i] = fh
+            r[i] = (0.88 - 0.04 * weave + (fiber[i] - 0.5) * 0.04 - rip * 0.02).clamp(0.82, 0.90)
+            let v = (0.68 + 0.28 * weave + 0.07 * rip + (micro[i] - 0.5) * 0.04).clamp(0.62, 1.0)
+            let pi = i * 4
+            alb[pi] = pbr_byte((v * 0.98).clamp(0.60, 1.0))
+            alb[pi + 1] = pbr_byte((v * 1.00).clamp(0.60, 1.0))
+            alb[pi + 2] = pbr_byte((v * 1.04).clamp(0.60, 1.0))
+        }
+    }
+    let (nrm, orm) = pack_normal_orm(side, h, r, 2.35, 0.50)
+    (geo.Image { w: side, h: side, srgb: true, pixels: alb }, nrm, orm)
+}
+
+/// Synthesizes 512x512 satin-gloss molded carbon-fiber MCP knuckle-shell & dorsal finger-guard maps:
+/// crisp 8x8 px diagonal carbon-fiber 2x2 twill micro-normal (`relief = 2.45`) + resin sheen
+/// roughness centered at `0.22` (`0.18..0.26`) and full metallic mask (`B = 255` so
+/// `mat.metal = 0.16` takes full effect in WGSL) for unmistakable gunmetal-carbon pop against matte Cordura.
+fn synth_glove_knuckle_maps(side: u32) -> (geo.Image, geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let stipple = tile_noise(side, 128, 128, 149)
+    let scuff = tile_noise(side, 24, 24, 151)
+    let h: Vec<f32> = Vec.filled(n * n, 0.5f32)
+    let r: Vec<f32> = Vec.filled(n * n, 0.22f32)
+    let alb: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    for y in 0..n {
+        for x in 0..n {
+            let i = y * n + x
+            // Crisp macro-readable 8x8 molded carbon-fiber 2x2 diagonal twill weave
+            let phase = (x / 8 + y / 8) & 3
+            let is_warp = phase < 2
+            let sub = (if is_warp { x & 7 } else { y & 7 }).to_f32() / 7.0
+            let arch = 1.0 - (sub * 2.0 - 1.0).abs()
+            let carbon = if is_warp { 0.54 + 0.46 * arch } else { 0.14 + 0.34 * arch }
+            let micro_grip = (stipple[i] - 0.5) * 0.04
+            let fh = (0.10 + carbon * 0.82 + micro_grip).clamp(0.0, 1.0)
+            h[i] = fh
+            // Satin-gloss molded carbon-fiber shell centered at `0.22` (`0.18..0.26`)
+            r[i] = (0.22 + (0.5 - carbon) * 0.05 + (scuff[i] - 0.5) * 0.03).clamp(0.18, 0.26)
+            let v = (0.46 + 0.50 * carbon + (scuff[i] - 0.5) * 0.05).clamp(0.40, 1.0)
+            let pi = i * 4
+            alb[pi] = pbr_byte(v)
+            alb[pi + 1] = pbr_byte((v * 1.03).clamp(0.42, 1.0))
+            alb[pi + 2] = pbr_byte((v * 1.09).clamp(0.44, 1.0))
+        }
+    }
+    let (nrm, orm) = pack_normal_orm(side, h, r, 2.45, 0.62)
+    // Enable `orm.b = 1.0` so `kn_mat.metal = 0.16` passes through `o.b * m.b.y` in Bones' PBR shader.
+    for i in 0..n * n {
+        orm.pixels[i * 4 + 2] = 255u8
+    }
+    (geo.Image { w: side, h: side, srgb: true, pixels: alb }, nrm, orm)
+}
+
+/// Synthesizes 512x512 velvety stitched charcoal suede palm maps:
+/// fine tactile suede nap (eliminating coarse bumpy orange peel) + subtle stitched tactical palm
+/// reinforcement seams + dead-matte suede roughness centered at `0.92` (`0.89..0.96`, `relief = 1.65`).
+fn synth_glove_suede_maps(side: u32) -> (geo.Image, geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let nap_hi = tile_noise(side, 128, 128, 163)
+    let nap_mid = tile_noise(side, 64, 64, 167)
+    let wear = tile_noise(side, 16, 16, 173)
+    let h: Vec<f32> = Vec.filled(n * n, 0.5f32)
+    let r: Vec<f32> = Vec.filled(n * n, 0.92f32)
+    let alb: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    for y in 0..n {
+        let d_seam = if y >= 192 { y - 192 } else { 192 - y }
+        for x in 0..n {
+            let i = y * n + x
+            let nap = nap_hi[i] * 0.52 + nap_mid[i] * 0.34 + wear[i] * 0.14
+            // Subtle 48 px stitched suede palm reinforcement quilting (fine velvety relief, not chunky waffle)
+            let gx = ((x + y) & 47) <= 1
+            let gy = ((x + n - (y & (n - 1))) & 47) <= 1
+            let grip_indent = if gx || gy { -0.18f32 } else { 0.04f32 }
+            let seam_d = 0.0f32
+            let stitch_hi = 0.0f32
+            if d_seam <= 1 {
+                seam_d = -0.26
+            } else if d_seam >= 4 && d_seam <= 7 {
+                let st = x % 14
+                if st >= 2 && st <= 8 {
+                    seam_d = 0.24
+                    stitch_hi = 1.0
+                } else if st == 0 || st == 11 {
+                    seam_d = -0.16
+                }
+            }
+            let fh = (0.44 + nap * 0.22 + grip_indent + seam_d).clamp(0.0, 1.0)
+            h[i] = fh
+            // Velvety dead-matte charcoal suede centered at `0.92` (`0.89..0.96`)
+            r[i] = (0.92 + (0.5 - nap_mid[i]) * 0.04 + (0.5 - wear[i]) * 0.03 - stitch_hi * 0.05).clamp(0.89, 0.96)
+            let base_v = 0.64 + 0.14 * nap + 0.05 * (wear[i] - 0.5) + grip_indent * 0.45
+            let v = (base_v + stitch_hi * 0.42 - (if d_seam <= 1 { 0.14 } else { 0.0 })).clamp(0.42, 1.0)
+            let pi = i * 4
+            alb[pi] = pbr_byte(v)
+            alb[pi + 1] = pbr_byte((v * 1.00).clamp(0.42, 1.0))
+            alb[pi + 2] = pbr_byte((v * 1.03 + stitch_hi * 0.04).clamp(0.42, 1.0))
+        }
+    }
+    let (nrm, orm) = pack_normal_orm(side, h, r, 1.65, 0.62)
+    (geo.Image { w: side, h: side, srgb: true, pixels: alb }, nrm, orm)
+}
+
+/// Synthesizes 512x512 multi-scale pebble leather grain + worn jacket creases + subtle top-stitch seams.
+fn synth_leather_maps(side: u32) -> (geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let cell = tile_noise(side, 96, 96, 53)
+    let med = tile_noise(side, 32, 32, 59)
+    let fold_a = tile_noise(side, 8, 24, 61)
+    let fold_b = tile_noise(side, 20, 10, 67)
+    let h: Vec<f32> = Vec.filled(n * n, 0.5f32)
+    let r: Vec<f32> = Vec.filled(n * n, 0.66f32)
+    for y in 0..n {
+        let d_seam = if y >= 256 { y - 256 } else { 256 - y }
+        for x in 0..n {
+            let i = y * n + x
+            // Rounded pebble bumps separated by tight micro-crevices + broad garment creases
+            let bump = 1.0 - (cell[i] * 2.0 - 1.0).abs()
+            let crease = fold_a[i] * 0.6 + fold_b[i] * 0.4
+            let seam_d = if d_seam <= 1 {
+                -0.28f32
+            } else if d_seam >= 5 && d_seam <= 7 {
+                let st = x % 14
+                if st >= 2 && st <= 9 { 0.22f32 } else if st == 0 || st == 11 { -0.18f32 } else { 0.0f32 }
+            } else {
+                0.0f32
+            }
+            h[i] = (bump * 0.34 + med[i] * 0.28 + crease * 0.38 + seam_d).clamp(0.0, 1.0)
+            // High ridges rub slightly smoother for crisp streetlight rim breakup; crevices stay matte & dusty
+            r[i] = (0.74 - 0.20 * crease + 0.12 * (1.0 - bump)).clamp(0.44, 0.84)
+        }
+    }
+    pack_normal_orm(side, h, r, 2.85, 0.52)
+}
+
+/// Synthesizes 512x512 isotropic waxed-canvas / ripstop tactical twill jacket texture:
+/// crisp 2-over-2 diagonal twill weave + equal-weight 32 px ripstop reinforcement grid +
+/// isotropic thread slub variation (zero horizontal seam banding down forearms, `relief = 2.40`,
+/// `ao_floor = 0.64`, calibrated waxed-canvas roughness `0.72..0.92`).
+fn synth_twill_maps(side: u32) -> (geo.Image, geo.Image, geo.Image) {
+    let n = side.to_u64()
+    let slub_a = tile_noise(side, 128, 128, 71)
+    let slub_b = tile_noise(side, 64, 64, 73)
+    let rumple = tile_noise(side, 16, 16, 79)
+    let wax = tile_noise(side, 24, 24, 83)
+    let h: Vec<f32> = Vec.filled(n * n, 0.5f32)
+    let r: Vec<f32> = Vec.filled(n * n, 0.82f32)
+    let alb: Vec<u8> = Vec.filled(n * n * 4, 255u8)
+    for y in 0..n {
+        let ry = y & 31
+        let rip_y = if ry == 0 { 1.0f32 } else if ry == 1 || ry == 31 { 0.40f32 } else { 0.0f32 }
+        for x in 0..n {
+            let i = y * n + x
+            // Crisp 2-over-2 waxed-canvas diagonal twill micro-weave (no horizontal banding)
+            let phase = (x / 2 + y / 2) & 3
+            let is_warp = phase < 2
+            let arch = if is_warp {
+                if (x & 1) == 0 { 0.92f32 } else { 0.58f32 }
+            } else {
+                if (y & 1) == 0 { 0.42f32 } else { 0.24f32 }
+            }
+            let slub = slub_a[i] * 0.62 + slub_b[i] * 0.38
+            let thread = arch * (0.68 + 0.32 * slub)
+
+            // Subtle equal-weight 32 px ripstop reinforcement cross-hatch grid
+            let rx = x & 31
+            let rip_x = if rx == 0 { 1.0f32 } else if rx == 1 || rx == 31 { 0.40f32 } else { 0.0f32 }
+            let rip = if rip_x > rip_y { rip_x } else { rip_y }
+
+            let fh = (thread * 0.56 + rumple[i] * 0.18 + slub_b[i] * 0.10 + rip * 0.16).clamp(0.0, 1.0)
+            h[i] = fh
+            // Waxed-canvas / tactical ripstop roughness (`0.72..0.92`): raised ripstop & rubbed wax ridges
+            // catch soft sheen while deep twill valleys stay matte.
+            r[i] = (0.84 + 0.08 * (1.0 - thread) - 0.06 * rip + (wax[i] - 0.5) * 0.10).clamp(0.72, 0.92)
+
+            let tone = (0.80 + 0.13 * thread + 0.04 * rip + 0.04 * (slub - 0.5) + 0.03 * (rumple[i] - 0.5)).clamp(0.78, 1.0)
+            let pi = i * 4
+            alb[pi] = pbr_byte(tone)
+            alb[pi + 1] = pbr_byte(tone)
+            alb[pi + 2] = pbr_byte(tone)
+        }
+    }
+    let (nrm, orm) = pack_normal_orm(side, h, r, 2.40, 0.64)
+    (geo.Image { w: side, h: side, srgb: true, pixels: alb }, nrm, orm)
+}
+
+pub fn HumanPbrCache.ensure(mut c: HumanPbrCache) {
+    if c.ready { return }
+    let (sa, sn, so) = synth_skin_maps(PBR_SIDE)
+    let (ga, gn, go) = synth_glove_maps(PBR_SIDE)
+    let (na, nn, no) = synth_glove_nylon_maps(PBR_SIDE)
+    let (ka, kn, ko) = synth_glove_knuckle_maps(PBR_SIDE)
+    let (sua, sun, suo) = synth_glove_suede_maps(PBR_SIDE)
+    let (ln, lo) = synth_leather_maps(PBR_SIDE)
+    let (ta, tn, to) = synth_twill_maps(PBR_SIDE)
+    c.skin_alb = sa
+    c.skin_nrm = sn
+    c.skin_orm = so
+    c.glove_alb = ga
+    c.glove_nrm = gn
+    c.glove_orm = go
+    c.glove_nylon_alb = na
+    c.glove_nylon_nrm = nn
+    c.glove_nylon_orm = no
+    c.glove_knuckle_alb = ka
+    c.glove_knuckle_nrm = kn
+    c.glove_knuckle_orm = ko
+    c.glove_suede_alb = sua
+    c.glove_suede_nrm = sun
+    c.glove_suede_orm = suo
+    c.leather_nrm = ln
+    c.leather_orm = lo
+    c.twill_alb = ta
+    c.twill_nrm = tn
+    c.twill_orm = to
+    c.ready = true
+}
+
+/// Builds a compact watertight sub-mesh containing only triangles where `tri_zone[t] == want`,
+/// preserving bit-for-bit identical boundary positions, normals, UVs, colors, joints, and weights.
+priv fn compact_zone_mesh(src: geo.Mesh, tri_zone: [u8], want: u8, material: u32, name: str) -> geo.Mesh {
+    let nv = src.vertex_count()
+    let map: Vec<i32> = Vec.filled(nv, -1i32)
+    let out = geo.Mesh { name: name.clone(), material, firm: src.firm }
+    let has_uv = src.uv.len() >= nv * 2
+    let has_col = src.color.len() >= nv * 4
+    let has_jnt = src.joints.len() >= nv * 4 && src.weights.len() >= nv * 4
+    let has_loose = src.loose.len() >= nv
+    for t in 0..src.triangle_count() {
+        if tri_zone[t] != want { continue }
+        for e in 0..3u64 {
+            let old = src.idx[t * 3 + e].to_u64()
+            let mapped = map[old]
+            if mapped < 0 {
+                mapped = out.vertex_count().to_i32()
+                map[old] = mapped
+                for k in 0..3u64 { out.pos.push(src.pos[old * 3 + k]) }
+                for k in 0..3u64 { out.nrm.push(src.nrm[old * 3 + k]) }
+                if has_uv {
+                    out.uv.push(src.uv[old * 2])
+                    out.uv.push(src.uv[old * 2 + 1])
+                }
+                if has_col {
+                    for k in 0..4u64 { out.color.push(src.color[old * 4 + k]) }
+                }
+                if has_jnt {
+                    for k in 0..4u64 { out.joints.push(src.joints[old * 4 + k]) }
+                    for k in 0..4u64 { out.weights.push(src.weights[old * 4 + k]) }
+                }
+                if has_loose { out.loose.push(src.loose[old]) }
+            }
+            out.idx.push(mapped.to_u32())
+        }
+    }
+    out
+}
+
+/// Refines a first-person tactical glove mesh in bind pose to AAA multi-material spec:
+/// - Smooths the polygonal ulnar/radial palm-edge ridge (welding seam normals + gentle edge relaxation)
+/// - Sculpts 4 distinct raised 3D molded knuckle-armor pods (`+4.2 mm`) over each MCP knuckle,
+///   segmented dorsal finger-guard TPR ridges (`+2.2 mm`) on proximal phalanges, and a `3.2 cm`
+///   rubberized ribbed tactical wrist-closure strap band at the wrist base
+/// - Applies high-contrast multi-zone charcoal-tactical vertex albedo (`#17191d` suede palm vs
+///   `#2b3038` ballistic Cordura back-of-hand vs `#1c2028` satin carbon armor), `#4d525c` contrast
+///   stitch borders (thumb-saddle, palm heel, knuckle chassis, wrist strap), and inter-digital valley AO
+/// - Splits detailed LOD glove triangles cleanly into 4 watertight physical materials:
+///   0 = matte synthetic leather fingers, thumb & wrist strap (`rough ~0.62`, `relief = 2.15`)
+///   1 = molded satin-carbon MCP knuckle pods & dorsal finger-guard ridges (`rough ~0.34`, `clearcoat = 0.24`)
+///   2 = ballistic Cordura nylon back-of-hand (`rough ~0.78`, `relief = 2.65`)
+///   3 = darker matte charcoal suede palm grip & heel pad (`rough ~0.88`, `relief = 1.90`)
+priv fn refine_fp_gloves(mut m: geo.Model, mesh_idx: u64, glove_mat: u32, c: HumanPbrCache) {
+    let mesh = m.meshes[mesh_idx].clone()
+    let nv = mesh.vertex_count()
+    let nt = mesh.triangle_count()
+    if nv == 0 || nt == 0 || mesh.color.len() < nv * 4 || mesh.nrm.len() < nv * 3 { return }
+
+    // Anatomical MCP knuckle coordinates `(along, across)` from `engine/figure/body.blood` (`FINGER`).
+    let mcp_along: [f32; 4] = [0.0805, 0.0835, 0.0790, 0.0715]
+    let mcp_across: [f32; 4] = [-0.0295, -0.0095, 0.0105, 0.0285]
+    let valley_z: [f32; 3] = [-0.0195, 0.0005, 0.0195]
+
+    // Locate bind-pose wrist plane & hand scale along each arm's anatomical axis (`arm_dir`, `palm_dir`).
+    let min_along: [f32; 2] = [1.0e9, 1.0e9]
+    let max_along: [f32; 2] = [-1.0e9, -1.0e9]
+    let z_sum: [f32; 2] = [0.0, 0.0]
+    let z_cnt: [f32; 2] = [0.0, 0.0]
+    for v in 0..nv {
+        let p = mesh.at(v)
+        let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+        let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let d = p.x * (sgn * 0.6427876) - p.y * 0.7660444
+        if d < min_along[s] { min_along[s] = d }
+        if d > max_along[s] { max_along[s] = d }
+    }
+    let hand_scale: [f32; 2] = [
+        ((max_along[0] - min_along[0]) / 0.206).clamp(0.85, 1.35),
+        ((max_along[1] - min_along[1]) / 0.206).clamp(0.85, 1.35),
+    ]
+    let wrist_d: [f32; 2] = [
+        min_along[0] + 0.025 * hand_scale[0],
+        min_along[1] + 0.025 * hand_scale[1],
+    ]
+    for v in 0..nv {
+        let p = mesh.at(v)
+        let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+        let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let u_along = ((p.x * (sgn * 0.6427876) - p.y * 0.7660444) - wrist_d[s]) / hand_scale[s]
+        if u_along >= 0.015 && u_along <= 0.075 {
+            z_sum[s] += p.z
+            z_cnt[s] += 1.0
+        }
+    }
+    let z_mid: [f32; 2] = [
+        if z_cnt[0] > 0.0 { z_sum[0] / z_cnt[0] } else { 0.0 },
+        if z_cnt[1] > 0.0 { z_sum[1] / z_cnt[1] } else { 0.0 },
+    ]
+
+    // Group coincident UV-seam vertices so edge relaxation & normal smoothing stay 100% crack-free.
+    let same: Vec<u32> = [i.to_u32() for i in 0..nv]
+    for i in 0..nv {
+        if same[i] != i.to_u32() { continue }
+        let pi = mesh.at(i)
+        for j in (i + 1)..nv {
+            if same[j] != j.to_u32() { continue }
+            if mesh.at(j).sub(pi).length_sq() < 1.0e-10 {
+                same[j] = i.to_u32()
+            }
+        }
+    }
+
+    // 1. Gently relax the sharp polygonal ulnar/radial palm edge (2 tangential Laplacian passes)
+    //    so the left & right palm edges curve organically without flattening dorsal armor features.
+    for _pass in 0..2u32 {
+        let acc_p: Vec<math.Vec3> = Vec.filled(nv, math.Vec3.ZERO)
+        let acc_w: Vec<f32> = Vec.filled(nv, 0.0f32)
+        for t in 0..nt {
+            let a = same[mesh.idx[t * 3].to_u64()].to_u64()
+            let b = same[mesh.idx[t * 3 + 1].to_u64()].to_u64()
+            let d = same[mesh.idx[t * 3 + 2].to_u64()].to_u64()
+            let pa = mesh.at(a)
+            let pb = mesh.at(b)
+            let pd = mesh.at(d)
+            acc_p[a] = acc_p[a].add(pb).add(pd)
+            acc_w[a] += 2.0
+            acc_p[b] = acc_p[b].add(pa).add(pd)
+            acc_w[b] += 2.0
+            acc_p[d] = acc_p[d].add(pa).add(pb)
+            acc_w[d] += 2.0
+        }
+        for v in 0..nv {
+            let q = same[v].to_u64()
+            if acc_w[q] < 1.0 { continue }
+            let p = mesh.at(q)
+            let n = mesh.normal_at(v)
+            let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+            let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+            let u_along = ((p.x * (sgn * 0.6427876) - p.y * 0.7660444) - wrist_d[s]) / hand_scale[s]
+            let palm_n = math.Vec3.new(-sgn * 0.7660444, -0.6427876, 0.0)
+            let palm_dot = n.dot(palm_n)
+            let edge_w = (1.0 - pbr_smooth(0.18, 0.58, palm_dot.abs()))
+                * pbr_smooth(0.012, 0.025, u_along)
+                * (1.0 - pbr_smooth(0.068, 0.088, u_along))
+            if edge_w > 0.01 {
+                let avg = acc_p[q].scale(1.0 / acc_w[q])
+                let np = p.mix(avg, 0.22 * edge_w)
+                mesh.pos[v * 3] = np.x
+                mesh.pos[v * 3 + 1] = np.y
+                mesh.pos[v * 3 + 2] = np.z
+            }
+        }
+    }
+
+    // 2. Sculpt 3D tactical glove silhouette:
+    //    - 4 distinct sharper beveled 3D molded MCP knuckle-armor pods (`+4.6 mm` plateau peaks + recessed inter-pod channels)
+    //    - Segmented dorsal TPR finger-guard plates (`+2.4 mm`) on proximal phalanges with crisp transverse flex grooves
+    //    - Distinct `3.2 cm` rubberized ribbed tactical wrist-closure strap band at wrist base (tapered smoothly into cuff)
+    //    - Crisp inter-digital valley indentation (`-1.1 mm`) & inter-phalangeal crease tucks (`-0.5 mm`)
+    for v in 0..nv {
+        let p = mesh.at(v)
+        let n = mesh.normal_at(v)
+        let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+        let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let hs = hand_scale[s]
+        let u_along = ((p.x * (sgn * 0.6427876) - p.y * 0.7660444) - wrist_d[s]) / hs
+        let u_across = (p.z - z_mid[s]) / hs
+        let palm_n = math.Vec3.new(-sgn * 0.7660444, -0.6427876, 0.0)
+        let back_dot = -n.dot(palm_n)
+        let back_w = pbr_smooth(0.24, 0.56, back_dot)
+
+        // 4 sharper beveled molded MCP knuckle-armor pods + segmented dorsal TPR finger-guard plates
+        let pod_max = 0.0f32
+        let pod_moat = 0.0f32
+        let fguard_max = 0.0f32
+        let crease_tuck_w = 0.0f32
+        for k in 0..4u64 {
+            let da = (u_along - mcp_along[k]) / 0.0112
+            let dc = (u_across - mcp_across[k]) / 0.0072
+            let g = (-(da * da + dc * dc)).exp()
+            let pod = pbr_smooth(0.18, 0.74, g) * back_w
+            if pod > pod_max { pod_max = pod }
+            // Recessed moat groove around each beveled knuckle pod perimeter
+            let m_ring = pbr_smooth(0.06, 0.22, g) * (1.0 - pbr_smooth(0.22, 0.44, g)) * back_w
+            if m_ring > pod_moat { pod_moat = m_ring }
+
+            // Segmented dorsal TPR finger-guard ridge on proximal phalanx (with 2 crisp transverse flex grooves)
+            let fg_a = pbr_smooth(mcp_along[k] + 0.011, mcp_along[k] + 0.016, u_along)
+                * (1.0 - pbr_smooth(mcp_along[k] + 0.032, mcp_along[k] + 0.038, u_along))
+            let fg_c = 1.0 - pbr_smooth(0.0042, 0.0080, (u_across - mcp_across[k]).abs())
+            let flex_rib = 0.62 + 0.38 * (((u_along - mcp_along[k]) * 310.0).cos())
+            let fg = fg_a * fg_c * flex_rib * pbr_smooth(0.26, 0.58, back_dot)
+            if fg > fguard_max { fguard_max = fg }
+
+            // Crisp inter-phalangeal flex crease grooves (PIP + DIP joints)
+            if (u_across - mcp_across[k]).abs() < 0.0105 {
+                let pip = 1.0 - pbr_smooth(0.0012, 0.0042, (u_along - (mcp_along[k] + 0.039)).abs())
+                let dip = 1.0 - pbr_smooth(0.0012, 0.0040, (u_along - (mcp_along[k] + 0.064)).abs())
+                let cw = if pip > dip { pip } else { dip }
+                if cw > crease_tuck_w { crease_tuck_w = cw }
+            }
+        }
+        let chassis = pbr_smooth(0.060, 0.068, u_along)
+            * (1.0 - pbr_smooth(0.091, 0.099, u_along))
+            * (1.0 - pbr_smooth(0.034, 0.042, u_across.abs()))
+            * back_w
+        // Articulated separation channels between adjacent knuckle plates across the armor chassis
+        let plate_sep = 0.0f32
+        if u_along >= 0.056 && u_along <= 0.100 {
+            for k in 0..3u64 {
+                let sv = (1.0 - pbr_smooth(0.0012, 0.0042, (u_across - valley_z[k]).abs())) * chassis
+                if sv > plate_sep { plate_sep = sv }
+            }
+        }
+        let dorsal_lift = (0.0052 * pod_max + 0.0014 * chassis * (1.0 - 0.85 * plate_sep) + 0.0026 * fguard_max - 0.0011 * pod_moat - 0.0010 * plate_sep) * hs
+
+        // Smoothly tapered low-profile wrist cuff: gently compresses the proximal glove wrist
+        // (`u_along < +0.012`) inward so the waxed-canvas jacket sleeve overlaps cleanly with ZERO
+        // inflated tubular wetsuit donut ring or step seam; keeps only a sleek flush dorsal closure
+        // tab & low-profile anodized keeper (`u_along = -0.002..+0.013`).
+        let strap_edge = 1.0 - pbr_smooth(0.022, 0.036, u_across.abs())
+        let strap_w = pbr_smooth(-0.006, 0.002, u_along) * (1.0 - pbr_smooth(0.010, 0.016, u_along)) * strap_edge * back_w
+        let strap_rib = 0.72 + 0.28 * ((u_across * 260.0).cos())
+        let buckle_w = pbr_smooth(-0.002, 0.001, u_along) * (1.0 - pbr_smooth(0.009, 0.013, u_along))
+            * pbr_smooth(-0.022, -0.018, u_across) * (1.0 - pbr_smooth(-0.001, 0.003, u_across))
+            * back_w
+        let buckle_slot = (1.0 - pbr_smooth(0.0010, 0.0026, (u_along - 0.0045).abs())) * buckle_w
+        let cuff_taper = (1.0 - pbr_smooth(-0.022, 0.012, u_along)) * -0.0028
+        let strap_lift = (0.00055 * strap_w * (0.72 + 0.28 * strap_rib) + 0.00125 * buckle_w - 0.00045 * buckle_slot + cuff_taper) * hs
+
+        // Crisp inter-digital valley tuck between adjacent fingers (`u_along > 0.070`) + IP flex crease tuck
+        let val_w = 0.0f32
+        if u_along > 0.070 {
+            let va_mask = pbr_smooth(0.070, 0.084, u_along)
+            for k in 0..3u64 {
+                let dv = (u_across - valley_z[k]).abs()
+                let w = (1.0 - pbr_smooth(0.0020, 0.0068, dv)) * va_mask
+                if w > val_w { val_w = w }
+            }
+        }
+        let valley_tuck = (-0.0011 * val_w - 0.0005 * crease_tuck_w) * hs
+
+        let np = p
+        if dorsal_lift.abs() > 0.00004 {
+            np = np.sub(palm_n.scale(dorsal_lift))
+        }
+        let rad = strap_lift + valley_tuck
+        if rad.abs() > 0.00004 {
+            np = np.add(n.scale(rad))
+        }
+        mesh.pos[v * 3] = np.x
+        mesh.pos[v * 3 + 1] = np.y
+        mesh.pos[v * 3 + 2] = np.z
+    }
+
+    // 3. Recompute welded area-weighted smooth normals across all glove vertices.
+    let n_acc: Vec<math.Vec3> = Vec.filled(nv, math.Vec3.ZERO)
+    for t in 0..nt {
+        let i0 = mesh.idx[t * 3].to_u64()
+        let i1 = mesh.idx[t * 3 + 1].to_u64()
+        let i2 = mesh.idx[t * 3 + 2].to_u64()
+        let f = mesh.at(i1).sub(mesh.at(i0)).cross(mesh.at(i2).sub(mesh.at(i0))).scale(1.0e6)
+        n_acc[same[i0].to_u64()] = n_acc[same[i0].to_u64()].add(f)
+        n_acc[same[i1].to_u64()] = n_acc[same[i1].to_u64()].add(f)
+        n_acc[same[i2].to_u64()] = n_acc[same[i2].to_u64()].add(f)
+    }
+    for v in 0..nv {
+        let u = n_acc[same[v].to_u64()].normalize_or_zero()
+        if u.length_sq() > 0.25 {
+            mesh.nrm[v * 3] = u.x
+            mesh.nrm[v * 3 + 1] = u.y
+            mesh.nrm[v * 3 + 2] = u.z
+        }
+    }
+
+    // 4. Assign high-contrast physically calibrated 4-zone tactical vertex colors:
+    //    - Zone 0 (Synthetic leather fingers & thumb): fine dark pebbled leather (`#1d2026`, `rough = 0.68`)
+    //    - Zone 1 (Molded carbon/TPR knuckle armor & segmented finger guards): dark satin obsidian carbon
+    //      (`#111317`, `rough = 0.26`, `clearcoat = 0.42`) with recessed perimeter grooves around every plate
+    //    - Zone 2 (Ballistic Cordura back-of-hand): distinct lighter weathered tactical coyote-charcoal /
+    //      slate-grey woven fabric (`#3b3d40`, ~1.6x-2x perceptually lighter than obsidian armor, `rough = 0.86`)
+    //    - Zone 3 (Matte suede palm grip): deep charcoal suede (`#151619`, `rough = 0.92`, zero plastic sheen)
+    //    - Crisp `#666b74` contrast stitch lines bordering thumb-saddle patch, palm heel, knuckle chassis & wrist cuff
+    //    - Deep inter-digital valley AO + crisp darker inter-phalangeal crease lines for clenched fists (`M02`)
+    for v in 0..nv {
+        let p = mesh.at(v)
+        let n = mesh.normal_at(v)
+        let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+        let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let hs = hand_scale[s]
+        let u_along = ((p.x * (sgn * 0.6427876) - p.y * 0.7660444) - wrist_d[s]) / hs
+        let u_across = (p.z - z_mid[s]) / hs
+        let palm_n = math.Vec3.new(-sgn * 0.7660444, -0.6427876, 0.0)
+        let palm_dot = n.dot(palm_n)
+        let back_dot = -palm_dot
+        let back_w = pbr_smooth(0.24, 0.56, back_dot)
+
+        let pod_max = 0.0f32
+        let pod_groove = 0.0f32
+        let fguard_max = 0.0f32
+        let ip_crease = 0.0f32
+        let ip_ridge = 0.0f32
+        for k in 0..4u64 {
+            let da = (u_along - mcp_along[k]) / 0.0115
+            let dc = (u_across - mcp_across[k]) / 0.0075
+            let g = (-(da * da + dc * dc)).exp()
+            let pod = pbr_smooth(0.18, 0.74, g) * back_w
+            if pod > pod_max { pod_max = pod }
+            // Dark recessed perimeter groove encircling each molded knuckle plate
+            let pg = pbr_smooth(0.06, 0.22, g) * (1.0 - pbr_smooth(0.22, 0.44, g)) * back_w
+            if pg > pod_groove { pod_groove = pg }
+
+            let fg = pbr_smooth(mcp_along[k] + 0.011, mcp_along[k] + 0.016, u_along)
+                * (1.0 - pbr_smooth(mcp_along[k] + 0.032, mcp_along[k] + 0.038, u_along))
+                * (1.0 - pbr_smooth(0.0042, 0.0080, (u_across - mcp_across[k]).abs()))
+                * pbr_smooth(0.26, 0.58, back_dot)
+            if fg > fguard_max { fguard_max = fg }
+
+            // Anatomical inter-phalangeal flexion crease lines + stretched-leather knuckle ridges (PIP & DIP joints)
+            if (u_across - mcp_across[k]).abs() < 0.0108 {
+                let d_pip = (u_along - (mcp_along[k] + 0.039)).abs()
+                let d_dip = (u_along - (mcp_along[k] + 0.064)).abs()
+                let pip = 1.0 - pbr_smooth(0.0010, 0.0046, d_pip)
+                let dip = 1.0 - pbr_smooth(0.0010, 0.0042, d_dip)
+                let cw = if pip > dip { pip } else { dip }
+                if cw > ip_crease { ip_crease = cw }
+                let pip_r = pbr_smooth(0.0022, 0.0052, d_pip) * (1.0 - pbr_smooth(0.0052, 0.0105, d_pip)) * pbr_smooth(0.10, 0.48, back_dot)
+                let dip_r = pbr_smooth(0.0020, 0.0048, d_dip) * (1.0 - pbr_smooth(0.0048, 0.0095, d_dip)) * pbr_smooth(0.10, 0.48, back_dot)
+                let rw = if pip_r > dip_r { pip_r } else { dip_r }
+                if rw > ip_ridge { ip_ridge = rw }
+            }
+        }
+        // Subtle palmar metacarpal flexion crease across open palm (`M01`)
+        let palm_fold = (1.0 - pbr_smooth(0.0018, 0.0068, (u_along - 0.056).abs()))
+            * (1.0 - pbr_smooth(0.028, 0.042, u_across.abs()))
+            * pbr_smooth(0.24, 0.56, palm_dot)
+        let chassis_w = pbr_smooth(0.060, 0.068, u_along) * (1.0 - pbr_smooth(0.091, 0.099, u_along))
+            * (1.0 - pbr_smooth(0.034, 0.042, u_across.abs()))
+            * back_w
+        let armor_w = if pod_max > chassis_w { pod_max } else { chassis_w }
+        if fguard_max > armor_w { armor_w = fguard_max }
+
+        let strap_w = pbr_smooth(-0.008, 0.001, u_along) * (1.0 - pbr_smooth(0.010, 0.015, u_along)) * back_w
+        let strap_rib = 0.72 + 0.28 * ((u_across * 260.0).cos())
+        let buckle_w = pbr_smooth(-0.002, 0.001, u_along) * (1.0 - pbr_smooth(0.009, 0.013, u_along))
+            * pbr_smooth(-0.022, -0.018, u_across) * (1.0 - pbr_smooth(-0.001, 0.003, u_across))
+            * back_w
+        let nylon_w = pbr_smooth(0.012, 0.019, u_along) * (1.0 - pbr_smooth(0.056, 0.064, u_along))
+            * pbr_smooth(0.14, 0.42, back_dot)
+        let suede_w = pbr_smooth(0.010, 0.020, u_along) * (1.0 - pbr_smooth(0.080, 0.094, u_along))
+            * pbr_smooth(0.18, 0.46, palm_dot)
+
+        // Zone 0: Fine matte synthetic leather (fingers, thumb & side gussets)
+        let r_c = 0.0175f32
+        let g_c = 0.0196f32
+        let b_c = 0.0238f32
+
+        // Zone 2: Matte weathered ballistic Cordura weave back-of-hand (`rough ~0.86`)
+        // Distinct weathered slate-charcoal fabric ground contrasting against glossy obsidian carbon & deep suede palm!
+        r_c = r_c + (0.0225 - r_c) * nylon_w
+        g_c = g_c + (0.0252 - g_c) * nylon_w
+        b_c = b_c + (0.0305 - b_c) * nylon_w
+
+        // Zone 3: Deep velvety stitched charcoal suede palm (`rough ~0.92`, rich matte contrast)
+        r_c = r_c + (0.0128 - r_c) * suede_w
+        g_c = g_c + (0.0142 - g_c) * suede_w
+        b_c = b_c + (0.0172 - b_c) * suede_w
+
+        // Zone 1: Satin-gloss molded carbon-fiber MCP knuckle pods & dorsal finger guards
+        // (`rough ~0.22`, `metal = 0.16`, `clearcoat = 0.55`, crisp 2x2 diagonal twill weave)
+        r_c = r_c + (0.0560 - r_c) * armor_w
+        g_c = g_c + (0.0665 - g_c) * armor_w
+        b_c = b_c + (0.0850 - b_c) * armor_w
+
+        // Sleek dorsal wrist closure tab + low-profile anodized gunmetal strap-keeper buckle
+        let sr = 0.0135 * (0.84 + 0.32 * strap_rib)
+        let sg = 0.0150 * (0.84 + 0.32 * strap_rib)
+        let sb = 0.0182 * (0.84 + 0.32 * strap_rib)
+        r_c = r_c + (sr - r_c) * strap_w
+        g_c = g_c + (sg - g_c) * strap_w
+        b_c = b_c + (sb - b_c) * strap_w
+
+        // Machined anodized gunmetal Velcro wrist buckle (`#4a5360` sheen, `metal = 0.82`, `rough = 0.26`)
+        r_c = r_c + (0.1750 - r_c) * buckle_w
+        g_c = g_c + (0.2050 - g_c) * buckle_w
+        b_c = b_c + (0.2480 - b_c) * buckle_w
+
+        // Crisp bevel shoulder specular catch on sculpted carbon knuckle pods, finger guards & stretched IP knuckles
+        let pod_bevel = (pod_max * (1.0 - pod_max) * 4.2 + fguard_max * (1.0 - fguard_max) * 2.8)
+        r_c += pod_bevel * 0.0250 + ip_ridge * 0.0085
+        g_c += pod_bevel * 0.0295 + ip_ridge * 0.0095
+        b_c += pod_bevel * 0.0380 + ip_ridge * 0.0115
+
+        // Inter-digital valley AO darkening between adjacent fingers & thumb web so curled clenched fists
+        // (`M02`) show crisp separation between index, middle, ring, and pinky fingers!
+        let valley_ao = 1.0f32
+        if u_along > 0.066 {
+            let va_mask = pbr_smooth(0.066, 0.082, u_along)
+            let v_hit = 0.0f32
+            for k in 0..3u64 {
+                let w = (1.0 - pbr_smooth(0.0015, 0.0074, (u_across - valley_z[k]).abs())) * va_mask
+                if w > v_hit { v_hit = w }
+            }
+            // Side faces of fingers (facing adjacent finger along +-Z) also receive deep crease AO
+            let side_f = pbr_smooth(0.42, 0.82, n.z.abs()) * pbr_smooth(0.082, 0.104, u_along) * 0.72
+            let ao_d = if v_hit > side_f { v_hit } else { side_f }
+            valley_ao = 1.0 - 0.74 * ao_d
+        }
+        // Dark recessed perimeter groove around each molded knuckle plate, chassis perimeter & subtle dorsal strap seam
+        let plate_groove = 0.0f32
+        if u_along >= 0.055 && u_along <= 0.100 {
+            for k in 0..3u64 {
+                let sg_w = (1.0 - pbr_smooth(0.0012, 0.0044, (u_across - valley_z[k]).abs())) * chassis_w
+                if sg_w > plate_groove { plate_groove = sg_w }
+            }
+        }
+        let chassis_rim = ((1.0 - pbr_smooth(0.0012, 0.0044, (u_along - 0.058).abs()))
+            + (1.0 - pbr_smooth(0.0012, 0.0044, (u_along - 0.098).abs())))
+            * (1.0 - pbr_smooth(0.034, 0.044, u_across.abs())) * back_w
+        let groove_d = pod_groove * 0.64
+        if plate_groove * 0.70 > groove_d { groove_d = plate_groove * 0.70 }
+        if chassis_rim * 0.60 > groove_d { groove_d = chassis_rim * 0.60 }
+        let lip_ao = 1.0 - ((1.0 - pbr_smooth(0.001, 0.004, (u_along - 0.013).abs())) * 0.16 * back_w + groove_d).clamp(0.0, 0.72)
+        let crease_ao = 1.0 - (0.58 * ip_crease + 0.34 * palm_fold).clamp(0.0, 0.64)
+        let ao = valley_ao * lip_ao * crease_ao
+
+        r_c *= ao
+        g_c *= ao
+        b_c *= ao
+
+        // Crisp light-slate `#848a94` contrast stitch lines (dashed thread modulation along seam, kept proud of groove AO):
+        // 1) Thumb-saddle patch stitch, 2) Palm-heel border stitch, 3) Knuckle-guard border stitch, 4) Dorsal wrist tab edge stitch
+        let dash_z = 0.62 + 0.38 * ((u_across * 620.0).cos())
+        let dash_a = 0.62 + 0.38 * ((u_along * 620.0).cos())
+        let palm_heel_st = (1.0 - pbr_smooth(0.0026, 0.0068, (u_along - 0.023).abs())) * pbr_smooth(0.18, 0.48, palm_dot) * dash_z
+        let thumb_saddle_st = (1.0 - pbr_smooth(0.0026, 0.0070, (u_across + 0.021).abs()))
+            * pbr_smooth(0.016, 0.030, u_along)
+            * (1.0 - pbr_smooth(0.072, 0.086, u_along))
+            * pbr_smooth(0.10, 0.44, palm_dot) * dash_a
+        let knuckle_border_st = ((1.0 - pbr_smooth(0.0024, 0.0062, (u_along - 0.055).abs()))
+            + (1.0 - pbr_smooth(0.0024, 0.0062, (u_along - 0.100).abs())))
+            * (1.0 - pbr_smooth(0.034, 0.044, u_across.abs()))
+            * back_w * dash_z
+        let wrist_border_st = (1.0 - pbr_smooth(0.0022, 0.0056, (u_along - 0.012).abs()))
+            * (1.0 - pbr_smooth(0.022, 0.034, u_across.abs()))
+            * back_w * dash_z * 0.72
+        let st_w = palm_heel_st
+        if thumb_saddle_st > st_w { st_w = thumb_saddle_st }
+        if knuckle_border_st > st_w { st_w = knuckle_border_st }
+        if wrist_border_st > st_w { st_w = wrist_border_st }
+        st_w = st_w.clamp(0.0, 1.0)
+        // Blend strongly toward crisp `#848a94` (linear 0.230, 0.254, 0.295) so stitch rows read crisply at 1080p!
+        r_c = r_c + (0.230 - r_c) * st_w * 0.92
+        g_c = g_c + (0.254 - g_c) * st_w * 0.92
+        b_c = b_c + (0.295 - b_c) * st_w * 0.92
+
+        let b = v * 4
+        mesh.color[b] = r_c.clamp(0.003, 1.0)
+        mesh.color[b + 1] = g_c.clamp(0.003, 1.0)
+        mesh.color[b + 2] = b_c.clamp(0.004, 1.0)
+    }
+
+    // Coarse distant LODs stay single-mesh; detailed FP LOD splits into 4 dedicated physical materials.
+    if nt < 300 {
+        m.meshes[mesh_idx] = mesh
+        return
+    }
+
+    let tri_zone: Vec<u8> = Vec.filled(nt, 0u8)
+    let cnt: [u32; 5] = [0, 0, 0, 0, 0]
+    for t in 0..nt {
+        let i0 = mesh.idx[t * 3].to_u64()
+        let i1 = mesh.idx[t * 3 + 1].to_u64()
+        let i2 = mesh.idx[t * 3 + 2].to_u64()
+        let p = mesh.at(i0).add(mesh.at(i1)).add(mesh.at(i2)).scale(1.0 / 3.0)
+        let n = mesh.normal_at(i0).add(mesh.normal_at(i1)).add(mesh.normal_at(i2)).normalize_or_zero()
+        let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+        let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+        let hs = hand_scale[s]
+        let u_along = ((p.x * (sgn * 0.6427876) - p.y * 0.7660444) - wrist_d[s]) / hs
+        let u_across = (p.z - z_mid[s]) / hs
+        let palm_n = math.Vec3.new(-sgn * 0.7660444, -0.6427876, 0.0)
+        let palm_dot = n.dot(palm_n)
+
+        let is_fguard = false
+        if palm_dot < -0.32 {
+            for k in 0..4u64 {
+                if u_along >= mcp_along[k] + 0.011 && u_along <= mcp_along[k] + 0.037
+                    && (u_across - mcp_across[k]).abs() <= 0.0080
+                {
+                    is_fguard = true
+                    break
+                }
+            }
+        }
+        let is_buckle = palm_dot < -0.24
+            && u_along >= -0.002 && u_along <= 0.012
+            && u_across >= -0.022 && u_across <= 0.002
+
+        let z: u8 = if is_buckle {
+            4u8 // Machined anodized gunmetal Velcro wrist strap-keeper buckle
+        } else if (palm_dot < -0.26 && u_along >= 0.058 && u_along <= 0.098 && u_across.abs() <= 0.042) || is_fguard {
+            1u8 // Satin-gloss molded carbon-fiber MCP knuckle shell & dorsal finger-guard plates
+        } else if palm_dot < -0.16 && u_along >= 0.012 && u_along < 0.060 {
+            2u8 // Matte tactical nylon/neoprene back-of-hand
+        } else if palm_dot > 0.20 && u_along >= 0.011 && u_along <= 0.092 {
+            3u8 // Textured dark-charcoal grip suede palm & heel pad
+        } else {
+            0u8 // Fine pebbled synthetic leather fingers, thumb, side gussets & ribbed Velcro wrist strap
+        }
+        tri_zone[t] = z
+        cnt[z.to_u64()] += 1
+    }
+
+    if cnt[1] == 0 && cnt[2] == 0 && cnt[3] == 0 && cnt[4] == 0 {
+        m.meshes[mesh_idx] = mesh
+        return
+    }
+
+    let base_mat = m.materials[glove_mat.to_u64()]
+    // Append dedicated textures + physical materials for glossy molded carbon knuckles, matte slate Cordura,
+    // deep charcoal matte suede palm, and brushed gunmetal wrist strap-keeper buckle.
+    let kn_tex = m.textures.len().to_i32()
+    m.textures.push(c.glove_knuckle_alb.clone())
+    m.textures.push(c.glove_knuckle_nrm.clone())
+    m.textures.push(c.glove_knuckle_orm.clone())
+    let kn_mat_id = m.materials.len().to_u32()
+    let kn_mat = base_mat
+    kn_mat.albedo = math.Vec3.new(0.98, 1.0, 1.0)
+    kn_mat.albedo_tex = kn_tex
+    kn_mat.normal_tex = kn_tex + 1
+    kn_mat.orm_tex = kn_tex + 2
+    kn_mat.rough = 1.0
+    kn_mat.metal = 0.16
+    kn_mat.sheen = 0.0
+    kn_mat.clearcoat = 0.55
+    m.materials.push(kn_mat)
+
+    let ny_tex = m.textures.len().to_i32()
+    m.textures.push(c.glove_nylon_alb.clone())
+    m.textures.push(c.glove_nylon_nrm.clone())
+    m.textures.push(c.glove_nylon_orm.clone())
+    let ny_mat_id = m.materials.len().to_u32()
+    let ny_mat = base_mat
+    ny_mat.albedo = math.Vec3.new(1.0, 1.0, 1.0)
+    ny_mat.albedo_tex = ny_tex
+    ny_mat.normal_tex = ny_tex + 1
+    ny_mat.orm_tex = ny_tex + 2
+    ny_mat.rough = 1.0
+    ny_mat.metal = 0.0
+    ny_mat.sheen = 0.14
+    ny_mat.clearcoat = 0.0
+    m.materials.push(ny_mat)
+
+    let su_tex = m.textures.len().to_i32()
+    m.textures.push(c.glove_suede_alb.clone())
+    m.textures.push(c.glove_suede_nrm.clone())
+    m.textures.push(c.glove_suede_orm.clone())
+    let su_mat_id = m.materials.len().to_u32()
+    let su_mat = base_mat
+    su_mat.albedo = math.Vec3.new(0.96, 0.97, 1.0)
+    su_mat.albedo_tex = su_tex
+    su_mat.normal_tex = su_tex + 1
+    su_mat.orm_tex = su_tex + 2
+    su_mat.rough = 1.0
+    su_mat.metal = 0.0
+    su_mat.sheen = 0.08
+    su_mat.clearcoat = 0.0
+    m.materials.push(su_mat)
+
+    let bk_mat_id = m.materials.len().to_u32()
+    let bk_mat = base_mat
+    bk_mat.albedo = math.Vec3.new(0.86, 0.90, 0.96)
+    bk_mat.albedo_tex = -1
+    bk_mat.normal_tex = -1
+    bk_mat.orm_tex = -1
+    bk_mat.rough = 0.26
+    bk_mat.metal = 0.82
+    bk_mat.sheen = 0.0
+    bk_mat.clearcoat = 0.15
+    m.materials.push(bk_mat)
+
+    // Find template node referencing `mesh_idx` when `m.nodes` is populated.
+    let tmpl_node: Option<geo.Node> = .None
+    for nd in m.nodes {
+        if nd.mesh == mesh_idx.to_i32() {
+            tmpl_node = .Some(nd.clone())
+            break
+        }
+    }
+
+    let z0 = compact_zone_mesh(mesh, tri_zone, 0u8, glove_mat, "fp_glove_leather")
+    m.meshes[mesh_idx] = z0
+    let extras: [(u8, u32, str); 4] = [
+        (1u8, kn_mat_id, "fp_glove_knuckle"),
+        (2u8, ny_mat_id, "fp_glove_nylon"),
+        (3u8, su_mat_id, "fp_glove_suede"),
+        (4u8, bk_mat_id, "fp_glove_buckle"),
+    ]
+    for ex in extras {
+        if cnt[ex.0.to_u64()] == 0 { continue }
+        let sub = compact_zone_mesh(mesh, tri_zone, ex.0, ex.1, ex.2)
+        if sub.triangle_count() == 0 { continue }
+        let new_idx = m.meshes.len().to_i32()
+        m.meshes.push(sub)
+        if tmpl_node is .Some(nd) {
+            let copy = nd.clone()
+            copy.name = ex.2.clone()
+            copy.mesh = new_idx
+            m.nodes.push(copy)
+        }
+    }
+}
+
+/// Upgrades a pure-Blood `cast.Cast` in place before GPU upload with 512x512 procedural PBR
+/// normal + ORM (+ albedo breakup) maps for skin, multi-material tactical gloves, distressed leather,
+/// and waxed-canvas ripstop twill, plus calibrated night-scene matte/subsurface roughness.
+pub fn HumanPbrCache.enhance(mut c: HumanPbrCache, mut person: cast.Cast) {
+    c.ensure()
+    let is_fp = person.name == "fp_arms"
+    let has_gloves = is_fp || person.parts.any() { p => p == "gloves" }
+    for m in mut person.models {
+        let skin_idx: i32 = -1
+        let glove_idx: i32 = -1
+        let glove_mat: i32 = -1
+        let leath_idx: i32 = -1
+        let twill_idx: i32 = -1
+        let twill_mat: i32 = -1
+        for k in 0..m.materials.len() {
+            let mat = m.materials[k]
+            if mat.skin > 1.5 {
+                // Face shader uses uv.x/uv.y for shine & openness: keep natural matte skin under sodium lamps.
+                mat.rough = 0.64
+                mat.translucency = 0.09
+                m.materials[k] = mat
+                continue
+            }
+            if mat.skin > 0.5 && mat.skin < 1.5 {
+                if skin_idx < 0 {
+                    skin_idx = m.textures.len().to_i32()
+                    m.textures.push(c.skin_alb.clone())
+                    m.textures.push(c.skin_nrm.clone())
+                    m.textures.push(c.skin_orm.clone())
+                }
+                mat.albedo_tex = skin_idx
+                mat.normal_tex = skin_idx + 1
+                mat.orm_tex = skin_idx + 2
+                mat.rough = 1.0
+                mat.translucency = 0.09
+                m.materials[k] = mat
+                continue
+            }
+            if mat.skin == 0.0 && mat.metal < 0.2 && mat.strands == 0.0 && mat.normal_tex >= 0 {
+                if mat.sheen < 0.05 {
+                    if has_gloves {
+                        // Matte fine-grain synthetic leather base (`rough ~0.64`); on FP arms,
+                        // `refine_fp_gloves` splits knuckle guard (`0.42`), ballistic nylon (`0.72`),
+                        // and suede palm grip (`0.78`) into dedicated physical sub-materials.
+                        if glove_idx < 0 {
+                            glove_idx = m.textures.len().to_i32()
+                            m.textures.push(c.glove_alb.clone())
+                            m.textures.push(c.glove_nrm.clone())
+                            m.textures.push(c.glove_orm.clone())
+                        }
+                        mat.albedo = math.Vec3.new(0.92, 0.93, 0.95)
+                        mat.albedo_tex = glove_idx
+                        mat.normal_tex = glove_idx + 1
+                        mat.orm_tex = glove_idx + 2
+                        mat.rough = 1.0
+                        mat.sheen = 0.06
+                        mat.clearcoat = 0.0
+                        m.materials[k] = mat
+                        glove_mat = k.to_i32()
+                    } else {
+                        // Distressed leather jacket / work boots with stitched seam micro-normal & crisp specular breakup
+                        if leath_idx < 0 {
+                            leath_idx = m.textures.len().to_i32()
+                            m.textures.push(c.leather_nrm.clone())
+                            m.textures.push(c.leather_orm.clone())
+                        }
+                        mat.normal_tex = leath_idx
+                        mat.orm_tex = leath_idx + 1
+                        mat.rough = 1.0
+                        m.materials[k] = mat
+                    }
+                } else {
+                    // Waxed-canvas / ripstop diagonal twill jacket: crisp isotropic weave + 32 px ripstop grid
+                    if twill_idx < 0 {
+                        twill_idx = m.textures.len().to_i32()
+                        m.textures.push(c.twill_alb.clone())
+                        m.textures.push(c.twill_nrm.clone())
+                        m.textures.push(c.twill_orm.clone())
+                    }
+                    if mat.albedo_tex < 0 {
+                        mat.albedo_tex = twill_idx
+                    }
+                    mat.normal_tex = twill_idx + 1
+                    mat.orm_tex = twill_idx + 2
+                    mat.rough = 1.0
+                    mat.sheen = if is_fp { 0.12 } else { 0.24 }
+                    mat.clearcoat = 0.0
+                    m.materials[k] = mat
+                    twill_mat = k.to_i32()
+                }
+            }
+        }
+        // Smoothly overlap the FP waxed-canvas jacket sleeve cuff over the tapered glove wrist
+        // (zero inflated tubular wetsuit cuff ring or step seam).
+        if is_fp && twill_mat >= 0 {
+            for mesh in mut m.meshes {
+                if mesh.material.to_i32() != twill_mat { continue }
+                let n_verts = mesh.vertex_count()
+                if mesh.color.len() < n_verts * 4 { continue }
+                let max_d: [f32; 2] = [-1.0e9, -1.0e9]
+                for v in 0..n_verts {
+                    let p = mesh.at(v)
+                    let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+                    let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+                    let d = p.x * (sgn * 0.6427876) - p.y * 0.7660444
+                    if d > max_d[s] { max_d[s] = d }
+                }
+                // Compute sleeve-axis center near the distal cuff so radial overlap is 100% seam-watertight.
+                let cuff_sum: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
+                let cuff_cnt: [f32; 2] = [0.0, 0.0]
+                for v in 0..n_verts {
+                    let p = mesh.at(v)
+                    let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+                    let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+                    let d = p.x * (sgn * 0.6427876) - p.y * 0.7660444
+                    if d >= max_d[s] - 0.045 {
+                        cuff_sum[s] = cuff_sum[s].add(p)
+                        cuff_cnt[s] += 1.0
+                    }
+                }
+                let cuff_ctr: [math.Vec3; 2] = [
+                    if cuff_cnt[0] > 0.0 { cuff_sum[0].scale(1.0 / cuff_cnt[0]) } else { math.Vec3.ZERO },
+                    if cuff_cnt[1] > 0.0 { cuff_sum[1].scale(1.0 / cuff_cnt[1]) } else { math.Vec3.ZERO },
+                ]
+                for v in 0..n_verts {
+                    let p = mesh.at(v)
+                    let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+                    let sgn: f32 = if s == 0 { -1.0 } else { 1.0 }
+                    let arm_dir = math.Vec3.new(sgn * 0.6427876, -0.7660444, 0.0)
+                    let d = p.dot(arm_dir)
+                    // Gentle, crack-free waxed-canvas sleeve-hem overlap over the tucked glove wrist
+                    let bell_w = pbr_smooth(max_d[s] - 0.044, max_d[s] - 0.005, d)
+                    if bell_w > 0.005 && cuff_cnt[s] > 0.0 {
+                        let rel = p.sub(cuff_ctr[s])
+                        let rad_v = rel.sub(arm_dir.scale(rel.dot(arm_dir)))
+                        let rad_u = rad_v.normalize_or_zero()
+                        if rad_u.length_sq() > 0.25 {
+                            let hem_tuck = pbr_smooth(max_d[s] - 0.005, max_d[s], d) * -0.0005
+                            let np = p.add(rad_u.scale(0.0018 * bell_w + hem_tuck))
+                            mesh.pos[v * 3] = np.x
+                            mesh.pos[v * 3 + 1] = np.y
+                            mesh.pos[v * 3 + 2] = np.z
+                        }
+                    }
+                    let b = v * 4
+                    let r = mesh.color[b]
+                    let g = mesh.color[b + 1]
+                    let bl = mesh.color[b + 2]
+                    // Lift overly dark outer hem outline rings smoothly while keeping deep inner cuff pocket (<0.008) dark.
+                    if r > 0.008 && r < 0.015 {
+                        r = r + (0.016 - r) * 0.45
+                        g = g + (0.0155 - g) * 0.45
+                        bl = bl + (0.015 - bl) * 0.45
+                    }
+                    // Feather distal 4.2 cm of each sleeve cuff gently into natural wrist-shadow tone (no hard dark band).
+                    let cuff_w = pbr_smooth(max_d[s] - 0.042, max_d[s] - 0.002, d)
+                    if cuff_w > 0.005 {
+                        let k_c = cuff_w * 0.42
+                        r = r + (0.0125 - r) * k_c
+                        g = g + (0.0135 - g) * k_c
+                        bl = bl + (0.0160 - bl) * k_c
+                    }
+                    mesh.color[b] = r
+                    mesh.color[b + 1] = g
+                    mesh.color[b + 2] = bl
+                }
+            }
+        }
+        if is_fp && glove_mat >= 0 {
+            let gm_idx: i32 = -1
+            for mi in 0..m.meshes.len() {
+                if m.meshes[mi].material.to_i32() == glove_mat {
+                    gm_idx = mi.to_i32()
+                    break
+                }
+            }
+            if gm_idx >= 0 {
+                refine_fp_gloves(mut m, gm_idx.to_u64(), glove_mat.to_u32(), c)
+            }
+        }
+    }
+}
+
+/// Upgrades an adopted external character's (`civ_*.glb`, `player_defender.glb`, etc.) materials
+/// in place before GPU upload with 512x512 procedural dermal pore normal/ORM maps on MPFB2 skin,
+/// woven diagonal twill maps on everyday clothing, and pebble leather maps on shoes/boots,
+/// while preserving each adopted mesh's authored `albedo_tex` and existing normal maps.
+pub fn HumanPbrCache.enhance_adopted(mut c: HumanPbrCache, mut person: cast.Cast, rel_file: str) {
+    c.ensure()
+    let low_file = rel_file.lower()
+    let is_rock = low_file == "rock_sparring.glb" || low_file.ends_with("/rock_sparring.glb") || low_file.contains("rock_sparring")
+    for m in mut person.models {
+        let skin_nrm_idx: i32 = -1
+        let skin_orm_idx: i32 = -1
+        let twill_nrm_idx: i32 = -1
+        let twill_orm_idx: i32 = -1
+        let leath_nrm_idx: i32 = -1
+        let leath_orm_idx: i32 = -1
+        for k in 0..m.materials.len() {
+            let name = m.material_name(k).lower()
+            let mat = m.materials[k]
+            let is_mpfb_skin = !is_rock
+                && (name.contains("human.body")
+                    || name.contains("human.lips")
+                    || name.contains("human.ears")
+                    || (name.contains("skin") && mat.skin > 0.0))
+            if is_mpfb_skin {
+                if mat.normal_tex < 0 {
+                    if skin_nrm_idx < 0 {
+                        skin_nrm_idx = m.textures.len().to_i32()
+                        m.textures.push(c.skin_nrm.clone())
+                    }
+                    mat.normal_tex = skin_nrm_idx
+                }
+                if mat.orm_tex < 0 {
+                    if skin_orm_idx < 0 {
+                        skin_orm_idx = m.textures.len().to_i32()
+                        m.textures.push(c.skin_orm.clone())
+                    }
+                    mat.orm_tex = skin_orm_idx
+                }
+                mat.rough = 0.78
+                mat.translucency = 0.08
+                mat.sheen = 0.04
+                m.materials[k] = mat
+                continue
+            }
+            let is_cloth = name.contains("suit")
+                || name.contains("casualsuit")
+                || name.contains("shirt")
+                || name.contains("pant")
+                || name.contains("jean")
+                || name.contains("worksuit")
+            if is_cloth {
+                if mat.normal_tex < 0 {
+                    if twill_nrm_idx < 0 {
+                        twill_nrm_idx = m.textures.len().to_i32()
+                        m.textures.push(c.twill_nrm.clone())
+                    }
+                    mat.normal_tex = twill_nrm_idx
+                }
+                if mat.orm_tex < 0 {
+                    if twill_orm_idx < 0 {
+                        twill_orm_idx = m.textures.len().to_i32()
+                        m.textures.push(c.twill_orm.clone())
+                    }
+                    mat.orm_tex = twill_orm_idx
+                }
+                mat.rough = 1.0
+                mat.sheen = 0.22
+                mat.metal = 0.0
+                m.materials[k] = mat
+                continue
+            }
+            if name.contains("shoe") || name.contains("boot") {
+                if mat.normal_tex < 0 {
+                    if leath_nrm_idx < 0 {
+                        leath_nrm_idx = m.textures.len().to_i32()
+                        m.textures.push(c.leather_nrm.clone())
+                    }
+                    mat.normal_tex = leath_nrm_idx
+                }
+                if mat.orm_tex < 0 {
+                    if leath_orm_idx < 0 {
+                        leath_orm_idx = m.textures.len().to_i32()
+                        m.textures.push(c.leather_orm.clone())
+                    }
+                    mat.orm_tex = leath_orm_idx
+                }
+                mat.rough = 0.82
+                mat.clearcoat = 0.08
+                mat.metal = 0.0
+                m.materials[k] = mat
+                continue
+            }
+        }
+    }
+}

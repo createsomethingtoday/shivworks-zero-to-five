@@ -1,0 +1,175 @@
+namespace gfx
+
+/// What a pass looks at. Get it with `view_of` between `Frame.begin_*` and `end` to skip what cannot be seen.
+@derive(Copy) pub struct View {
+    pub eye: math.Vec3
+    /// Smallest radius worth drawing: metres in a sun cascade, metres per metre of distance elsewhere.
+    pub least: f32
+    pub ortho: bool
+    /// The view of a lamp's shadow.
+    pub lamp: bool = false
+    /// How far from the eye the corners of its near side are: whatever is nearer may be cut open. 0 for the sun.
+    near: f32 = 0.0
+    planes: [math.Vec4; 5]
+    /// For the camera: where each shadow map of the sun lies and how far it reaches, and the texels in a metre of that.
+    suns: [math.Vec4; 4] = [math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: -1.0e9 }; 4]
+    grain: f32 = 0.0
+    /// For a parallel camera, how far away everything counts as being: `Camera.reach`. Else 0.
+    even: f32 = 0.0
+}
+/// The view of the pass that `c` is recording, or `None` when it is not one of `gfx`.
+pub fn view_of(c: rhi.Cmd) -> Option<View> {
+    if c.view.len() < 21 { return .None }
+    let v = c.view
+    let out = View.from(math.Mat4.from_cols(vec4_at(v, 0), vec4_at(v, 4), vec4_at(v, 8), vec4_at(v, 12)), math.Vec3.new(v[16], v[17], v[18]), v[19], v[20])
+    if v.len() == 38 {
+        for i in 0..4u64 { out.suns[i] = vec4_at(v, 21 + i * 4) }
+        out.grain = v[37]
+    }
+    .Some(out)
+}
+fn vec4_at(v: [f32], i: u64) -> math.Vec4 { math.Vec4.new(v[i], v[i + 1], v[i + 2], v[i + 3]) }
+fn unit(p: math.Vec4) -> math.Vec4 { p.scale(1.0 / std.f32.max(p.truncate().length(), 0.000001)) }
+/// Kinds of view: what the camera, the sun and a lamp see.
+const OF_CAMERA: f32 = 0.0
+const OF_SUN: f32 = 1.0
+const OF_LAMP: f32 = 2.0
+fn View.from(m: math.Mat4, eye: math.Vec3, least: f32, kind: f32) -> View {
+    let ortho = kind == OF_SUN
+    let t = m.transpose()
+    let (x, y, z, w) = (t.x_axis, t.y_axis, t.z_axis, t.w_axis)
+    // The fifth plane is the near side; sun cascades keep whatever stands between them and the sun.
+    // Depth is 1 on the near side, and at the eye it is what one metre ahead takes away.
+    let ahead = w.truncate().length()
+    // The lines of sight of a parallel camera never meet, so its clip w is the same everywhere.
+    let even = if kind == OF_CAMERA && ahead < 0.000001 { w.w } else { 0.0 }
+    let near = if ortho || ahead < 0.000001 { 0.0 } else {
+        let (a, b) = (ahead / std.f32.max(x.truncate().length(), 0.000001), ahead / std.f32.max(y.truncate().length(), 0.000001))
+        (z.truncate().dot(eye) + z.w).abs() / std.f32.max(ahead - z.truncate().dot(w.truncate()) / ahead, 0.000001) * (1.0 + a * a + b * b).sqrt()
+    }
+    View { eye, least, ortho, lamp: kind == OF_LAMP, near, even, planes: [unit(w.add(x)), unit(w.sub(x)), unit(w.add(y)), unit(w.sub(y)), if ortho || even > 0.0 { unit(w.sub(z)) } else { unit(w) }] }
+}
+fn record_view(mut c: rhi.Cmd, m: math.Mat4, eye: math.Vec3, least: f32, kind: f32) {
+    c.view.clear()
+    push_mat(mut c.view, m)
+    for f in [eye.x, eye.y, eye.z, least, kind] { c.view.push(f) }
+}
+/// False when a sphere is out of view or too small to notice.
+pub fn View.sees(v: View, centre: math.Vec3, radius: f32) -> bool {
+    for i in 0..5u64 {
+        let p = v.planes[i]
+        if p.x * centre.x + p.y * centre.y + p.z * centre.z + p.w < -radius { return false }
+    }
+    if v.ortho { radius >= v.least } else if v.even > 0.0 { radius >= v.even * v.least } else {
+        let far = centre.sub(v.eye).length() - radius
+        far <= 0.0 || radius >= far * v.least
+    }
+}
+/// How much of a sphere a view holds.
+@derive(Copy, Eq) pub enum Held { Out, Partly, Whole }
+/// Whether a sphere is in view, however small it is. What is `Out` can be left out of the picture without a trace, which is not so for
+/// something small that belongs to something large.
+pub fn View.holds(v: View, centre: math.Vec3, radius: f32) -> Held {
+    let whole = true
+    for i in 0..5u64 {
+        let p = v.planes[i]
+        let far = p.x * centre.x + p.y * centre.y + p.z * centre.z + p.w
+        if far < -radius { return .Out }
+        if far < radius { whole = false }
+    }
+    if whole { .Whole } else { .Partly }
+}
+/// The sides of a view that a sphere sticks out of, a bit for each. For a sphere that `sees` keeps: what lies inside it can only be cut off by these.
+fn View.cuts(v: View, centre: math.Vec3, radius: f32) -> u32 {
+    let out: u32 = 0
+    for i in 0..5u64 {
+        let p = v.planes[i]
+        if p.x * centre.x + p.y * centre.y + p.z * centre.z + p.w < radius { out |= 1 << i.to_u32() }
+    }
+    out
+}
+/// Like `holds`, for a sphere inside one with these `cuts`. Most groups at the edge of a picture stick out of one side, so their copies ask once and not five times.
+@inline(always) fn View.within(v: View, cuts: u32, centre: math.Vec3, radius: f32) -> Held {
+    let (left, whole) = (cuts, true)
+    while left != 0 {
+        let p = v.planes[left.trailing_zeros().to_u64()]
+        left &= left - 1
+        let far = p.x * centre.x + p.y * centre.y + p.z * centre.z + p.w
+        if far < -radius { return .Out }
+        if far < radius { whole = false }
+    }
+    if whole { .Whole } else { .Partly }
+}
+/// Which heaps a view sees, as rows of things from `.0` up to `.1`, for `Cmd.draw_indexed`. Neighbours make one row, and so do those with fewer than `gap` unseen
+/// things between them: `DRAW_WORTH` triangles are a good measure. `reach` is how far the things may stray from where they were sorted, such as in the wind.
+pub fn View.rows(v: View, heaps: [geo.Heap], gap: u32, reach: f32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for h in heaps {
+        if v.holds(h.at, h.radius + reach) is .Out { continue }
+        let n = out.len()
+        if n > 0 && h.first - out[n - 1].1 <= gap { out[n - 1].1 = h.first + h.count } else { out.push((h.first, h.first + h.count)) }
+    }
+    out
+}
+/// How far away a point is, for putting things in order: metres from the eye, or from the near side for a parallel camera, for which all of a level is equally far.
+pub fn View.ahead(v: View, p: math.Vec3) -> f32 { if v.even > 0.0 { v.planes[4].truncate().dot(p) + v.planes[4].w } else { p.distance(v.eye) } }
+/// Metres that one pixel, or one texel of a shadow map, covers on the near side of a sphere. Detail smaller than this is lost.
+pub fn View.pixel(v: View, centre: math.Vec3, radius: f32) -> f32 {
+    if v.ortho { v.least / 0.75 } else if v.even > 0.0 { v.even * v.least * 2.0 } else { std.f32.max(centre.distance(v.eye) - radius, 0.0) * v.least * if v.lamp { 1.0 } else { 2.0 } }
+}
+/// Metres that a texel of the sun's shadow map covers on the near side of a sphere; in the view of a shadow map a texel of its own. A mesh that is shown in place of another
+/// must not lie much deeper than this, or the shadow of the other falls on it. Without a sun anything goes.
+fn View.shade(v: View, centre: math.Vec3, radius: f32) -> f32 {
+    if v.ortho || v.lamp { return v.pixel(centre, radius) }
+    for s in v.suns { if centre.distance(s.truncate()) - radius < s.w { return s.w * v.grain } }
+    1.0e9
+}
+
+test "views keep what is in front and drop the rest" {
+    let m = math.Mat4.perspective_infinite_reverse_rh(1.0, 1.5, 0.1).mul(math.Mat4.look_at_rh(math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.Y))
+    let v = View.from(m, math.Vec3.ZERO, 0.0005, OF_CAMERA)
+    assert v.sees(math.Vec3.new(0.0, 0.0, -10.0), 1.0)
+    assert v.sees(math.Vec3.new(0.0, 0.0, 0.5), 1.0)
+    assert !v.sees(math.Vec3.new(0.0, 0.0, 5.0), 1.0)
+    assert !v.sees(math.Vec3.new(20.0, 0.0, -10.0), 1.0)
+    assert !v.sees(math.Vec3.new(0.0, 0.0, -1000.0), 0.1)
+    // Small as it is, it is there.
+    assert v.holds(math.Vec3.new(0.0, 0.0, -1000.0), 0.1) is .Whole
+    assert v.holds(math.Vec3.new(0.0, 0.0, 0.5), 1.0) is .Partly && v.holds(math.Vec3.new(0.0, 0.0, 5.0), 1.0) is .Out
+}
+test "a sphere in a group is held as if it were asked alone" {
+    let m = math.Mat4.perspective_infinite_reverse_rh(1.0, 1.5, 0.1).mul(math.Mat4.look_at_rh(math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.Y))
+    let v = View.from(m, math.Vec3.ZERO, 0.0005, OF_CAMERA)
+    let (out, partly) = (0u32, 0u32)
+    for i in 0..4000u32 {
+        let k = i.to_f32()
+        let mid = math.Vec3.new((k * 0.37).sin() * 14.0, (k * 0.73).sin() * 9.0, (k * 0.19).sin() * 12.0 - 8.0)
+        let one = mid.add(math.Vec3.new((k * 1.3).sin(), (k * 1.7).sin(), (k * 2.1).sin()).scale(1.5))
+        let held = v.within(v.cuts(mid, 3.2), one, 0.5)
+        assert held == v.holds(one, 0.5)
+        if held is .Out { out += 1 }
+        if held is .Partly { partly += 1 }
+    }
+    assert out > 400 && partly > 100 && out + partly < 3600
+}
+test "a parallel view keeps what lies in its box and measures all of it alike" {
+    let c = parallel(math.Vec3.ZERO, math.Vec3.Z, 20.0)
+    let v = View.from(c.lens(1.5).mul(c.view()), c.eye, (c.fov * 0.5).tan() / 1000.0, OF_CAMERA)
+    assert v.sees(math.Vec3.new(14.0, 9.0, 0.0), 0.5) && v.sees(math.Vec3.new(14.0, 9.0, -900.0), 0.5) && v.sees(math.Vec3.new(14.0, 9.0, 90.0), 0.5)
+    assert !v.sees(math.Vec3.new(17.0, 0.0, -900.0), 0.5) && !v.sees(math.Vec3.new(0.0, 11.0, 0.0), 0.5) && !v.sees(math.Vec3.new(0.0, 0.0, 5000.0), 1.0)
+    // Half a pixel is a centimetre, near and far.
+    assert !v.sees(math.Vec3.ZERO, 0.0099) && v.sees(math.Vec3.new(0.0, 0.0, -900.0), 0.0101) && (v.pixel(math.Vec3.ZERO, 1.0) - 0.02).abs() < 0.0001
+}
+test "rows of heaps leave out what is unseen, unless that is little" {
+    let v = View.from(math.Mat4.perspective_infinite_reverse_rh(1.0, 1.5, 0.1).mul(math.Mat4.look_at_rh(math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.Y)), math.Vec3.ZERO, 0.0005, OF_CAMERA)
+    // Before the eye and behind it in turns, the fourth behind it twice as long.
+    let heaps: Vec<geo.Heap> = []
+    let first: u32 = 0
+    for (z, count) in [(-9.0f32, 30u32), (9.0f32, 30u32), (-9.0f32, 30u32), (9.0f32, 60u32), (-9.0f32, 30u32), (-12.0f32, 30u32)] {
+        heaps.push(geo.Heap { first, count, at: math.Vec3.new(0.0, 0.0, z), radius: 1.0 })
+        first += count
+    }
+    assert v.rows(heaps, 0, 0.0) == [(0, 30), (60, 90), (150, 210)]
+    assert v.rows(heaps, 30, 0.0) == [(0, 90), (150, 210)]
+    assert v.rows(heaps, 0, 9.0) == [(0, 210)]
+}

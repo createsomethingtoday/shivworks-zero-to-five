@@ -1,0 +1,112 @@
+/// The part of `Endless` that needs a card: tiles and plantings go into a `gfx.Batch`, a little in each frame.
+namespace worlds
+
+/// Grey grain that repeats every four metres, so that a cell of two metres does not look like a sheet of paper.
+fn grain() -> geo.Image {
+    let px: Vec<u8> = Vec.with_capacity(262144)
+    for j in 0..256 { for i in 0i32..256 {
+        let (u, v) = (i.to_f32() / 256.0, j.to_f32() / 256.0)
+        let sum: f32 = 0.0
+        // Four copies, faded into each other, so that the edges meet.
+        for (a, b, w) in [(0.0f32, 0.0f32, (1.0 - u) * (1.0 - v)), (1.0, 0.0, u * (1.0 - v)), (0.0, 1.0, (1.0 - u) * v), (1.0, 1.0, u * v)] { sum += terrain.fbm((u - a) * 22.0, (v - b) * 22.0, 7, 4, 0.75) * w }
+        let g = (212.0 + sum * 75.0).clamp(0.0, 255.0).to_u8()
+        for x in [g, g, g, 255u8] { px.push(x) }
+    } }
+    geo.Image { w: 256, h: 256, pixels: px }
+}
+/// What a step may take, from what the last ones took: soon as much as the worst, and slowly less again. One that the system held up for a while counts little,
+/// or a single stop would make the land come slower for a hundred frames.
+fn dearest(was: f64, took: f64) -> f64 { (was * 0.97).max(took.min(was * 1.3 + 0.05)) }
+/// Keeps the land round the eye: call it once in every frame. It takes at most `slice` milliseconds, and no more than the frame has left for such work;
+/// give it a `par.Share.whole()` before the first picture, and all in sight is there. The land stays in the batch until it is out of sight, so there is nothing else to draw.
+pub fn Endless.follow(mut w: Endless, mut b: gfx.Batch, eye: math.Vec3, mut s: par.Share) needs { rhi.Host, plat.Plat } { w.follow_all(mut b, [eye], mut s) }
+/// The same for several who look from different places, as on a divided screen. Work and memory grow with the number of places that lie apart.
+pub fn Endless.follow_all(mut w: Endless, mut b: gfx.Batch, eyes: [math.Vec3], mut s: par.Share) needs { rhi.Host, plat.Plat } {
+    let began = plat.Plat.now_ms()
+    let all = s.endless()
+    w.blind = false
+    if w.moved(eyes) { for id in w.look(eyes) { w.drop(mut b, id) } }
+    let last = plat.Plat.now_ms()
+    let _ = s.run({ => plat.Plat.now_ms() }) { =>
+        if w.fresh.len() > 0 { w.load_tiles(mut b) } else if w.placing.len() > 0 { w.place_one(mut b) } else if w.row.len() > 0 { if w.step() is .Some(j) { let _ = w.done(j) } } else { return false }
+        let t = plat.Plat.now_ms()
+        let took = t - last
+        last = t
+        w.dear = dearest(w.dear, took)
+        if !all { w.worst = w.worst.max(took) }
+        // Stops while there is still room for a step like the worst of late, and for `arrange`.
+        all || t - began + w.dear + w.tidy < w.slice
+    }
+    if w.stale {
+        w.arrange(mut b)
+        if !all { w.tidy = dearest(w.tidy, plat.Plat.now_ms() - last) }
+    }
+}
+/// The new tiles go to the card, those of one change all at once.
+fn Endless.load_tiles(mut w: Endless, mut b: gfx.Batch) needs { rhi.Host } {
+    for (id, mesh) in move std.mem.take(mut w.fresh) {
+        let .Some(h) = w.have.remove(id) else { continue }
+        if h.model == 0 { h.model = w.free.pop() ?? 0 }
+        if h.model != 0 { b.remesh(h.model - 1, 0, mesh, 0, 0) } else {
+            if w.grain.pixels.len() == 0 { w.grain = grain() }
+            h.model = b.add(geo.Model { name: "land", meshes: [mesh], materials: [geo.Material { albedo: v3(1.25, 1.25, 1.25), rough: 0.95, albedo_tex: 0 }], textures: [w.grain.clone()] }) + 1
+        }
+        w.have.insert(id, h)
+    }
+    w.stale = true
+}
+/// Puts down all of one thing in one planting, and takes away what lay there of it.
+fn Endless.place_one(mut w: Endless, mut b: gfx.Batch) needs { rhi.Host } {
+    let (id, thing) = w.placing.pop() ?? { return }
+    let .Some(h) = w.have.remove(id) else { return }
+    let at: Vec<math.Mat4> = [s.matrix() for s in h.stands if s.thing == thing]
+    let lot = if at.len() > 0 { b.place(w.rules.things[thing.to_u64()].model, at, []) } else { 0 }
+    let rest: Vec<(u32, u32)> = []
+    for l in h.lots { if l.0 == thing { b.unplace(l.1) } else { rest.push(l) } }
+    if lot != 0 { rest.push((thing, lot)) }
+    h.lots = rest
+    w.have.insert(id, h)
+}
+fn Endless.drop(mut w: Endless, mut b: gfx.Batch, id: i64) needs { rhi.Host } {
+    let .Some(h) = w.have.remove(id) else { return }
+    if w.shown.remove(id) is .Some(lot) { b.unplace(lot) }
+    if h.model != 0 { w.free.push(h.model) }
+    for l in h.lots { b.unplace(l.1) }
+}
+/// Decides which tiles are seen: of every tile the four quarters if they are near enough and all there, else the tile itself.
+fn Endless.arrange(mut w: Endless, mut b: gfx.Batch) needs { rhi.Host } {
+    w.stale = false
+    w.late = 0
+    let (open, now): (Vec<Want>, Map<i64, bool>) = (tops(w.eyes, w.rules.sight), Map.new())
+    while open.len() > 0 {
+        let t = open.pop() ?? break
+        if t.size > 0 && nearest_off(t, w.eyes) < t.side() * 0.5 * CUT {
+            let four = quarters(t)
+            if four.all({ q => w.tile(q.id()) != 0 }) {
+                for q in four { open.push(q) }
+                continue
+            }
+            w.late += 1
+        }
+        if w.tile(t.id()) == 0 { w.late += 1 } else {
+            now.insert(t.id(), true)
+            if !w.shown.contains(t.id()) {
+                let (x, z) = t.corner()
+                w.shown.insert(t.id(), b.place(w.tile(t.id()) - 1, [math.Mat4.from_translation(v3(x, 0.0, z))], []))
+            }
+        }
+    }
+    let gone = [id for id in w.shown.keys_view() if !now.contains(id)]
+    for id in gone { if w.shown.remove(id) is .Some(lot) { b.unplace(lot) } }
+}
+/// The model of a tile, plus one; 0 when it is not on the card.
+fn Endless.tile(w: Endless, id: i64) -> u32 { if w.have.get_view(id) is .Some(h) { h.model } else { 0 } }
+/// Takes the whole land out of the batch, before the `Endless` is thrown away.
+pub fn Endless.clear(mut w: Endless, mut b: gfx.Batch) needs { rhi.Host } {
+    let all = w.have.keys_view().to_vec()
+    for id in all { w.drop(mut b, id) }
+    for m in w.free { b.remove(m - 1) }
+    w.free.clear()
+    w.row.clear()
+    w.eyes.clear()
+}

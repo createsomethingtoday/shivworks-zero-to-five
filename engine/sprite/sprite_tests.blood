@@ -1,0 +1,376 @@
+namespace sprite
+
+const DT: f32 = 0.016666667
+fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+/// `#` solid and dark, `=` one-way, everything else empty.
+fn level(rows: [str]) -> Tiles {
+    let t = Tiles.new(rows[0].len().to_i32(), rows.len().to_i32(), .Square, 16.0, 16.0)
+    let _ = t.add(Kind { solid: .Full, opaque: true, cost: 0.0 })
+    let _ = t.add(Kind { solid: .Top })
+    t.fill_text(rows, [("#", 1), ("=", 2)])
+    t
+}
+test "noise is steady and spread out, below zero too" {
+    assert noise(-3, 5, 1) == noise(-3, 5, 1) && noise(-3, 5, 1) != noise(3, 5, 1)
+    let sum: f32 = 0.0
+    for i in -50..50i32 { sum += noise(i, i * 3, 9) }
+    assert near(sum / 100.0, 0.5, 0.1)
+}
+test "every shape finds the cell under its own middle and corners" {
+    for shape in [Shape.Square, Shape.Diamond, Shape.Hex] {
+        let t = Tiles.new(9, 9, shape, 32.0, if shape is .Hex { 36.95 } else { 16.0 })
+        for y in 0..9i32 { for x in 0..9i32 {
+            let c = t.center(x, y)
+            for d in [(0.0f32, 0.0f32), (6.0, 0.0), (-6.0, 0.0), (0.0, 4.0), (0.0, -4.0)] {
+                let k = t.cell_at(c.0 + d.0, c.1 + d.1)
+                assert k.0 == x && k.1 == y
+            }
+        } }
+    }
+}
+test "blob tiles have 47 cases and ignore loose corners" {
+    assert blob_masks().len() == 47
+    let t = level(["###", "###", "##."])
+    assert t.blob(1, 1) == 1 | 2 | 4 | 8 | 16 | 64 | 128
+    let lone = level(["...", ".#.", "..."])
+    assert lone.blob(1, 1) == 0
+}
+test "paths are shortest, go round corners and are always the same" {
+    let t = level(["......", ".####.", "......"])
+    let p = t.path(1, 0, 1, 2)
+    assert p.len() == 4 && p[p.len() - 1].0 == 1 && p[p.len() - 1].1 == 2
+    // No squeezing between two blocks that touch at a corner.
+    let q = level([".#.", "#..", "..."])
+    assert q.path(0, 0, 2, 2).len() == 0
+    let h = Tiles.new(8, 8, .Hex, 32.0, 37.0)
+    h.kinds[0].cost = 1.0
+    assert h.path(0, 0, 4, 4).len() == 6
+}
+test "the field holds distances, and the sky fades into a cave" {
+    let t = level(["........", "........", "########", "#......#", "########"])
+    let f = Field.new(t, true)
+    assert near(f.distance(64.0, 16.0), 16.0, 2.5) && f.distance(64.0, 40.0) < 0.0
+    let sky = sky_reach(t)
+    assert sky[3] == 1.0 && sky[3 * 8 + 3] < 0.65 && sky[3 * 8 + 3] > 0.0
+}
+fn hop(t: Tiles, mut p: Walker, wish: Wish, ticks: u32) -> f32 {
+    let top = p.y
+    for k in 0..ticks {
+        p.step(t, [], Feel {}, Wish { jump: wish.jump && k == 0, ..wish }, DT)
+        top = std.f32.min(top, p.y)
+    }
+    top
+}
+test "a full jump reaches its height, a tap stays low" {
+    let t = level(["......", "......", "......", "......", "......", "......", "######"])
+    let p = Walker { x: 40.0, y: 96.0 }
+    let _ = hop(t, mut p, Wish {}, 4)
+    assert p.ground
+    assert near(hop(t, mut p, Wish { jump: true, hold: true }, 70), 96.0 - 52.0, 1.5) && p.ground
+    assert hop(t, mut p, Wish { jump: true }, 70) > 96.0 - 30.0
+}
+test "a jump still works just after an edge and just before landing" {
+    let t = level(["......", "......", "......", "##....", "......", "######"])
+    let p = Walker { x: 34.0, y: 48.0, vx: 100.0 }
+    let _ = hop(t, mut p, Wish { move_x: 1.0 }, 6)
+    assert !p.ground && p.vy > 0.0
+    let _ = hop(t, mut p, Wish { move_x: 1.0, jump: true, hold: true }, 1)
+    assert p.vy < 0.0
+    let q = Walker { x: 80.0, y: 68.0, vy: 150.0 }
+    let _ = hop(t, mut q, Wish { jump: true, hold: true }, 8)
+    assert q.vy < 0.0
+}
+test "walls stop, one-way ground holds from above and lets go on demand" {
+    let t = level(["......", "......", "......", ".===..", "......", "######"])
+    let p = Walker { x: 40.0, y: 80.0 }
+    let _ = hop(t, mut p, Wish {}, 3)
+    let _ = hop(t, mut p, Wish { jump: true, hold: true }, 80)
+    assert p.ground && p.y == 48.0
+    let _ = hop(t, mut p, Wish { jump: true, hold: true, down: true }, 60)
+    assert p.ground && p.y == 80.0
+    let w = level(["...#", "...#", "####"])
+    let q = Walker { x: 10.0, y: 32.0 }
+    let _ = hop(w, mut q, Wish { move_x: 1.0 }, 60)
+    assert near(q.x, 48.0 - 5.0, 0.01) && q.wall == 1
+}
+test "a moving platform carries its rider" {
+    let t = level(["........", "........", "........", "########"])
+    let p = Walker { x: 32.0, y: 30.0 }
+    let m = Mover { r: ui.rect(16.0, 32.0, 32.0, 6.0) }
+    for k in 0..120u32 {
+        m.dx = if k < 20 { 0.0 } else { 0.5 }
+        m.dy = if k < 20 { 0.0 } else { -0.1 }
+        p.step(t, [m], Feel {}, Wish {}, DT)
+        m.r = m.r.shift(m.dx, m.dy)
+    }
+    assert p.ground && near(p.y, m.r.y, 0.01) && near(p.x, 32.0 + 50.0, 0.01)
+}
+test "a stack of boxes comes to rest and stays" {
+    let t = level(["........", "........", "........", "........", "........", "........", "########"])
+    let w = World {}
+    for i in 0..5u32 { let _ = w.add(Body { form: .Box(6.0, 6.0), x: 64.0 + i.to_f32() * 0.5, y: 89.0 - i.to_f32() * 13.0, bounce: 0.0 }) }
+    for _ in 0..300u32 { w.step(t, DT) }
+    for i in 0..5u64 {
+        let b = w.bodies[i]
+        assert near(b.y, 90.0 - i.to_f32() * 12.0, 1.0) && near(b.x, 64.0 + i.to_f32() * 0.5, 1.5) && std.f32.hypot(b.vx, b.vy) < 3.0
+    }
+}
+test "balls bounce to the right height and roll across seams" {
+    let t = level(["..........", "..........", "..........", "..........", "..........", "..........", "##########"])
+    let w = World { substeps: 8 }
+    let _ = w.add(Body { form: .Ball(5.0), x: 40.0, y: 31.0, bounce: 0.8 })
+    let top: f32 = 1000.0
+    let hit = false
+    for _ in 0..90u32 {
+        w.step(t, DT)
+        if w.bodies[0].vy < 0.0 { hit = true }
+        if hit { top = std.f32.min(top, w.bodies[0].y) }
+    }
+    // Fell 60, so it comes back up 0.8 squared of that.
+    assert near(top, 91.0 - 60.0 * 0.64, 4.0)
+    let r = World {}
+    let _ = r.add(Body { form: .Ball(5.0), x: 20.0, y: 91.0, vx: 60.0, bounce: 0.0 })
+    let high: f32 = 1000.0
+    for _ in 0..60u32 {
+        r.step(t, DT)
+        high = std.f32.min(high, r.bodies[0].y)
+    }
+    assert r.bodies[0].x > 50.0 && high > 90.0 && r.bodies[0].spin > 2.0
+}
+/// All sprites in drawing order as ten numbers each, see `Batch.sorted_out`.
+fn rows(mut b: Batch) -> Vec<u32> {
+    b.sort(b.count(), true, 0)
+    let all: Vec<u32> = []
+    for i in 0..b.count() { for w in b.sorted_out(i).0 { all.push(w) } }
+    all
+}
+const ROW: u64 = 10
+test "the batch sorts by layer and order and skips what is off the screen" {
+    let b = Batch.new()
+    b.begin(View { left: 0.0, top: 0.0, w: 100.0, h: 100.0 })
+    b.rect(ui.rect(10.0, 0.0, 5.0, 5.0), ui.WHITE, 2, 0.0)
+    b.put(Sprite { x: 20.0, y: 30.0, layer: 1, order: 30.0 })
+    b.put(Sprite { x: 30.0, y: 10.0, layer: 1, order: 10.0 })
+    b.put(Sprite { x: 900.0, y: 10.0 })
+    assert b.count() == 3
+    let out = rows(mut b)
+    assert out[0] == (30.5f32).to_bits() && out[ROW] == (20.5f32).to_bits() && out[ROW * 2] == (12.5f32).to_bits()
+}
+test "any number of sprites comes in order of layers and orders, and equal ones as they were put" {
+    for kinds in [1i32, 2, 5, 3000] { for count in [0i32, 1, 40, 3000] {
+        let b = Batch.new()
+        b.begin(View { w: 100.0, h: 100.0, pixel: false })
+        let want: Vec<(i32, f32, f32)> = []
+        for i in 0..count {
+            // Negative ones too, and the largest and smallest that count.
+            let layer = [0i32, 3, -4, 2047, -2048][(noise(i, 1, 9) * std.num.min(kinds, 5).to_f32()).to_u64()]
+            let order = if kinds < 3000 { 0.0 } else { (noise(i / 2, 2, 9) * 4000.0).floor() - 2000.0 }
+            b.put(Sprite { x: i.to_f32() * 0.01, y: 50.0, layer, order })
+            want.push((layer, order, i.to_f32() * 0.01))
+        }
+        want.sort_by { p, q => if p.0 != q.0 { p.0.cmp(q.0) } else if p.1 != q.1 { (p.1 * 40.0).to_i32().cmp((q.1 * 40.0).to_i32()) } else { (p.2 * 100.0).round().to_i32().cmp((q.2 * 100.0).round().to_i32()) } }
+        let out = rows(mut b)
+        assert b.count() == count.to_u64() && out.len() == want.len() * ROW
+        for i in 0..want.len() { assert std.f32.from_bits(out[i * ROW]) == want[i].2 }
+        // Once more, as `picture` and then the painter do.
+        let _ = b.picture()
+        assert rows(mut b) == out
+    } }
+}
+test "leaning pictures and nets go into the same draw, sorted with the rest, and skip what is outside or broken" {
+    let b = Batch.new()
+    b.begin(View { left: 0.0, top: 0.0, w: 100.0, h: 100.0 })
+    b.lean(50.0, 50.0, 10.0, 5.0, -5.0, 10.0, Sprite { layer: 1 })
+    b.lean(500.0, 50.0, 10.0, 5.0, -5.0, 10.0, Sprite {})
+    b.lean(std.f32.NAN, 50.0, 10.0, 5.0, -5.0, 10.0, Sprite {})
+    assert b.count() == 1
+    let at: [f32; 8] = [0.0, 0.0, 20.0, 0.0, 20.0, 20.0, 900.0, 0.0]
+    let uv: [f32; 8] = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0]
+    // The second names a corner that is not there, the third has only two numbers.
+    b.net(at, uv, [0, 1, 2, 0, 1, 9, 0, 1], Sprite {})
+    assert b.count() == 2
+    b.put(Sprite { x: 5.0, y: 5.0, layer: 2 })
+    let out = rows(mut b)
+    assert out[0] == (0.0f32).to_bits() && out[2] == (20.0f32).to_bits()
+    assert out[ROW] == (50.0f32).to_bits() && out[ROW + 2] == (10.0f32).to_bits()
+}
+test "bent pictures say on which page of the sheet they lie, and a painted picture leaves them out" {
+    let b = Batch.new()
+    b.sheet.most = 2
+    let _ = b.sheet.add(Art.new(2040, 1900))
+    let c = b.sheet.add(Art.new(200, 200))
+    assert b.sheet.pages() == 2 && b.sheet.cells[c.to_u64()].page == 1
+    b.begin(View { left: 0.0, top: 0.0, w: 100.0, h: 100.0 })
+    b.lean(50.0, 50.0, 10.0, 5.0, -5.0, 10.0, Sprite { cell: c })
+    // Two triangles as one piece, then a single one.
+    b.net([0.0, 0.0, 20.0, 0.0, 20.0, 20.0, 0.0, 20.0], [1.0, 1.0, 9.0, 1.0, 9.0, 9.0, 1.0, 9.0], [0, 1, 2, 0, 2, 3, 0, 1, 2], Sprite { cell: c })
+    b.lean(50.0, 50.0, 10.0, 5.0, -5.0, 10.0, Sprite { layer: 1 })
+    let out = rows(mut b)
+    assert [out[i * ROW + 7] >> 24 for i in 0..4u64] == [1u32, 1, 1, 0]
+    let a = b.picture()
+    for v in a.px { assert v == 0 }
+}
+test "the camera keeps to its bounds and pixels stay whole" {
+    let c = Camera { x: 5.0, y: 5.0, bounds: ui.rect(0.0, 0.0, 1000.0, 400.0) }
+    let v = c.view(1280, 720)
+    assert v.scale == 4.0 && v.left == 0.0 && v.top == 0.0
+    c.x = 500.3
+    let q = c.view(1280, 720)
+    let p = q.to_world(640.0, 360.0)
+    assert near(p.0, 500.3, 0.01) && q.left == q.left.floor()
+    let s = q.to_screen(p.0, p.1)
+    assert near(s.0, 640.0, 0.01) && near(s.1, 360.0, 0.01)
+}
+test "a level that is lower than the window is brought closer when asked" {
+    let c = Camera { x: 100.0, y: 100.0, min_w: 400.0, min_h: 225.0, bounds: ui.rect(0.0, 0.0, 1920.0, 272.0) }
+    assert c.view(1013, 577).scale == 2.0
+    c.fill = true
+    for q in [(1013u32, 577u32), (1280, 720), (700, 900), (3840, 700), (64, 48)] {
+        let v = c.view(q.0, q.1)
+        assert v.scale == v.scale.floor() && q.0.to_f32() / v.scale <= 1920.0 && q.1.to_f32() / v.scale <= 272.0
+        assert v.top >= 0.0 && v.top + v.fy + q.1.to_f32() / v.scale <= 272.01
+    }
+}
+test "what glides keeps its distance to the camera and stands on whole pixels of the screen" {
+    let c = Camera { x: 500.0, y: 200.0, glide: true }
+    let b = Batch.new()
+    let far = -1.0f32
+    for i in 0..60 {
+        c.x = 500.0 + i.to_f32() * 0.37
+        let v = c.view(1280, 720)
+        assert near(v.left * v.scale, (v.left * v.scale).round(), 0.01) && v.w == 320.0
+        b.begin(v)
+        // A sun that goes along with the camera, and a hero somewhere else.
+        b.put(Sprite { x: c.x + 40.3, y: 150.0 })
+        b.put(Sprite { x: 520.0 + i.to_f32() * 0.21, y: 150.0 })
+        let out = rows(mut b)
+        for k in 0..2u64 {
+            let edge = (std.f32.from_bits(out[ROW * k]) - std.f32.from_bits(out[ROW * k + 2]) - v.left) * v.scale
+            assert near(edge, edge.round(), 0.02)
+            if k == 0 {
+                if i > 0 { assert (edge - far).abs() < 1.02 }
+                far = edge
+            }
+        }
+    }
+}
+test "with fewer pixels the camera glides as before and art stays whole" {
+    assert [steps(4.0, x) for x in [1.0f32, 0.75, 0.6, 0.4, 0.3]] == [4.0f32, 4.0, 2.0, 2.0, 1.0]
+    assert steps(5.0, 0.6) == 5.0 && steps(5.0, 0.4) == 1.0 && steps(9.0, 0.5) == 3.0 && steps(1.0, 0.2) == 1.0
+    let (c, b) = (Camera { x: 500.0, y: 200.0, glide: true }, Batch.new())
+    for share in [0.6f32, 0.3] { for i in 0..60 {
+        c.x = 500.0 + i.to_f32() * 0.37
+        c.share = 1.0
+        let full = c.view(1280, 720)
+        c.share = share
+        let v = c.view(1280, 720)
+        // The same point of the world under the corner of the screen, and enough to fill it.
+        let (p, q) = (full.to_world(0.0, 0.0), v.to_world(0.0, 0.0))
+        assert near(p.0, q.0, 0.001) && near(p.1, q.1, 0.001) && v.fx >= -0.001 && v.w - v.fx >= 319.99 && v.h - v.fy >= 179.99
+        assert near(full.middle().0, v.middle().0, 0.001) && near(v.w * v.fine, (v.w * v.fine).round(), 0.01)
+        b.begin(v)
+        b.put(Sprite { x: c.x + 40.3, y: 150.0 })
+        let out = rows(mut b)
+        let edge = (std.f32.from_bits(out[0]) - std.f32.from_bits(out[2]) - v.left) * v.fine
+        assert near(edge, edge.round(), 0.02)
+    } }
+}
+test "pictures side by side leave no gap while they glide" {
+    let b = Batch.new()
+    let cell = b.sheet.add(Art.new(48, 8))
+    let c = Camera { x: 300.0, y: 100.0, glide: true }
+    for i in 0..400 {
+        c.x = 300.0 + i.to_f32() * 0.4375
+        b.begin(c.view(3840, 2160))
+        b.parallax(Sprite { cell }, 0.35, 120.0, 100.0)
+        let out = rows(mut b)
+        let n = out.len() / ROW
+        assert n > 4
+        for k in 1..n {
+            let step = (std.f32.from_bits(out[ROW * k]) - std.f32.from_bits(out[ROW * (k - 1)])) * b.view.scale
+            assert near(step, 48.0 * b.view.scale, 0.1)
+        }
+    }
+}
+test "a full sheet says so instead of failing" {
+    let s = Sheet.new()
+    s.most = 1
+    let a = Art.new(1000, 1000)
+    for _ in 0..5u32 { let _ = s.add(a) }
+    assert s.full && s.pages() == 1
+    let g = s.add_grid(Art.new(32, 16), 16, 16)
+    assert g.len() == 2
+}
+/// Some off the screen, some turned, with places in the drawing order that come and go.
+fn scattered(i: u64) -> Sprite {
+    let k = i.to_i32()
+    Sprite { cell: (i % 5).to_u32(), x: noise(k, 1, 3) * 1400.0, y: noise(k, 2, 3) * 900.0, angle: if i % 7 == 0 { noise(k, 3, 3) } else { 0.0 }, glow: (i / 900 % 3).to_f32(), layer: (i / 1700 % 3).to_i32(), order: if i % 4000 < 40 { noise(k, 4, 3) } else { 0.0 } }
+}
+/// What a sprite is on the screen, worked out for it alone: the ten numbers of `Batch.sorted_out`, or nothing when it is outside.
+fn alone(c: Cell, view: View, s: Sprite) -> Option<[f32; 10]> {
+    let (w, h, k, n) = (c.w * s.sx.abs(), c.h * s.sy.abs(), s.angle.cos(), s.angle.sin())
+    let (ox, oy) = ((0.5 - s.px) * c.w * s.sx, (0.5 - s.py) * c.h * s.sy)
+    let (x, y) = (s.x + ox * k - oy * n, s.y + ox * n + oy * k)
+    let reach = if s.angle == 0.0 { std.f32.max(w, h) * 0.5 + 1.0 } else { (w + h) * 0.5 }
+    if x + reach < view.left || x - reach > view.left + view.w || y + reach < view.top || y - reach > view.top + view.h { return .None }
+    let more = (s.glow * 63.75).to_u32() | (s.flash * 255.0).to_u32() << 8 | (if s.upright { 0x10000 } else { 0 })
+    let (u0, u1) = if s.sx < 0.0 { (c.x + c.w, c.x) } else { (c.x, c.x + c.w) }
+    let (v0, v1) = if s.sy < 0.0 { (c.y + c.h, c.y) } else { (c.y, c.y + c.h) }
+    .Some([x, y, w * 0.5, h * 0.5, k, n, std.f32.from_bits(s.tint.pack()), std.f32.from_bits(more), std.f32.from_bits(u0.to_u32() | v0.to_u32() << 16), std.f32.from_bits(u1.to_u32() | v1.to_u32() << 16)])
+}
+test "sprites that share a look and sprites that do not are each as if they were alone, in the middle and at the edge" {
+    let b = Batch.new()
+    let cells = [b.sheet.add(Art.new(6 + i, 21 - i)) for i in 0..9i32]
+    let v = View { left: 40.0, top: -30.0, w: 300.0, h: 200.0, pixel: false }
+    b.begin(v)
+    let want: Vec<[f32; 10]> = []
+    for i in 0..6000i32 {
+        let pick = [noise(i, k, 77) for k in 0..12i32]
+        // Few kinds, so that many look alike, and cells that take each other's place among the last looks.
+        let s = Sprite { cell: cells[(pick[0] * 8.99).to_u64()], x: pick[1] * 420.0 - 20.0, y: pick[2] * 320.0 - 90.0, px: (pick[3] * 3.0).floor() * 0.5, py: if i % 5 == 0 { 0.5 } else { 1.0 }, sx: if i % 3 == 0 { -2.0 } else { 1.0 }, sy: if i % 7 == 0 { -1.5 } else { 1.0 }, angle: if i % 2 == 0 { (pick[4] - 0.5) * 50.0 } else { 0.0 }, glow: (pick[5] * 3.0).floor(), flash: if i % 11 == 0 { 0.5 } else { 0.0 }, tint: if i % 4 == 0 { ui.rgb(0xff8040) } else { ui.WHITE }, upright: i % 6 == 1 }
+        // Another picture under the same number, in the middle of a frame.
+        if i == 3000 {
+            b.sheet.drop([cells[4]])
+            assert b.sheet.add(Art.new(3, 5)) == cells[4]
+        }
+        b.put(s)
+        if alone(b.sheet.cells[s.cell.to_u64()], v, s) is .Some(w) { want.push(w) }
+    }
+    let out = rows(mut b)
+    assert want.len() > 3000 && want.len() < 5900 && out.len() == want.len() * ROW
+    for i in 0..want.len() { for k in 0..ROW {
+        if k < 6 { assert near(std.f32.from_bits(out[i * ROW + k]), want[i][k], 0.001) } else { assert out[i * ROW + k] == want[i][k].to_bits() }
+    } }
+    // Mirrored or not, by turns: two looks for all of them.
+    b.begin(v)
+    for i in 0..1000i32 { b.put(Sprite { cell: cells[0], x: 100.0 + (i % 90).to_f32(), y: 50.0, sx: if i % 2 == 0 { 1.0 } else { -1.0 }, angle: i.to_f32() }) }
+    b.sort(b.count(), true, 0)
+    assert b.out.len() == 1000 * INST + 2 * LOOK
+}
+test "what several threads put is what one puts" {
+    let (one, many) = (Batch.new(), Batch.new())
+    for i in 0..3i32 {
+        let _ = one.sheet.add(Art.new(9 + i, 14))
+        let _ = many.sheet.add(Art.new(9 + i, 14))
+    }
+    let what = [7u32]
+    for turn in 0..4u32 {
+        let (one_out, many_out): (Vec<u32>, Vec<u32>) = ([], [])
+        for b in [0u32, 1] {
+            let to = if b == 0 { std.mem.replace(mut one, Batch.new()) } else { std.mem.replace(mut many, Batch.new()) }
+            to.begin(View { left: 100.0, top: 50.0, w: 1000.0, h: 700.0 })
+            to.put(scattered(3))
+            // From the third time on this part stays.
+            if to.begin_still(1, what) {
+                if b == 0 { for i in 0..9000u64 { to.put(scattered(i)) } } else { provide { std.tasks.PoolTasks } { to.put_all(9000) { _, mut p => for i in p[0].from..p[0].to { p[0].put(scattered(i)) } } } }
+                to.end_still()
+            }
+            if b == 0 { for i in 0..20000u64 { to.put(scattered(i + 5)) } } else { provide { std.tasks.PoolTasks } { to.put_all(20000) { _, mut p => for i in p[0].from..p[0].to { p[0].put(scattered(i + 5)) } } } }
+            to.put(scattered(11))
+            if b == 0 { one_out = rows(mut to) } else { many_out = rows(mut to) }
+            if b == 0 { one = move to } else { many = move to }
+        }
+        assert one.count() == many.count() && one.count() > 9000 && one_out == many_out
+        assert one.keeps() == many.keeps() && (turn == 0 || one.keeps() > 0)
+    }
+}

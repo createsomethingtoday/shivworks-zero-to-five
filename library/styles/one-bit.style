@@ -1,0 +1,11 @@
+style one-bit version=1
+about Two colours and nothing between them: big pixels, and light as a pattern of dots on the things.
+for 3d
+needs shader
+
+ground=#e9e3cf paper=#eee6cc ink=#22202c main=#22202c second=#22202c accent=#eee6cc light=#eee6cc dark=#22202c
+normals=smooth pattern=0 steps=2 line=1 inner=1
+
+# in a running game
+own bright=1 0.3 2 how much light there is
+game shader=one-bit calm=200 cell=3 line=1 inner=1 reach=90 paper=#eee6cc ink=#22202c air=0

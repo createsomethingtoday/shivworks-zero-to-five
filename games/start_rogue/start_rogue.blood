@@ -1,0 +1,210 @@
+/// A roguelike seen from above: five floors of a crypt, made anew from a seed, with keys, gates, foes and chests; at the bottom lies a crown.
+/// `assets/crypt.level` says what a floor is made of: change it while the game runs, and check it with `tools/bones level check`. Rules are in `rules.blood`, pictures in `art.blood`; here is what brings them together.
+namespace start_rogue
+
+/// Gold for the third star.
+const RICH: u32 = 200
+const SOUNDS: [(str, str); 22] = [
+    ("swing", "short sharp whoosh"), ("hit", "punch"), ("slain", "short high wooden knock"), ("crack", "wood breaks"), ("hurt", "hurt"), ("lost", "gong"), ("win", "fanfare"), ("stairs", "stone door slides"), ("dash", "whoosh"), ("step", "soft footstep on stone"), ("wade", "footstep in water")
+    ("wake", "growl"), ("warn", "short sharp click"), ("leap", "whoosh"), ("throw", "short high whoosh"), ("key", "keys"), ("drink", "bubbles"), ("bless", "sparkle"), ("chest", "powerup"), ("shut", "knock"), ("gate", "heavy iron gate"), ("begin", "door")
+]
+/// The light of a place without lamps: on the upper, the deeper and the last floor.
+fn gloom(floor: u32) -> sprite.Sky {
+    let dark = c([0x3e4668u32, 0x325056, 0x57364c][(if floor >= FLOORS { 2 } else if floor > 2 { 1 } else { 0 })])
+    sprite.Sky { open: dark, deep: dark, bloom: 0.5, haze: 0.1 }
+}
+
+pub struct Game {
+    pub k: kit.Kit, pub run: Run, rules: gen.Rules, text: scene.Watch, look: Look, batch: sprite.Batch, paint: sprite.Painter, camera: sprite.Camera
+    /// The next floor: in the making while one plays, then done.
+    digs: Vec<gen.Builder<gen.Feet>> = [], next: Vec<gen.Level> = []
+    /// The crypt that is played or comes next, and what an earlier visit left.
+    seed: u64 = 1, kept: Kept
+    /// Where the hero, the camera and the foes were a tick ago, and how much the last save knew.
+    was: Vec<(f32, f32)> = [], noted: u64 = 0
+    /// Above 0.5 the bot of the rules plays: PILOT=1.
+    pilot: f32 = 0.0
+}
+pub fn init() -> Game needs { rhi.Host, plat.Plat } {
+    let k = kit.Kit.open(kit.KitDesc { title: "Undercrypt", tagline: "Five floors down lies a crown", assets: "games/start_rogue/assets", letters: "carved", sky: false, mouse_look: false, more: ["New crypt"], song: .Some(mixer.SongDesc { mood: .Mystery, key: 2, seed: 11 }) })
+    k.bind("strike", "Strike", app.KEY_SPACE, kit.PAD_A)
+    k.bind("dash", "Dash", app.KEY_LSHIFT, kit.PAD_X)
+    k.quality.flat()
+    k.ready()
+    for s in SOUNDS { k.sound(s.0, s.1) }
+    let b = sprite.Batch.new()
+    let kept = Kept { floor: 0 }
+    if !k.agent.on { let _ = logic.load("rogue", mut kept) }
+    if kept.floor > 0 { k.desc.tagline = "Play goes on in crypt ${kept.seed}, on floor ${kept.floor}" }
+    Game {
+        look: Look.new(mut b.sheet, k), text: scene.Watch.new(k.path("crypt.level")), rules: gen.Rules {}, run: Run.enter(gen.Level.blank([gen.Kind { letter: '.', name: "floor" }], 1, 1), Kept {}), batch: b, paint: sprite.Painter.new(), kept, k
+        camera: sprite.Camera { min_w: 460.0, min_h: 258.0, glide: true, slack_x: 8.0, slack_y: 6.0, shake: 5.0 }
+        pilot: (number(app.env("PILOT")) ?? 0).to_f32(), seed: number(app.env("SEED")) ?? if k.agent.on { 1 } else { fresh(plat.Plat.now_ms().to_u64()) }
+    }
+}
+/// A number from outside, to look at a crypt or a floor of it: SEED=7 FLOOR=3.
+fn number(t: Option<str>) -> Option<u64> { try std.num.parse_u64(t ?? "") }
+/// Another crypt, with a number that can be told to a friend.
+fn fresh(from: u64) -> u64 { seed.Seed.new(from).of("crypt", 1).small().to_u64() % 99999 + 1 }
+
+/// A new run through a crypt.
+fn anew(seed: u64) -> Kept needs { plat.Plat } { Kept { seed, floor: std.num.clamp((number(app.env("FLOOR")) ?? 1).to_u32(), 1, FLOORS) } }
+
+/// Where Play begins: where an earlier visit stopped, or at the top.
+fn Game.first(g: Game) -> Kept needs { plat.Plat } { if g.kept.floor > 0 { g.kept.clone() } else { anew(g.seed) } }
+/// Begins a crypt at its first floor, or where `me` was.
+fn Game.begin(mut g: Game, move me: Kept) needs { rhi.Host, plat.Plat } {
+    g.seed = me.seed
+    g.arrive(dug(g.rules, me.seed, me.floor), me)
+}
+/// Steps onto a floor. What costs time happens here, behind the dark between two floors: the field for the light. The floor after it is dug bit by bit while one plays.
+fn Game.arrive(mut g: Game, move level: gen.Level, move me: Kept) needs { rhi.Host, plat.Plat } {
+    let floor = me.floor
+    g.run = Run { calm: app.env("CALM") is .Some(_), ..Run.enter(level, me) }
+    g.paint.set_field(sprite.Field.new(shade_map(g.run.level), false))
+    g.camera.x = g.run.me.x * CELL
+    g.camera.y = g.run.me.y * CELL
+    g.was = []
+    g.noted = 0
+    g.next = []
+    g.digs = if floor < FLOORS { [digging(g.rules, g.seed, floor + 1)] } else { [] }
+}
+/// A turn of the maker of the next floor, within what this frame has to spare.
+fn Game.dig(mut g: Game) needs { plat.Plat } {
+    let b = g.digs.pop() ?? { return }
+    let more = g.k.spare.run({ => plat.Plat.now_ms() }) { => b.step() }
+    if more { g.digs.push(move b) } else { g.next.push(b.finish()) }
+}
+fn Game.down(mut g: Game) needs { rhi.Host, plat.Plat } {
+    let me = Kept { floor: g.run.me.floor + 1, keys: [], gone: [], x: 0.0, y: 0.0, ..g.run.me.clone() }
+    let level = g.next.pop() ?? dug(g.rules, g.seed, me.floor)
+    g.arrive(level, me)
+}
+fn Game.keep(mut g: Game, me: Kept) needs { plat.Plat } {
+    g.noted = me.gone.len() + 1
+    if g.k.agent.on { return }
+    let why = logic.save("rogue", me, 1)
+    if why != "" { app.log("not saved: $why") }
+}
+
+fn Game.step(mut g: Game) needs { rhi.Host, plat.Plat } {
+    if g.rules.kinds.is_empty() { return }
+    if g.k.ticks == 1 {
+        // Play goes on with a saved crypt; after an end another one begins; Restart in a menu takes the same from the top.
+        if g.run.end == .Won || g.run.end == .Lost { g.seed = fresh(g.seed) }
+        g.begin(g.first())
+        g.k.hear("begin")
+    }
+    g.kept.floor = 0
+    let r = g.run
+    g.was = [(r.me.x, r.me.y), (g.camera.x, g.camera.y)]
+    for f in r.foes { g.was.push((f.x, f.y)) }
+    let m = g.k.move_stick()
+    g.k.agent.tune("autopilot", mut g.pilot, 0.0, 1.0)
+    g.run.step(if g.pilot > 0.5 { g.run.bot() } else { Wish { x: m.x, y: -m.y, strike: g.k.actions.pressed("strike"), dash: g.k.actions.pressed("dash") } })
+    for s in g.run.cues {
+        g.k.hear(s)
+        match s { "hurt" => { g.camera.kick(0.6); g.k.shake("hit", 0.7) }, "slain" | "crack" => g.camera.kick(0.25), _ => {} }
+    }
+    g.camera.follow(g.run.me.x * CELL, g.run.me.y * CELL - 12.0, 6.0, kit.TICK)
+    g.tell()
+    let (end, after, me) = (g.run.end, g.run.after, g.run.me.clone())
+    if end == .Down && after == 26 { g.down() }
+    if end == .None && g.noted <= me.gone.len() { g.keep(me) }
+    if after == 90 && (end == .Won || end == .Lost) {
+        g.keep(Kept { floor: 0 })
+        let rows = [ui.Score { label: "Floor", value: "${me.floor} / $FLOORS" }, ui.Score { label: "Gold", value: "${me.gold}" }, ui.Score { label: "Slain", value: "${me.slain}" }, ui.Score { label: "Time", value: ui.clock(me.ticks.to_f32() * kit.TICK) }, ui.Score { label: "Crypt", value: "${me.seed}" }]
+        let king = me.gone.any { id => id.contains("king") }
+        if end == .Won { g.k.over("The crown is yours", 1 + (if king { 1 } else { 0 }) + (if me.gold >= RICH { 1 } else { 0 }), rows) } else { g.k.over("The crypt keeps you", 0, rows) }
+    }
+}
+/// What tools and the playtester see: a goal for each floor, and the way there with its keys.
+fn Game.tell(mut g: Game) {
+    let r = g.run
+    let a = g.k.agent
+    a.player(math.Vec3.new(r.me.x, 0.0, r.me.y), r.turn)
+    for n in 1..=FLOORS { a.goal("floor $n", n < r.me.floor || n == r.me.floor && r.end != .None && r.end != .Lost) }
+    let to = r.next()
+    let name = "floor ${r.me.floor}"
+    a.marker(name, math.Vec3.new(to.0.to_f32() + 0.5, 0.0, to.1.to_f32() + 0.5))
+    if a.wants_way() is .Some(w) { if w.0 == name { a.way(name, [math.Vec3.new(q.0.to_f32() + 0.5, 0.0, q.1.to_f32() + 0.5) for q in r.way(to)]) } }
+    for f in r.foes { if f.kind > 0 { a.entity(f.id, math.Vec3.new(f.x, 0.0, f.y), "${BREEDS[f.kind].name}, ${match f.act { .Rests => "rests", .Hunts => "hunts", .Aims => "aims", .Leaps => "leaps" }}, hearts ${f.hearts}") } }
+    a.probe("hearts", r.me.hearts.to_f32())
+    a.probe("gold", r.me.gold.to_f32())
+    a.note("round", match r.end { .None | .Down => "playing", .Won => "won", .Lost => "lost" })
+    a.varied("crypt", "${r.me.seed}")
+    g.k.agent = a
+}
+
+fn Game.hud(mut g: Game) {
+    let key = g.k.keys("strike")
+    let top = g.k.corner()
+    let u = g.k.ui
+    let r: view Run = g.run
+    let me: view Kept = r.me
+    u.open("top", ui.Area { anchor: .TopLeft, dx: 22.0, dy: top, gap: 8.0 })
+    u.open("hearts", ui.Area { dir: .Row, gap: 5.0 })
+    for i in 0..me.most { u.icon(.Heart, 26.0, if i < me.hearts { c(0xff5d6c) } else { ui.rgba(0x2a2030, 0.8) }) }
+    u.close()
+    u.open("bag", ui.Area { dir: .Row, gap: 7.0 })
+    u.icon(.Coin, 22.0, c(0xffd24a))
+    u.scene_text("${me.gold}", 20.0)
+    for q in [(ui.Icon.Sword, me.blade - 1, 0xd8e4f0u32), (ui.Icon.Bolt, me.boots, 0x8fe0a0), (ui.Icon.Flame, me.lamp, 0xffb060)] { for _ in 0..q.1 { u.icon(q.0, 20.0, c(q.2)) } }
+    if !me.keys.is_empty() { u.icon(.Key, 24.0, c(0xffe27a)) }
+    u.close()
+    u.close()
+    u.open("place", ui.Area { anchor: .TopRight, dx: 22.0, dy: top, gap: 2.0, align: .Some(.End) })
+    u.scene_text("Floor ${me.floor} of $FLOORS", 20.0)
+    u.scene_text("Crypt ${me.seed}", 15.0)
+    u.close()
+    let line = if r.end != .None { "" } else if !r.said.is_empty() && me.ticks < r.said_at + 170 { r.said.clone() } else if me.floor == 1 && me.ticks < 420 { "Find the stairs. Strike with $key" } else { "" }
+    if !line.is_empty() {
+        u.open("line", ui.Area { anchor: .Bottom, dy: 34.0 })
+        u.scene_text(line, 20.0)
+        u.close()
+    }
+    g.k.ui = u
+}
+
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat } {
+    if !g.k.begin() { return }
+    g.k.pads_page()  // the settings' page for gamepads, in browsers too
+    if g.text.poll() is .Some(t) {
+        let first = g.rules.kinds.is_empty()
+        match try gen.parse(t) { .Ok(r) => { g.rules = r; g.begin(if first { g.first() } else { Kept { seed: g.seed, floor: g.run.me.floor } }) }, .Err(e) => app.log("crypt.level: ${e.text}") }
+    }
+    if !g.look.follow(mut g.batch.sheet) || g.rules.kinds.is_empty() { g.k.loading() }
+    if g.k.agent.variant() is .Some(v) { g.begin(anew(v)) }
+    if g.k.picked is .Some(_) { g.kept.floor = 0; g.seed = fresh(g.seed); g.k.start() }
+    while g.k.tick() { g.step() }
+    g.dig()
+    if !g.k.drawing() { return }
+    g.picture()
+    if g.k.playing() { g.hud() }
+    let cmd = rhi.Cmd.new()
+    g.paint.draw(mut g.batch, gloom(g.run.me.floor), mut cmd)
+    g.k.show_flat(mut cmd)
+}
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat } {
+        let g = init()
+        let saves: Vec<Game> = []
+        while !g.k.app.quit {
+            frame(mut g)
+            if agent.rewind(g.k.agent.wish(), mut g, mut saves) is .Some(now) {
+                g.k.keep(now.k)
+                g.paint = now.paint
+                g.paint.set_field(sprite.Field.new(shade_map(g.run.level), false))
+            }
+        }
+        0
+    }
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat } { std.hot.box_new(init()) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

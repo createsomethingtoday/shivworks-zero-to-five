@@ -1,0 +1,163 @@
+namespace shivworks
+
+test "standing up needs time before the player can walk away or receive credit" {
+    let r = Rules {}
+    r.load_stage(5)
+    r.clearance = 0.85
+    let ev = FrameEvents {}
+    r.disrupt_or_standup(mut ev)
+    assert !ev.standup && !r.metrics.stood_up
+    assert r.grounded
+    let p = r.player_pos
+    let completions: u64 = 0
+    for tick in 0..120 {
+        let result = r.tick(p, 0.0, false, false)
+        if tick < 12 { assert r.grounded }
+        if result.standup { completions += 1 }
+    }
+    assert completions == 1
+    assert r.metrics.stood_up && !r.grounded
+}
+
+test "a clinch fall accelerates to one floor impact and loads only the landing leg" {
+    for side in [-0.25f32, 0.25f32] {
+        let r = Rules {}
+        r.load_stage(2)
+        let p = r.player_pos
+        r.set_default()
+        r.clinched = true
+        r.balance = 18.0
+        r.contacts[0].pos = p.add(math.Vec3.new(side, 0.0, -0.9))
+        r.contacts[0].phase = .ClinchGrapple
+        r.contacts[0].phase_t = 1.34
+        let start = r.tick(p, 0.0, false, false)
+        assert r.motion.falling && r.grounded && !start.landed
+        assert r.motion.low == 0.0
+        let before = r.body.events
+        let ev = FrameEvents {}
+        r.frame_or_shrimp(mut ev)
+        assert r.clearance == 0.15
+        let landings: u64 = 0
+        for tick in 1..60 {
+            let last = r.motion.low
+            let step = r.tick(p, 0.0, false, false)
+            assert r.motion.low >= last && r.motion.low <= 1.0
+            if tick < 30 {
+                let time = tick.to_f32() * DT
+                assert (r.motion.low * 1.18 - 4.905 * time * time).abs() < 0.0001
+                assert r.body.leg_l == 0.0 && r.body.leg_r == 0.0
+            }
+            if step.landed {
+                landings += 1
+                assert tick == 30
+                assert (r.body.leg_l > 0.0) == (side < 0.0)
+                assert (r.body.leg_r > 0.0) == (side > 0.0)
+            }
+        }
+        assert r.motion.low == 1.0 && !r.motion.falling
+        assert landings == 1 && r.body.events == before + 1
+    }
+}
+
+test "a low ceiling holds recovery without credit and releasing it resumes the last pose" {
+    let r = Rules {}
+    r.load_stage(5)
+    let p = r.player_pos
+    let ev = FrameEvents {}
+    r.clearance = 0.85
+    r.disrupt_or_standup(mut ev)
+    for _ in 0..65 {
+        r.motion.blocked = r.motion.low <= 0.20
+        let e = r.tick(p, 0.0, false, false)
+        assert !e.standup && r.grounded
+    }
+    assert r.motion.low == 0.15 && r.motion.rising && !r.metrics.stood_up
+    r.motion.blocked = false
+    let _ = r.tick(p, 0.0, false, false)
+    assert r.motion.low > 0.1 && r.motion.low < 0.15
+    for _ in 0..14 { let _ = r.tick(p, 0.0, false, false) }
+    assert r.metrics.stood_up && r.motion.low == 0.0 && !r.motion.busy()
+}
+
+test "a loaded leg slows recovery and simultaneous commands cannot cancel or restart it" {
+    for load in [0.0f32, 0.9f32] {
+        let r = Rules {}
+        r.load_stage(5)
+        let p = r.player_pos
+        r.body.leg_r = load
+        let ev = FrameEvents {}
+        r.clearance = 0.85
+        r.disrupt_or_standup(mut ev)
+        for tick in 1..80 {
+            if !r.motion.rising { break }
+            let old = r.motion.low
+            let energy = r.stamina
+            r.disrupt_or_standup(mut ev)
+            r.frame_or_shrimp(mut ev)
+            r.deploy_oc(mut ev)
+            r.ifwa_retention(mut ev)
+            r.set_default()
+            r.set_fence()
+            assert !r.try_break_contact(mut ev)
+            assert r.posture is .GroundedGuard
+            assert r.stamina == energy && r.oc_left == 2
+            let step = r.tick(p, 0.0, false, false)
+            assert r.motion.low < old && r.motion.low >= 0.0
+            if step.standup {
+                if load > 0.0 { assert tick >= 60 && tick <= 63 }
+                else { assert tick >= 42 && tick <= 43 }
+            }
+        }
+        assert r.metrics.stood_up && !r.grounded
+    }
+}
+
+test "selecting a new stage clears motion without inventing a landing or completion" {
+    let r = Rules {}
+    r.load_stage(5)
+    let ev = FrameEvents {}
+    r.clearance = 0.7
+    r.disrupt_or_standup(mut ev)
+    let p = r.player_pos
+    for _ in 0..12 { let _ = r.tick(p, 0.0, false, false) }
+    assert r.motion.rising && r.motion.low < 1.0
+    r.load_blind_drill()
+    assert !r.grounded && !r.motion.busy() && r.motion.low == 0.0
+    r.load_stage(5)
+    let q = r.player_pos
+    let first = r.tick(q, 0.0, false, false)
+    assert !first.landed && !first.standup && !r.metrics.stood_up
+    assert r.grounded && !r.motion.busy() && r.motion.low == 1.0
+}
+
+test "recovery pose keeps feet planted while hips and head rise monotonically" {
+    let .Ok(model) = try cast.build("player", PLAYER_RECIPE, cast.Options { seed: 99 }) else { assert false; return }
+    let rig = model.rig
+    let pose = rig.rest.clone()
+    let world = rig.world.clone()
+    let hip = rig.of(anim.HIPS).to_u64()
+    let head = rig.of(anim.HEAD).to_u64()
+    let foot_l = rig.of(anim.FOOT).to_u64()
+    let foot_r = rig.of(anim.FOOT + anim.RIGHT).to_u64()
+
+    anim.solve(rig, recovery_pose(PlayerMotion { low: 0.0 }), mut pose, mut world)
+    let stand_foot_z = world[foot_l].p.z
+    let stand_hip_y = world[hip].p.y
+    let stand_head_y = world[head].p.y
+
+    let prev_hip_y: f32 = -1.0
+    let prev_head_y: f32 = -1.0
+    for step in 0..11 {
+        let low = 1.0 - step.to_f32() * 0.1
+        anim.solve(rig, recovery_pose(PlayerMotion { low }), mut pose, mut world)
+        assert world[hip].p.y >= prev_hip_y - 0.001
+        assert world[head].p.y >= prev_head_y - 0.001
+        assert (world[foot_l].p.z - stand_foot_z).abs() < 0.08
+        assert (world[foot_r].p.z - stand_foot_z).abs() < 0.08
+        assert world[foot_l].p.y >= -0.02 && world[foot_l].p.y < 0.16
+        assert world[foot_r].p.y >= -0.02 && world[foot_r].p.y < 0.16
+        prev_hip_y = world[hip].p.y
+        prev_head_y = world[head].p.y
+    }
+    assert stand_hip_y > 0.85 && stand_head_y > 1.50
+}

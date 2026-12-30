@@ -1,0 +1,310 @@
+namespace model
+
+// Flat faces become triangles in nearly linear time. Holes are hung into the outline in one pass from left to right (Eberly 2002), ears are cut
+// round after round with a grid that tells which corners could lie in one, and edges are turned until no triangle is thinner than it has to be
+// (Lawson 1977). How a hole finds its bridge follows earcut (ISC licence, see THIRD_PARTY.md). Whatever the outline is like, every edge of it
+// ends up in exactly one triangle, so a closed solid stays closed.
+
+@derive(Copy) struct P2 { x: f64, y: f64 }
+fn p2(q: math.Vec2) -> P2 { P2 { x: q.x.to_f64(), y: q.y.to_f64() } }
+/// Twice the area of a triangle, above zero when it runs counter-clockwise. For points in `f32` it is as good as exact.
+@inline fn turn(a: P2, b: P2, c: P2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+@inline fn P2.same(a: P2, b: P2) -> bool { a.x == b.x && a.y == b.y }
+
+/// Rings of corners that are being cut up. `bent`: the corner is no peak, so it may lie in the way of an ear.
+priv struct Rings { p: Vec<P2> = [], id: Vec<u32> = [], prev: Vec<u32> = [], next: Vec<u32> = [], bent: Vec<bool> = [] }
+fn Rings.at(r: Rings, i: u32) -> P2 { r.p[i.to_u64()] }
+fn Rings.after(r: Rings, i: u32) -> u32 { r.next[i.to_u64()] }
+fn Rings.before(r: Rings, i: u32) -> u32 { r.prev[i.to_u64()] }
+fn Rings.join(mut r: Rings, a: u32, b: u32) {
+    r.next[a.to_u64()] = b
+    r.prev[b.to_u64()] = a
+}
+fn Rings.twice(mut r: Rings, i: u32) -> u32 {
+    r.p.push(r.p[i.to_u64()])
+    r.id.push(r.id[i.to_u64()])
+    r.prev.push(i)
+    r.next.push(i)
+    (r.p.len() - 1).to_u32()
+}
+fn Rings.corner(r: Rings, i: u32) -> f64 { turn(r.at(r.before(i)), r.at(i), r.at(r.after(i))) }
+/// Whether a line from corner `i` to `b` begins inside of the outline.
+fn Rings.sees(r: Rings, i: u32, b: P2) -> bool {
+    let (p, a, n) = (r.at(r.before(i)), r.at(i), r.at(r.after(i)))
+    if turn(p, a, n) > 0.0 { turn(a, b, n) <= 0.0 && turn(a, p, b) <= 0.0 } else { turn(a, b, p) > 0.0 || turn(a, n, b) > 0.0 }
+}
+/// The corner of the outline through `start` that corner `h`, the leftmost of a hole, can be tied to.
+fn Rings.bridge(r: Rings, start: u32, h: u32) -> u32 {
+    let q = r.at(h)
+    let best = NONE
+    let left = -std.f64.MAX
+    let i = start
+    while true {
+        let n = r.after(i)
+        let (a, b) = (r.at(i), r.at(n))
+        if a.same(q) { return i }
+        if a.y >= q.y && b.y <= q.y && a.y != b.y {
+            let x = a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if x <= q.x && x > left {
+                left = x
+                best = if a.x < b.x { i } else { n }
+                if x == q.x { return best }
+            }
+        }
+        i = n
+        if i == start { break }
+    }
+    if best == NONE {
+        // A hole outside of its outline: any corner will do, the nearest looks best.
+        let near = std.f64.MAX
+        while true {
+            let a = r.at(i)
+            let d = (a.x - q.x) * (a.x - q.x) + (a.y - q.y) * (a.y - q.y)
+            if d < near {
+                near = d
+                best = i
+            }
+            i = r.after(i)
+            if i == start { return best }
+        }
+    }
+    // Corners between the hole and that edge hide its end: the one at the flattest angle is seen for sure.
+    let m = r.at(best)
+    let (stop, flat) = (best, std.f64.MAX)
+    let (lo, hi) = (P2 { x: left, y: q.y }, q)
+    while true {
+        let a = r.at(i)
+        if i != stop && a.x <= q.x && a.x >= m.x && a.x != q.x && within(a, if q.y < m.y { lo } else { hi }, if q.y < m.y { hi } else { lo }, m) {
+            let t = (q.y - a.y).abs() / (q.x - a.x)
+            let b = r.at(best)
+            if r.sees(i, q) && (t < flat || (t == flat && (a.x > b.x || (a.x == b.x && r.within_corner(best, i))))) {
+                best = i
+                flat = t
+            }
+        }
+        i = r.after(i)
+        if i == start { return best }
+    }
+    best
+}
+/// Of two corners in one place: whether the one of `b` opens inside that of `a`.
+fn Rings.within_corner(r: Rings, a: u32, b: u32) -> bool { turn(r.at(r.before(a)), r.at(a), r.at(r.before(b))) > 0.0 && turn(r.at(r.after(b)), r.at(a), r.at(r.after(a))) > 0.0 }
+@inline fn within(p: P2, a: P2, b: P2, c: P2) -> bool { turn(a, b, p) >= 0.0 && turn(b, c, p) >= 0.0 && turn(c, a, p) >= 0.0 }
+
+/// Corners that are no peaks, by the cell of a grid they lie in.
+priv struct Sieve { x: f64, y: f64, k: f64, w: u64, h: u64, first: Vec<u32>, node: Vec<u32> }
+fn Sieve.of(r: Rings) -> Sieve {
+    let (x0, y0, x1, y1) = (std.f64.MAX, std.f64.MAX, -std.f64.MAX, -std.f64.MAX)
+    let n: u64 = 0
+    for i in 0..r.p.len() { if r.bent[i] {
+        let q = r.p[i]
+        x0 = x0.min(q.x)
+        y0 = y0.min(q.y)
+        x1 = x1.max(q.x)
+        y1 = y1.max(q.y)
+        n += 1
+    } }
+    if n == 0 { return Sieve { x: 0.0, y: 0.0, k: 0.0, w: 0, h: 0, first: [], node: [] } }
+    let (dx, dy) = ((x1 - x0).max(1.0e-30), (y1 - y0).max(1.0e-30))
+    // About two corners a cell, and cells as wide as they are high.
+    let k = (n.to_f64() * 0.5 / (dx * dy)).sqrt().min(1024.0 / dx.max(dy))
+    let (w, h) = ((dx * k).to_u64() + 1, (dy * k).to_u64() + 1)
+    let s = Sieve { x: x0, y: y0, k, w, h, first: Vec.filled(w * h + 1, 0u32), node: Vec.filled(n, 0u32) }
+    for i in 0..r.p.len() { if r.bent[i] { s.first[s.cell(r.p[i]) + 1] += 1 } }
+    for c in 0..w * h { s.first[c + 1] += s.first[c] }
+    let at = s.first.clone()
+    for i in 0..r.p.len() { if r.bent[i] {
+        let c = s.cell(r.p[i])
+        s.node[at[c].to_u64()] = i.to_u32()
+        at[c] += 1
+    } }
+    s
+}
+fn Sieve.col(s: Sieve, x: f64) -> u64 { ((x - s.x) * s.k).max(0.0).min((s.w - 1).to_f64()).to_u64() }
+fn Sieve.row(s: Sieve, y: f64) -> u64 { ((y - s.y) * s.k).max(0.0).min((s.h - 1).to_f64()).to_u64() }
+fn Sieve.cell(s: Sieve, q: P2) -> u64 { s.row(q.y) * s.w + s.col(q.x) }
+/// Whether a corner lies in the triangle, or, when not `strict`, on its rim.
+fn Rings.blocked(r: Rings, s: Sieve, a: P2, b: P2, c: P2, strict: bool) -> bool {
+    if s.w == 0 { return false }
+    let (c0, c1) = (s.col(a.x.min(b.x).min(c.x)), s.col(a.x.max(b.x).max(c.x)))
+    for y in s.row(a.y.min(b.y).min(c.y))..=s.row(a.y.max(b.y).max(c.y)) {
+        for i in s.first[y * s.w + c0]..s.first[y * s.w + c1 + 1] {
+            let k = s.node[i.to_u64()].to_u64()
+            if !r.bent[k] { continue }
+            let p = r.p[k]
+            let (u, v, w) = (turn(a, b, p), turn(b, c, p), turn(c, a, p))
+            if u < 0.0 || v < 0.0 || w < 0.0 || (strict && (u == 0.0 || v == 0.0 || w == 0.0)) || p.same(a) || p.same(b) || p.same(c) { continue }
+            return true
+        }
+    }
+    false
+}
+/// Cuts the ring through `start` into triangles.
+fn Rings.clip(mut r: Rings, s: Sieve, start: u32, mut out: Vec<u32>) {
+    let left: u64 = 1
+    let i = r.after(start)
+    while i != start {
+        left += 1
+        i = r.after(i)
+    }
+    // How many corners in a row were no ears, and how much is allowed: first only clean ears, then such with a corner on their rim, then any.
+    let (missed, lax) = (0u64, 0u32)
+    while left > 3 {
+        let (p, n) = (r.before(i), r.after(i))
+        let (a, b, c) = (r.at(p), r.at(i), r.at(n))
+        // Of two corners in one place, as where a hole touches its outline, one goes at once: that takes no area.
+        let ear = b.same(a) || b.same(c) || (turn(a, b, c) > 0.0 && !r.blocked(s, a, b, c, lax > 0))
+        if !ear {
+            i = n
+            missed += 1
+            if missed < left { continue }
+            missed = 0
+            lax += 1
+            if lax < 2 { continue }
+            // The outline crosses itself or has no area left: the flattest corner goes.
+            let flat = std.f64.MAX
+            let k = i
+            for _k in 0..left {
+                let t = r.corner(k).abs()
+                if t < flat {
+                    flat = t
+                    i = k
+                }
+                k = r.after(k)
+            }
+            p = r.before(i)
+            n = r.after(i)
+        }
+        for k in [p, i, n] { out.push(r.id[k.to_u64()]) }
+        r.join(p, n)
+        r.bent[i.to_u64()] = false
+        for k in [p, n] { if r.bent[k.to_u64()] && r.corner(k) > 0.0 { r.bent[k.to_u64()] = false } }
+        left -= 1
+        missed = 0
+        lax = 0
+        // One further, so that no corner becomes the tip of a fan.
+        i = r.after(n)
+    }
+    if left == 3 { for k in [r.before(i), i, r.after(i)] { out.push(r.id[k.to_u64()]) } }
+}
+
+/// Turns edges between two triangles while that makes their smallest angle wider.
+fn relax_edges(p: [P2], mut t: Vec<u32>) {
+    let n = t.len()
+    let m = Keys.new(n)
+    let twin: Vec<u32> = Vec.filled(n, NONE)
+    for c in 0..n {
+        let k = pair(t[c], t[after3(c)])
+        // An edge that is there twice stays as it is.
+        m.put(k, if m.find(k) == NONE { c.to_u32() } else { FROZEN })
+    }
+    let todo: Vec<u32> = []
+    for c in 0..n {
+        let (d, own) = (m.find(pair(t[after3(c)], t[c])), m.find(pair(t[c], t[after3(c)])))
+        if d >= FROZEN || own == FROZEN { continue }
+        twin[c] = d
+        if c.to_u32() < d { todo.push(c.to_u32()) }
+    }
+    let most = n * 20
+    while most > 0 {
+        let .Some(e) = todo.try_pop() else { return }
+        most -= 1
+        let c = e.to_u64()
+        if twin[c] == NONE { continue }
+        let d = twin[c].to_u64()
+        let (c1, d1) = (after3(c), after3(d))
+        let (c2, d2) = (after3(c1), after3(d1))
+        let (iw, ix) = (t[c2], t[d2])
+        if iw == ix { continue }
+        let (u, v, w, x) = (p[t[c].to_u64()], p[t[c1].to_u64()], p[iw.to_u64()], p[ix.to_u64()])
+        if turn(u, x, w) <= 0.0 || turn(v, w, x) <= 0.0 { continue }
+        // The angles at w and x together: more than half a turn means that x lies in the circle through u, v and w.
+        let (sa, ca) = (turn(w, u, v), (u.x - w.x) * (v.x - w.x) + (u.y - w.y) * (v.y - w.y))
+        let (sb, cb) = (turn(x, v, u), (u.x - x.x) * (v.x - x.x) + (u.y - x.y) * (v.y - x.y))
+        let size = ((sa * sa + ca * ca) * (sb * sb + cb * cb)).sqrt()
+        if sa * cb + ca * sb >= size * -0.00001 && sa >= 0.0 && sb >= 0.0 { continue }
+        let (tv, tu) = (twin[c1], twin[d1])
+        t[c1] = ix
+        t[d1] = iw
+        twin[c] = tu
+        twin[d] = tv
+        if tu != NONE { twin[tu.to_u64()] = c.to_u32() }
+        if tv != NONE { twin[tv.to_u64()] = d.to_u32() }
+        twin[c1] = d1.to_u32()
+        twin[d1] = c1.to_u32()
+        for k in [c, c2, d, d2] { todo.push(k.to_u32()) }
+    }
+}
+const FROZEN: u32 = 0xfffffffe
+@inline fn after3(c: u64) -> u64 { if c % 3 == 2 { c - 2 } else { c + 1 } }
+
+/// Triangles of a flat face, as numbers of its corners. `p` holds its loops one after the other, `ends` where each ends: outlines run
+/// counter-clockwise, holes clockwise, and each hole belongs to the smallest outline around it.
+fn facets(p: [P2], ends: [u32]) -> Vec<u32> {
+
+    let r = Rings { p: p.to_vec() }
+    let area: Vec<f64> = []
+    let begin: u32 = 0
+    for e in ends {
+        let a: f64 = 0.0
+        for i in begin..e {
+            r.id.push(i)
+            r.prev.push(if i == begin { e - 1 } else { i - 1 })
+            r.next.push(if i + 1 == e { begin } else { i + 1 })
+            a += turn(p[begin.to_u64()], p[i.to_u64()], p[r.next[i.to_u64()].to_u64()])
+        }
+        area.push(a)
+        begin = e
+    }
+    let main: u64 = 0
+    for l in 0..ends.len() { if area[l] > area[main] { main = l } }
+    // Each hole with its leftmost corner, from left to right.
+    let holes: Vec<(u32, u64)> = []
+    for l in 0..ends.len() {
+        if l == main || area[l] > 0.0 { continue }
+        let (from, to) = (first_of(ends, l), ends[l])
+        if from == to { continue }
+        let h = from
+        for i in from..to {
+            let (a, b) = (p[i.to_u64()], p[h.to_u64()])
+            if a.x < b.x || (a.x == b.x && a.y < b.y) { h = i }
+        }
+        let owner = main
+        if ends.len() > 2 {
+            // The middle of an edge tells more than a corner, which may touch an outline.
+            let (a, b) = (p[h.to_u64()], p[r.next[h.to_u64()].to_u64()])
+            let mid = P2 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+            for o in 0..ends.len() { if o != owner && area[o] > 0.0 && (area[o] < area[owner] || !encloses(p[first_of(ends, owner).to_u64()..ends[owner].to_u64()], mid)) && encloses(p[first_of(ends, o).to_u64()..ends[o].to_u64()], mid) { owner = o } }
+        }
+        holes.push((h, owner))
+    }
+    sorting.by(mut holes) { (a: (u32, u64), b: (u32, u64)) -> Ordering =>
+        let (u, v) = (p[a.0.to_u64()], p[b.0.to_u64()])
+        if u.x < v.x || (u.x == v.x && (u.y < v.y || (u.y == v.y && a.0 < b.0))) { Ordering.Less } else { Ordering.Greater }
+    }
+    for h in holes {
+        let a = r.bridge(first_of(ends, h.1), h.0)
+        let (n, b) = (r.after(a), r.before(h.0))
+        let (a2, b2) = (r.twice(a), r.twice(h.0))
+        r.join(a, h.0)
+        r.join(b, b2)
+        r.join(b2, a2)
+        r.join(a2, n)
+    }
+    r.bent = [r.corner(i.to_u32()) <= 0.0 for i in 0..r.p.len()]
+    let s = Sieve.of(r)
+    let out: Vec<u32> = []
+    for l in 0..ends.len() { if l == main || area[l] > 0.0 { r.clip(s, first_of(ends, l), mut out) } }
+    relax_edges(p, mut out)
+    out
+}
+fn first_of(ends: [u32], l: u64) -> u32 { if l == 0 { 0 } else { ends[l - 1] } }
+fn encloses(q: [P2], p: P2) -> bool {
+    let inside = false
+    let b = q[q.len() - 1]
+    for a in q {
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+        b = a
+    }
+    inside
+}

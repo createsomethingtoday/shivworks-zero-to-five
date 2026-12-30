@@ -1,0 +1,13 @@
+style folded-paper version=1
+about A world folded from card: each face one tone, bright cut edges, light in few steps, and a soft shade on what lies behind.
+for 3d
+needs shader
+
+ground=#cfdcd3 paper=#f8f1e3 ink=#33303d main=#cf4456 second=#2c6e8f accent=#eda93b light=#fffaf0 dark=#26415a
+normals=flat bevel=0 rough=(0.95,1) metal=(0,0) pattern=0 steps=4 line=0 inner=0
+
+# in a running game: folded paper, each face one tone, with a bright cut edge
+own fibre=0.5 0 1 how much one sees that it is paper
+own layer=0.6 0 1 how dark the shade of one sheet on the next is
+own fold=0.8 0 1 how flat each face is
+game shader=folded-paper calm=200 soft=0.25 warm=#fff3df cool=#8f97bd line=2 inner=1.4 reach=120 creases=0.7 air=0.7

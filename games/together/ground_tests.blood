@@ -1,0 +1,136 @@
+/// One ground for `nav` and `phys`: whatever way the mesh gives, a body with the same settings walks to its end.
+namespace together
+
+@overflow(wrap) fn mixed(x: u64) -> u64 {
+    let h = (x ^ (x >> 31)) * 0x9E3779B97F4A7C15
+    h ^ (h >> 29)
+}
+/// 0 to 1, for a whole number place.
+fn speck(seed: u64, i: i32, j: i32) -> f32 { (mixed(mixed(seed * 1000003 + (i + 1000).to_u64()) + (j + 1000).to_u64()) & 0xffff).to_f32() / 65535.0 }
+/// The same, smooth in between.
+fn swell(seed: u64, x: f32, z: f32) -> f32 {
+    let (i, j) = (x.floor(), z.floor())
+    let (u, v) = (x - i, z - j)
+    let (a, b) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let (p, q) = (i.to_i32(), j.to_i32())
+    (speck(seed, p, q) * (1.0 - a) + speck(seed, p + 1, q) * a) * (1.0 - b) + (speck(seed, p, q + 1) * (1.0 - a) + speck(seed, p + 1, q + 1) * a) * b
+}
+/// 48 m of ground with many slopes near the limit of a body: hills, terraces, ridges or rubble, with a sample every 0.5, 1 or 2 m.
+fn rough_land(seed: u64) -> geo.Heights {
+    let cell = [0.5f32, 1.0, 2.0][seed / 4 % 3]
+    geo.Heights.from_fn((48.0 / cell).to_u32() + 1, cell) { x, z =>
+        let far = swell(seed, x / 9.0, z / 9.0)
+        if seed % 4 == 0 { far * 10.0 } else if seed % 4 == 1 {
+            let t = far * 5.0
+            let k = t.floor()
+            (k + ((t - k - 0.35) / 0.3).clamp(0.0, 1.0)) * 1.6
+        } else if seed % 4 == 2 { (1.0 - (far * 2.0 - 1.0).abs()) * 5.0 + swell(seed + 7, x / 3.0, z / 3.0) * 1.5 } else { far * 4.0 + speck(seed + 9, (x / cell).round().to_i32(), (z / cell).round().to_i32()) * cell * 0.75 }
+    }
+}
+/// Walks from turn to turn, leaping where the way does. False when it gets no nearer to a turn for two seconds.
+fn follow(mut w: phys.World, mut me: phys.Character, turns: [nav.Turn]) -> bool needs { std.tasks.Tasks } {
+    for k in 0..turns.len() {
+        let to = turns[k].pos
+        let leaps = k > 0 && turns[k - 1].kind != nav.WALK_LINK
+        let (best, since, ticks) = (1.0e9f32, 0u32, 0u32)
+        loop {
+            let d = math.Vec3.new(to.x - me.pos.x, 0.0, to.z - me.pos.z)
+            let far = d.length()
+            if far < 0.1 && (!leaps || me.grounded) { break }
+            if far < best - 0.02 {
+                best = far
+                since = 0
+            }
+            since += 1
+            ticks += 1
+            if since > 120 { return false }
+            // Four steps to take a run, then up.
+            me.step(mut w, phys.Walk { go: d.normalize_or_zero().scale((far * 8.0).min(4.0)), jump: leaps && ticks == 5 })
+            w.step()
+        }
+        if (me.pos.y - to.y).abs() > 0.6 { return false }
+    }
+    true
+}
+/// Asks for twelve ways on every fourth land from `kind` on, and walks them. Returns (asked, found, walked).
+fn wander(kind: u64, cell: f32) -> (u32, u32, u32) needs { std.tasks.Tasks } {
+    let (asked, found, walked) = (0u32, 0u32, 0u32)
+    let seed = kind
+    while seed < 100 {
+        let g = rough_land(seed)
+        let (map, world) = (nav.World.new(), phys.World.new())
+        map.ground(g)
+        let _ = world.add(phys.BodyDesc { shape: world.heights(g), kind: .Static })
+        let me = world.character(phys.CharacterDesc {})
+        let m = nav.Mesh.bake(map, nav.Bake { cell, walker: nav.Walker { drop: 0.0, ..nav.Walker.of(me.d.stride(), 0.0) } })
+        let s = nav.Search.new()
+        for i in 0..12i32 {
+            let p = [speck(seed + 100, i, k) * 44.0 - 22.0 for k in 0..4i32]
+            let (a, b) = (m.nearest(math.Vec3.new(p[0], g.height(p[0], p[1]), p[1]), 1.0), m.nearest(math.Vec3.new(p[2], g.height(p[2], p[3]), p[3]), 1.0))
+            asked += 1
+            let way = m.path_between(mut s, a, b, nav.Filter {})
+            if !way.found() { continue }
+            found += 1
+            me.teleport(mut world, a.pos.add(math.Vec3.new(0.0, 0.05, 0.0)))
+            for _k in 0..10u32 {
+                me.step(mut world, phys.Walk {})
+                world.step()
+            }
+            if follow(mut world, mut me, way.turns) { walked += 1 } else { let _ = dbg("land $seed way $i: stopped at ${me.pos.x} ${me.pos.y} ${me.pos.z}") }
+        }
+        seed += 4
+    }
+    (asked, found, walked)
+}
+// Before 0.8 `nav` read the smooth surface: of the 1,183 ways it gave here with voxels of 0.2 m a body walked 1,061. Each test wants
+// all that are given walked, and no fewer than were walked then.
+test "every way over hills near the limit is walked" {
+    provide { std.tasks.PoolTasks } {
+        let (_, found, walked) = wander(0, 0.2)
+        assert found == walked && walked >= 275
+    }
+}
+test "every way between terraces is walked" {
+    provide { std.tasks.PoolTasks } {
+        let (_, found, walked) = wander(1, 0.2)
+        assert found == walked && walked >= 214
+    }
+}
+test "every way along ridges is walked" {
+    provide { std.tasks.PoolTasks } {
+        let (_, found, walked) = wander(2, 0.2)
+        assert found == walked && walked >= 279
+    }
+}
+test "every way over rubble is walked, with coarse voxels too" {
+    provide { std.tasks.PoolTasks } {
+        let (_, found, walked) = wander(3, 0.2)
+        assert found == walked && walked >= 293
+        let (_, found, walked) = wander(3, 0.3)
+        assert found == walked && walked >= 293
+    }
+}
+test "a walker made from a body's settings is offered only leaps that the body makes" {
+    provide { std.tasks.PoolTasks } {
+        let s = nav.Search.new()
+        for d in [phys.CharacterDesc {}, phys.CharacterDesc { radius: 0.25, height: 1.2, jump_height: 0.6 }, phys.CharacterDesc { jump_height: 2.0, gravity: 2.0 }] {
+            let (offered, made) = (0u32, 0u32)
+            for gap in [0.5f32, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0] { for rise in [-1.5f32, 0.0, 0.3, 0.5, 0.9, 1.2, 1.8, 2.2] {
+                let (map, world) = (nav.World.new(), phys.World.new())
+                for (size, at) in [(math.Vec3.new(8.0, 9.0, 8.0), math.Vec3.new(-4.0, -4.5, 0.0)), (math.Vec3.new(8.0, 9.0 + rise, 8.0), math.Vec3.new(gap + 4.0, rise * 0.5 - 4.5, 0.0))] {
+                    let _ = map.add(geo.box(size), math.Mat4.from_translation(at))
+                    let _ = world.add(phys.BodyDesc { shape: world.box(size), kind: .Static, pos: at })
+                }
+                let me = world.character(d)
+                let m = nav.Mesh.bake(map, nav.Bake { cell: 0.15, walker: nav.Walker { drop: 2.0, ..nav.Walker.of(d.stride(), 4.0) } })
+                let way = m.path(mut s, math.Vec3.new(-6.0, 0.0, 0.0), math.Vec3.new(gap + 6.0, rise, 1.0), nav.Filter {})
+                if !way.found() { continue }
+                offered += 1
+                me.teleport(mut world, way.turns[0].pos.add(math.Vec3.new(0.0, 0.05, 0.0)))
+                if follow(mut world, mut me, way.turns) { made += 1 } else { let _ = dbg("jump ${d.jump_height}, gap $gap, rise $rise: stopped at ${me.pos.x} ${me.pos.y}") }
+            } }
+            let _ = dbg("jump ${d.jump_height}: $offered of 56 offered, $made made")
+            assert offered == made && offered >= 12
+        }
+    }
+}

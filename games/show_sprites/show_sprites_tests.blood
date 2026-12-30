@@ -1,0 +1,175 @@
+/// The rules on the real files: whatever a painter saves into `assets`, the round must still be playable to its end.
+namespace show_sprites
+
+fn load(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read("games/show_sprites/assets/$name")? }
+fn with_all(name: str) -> art.Options needs { std.sys.Fs } fails { std.sys.IoError } {
+    let o = art.Options {}
+    let todo = art.depends(name, load(name)?)
+    while todo.len() > 0 {
+        let n = todo[0].clone()
+        todo = todo[1..todo.len()].to_vec()
+        if o.files.any({ f => f.name == n }) { continue }
+        let b = load(n)?
+        for d in art.depends(n, b) { todo.push(d.clone()) }
+        o.files.push(art.File { name: n, bytes: b })
+    }
+    o
+}
+/// What the shelf holds when all has arrived.
+fn arrived() -> Files needs { std.sys.Fs } fails { std.sys.IoError, art.Error } {
+    let (f, sheet) = (Files.ask(""), sprite.Sheet.new())
+    f.shelf.maps[f.village] = art.read_map("village.tmx", load("village.tmx")?, with_all("village.tmx")?)?
+    for q in [(f.hero, "hero.aseprite"), (f.fox, "fox.aseprite"), (f.toad, "toad.aseprite"), (f.letter, "letter.json"), (f.moth, "moth.clips")] { f.shelf.looks[q.0] = art.read(q.1, load(q.1)?, with_all(q.1)?)?.place(mut sheet) }
+    f
+}
+test "the round can be won, and the same way every time" {
+    provide { std.sys.SystemFs } {
+        let f = arrived()?
+        assert f.shelf.maps[f.village].notes.len() == 0
+        let ends: Vec<(u32, u32, f32)> = []
+        for _ in 0..2u32 {
+            let r = Run.new(f.shelf.maps[f.village])
+            assert r.letters.len() == 10 && r.beasts.len() == 5 && r.letters[0].name == "letter a"
+            let steps: u32 = 0
+            while r.won == 0 && r.tick < 7200 {
+                let (w, hit) = r.bot(f)
+                r.step(f, w, hit)
+                if r.cues.contains("step") { steps += 1 }
+            }
+            assert r.won == 1 && r.got >= NEED && steps > 8
+            ends.push((r.tick, r.got, r.hero.x))
+        }
+        assert ends[0] == ends[1]
+    }
+}
+test "water leads back to the shore, and on to the other one in a calm world" {
+    provide { std.sys.SystemFs } {
+        let f = arrived()?
+        for calm in [false, true] {
+            let r = Run { calm, ..Run.new(f.shelf.maps[f.village]) }
+            let m = f.shelf.maps[f.village]
+            // The first water of the level, below its planks.
+            let x: i32 = 0
+            while m.rules.solid(x, 13) != sprite.Solid.None { x += 1 }
+            let at = (x.to_f32() + 1.5) * m.cw
+            r.hero = sprite.Walker { x: at, y: 230.0, w: 12.0, h: 34.0, vx: 60.0 }
+            for _ in 0..240u32 { if !r.hero.ground { r.step(f, sprite.Wish { move_x: 1.0 }, false) } }
+            assert r.hero.ground && (r.hero.x > at) == calm
+        }
+    }
+}
+/// Every place where one can stand is tried once with every way to walk and jump on from it.
+test "every letter can be collected on foot from the start" {
+    provide { std.sys.SystemFs } {
+        let f = arrived()?
+        let m = f.shelf.maps[f.village]
+        let r = Run.new(m)
+        let missing: Vec<Letter> = [l.clone() for l in r.letters]
+        let todo: Vec<(f32, f32)> = [(r.start.0, r.start.1)]
+        let seen = Vec.filled(m.w.to_u64() * 2 * m.h.to_u64(), false)
+        let next: u64 = 0
+        while next < todo.len() {
+            let at = todo[next]
+            next += 1
+            for way in 0..7u32 {
+                let h = sprite.Walker { x: at.0, y: at.1, w: r.hero.w, h: r.hero.h, ground: true }
+                let x: f32 = if way % 3 == 0 { 1.0 } else if way % 3 == 1 { -1.0 } else { 0.0 }
+                // 0, 1: a few steps. 2, 3, 4: a jump. 5, 6: a jump that turns only at its top.
+                let leap = way > 1
+                for i in 0..90u32 {
+                    let turn = if way < 5 || i > 20 { if way == 5 { 1.0 } else if way == 6 { -1.0 } else { x } } else { 0.0f32 }
+                    h.step(m.rules, [], r.feel(), sprite.Wish { move_x: turn, jump: leap && i == 0, hold: leap }, TICK)
+                    missing.retain { l => !l.near(h.x, h.y) }
+                    if h.ground && i > 5 || h.y > m.bounds().bottom() - 38.0 { break }
+                }
+                if !h.ground || h.y > m.bounds().bottom() - 30.0 { continue }
+                let k = (h.y / m.ch).to_u64() * m.w.to_u64() * 2 + (h.x / 8.0).to_u64()
+                if k < seen.len() && !seen[k] {
+                    seen[k] = true
+                    todo.push((h.x, h.y))
+                }
+            }
+        }
+        let out_of_reach: Vec<str> = [l.name.clone() for l in missing]
+        assert out_of_reach == []
+    }
+}
+/// Runs `ticks` and gives the shortest time, in ticks, that anybody faced one way between two turns.
+fn faces(f: Files, mut r: Run, ticks: u32, wish: |u32| -> sprite.Wish from {}) -> u32 {
+    let was = [b.show.flip for b in r.beasts]
+    let since = Vec.filled(was.len(), 0u32)
+    let least: u32 = 9999
+    for n in 0..ticks {
+        r.step(f, wish(n), false)
+        for i in 0..was.len() {
+            if since[i] > 0 { since[i] += 1 }
+            if r.beasts[i].show.flip == was[i] { continue }
+            if since[i] > 0 { least = std.num.min(least, since[i]) }
+            since[i] = 1
+            was[i] = !was[i]
+        }
+    }
+    least
+}
+test "an animal turns only to run or look the other way, never for a moment" {
+    provide { std.sys.SystemFs } {
+        let f = arrived()?
+        let m = f.shelf.maps[f.village]
+        // Somebody who walks up and down beside each fox and toad, at several paces.
+        for x in [500.0f32, 610.0, 780.0, 1060.0, 1230.0, 1400.0] { for pace in [23u32, 47, 90, 170] {
+            let r = Run { calm: true, ..Run.new(m) }
+            r.hero.x = x
+            r.hero.y = 170.0
+            assert faces(f, mut r, 1500, |n| sprite.Wish { move_x: if n / pace % 2 == 0 { 1.0 } else { -1.0 } }) >= 12
+        } }
+    }
+}
+test "among 200 files a saved one is seen within a second" {
+    provide { plat.Plat, std.sys.SystemFs } {
+        std.sys.Fs.make_dir_all("build/test/shelf") catch { std.sys.IoError { .. } => {} }
+        let s = art.Shelf.new()
+        let sheet = sprite.Sheet.new()
+        for i in 0..200u32 {
+            let a = sprite.Art.new(4, 4)
+            a.rect(0, 0, 4, 4, ui.rgb(i * 1000))
+            std.sys.Fs.write_atomic("build/test/shelf/$i.png", art.png(a) catch { _ => Vec.filled(0, 0u8) }) catch { std.sys.IoError { .. } => {} }
+            let _ = s.look_with("build/test/shelf/$i.png", art.Options { whole: true })
+        }
+        let start = std.perf.now_ns()
+        while !s.tick(mut sheet) && std.perf.now_ns() - start < 20_000_000_000 {}
+        assert s.ready() && s.errors() == []
+        for _ in 0..40 { let _ = s.tick(mut sheet) }
+        let was = s.version
+        let b = sprite.Art.new(4, 4)
+        b.rect(0, 0, 4, 4, ui.rgb(0xffffff))
+        std.sys.Fs.write_atomic("build/test/shelf/177.png", art.png(b) catch { _ => Vec.filled(0, 0u8) }) catch { std.sys.IoError { .. } => {} }
+        // Half a second of pictures to see that it changed and rests; then it is read, on another thread.
+        for _ in 0..32 { let _ = s.tick(mut sheet) }
+        let again = std.perf.now_ns()
+        while s.version == was && std.perf.now_ns() - again < 10_000_000_000 { let _ = s.tick(mut sheet) }
+        assert s.version == was + 1
+    }
+}
+test "every moth more is in the picture, beats in its own time, and flies the same way every time" {
+    provide { std.sys.SystemFs } {
+        let b = sprite.Batch.new()
+        let moth = art.read("moth.clips", load("moth.clips")?, with_all("moth.clips")?)?.place(mut b.sheet)
+        let (one, two) = (strays(300, moth), strays(300, moth))
+        for _ in 0..200u32 {
+            drift(mut one, moth)
+            drift(mut two, moth)
+        }
+        let poses: Vec<u32> = []
+        for i in 0..300u64 {
+            assert one[i].x == two[i].x && one[i].turn == two[i].turn
+            let p = one[i].show.pose(moth)
+            if !poses.contains(p) { poses.push(p) }
+        }
+        assert poses.len() > 2
+        let cam = sprite.Camera { min_w: 400.0, min_h: 225.0, x: 900.0, y: 150.0, glide: true }
+        b.begin(cam.view(1280, 720))
+        show_strays(one, moth, mut b, 0)
+        // A few hang just outside of the edge, where nobody misses them.
+        assert b.count() > 280 && b.count() <= 300
+    }
+}

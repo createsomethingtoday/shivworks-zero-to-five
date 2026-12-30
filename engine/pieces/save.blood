@@ -1,0 +1,127 @@
+/// A town as bytes: the ground plan, the columns and every tile by the name of its piece, so that another version of the set or of this package cannot change it.
+namespace pieces
+
+@inline(never) fn byte(mut b: std.bytes.Bytes, x: u8) { b.push_byte(x) }
+@inline(never) fn word(mut b: std.bytes.Bytes, x: u32) { b.push_u32_le(x) }
+@inline(never) fn broken(what: str) -> Bad { Bad { text: "the saved town is broken: $what" } }
+const MAGIC: str = "PCS1"
+fn put_name(mut b: std.bytes.Bytes, s: str) {
+    byte(mut b, std.num.min(s.len(), 255).to_u8())
+    b.push_str(s[0..s.floor_char_boundary(std.num.min(s.len(), 255))])
+}
+pub fn Town.save(t: Town, s: Set) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(MAGIC)
+    put_name(mut b, t.set)
+    b.push_u64_le(t.seed.n)
+    for x in [t.levels.to_u32(), t.grid.points.len().to_u32(), t.columns.len().to_u32(), t.start, t.goal, (t.landmark + 1).to_u32(), t.picked.len().to_u32()] { word(mut b, x) }
+    byte(mut b, if t.ok { 1 } else { 0 })
+    for w in t.picked { put_name(mut b, w) }
+    for p in t.grid.points { word(mut b, p.x.to_bits()); word(mut b, p.y.to_bits()) }
+    for q in t.grid.quads { for i in q { word(mut b, i) } }
+    for c in t.columns {
+        for x in [use_number(c.use_), c.base, c.tall, c.open, (if c.floats { 1u8 } else { 0 }) + (if c.centre { 2 } else { 0 }), c.kin, c.quarter, c.cross, c.cross_open] { byte(mut b, x) }
+        b.push_u16_le(c.lot)
+    }
+    // The pieces in use, then a number among them for each cell with its turn and storey.
+    let used: Vec<u16> = []
+    for c in t.cells { let p = s.tiles[c.to_u64()].piece; if c > 0 && !used.contains(p) { used.push(p) } }
+    byte(mut b, used.len().to_u8())
+    for p in used { put_name(mut b, s.pieces[p.to_u64()].name) }
+    for c in t.cells {
+        let v = s.tiles[c.to_u64()]
+        let at: u8 = 0
+        for i in 0..used.len() { if c > 0 && used[i] == v.piece { at = i.to_u8() + 1 } }
+        byte(mut b, at)
+        byte(mut b, v.turn + v.storey * 4)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+fn use_number(u: Use) -> u8 { match u { .None => 0, .Way => 1, .Stair => 2, .House => 3, .Garden => 4, .Wild => 5, .Landmark => 6 } }
+const USES: [Use; 7] = [Use.None, Use.Way, Use.Stair, Use.House, Use.Garden, Use.Wild, Use.Landmark]
+
+struct Reader { b: Vec<u8>, at: u64 = 0 }
+fn Reader.take(mut r: Reader) -> u32 fails { Bad } {
+    if r.at >= r.b.len() { fail Bad { text: "the saved town ends too early" } }
+    r.at += 1
+    r.b[r.at - 1].to_u32()
+}
+fn Reader.word(mut r: Reader) -> u32 fails { Bad } { let (a, b, c, d) = (r.take()?, r.take()?, r.take()?, r.take()?); a | b << 8 | c << 16 | d << 24 }
+/// A number that has to be below `most`.
+fn Reader.below(mut r: Reader, most: u32, what: str) -> u32 fails { Bad } {
+    let x = r.word()?
+    if x >= most { fail broken("$what $x is too large") }
+    x
+}
+fn Reader.name(mut r: Reader) -> str fails { Bad } {
+    let (n, b): (u32, Vec<u8>) = (r.take()?, [])
+    for _ in 0..n { b.push(r.take()?.to_u8()) }
+    std.text.from_utf8(b) catch { std.Malformed { .. } => fail broken("a name is no text") }
+}
+/// Reads what `save` wrote. Bytes from anywhere: whatever is wrong with them is told, never trusted.
+pub fn Set.load(s: Set, b: [u8]) -> Town fails { Bad } {
+    let t = Town { grid: Grid { points: [], quads: [] } }
+    let r = Reader { b: b.to_vec() }
+    s.fill(mut t, mut r)?
+    t
+}
+fn Set.fill(s: Set, mut t: Town, mut r: Reader) fails { Bad } {
+    for k in 0..4u64 { if r.take()? != MAGIC.byte(k).to_u32() { fail Bad { text: "this is no saved town" } } }
+    t.set = r.name()?
+    let (lo, hi) = (r.word()?, r.word()?)
+    t.seed = seed.Seed { n: lo.to_u64() | hi.to_u64() << 32 }
+    t.levels = r.below(13, "the number of storeys")?.to_u64()
+    if t.levels != s.levels.to_u64() { fail Bad { text: "the town has ${t.levels} storeys and the set '${s.name}' ${s.levels}" } }
+    let (points, n) = (r.below(8193, "the number of corners")?, r.below(4097, "the number of columns")?)
+    if n == 0 { fail Bad { text: "the saved town has no columns" } }
+    t.start = r.below(n, "the landing")?
+    t.goal = r.below(n, "the top")?
+    t.landmark = r.below(n + 1, "the landmark")?.to_i32() - 1
+    let picks = r.below(9, "the number of picks")?
+    t.ok = r.take()? == 1
+    for _ in 0..picks { t.picked.push(r.name()?) }
+    let k: i32 = 0
+    for p in s.picks { for _w in p.words { if !t.chose(s, k) { t.out = t.out.join(s.rules.cond[k.to_u64()]) }; k += 1 } }
+    for _ in 0..points {
+        let (x, y) = (std.f32.from_bits(r.word()?), std.f32.from_bits(r.word()?))
+        if !(x.abs() < 1.0e5 && y.abs() < 1.0e5) { fail broken("a corner lies nowhere") }
+        t.grid.points.push(math.Vec2.new(x, y))
+    }
+    for _ in 0..n {
+        let q: [u32; 4] = [0, 0, 0, 0]
+        for k in 0..4u64 { q[k] = r.below(points, "a corner")? }
+        t.grid.quads.push(q)
+    }
+    t.grid.link()
+    for _ in 0..n {
+        let v: [u8; 9] = [0u8; 9]
+        for k in 0..9u64 { v[k] = r.take()?.to_u8() }
+        let lot = r.take()? | r.take()? << 8
+        if v[0] > 6 || v[1] > 12 || v[2] > 12 || v[3] > 15 || v[5].to_u64() >= s.kins.len() || v[7].to_u64() >= t.levels || v[8] > 15 || lot > 60000 { fail broken("a column is out of bounds") }
+        let c = Column { use_: USES[v[0].to_u64()], base: v[1], tall: v[2], open: v[3], floats: v[4] & 1 != 0, centre: v[4] & 2 != 0, kin: v[5], quarter: v[6], cross: v[7], cross_open: v[8], lot: lot.to_u16() }
+        let own: u64 = if c.use_ == Use.Stair { 2 } else if c.use_ == Use.House || c.tall > 0 { 1 + c.top().to_u64() - c.base.to_u64() } else { 1 }
+        if c.use_ == Use.None && (c.base > 0 || c.tall > 0) || c.base.to_u64() + own > t.levels { fail broken("a column is too high") }
+        t.columns.push(c)
+    }
+    let names: Vec<u16> = []
+    for _ in 0..r.take()? {
+        let name = r.name()?
+        let .Some(i) = s.find(name) else { fail Bad { text: "the town has a piece '${brief(name)}', and the set '${s.name}' has none; ${meant(name, std.text.join([p.name.clone() for p in s.pieces], ","))}" } }
+        names.push(i.to_u16())
+    }
+    for _ in 0..n.to_u64() * t.levels {
+        let (at, how) = (r.take()?.to_u64(), r.take()?)
+        if at > names.len() { fail broken("a tile without a piece") }
+        let tile: u64 = 0
+        if at > 0 {
+            for i in 1..s.tiles.len() { if s.tiles[i].piece == names[at - 1] && s.tiles[i].turn.to_u32() == how % 4 && s.tiles[i].storey.to_u32() == how / 4 { tile = i } }
+            if tile == 0 { fail Bad { text: "the piece '${s.pieces[names[at - 1].to_u64()].name}' has other sides now than in the saved town" } }
+        }
+        t.cells.push(tile.to_u8())
+    }
+    if t.faults(s) > 0 { fail Bad { text: "the saved town breaks the rules of the set '${s.name}'" } }
+    if t.ok {
+        t.why = t.unproved(s)
+        t.ok = t.why == ""
+    }
+}

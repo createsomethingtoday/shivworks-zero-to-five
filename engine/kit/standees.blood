@@ -1,0 +1,101 @@
+/// Figures of pixel art in the 3D world, by `engine/standee`, and the `standee` block of a scene.
+namespace kit
+
+/// A figure that the entities of a scene share.
+struct Figure { name: str, kin: standee.Kin }
+/// One of a scene: which figure, which clip, and what the block says.
+struct Stood { figure: u32, clip: str, high: f32, glow: f32, late: f32, quick: f32 }
+
+/// Makes the place for them when the first is asked for.
+fn Kit.stage_standees(mut k: Kit) needs { rhi.Host } { if k.stood.is_empty() { k.stood.push(standee.Standees.new(k.frame)) } }
+/// Paints a doll with all its movements for the 3D world. `sides`: 8 or 4 for one that others walk round, 1 for a profile, as in a game from the side. Do it while loading.
+///
+/// ```
+/// let guard = k.doll(sprite.Doll { coat: sprite.ramp(0xa03840, 5) }, 8)
+/// k.stand(guard, guard.pose("walk", k.app.time.to_f32()), standee.Standee { at, turn })      // every frame, before `k.show`
+/// ```
+pub fn Kit.doll(mut k: Kit, d: sprite.Doll, sides: u32) -> standee.Kin needs { rhi.Host } {
+    k.stage_standees()
+    k.stood[0].doll(d, sides)
+}
+/// Takes pictures of your own, drawn with `sprite.Art`, as one clip. `sides` 0 never turns round, 1 is a profile that looks to the right.
+pub fn Kit.standee(mut k: Kit, clip: str, list: [sprite.Art], fps: f32, sides: u32) -> standee.Kin needs { rhi.Host } {
+    k.stage_standees()
+    k.stood[0].clip(clip, list, fps, sides, [])
+}
+/// Gives a figure of the game a name that a scene's `standee name=…` calls it by. Say it before the scene is loaded.
+pub fn Kit.name_standee(mut k: Kit, name: str, kin: standee.Kin) { k.figures.push(Figure { name: name.clone(), kin: kin.clone() }) }
+/// Lets one stand in this frame.
+pub fn Kit.stand(mut k: Kit, who: standee.Kin, pose: u32, o: standee.Standee) { if k.stood.len() > 0 { k.stood[0].put(who, pose, o) } }
+
+/// What the words of a block mean: the figure they name, painted when no other entity had the same words.
+fn Level.stood(mut l: Level, mut k: Kit, g: scene.Block, n: u32) -> Option<Stood> needs { rhi.Host, plat.Plat } {
+    let s = l.schemas
+    let clip = s.value(g, "clip").clone()
+    let name = if g.has("name") { g.raw("name").to_owned() } else { std.text.join([g.raw(f).to_owned() for f in ["file", "frames", "clip", "tall", "sides", "coat", "skin", "eye", "line", "hair", "legs", "boots", "hat", "brim", "peak", "scarf", "hood", "beard", "cape", "tool", "reach", "hem", "broad"]], " ") }
+    let at: Option<u64> = .None
+    for i in 0..k.figures.len() { if k.figures[i].name == name { at = .Some(i) } }
+    if at is .None {
+        let sides = (std.num.parse_u64(s.value(g, "sides")) ?? 8).to_u32()
+        k.stage_standees()
+        let kin = if g.has("file") {
+            let file = g.raw("file").to_owned()
+            if !held.images() {
+                app.mistake("level: $file: ${held.missing("pictures from files")}")
+                return .None
+            }
+            let m = image.decode(l.bytes(file), image.Caps {}) catch { _ => {
+                app.mistake("level: standee $file cannot be read")
+                return .None
+            } }
+            let count = s.num(g, "frames").max(1.0).to_u32()
+            let list: Vec<sprite.Art> = []
+            let (w, h) = (m.w / count, m.h)
+            for f in 0..count {
+                let a = sprite.Art.new(w.to_i32(), h.to_i32())
+                for y in 0..h { for x in 0..w { for q in 0..4u32 { a.px[((y * w + x) * 4 + q).to_u64()] = m.pixels[((y * m.w + f * w + x) * 4 + q).to_u64()] } } }
+                list.push(a)
+            }
+            k.stood[0].clip(clip, list, 6.0, std.num.min(sides, 1), [])
+        } else {
+            let d = doll_of(s, g)
+            let shine: Vec<u32> = if g.has("eye") { [d.eye] } else { [] }
+            k.stood[0].doll_with(d, sides, sprite.moves_only(clip), shine)
+        }
+        k.figures.push(Figure { name: name.clone(), kin })
+        at = .Some(k.figures.len() - 1)
+    }
+    let first = clip.split(",")[0].trim()
+    .Some(Stood { figure: (at ?? 0).to_u32(), clip: first, high: s.num(g, "high"), glow: s.num(g, "glow"), late: scene.chance(n, 3, 5) * 7.0, quick: s.num(g, "quick") })
+}
+fn doll_of(s: scene.Schemas, g: scene.Block) -> sprite.Doll {
+    let d = sprite.Doll { tall: s.num(g, "tall").to_i32(), hood: s.yes(g, "hood"), beard: s.yes(g, "beard"), reach: s.num(g, "reach"), hem: s.num(g, "hem"), broad: s.num(g, "broad"), brim: s.num(g, "brim"), peak: s.num(g, "peak") }
+    // Small ones need a large head to have a face.
+    d.head = 0.30 + (32.0 - d.tall.to_f32()).clamp(-12.0, 16.0) * 0.005
+    if g.has("skin") { d.skin = ramp_of(s, g, "skin", 4) }
+    if g.has("eye") { d.eye = shown_hex(s.color(g, "eye")) }
+    if g.has("line") { d.line = .Some(shown_hex(s.color(g, "line"))) }
+    if g.has("hair") { d.hair = ramp_of(s, g, "hair", 4) }
+    if g.has("coat") { d.coat = ramp_of(s, g, "coat", 5) }
+    if g.has("legs") { d.legs = ramp_of(s, g, "legs", 4) }
+    if g.has("boots") { d.boots = ramp_of(s, g, "boots", 4) }
+    if g.has("hat") { d.hat = ramp_of(s, g, "hat", 4) }
+    if d.hood && d.hat.is_empty() { d.hat = d.coat.clone() }
+    if g.has("scarf") { d.scarf = ramp_of(s, g, "scarf", 3) }
+    if g.has("cape") { d.cape = ramp_of(s, g, "cape", 4) }
+    if g.has("tool") { d.tool = ramp_of(s, g, "tool", 4) }
+    d
+}
+fn ramp_of(s: scene.Schemas, g: scene.Block, field: str, n: u32) -> Vec<u32> { sprite.ramp(shown_hex(s.color(g, field)), n) }
+/// A colour of a scene, which is light, as 0xrrggbb.
+fn shown_hex(c: math.Vec3) -> u32 {
+    let b = [(if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }).clamp(0.0, 1.0) * 255.0 + 0.5 for v in [c.x, c.y, c.z]]
+    b[0].to_u32() << 16 | b[1].to_u32() << 8 | b[2].to_u32()
+}
+/// Puts one of a scene where its entity is now.
+fn Kit.show_stood(mut k: Kit, q: Stood, at: math.Mat4, t: f32) {
+    if k.stood.is_empty() { return }
+    let (p, z) = (at.w_axis, at.z_axis)
+    let kin = k.figures[q.figure.to_u64()].kin
+    k.stood[0].put(kin, kin.pose(q.clip, t * q.quick + q.late), standee.Standee { at: math.Vec3.new(p.x, p.y, p.z), turn: std.f32.atan2(z.x, z.z), high: q.high * math.Vec3.new(at.y_axis.x, at.y_axis.y, at.y_axis.z).length(), glow: q.glow })
+}

@@ -1,0 +1,77 @@
+namespace sorting
+
+/// Puts `xs` in the order of `cmp`; equal ones stay as they stood. The order is that of `Vec.sort_by`, which brings some 10 kB of code for every type it is called with: a game had
+/// two dozen of them. Here the work is done once, on places, and only the last step knows the type.
+pub fn by<T>(mut xs: [T], cmp: (T, T) -> Ordering) {
+    let n = xs.len()
+    if n < 2 { return }
+    let to = ranks(n.to_u32()) { i, j => cmp(xs[i.to_u64()], xs[j.to_u64()]) is .Greater }
+    for i in 0..n {
+        let at = i
+        loop {
+            let from = to[at].to_u64()
+            to[at] = at.to_u32()
+            if from == i { break }
+            xs.swap(at, from)
+            at = from
+        }
+    }
+}
+
+/// Sorts numbers, or anything else that has an order of its own. For short lists, up to a few hundred: `sort` of `Vec` is faster for long ones, and costs 10 kB for each type.
+pub fn few<T: std.Ord>(mut xs: [T]) {
+    if xs.len() > 40 { return by(mut xs) { a, b => std.Ord.cmp(a, b) } }
+    for i in 1..xs.len() {
+        let k = i
+        while k > 0 && std.Ord.cmp(xs[k - 1], xs[k]) is .Greater {
+            xs.swap(k - 1, k)
+            k -= 1
+        }
+    }
+}
+
+/// For each place of the result, where it comes from. `after` tells whether what stands at the first place belongs behind what stands at the second.
+@inline(never) fn ranks(n: u32, after: (u32, u32) -> bool) -> Vec<u32> {
+    let a: Vec<u32> = [i for i in 0..n]
+    // Short runs by insertion, then pairs of runs into one.
+    let lo: u32 = 0
+    while lo < n {
+        let hi = std.num.min(lo + RUN, n)
+        for i in lo + 1..hi {
+            let x = a[i.to_u64()]
+            let k = i
+            while k > lo && after(a[(k - 1).to_u64()], x) {
+                a[k.to_u64()] = a[(k - 1).to_u64()]
+                k -= 1
+            }
+            a[k.to_u64()] = x
+        }
+        lo = hi
+    }
+    let b: Vec<u32> = Vec.filled(if n > RUN { n.to_u64() } else { 0 }, 0u32)
+    let run = RUN
+    while run < n {
+        let lo: u32 = 0
+        while lo < n {
+            let (mid, hi) = (std.num.min(lo + run, n), std.num.min(lo + run * 2, n))
+            // Runs that follow each other already are only copied.
+            if mid == hi || !after(a[(mid - 1).to_u64()], a[mid.to_u64()]) { for k in lo..hi { b[k.to_u64()] = a[k.to_u64()] } } else {
+                let (i, j) = (lo, mid)
+                for k in lo..hi {
+                    if i < mid && (j == hi || !after(a[i.to_u64()], a[j.to_u64()])) {
+                        b[k.to_u64()] = a[i.to_u64()]
+                        i += 1
+                    } else {
+                        b[k.to_u64()] = a[j.to_u64()]
+                        j += 1
+                    }
+                }
+            }
+            lo = hi
+        }
+        std.mem.swap(mut a, mut b)
+        run *= 2
+    }
+    a
+}
+const RUN: u32 = 12

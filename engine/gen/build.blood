@@ -1,0 +1,290 @@
+/// Makes a level of rules and a seed, in slices.
+namespace gen
+
+/// A level in the making. `step` does a piece of the work, well under 2 ms, and says whether there is more; then `finish`. One hero is lent for the whole work.
+pub struct Builder<H> { m: Maker, hero: H, reach: Reach = Reach {}, climb: Option<Climb> = .None, best: Option<Level> = .None, gone: Vec<u32> = [], work: u64 = 0, over: bool = false }
+
+/// A level seen from above, all at once.
+pub fn Rules.make(r: Rules, s: seed.Seed) -> Level { r.make_for(s, Feet {}) }
+/// A level seen from the side, all at once: it is laid out by what this hero can jump, and proved by playing it with it.
+pub fn Rules.make_for<H: Hero>(r: Rules, s: seed.Seed, move hero: H) -> Level {
+    let b = r.builder_for(s, move hero)
+    while b.step() {}
+    b.finish()
+}
+/// Both in slices: `while b.step() {}`, or a turn of it in each frame with `par.Later`.
+pub fn Rules.builder(r: Rules, s: seed.Seed) -> Builder<Feet> { r.builder_for(s, Feet {}) }
+pub fn Rules.builder_for<H: Hero>(r: Rules, s: seed.Seed, move hero: H) -> Builder<H> {
+    let blank = Level.blank(r.kinds.clone(), r.w, r.h)
+    Builder { m: Maker { r: r.clone(), root: s, s, lv: blank, g: Ground { held: [], way: [], room: [], rock: 0, floor: 0, door: 0, closed: true } }, hero }
+}
+pub fn Builder.finish<H: Hero>(move b: Builder<H>) -> Level {
+    while b.step() {}
+    b.m.lv
+}
+pub fn Builder.step<H: Hero>(mut b: Builder<H>) -> bool {
+    if b.over { return false }
+    if b.m.stage == 0 {
+        b.m.begin()
+        if b.hero.jumps() {
+            if !b.m.r.side { return b.end("seen from above a level is made without a hero: use make(seed)") }
+            if b.reach.gaps.is_empty() { b.reach = Reach.measure(mut b.hero) }
+        } else {
+            if b.m.r.side { return b.end("seen from the side a level is made for a hero that jumps: use make_for(seed, hero), with sprite.Jumper for the hero of a sprite.Walker") }
+            b.m.settle()
+        }
+        return true
+    }
+    // Standing places of the search from the side cost the most by far.
+    b.work += if b.m.r.side && b.climb is .Some(_) { 60000 } else if b.m.stage >= 2 && b.m.stage <= 4 { 1000 } else { b.m.lv.cells.len() }
+    if b.work > WORK_MOST { return b.end("it is too much work for one level; ask for a smaller one or for less in it") }
+    let r = if b.hero.jumps() { b.side_on() } else { b.m.top_on() }
+    match r { .On => true, .Good => b.took(), .Bad(why) => b.again(why) }
+}
+/// What a slice of the work comes to.
+enum Turn { On, Good, Bad(str) }
+/// A level that can be played. With all wishes it is taken at once, else other tries may have more of them.
+fn Builder.took<H: Hero>(mut b: Builder<H>) -> bool {
+    let better = b.better()
+    b.m.lv.ok = true
+    b.m.lv.left_out = []
+    for x in b.m.missing { let t = "line ${x.0}, ${x.1}"; if !b.m.lv.left_out.contains(t) { b.m.lv.left_out.push(t) } }
+    if better { b.best = .Some(b.m.lv.clone()); b.gone = [x.0 for x in b.m.missing] }
+    if b.gone.is_empty() || b.m.lv.tries * 2 >= b.m.r.tries { return b.end("") }
+    b.m.stage = 0
+    true
+}
+/// Whether this try has more of the wishes than the best one so far. The wish that stands last is given up first: the first line that one lacks and the other has decides.
+fn Builder.better<H: Hero>(mut b: Builder<H>) -> bool {
+    if b.best is .None { return true }
+    let gone = [x.0 for x in b.m.missing]
+    for i in 0..=std.num.min(gone.len(), b.gone.len()) {
+        if i == gone.len() { return i < b.gone.len() }
+        if i == b.gone.len() { return false }
+        if gone[i] != b.gone[i] { return gone[i] > b.gone[i] }
+    }
+    false
+}
+fn Builder.again<H: Hero>(mut b: Builder<H>, why: str) -> bool {
+    if b.m.lv.tries >= b.m.r.tries || b.best is .Some(_) && b.m.lv.tries * 2 >= b.m.r.tries { return b.end(why) }
+    b.m.stage = 0
+    true
+}
+fn Builder.end<H: Hero>(mut b: Builder<H>, why: str) -> bool {
+    let tries = b.m.lv.tries
+    if std.mem.take(mut b.best) is .Some(l) { b.m.lv = l } else {
+        b.m.lv.ok = false
+        b.m.lv.why = "no level that can be played after $tries tries; the last time: $why"
+        // A wish that found no room is often the reason.
+        if !b.m.missing.is_empty() { b.m.lv.why.push(" (line ${b.m.missing[0].0}, ${b.m.missing[0].1})") }
+    }
+    b.m.lv.tries = tries
+    b.over = true
+    false
+}
+
+/// Begins a try: the picks, which belong to the seed and not to the try, and an empty map.
+fn Maker.begin(mut m: Maker) {
+    let tries = m.lv.tries + 1
+    m.s = m.root.of("try", tries.to_u64())
+    let l = Level.blank(m.r.kinds.clone(), m.r.w, m.r.h)
+    l.name = m.r.name.clone()
+    l.side = m.r.side
+    l.tries = tries
+    for p in m.r.picks {
+        let d = m.root.of("pick", 0).of(p.name, 0).dice()
+        if !p.words.is_empty() { l.picks.push((p.name.clone(), p.words[d.pick(p.weights)].clone())) }
+    }
+    let n = l.cells.len()
+    m.g = Ground { held: Vec.filled(n, false), way: Vec.filled(n, false), room: Vec.filled(n, false), rock: m.r.kinds[0].letter, floor: m.r.floor(), door: m.r.door(), closed: m.r.kinds[0].flags & (SOLID | HURTS) != 0 && !m.r.fills.any({ f => f.first && l.when(f.when) }) }
+    m.marks = []
+    m.missing = []
+    m.plan = Plan {}
+    m.far = []
+    m.line = 0
+    m.slice = 0
+    m.mend = -1
+    m.stage = 1
+    m.lv = l
+}
+/// Lays what the designer decided. From the side the way leads up to it, so there it is laid with the way.
+fn Maker.settle(mut m: Maker) {
+    for i in 0..m.r.keeps.len() {
+        let k = m.r.keeps[i].clone()
+        if !m.lv.when(k.when) { continue }
+        let d = m.s.of("keep", i).dice()
+        m.lv.lay(m.r, k.rows, m.g.floor, k.x, k.y, -1, m.g.floor, mut d, mut m.marks)
+        for y in k.y..k.y + std.num.max(k.h, k.rows.len().to_i32()) { for x in k.x..k.x + std.num.max(k.w, if k.rows.is_empty() { 0 } else { k.rows[0].len().to_i32() }) {
+            if m.lv.has(x, y) && (k.rows.is_empty() || y - k.y >= k.rows.len().to_i32() || x - k.x >= k.rows[0].len().to_i32() || k.rows[(y - k.y).to_u64()][(x - k.x).to_u64()] != ' ') { m.g.held[(y * m.lv.w + x).to_u64()] = true }
+        } }
+    }
+}
+fn Maker.next(mut m: Maker, all: u64) { m.far = []; m.slice = 0; m.line += 1; if m.line >= all { m.line = 0; m.stage += 1 } }
+/// A slice of a level seen from above.
+fn Maker.top_on(mut m: Maker) -> Turn {
+    if m.mended() { return .On }
+    match m.stage {
+        1 | 5 => {
+            if m.line >= m.r.fills.len() { m.next(0); return .On }
+            let f = m.r.fills[m.line].clone()
+            if f.first == (m.stage == 1) && m.lv.when(f.when) { if m.fill(f) { return .On } }
+            m.next(m.r.fills.len())
+        }
+        2 => {
+            let drawn = m.r.plan.any { q => (q.what is .Start) && q.of.len() == 1 }
+            if drawn {
+                for q in m.r.plan { for k in m.marks { if q.of.len() == 1 && q.of.byte(0) == k.letter { if q.what is .Start { m.lv.start = (k.x, k.y) } else if q.what is .Goal { m.lv.goal = (k.x, k.y) } } } }
+                m.stage = 4
+                m.line = 0
+                return .On
+            }
+            // One plan a slice; of eight the first with all its wishes, else the one that lacks the least.
+            let p = Plan {}
+            let d = m.s.of("plan", m.slice).dice()
+            let good = p.draw(m.r, m.lv, { x0, y0, x1, y1 => m.taken(x0, y0, x1, y1) }, mut d)
+            m.slice += 1
+            if good && (m.plan.nodes.is_empty() || p.missing.len() < m.plan.missing.len()) { m.plan = p }
+            if m.slice < 8 && (m.plan.nodes.is_empty() || !m.plan.missing.is_empty()) { return .On }
+            if m.plan.nodes.is_empty() { return .Bad("the way from the start to the goal found no room; ${m.r.larger()}") }
+            for x in m.plan.missing { m.lacks(x.0, x.1) }
+            m.next(0)
+        }
+        3 => {
+            if !m.raise(m.line) { return .Bad("a room found no place between what is kept") }
+            m.next(m.plan.nodes.len())
+        }
+        4 => {
+            if m.line < m.plan.links.len() {
+                let k = m.plan.links[m.line].clone()
+                if !m.lv.lead(m.r, mut m.g, m.plan.nodes, k, m.s.of("link", m.line)) { return .Bad("no way between two rooms: ${m.plan.nodes[k.a].role} and ${m.plan.nodes[k.b].role}") }
+                m.line += 1
+                return .On
+            }
+            m.seal()
+            m.next(0)
+        }
+        6 => {
+            if m.line >= m.r.places.len() { m.keys(); m.next(0); return .On }
+            let p = m.r.places[m.line].clone()
+            if m.lv.when(p.when) { if m.place(p) { return .On } }
+            m.far = []
+            m.slice = 0
+            m.line += 1
+        }
+        _ => {
+            m.lv.proof = m.lv.prove()
+            return m.judge()
+        }
+    }
+    .On
+}
+/// Whether a field of the coarse grid cannot take a room: kept by the designer, or mostly not to be walked on.
+fn Maker.taken(m: Maker, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let (held, shut, all) = (0i32, 0i32, (x1 - x0) * (y1 - y0))
+    for y in y0..y1 { for x in x0..x1 { if m.g.held[(y * m.lv.w + x).to_u64()] { held += 1 } else if !m.lv.open(x, y) { shut += 1 } } }
+    held * 3 > all || !m.g.closed && shut * 5 > all * 2
+}
+/// Lays one room: in its fields, by chance where, not on what is kept.
+fn Maker.raise(mut m: Maker, i: u64) -> bool {
+    let n = m.plan.nodes[i].clone()
+    let d = m.s.of("room", i).dice()
+    if n.keep >= 0 {
+        let k = m.r.keeps[n.keep.to_u64()].clone()
+        n.x = k.x; n.y = k.y; n.w = k.rows[0].len().to_i32(); n.h = k.rows.len().to_i32()
+    } else {
+        let (x0, y0, x1, y1) = (m.plan.xs[n.fx.to_u64()] + 1, m.plan.ys[n.fy.to_u64()] + 1, m.plan.xs[(n.fx + n.fw).to_u64()] - 1, m.plan.ys[(n.fy + n.fh).to_u64()] - 1)
+        let (small, large) = n.sizes(m.r)
+        let rows: Vec<Vec<u8>> = []
+        if n.piece >= 0 { let p: view Piece = m.r.pieces[n.piece.to_u64()]; rows = turned(p.stretch_out(Reach {}, 0, -1, mut d), n.turn) }
+        let good = false
+        for _ in 0..24u32 {
+            n.w = if n.piece >= 0 { rows[0].len().to_i32() } else { std.num.min(d.between(small.w, large.w), std.num.max(x1 - x0, 2)) }
+            n.h = if n.piece >= 0 { rows.len().to_i32() } else { std.num.min(d.between(small.h, large.h), std.num.max(y1 - y0, 2)) }
+            n.x = d.between(x0, std.num.max(x1 - n.w, x0))
+            n.y = d.between(y0, std.num.max(y1 - n.h, y0))
+            match n.side { 1 => n.y = 1, 2 => n.x = m.lv.w - 1 - n.w, 3 => n.y = m.lv.h - 1 - n.h, 4 => n.x = 1, _ => {} }
+            if n.x < 1 || n.y < 1 || n.x + n.w > m.lv.w - 1 || n.y + n.h > m.lv.h - 1 { continue }
+            good = true
+            for y in n.y - 1..=n.y + n.h { for x in n.x - 1..=n.x + n.w { let k = (y * m.lv.w + x).to_u64(); good = good && !m.g.held[k] && !m.g.room[k] } }
+            if good { break }
+        }
+        if !good { return false }
+        if n.piece >= 0 { let p = m.r.pieces[n.piece.to_u64()].clone(); m.lv.lay(m.r, rows, p.maybe, n.x, n.y, i.to_i32(), m.g.floor, mut d, mut m.marks) } else {
+            let forms: Vec<Form> = if n.hall >= 0 { m.r.rooms[n.hall.to_u64()].forms.clone() } else { [] }
+            if forms.is_empty() { forms = [.Plain, .Plain, .Cut, .Round, .Pillars] }
+            m.lv.dig(m.g, n.x, n.y, n.w, n.h, forms[d.index(forms.len())], if n.hall >= 0 { m.r.rooms[n.hall.to_u64()].kind } else { 0 }, m.s.of("form", i))
+        }
+    }
+    for y in n.y..n.y + n.h { for x in n.x..n.x + n.w { if m.lv.has(x, y) { let k = (y * m.lv.w + x).to_u64(); m.g.room[k] = m.g.room[k] || m.lv.open(x, y) || n.piece >= 0 || n.keep >= 0 } } }
+    // A letter drawn in the room is its middle, if somebody can stand there.
+    n.at = m.lv.middle(n.x, n.y, n.w, n.h)
+    if n.role == "start" || n.role == "goal" { for q in m.marks { if q.x >= n.x && q.y >= n.y && q.x < n.x + n.w && q.y < n.y + n.h && m.lv.open(q.x, q.y) { n.at = (q.x, q.y); break } } }
+    if n.role == "start" { m.lv.start = n.at }
+    if n.role == "goal" { m.lv.goal = n.at }
+    m.plan.nodes[i] = n
+    true
+}
+/// When all ways are laid: drawn doors that lead nowhere become wall, locks that name a letter get their key, and the rooms go into the level.
+fn Maker.seal(mut m: Maker) {
+    let deep = std.num.max(m.plan.nodes.fold(0u32) { a, n => std.num.max(a, n.depth) }, 1)
+    for n in m.plan.nodes { m.lv.rooms.push(Room { x: n.x, y: n.y, w: n.w, h: n.h, role: n.role.clone(), name: n.name.clone(), depth: n.depth, tension: (n.depth * 100 / deep).to_i32() }) }
+    for n in m.plan.nodes { if n.doors < 99 { for y in n.y..n.y + n.h { for x in n.x..n.x + n.w {
+        if m.lv.means(m.lv.at(x, y)) & DOOR == 0 { continue }
+        let used = false
+        for s in SIDES { let (i, j) = (x + s.1, y + s.2); used = used || m.lv.has(i, j) && m.g.way[(j * m.lv.w + i).to_u64()] }
+        if !used { m.lv.put(x, y, if m.g.closed { m.g.rock } else { m.g.floor }) }
+    } } } }
+    for k in 0..m.lv.cells.len() {
+        if m.lv.means(m.lv.cells[k]) & DOOR == 0 { continue }
+        let (x, y) = (k.to_i32() % m.lv.w, k.to_i32() / m.lv.w)
+        if m.lv.doors.any({ d => d.x == x && d.y == y }) { continue }
+        let d = Door { x, y }
+        for q in m.r.plan { if (q.what is .Lock) && q.of.len() == 1 && q.of.byte(0) == m.lv.cells[k] && m.lv.when(q.when) { d.key = q.key.clone(); d.way = q.oneway; d.spent = q.spent } }
+        m.lv.doors.push(d)
+    }
+}
+/// Whether the finished level holds what it has to.
+fn Maker.judge(mut m: Maker) -> Turn {
+    let l: view Level = m.lv
+    if !l.proof.faults.is_empty() { return .Bad(l.proof.faults[0].clone()) }
+    for n in l.proof.notes { if n.starts_with("one can walk around") { return .Bad(n.clone()) } }
+    for p in m.r.proves {
+        let bad: str = match p.what {
+            .Goal => ""
+            .Traps => if l.proof.stuck.is_empty() { "" } else { "whoever gets to ${cell(l.proof.stuck[0].0, l.proof.stuck[0].1)} never gets away" }
+            .Rooms => {
+                let out = ""
+                for q in l.rooms { if !q.reached(l) { out = "the room '${q.role}' at ${cell(q.x, q.y)} cannot be reached" } }
+                out
+            }
+            .Every => {
+                let out = ""
+                for s in l.spots { if (s.name == p.of || s.role == p.of) && !l.got(s.x, s.y) { out = "${s.name} at ${cell(s.x, s.y)} cannot be reached" } }
+                out
+            }
+            .Reach => {
+                let (out, any) = ("", false)
+                for q in l.rooms { if q.role == p.of || q.name == p.of { any = true; for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { if l.open(x, y) && !l.got(x, y) { out = "${p.of}: the cell ${cell(x, y)} cannot be reached" } } } } }
+                if any { out } else { "there is no ${p.of}" }
+            }
+            .Open => {
+                let n = 0i32
+                for q in l.rooms { if q.role == p.of || q.name == p.of { for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { if l.open(x, y) && l.got(x, y) { n += 1 } } } } }
+                if n >= p.least { "" } else { "${p.of} has $n open cells instead of ${p.least}" }
+            }
+            .Way => {
+                let n = if l.side { l.proof.presses.len().to_i32() / 60 } else { l.steps([l.start])[(l.goal.1 * l.w + l.goal.0).to_u64()] }
+                if n >= p.least { "" } else { "the way to the goal has $n ${if l.side { "seconds" } else { "steps" }} instead of ${p.least}" }
+            }
+            .Loops => {
+                let n = m.plan.links.len().to_i32() - m.plan.nodes.len().to_i32() + 1
+                if n >= p.least { "" } else { "it has $n loops instead of ${p.least}" }
+            }
+        }
+        if !bad.is_empty() { return .Bad(bad) }
+    }
+    .Good
+}
+/// Whether the proof has been in a cell.
+fn Level.got(l: Level, x: i32, y: i32) -> bool { l.has(x, y) && (l.proof.reached.is_empty() || l.proof.reached[(y * l.w + x).to_u64()]) }
+fn Room.reached(q: Room, l: Level) -> bool { for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { if l.got(x, y) { return true } } }; false }

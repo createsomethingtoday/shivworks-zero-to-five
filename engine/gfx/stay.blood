@@ -1,0 +1,108 @@
+namespace gfx
+
+/// Poses that stay on the card. A set of joints with a mark (`anim.Crowd` gives one to each pose that it keeps) is written into the palette once, and whoever takes the same pose
+/// after that, in this picture or a later one, is drawn with it: nothing is packed, sent or measured again. They stand before the joints of the picture, in `Batch.palette` and on
+/// the card alike, so whatever reads a palette word finds them.
+struct Stay {
+    all: Vec<Stood> = []
+    /// Finds them by their mark: 0 or one more than the place in `all`, a power of two long.
+    slots: Vec<u32> = []
+    /// Around each part of the model in this pose, and around all of it where it has levels of its own. In the model's own space.
+    balls: Vec<Ball> = []
+    /// How many floats of the palette stand, and how many of these are on the card.
+    floats: u64 = 0
+    sent: u64 = 0
+    /// Those that came in this picture. They still lie among its joints.
+    fresh: Vec<u32> = []
+    /// So many pictures in a row had no room for a pose.
+    short: u32 = 0
+    full: bool = false
+    off: bool = false
+}
+@derive(Copy) struct Stood { mark: (u32, u32, u32), model: u32, ladder: u32, word: u32, joints: u32, ball: u32 }
+/// Joints that may stand, of 48 bytes: 6 MB, and as much again for room.
+const STAY_MOST: u64 = 131072
+/// After so many pictures without room everything makes way: others are here now.
+const STAY_PATIENCE: u32 = 600
+
+/// Before the joints of a new picture: what came in the last one joins those that stand.
+fn Batch.settle_poses(mut b: Batch) {
+    b.stay.short = if b.stay.full { b.stay.short + 1 } else { 0 }
+    b.stay.full = false
+    // Between two ticks every figure has a pose of its own.
+    b.stay.off = b.blend is .Some(_)
+    if b.stay.off || b.stay.short > STAY_PATIENCE { b.stay = Stay { off: b.stay.off } }
+    for i in b.stay.fresh {
+        let p = b.stay.all[i.to_u64()]
+        let (from, to, n) = ((p.word - 1).to_u64() * 12, b.stay.floats, p.joints.to_u64() * 12)
+        // They come in the order in which they lie, so none is written over before it has moved.
+        for k in 0..n { b.palette[to + k] = b.palette[from + k] }
+        b.stay.all[i.to_u64()].word = (to / 12).to_u32() + 1
+        b.stay.floats = to + n
+    }
+    b.stay.fresh.clear()
+    b.filled = b.stay.floats
+    // `between` looks up where a pose ends, also in the picture before the first that it eases.
+    for q in b.stay.all { b.sets.push(q.word - 1) }
+}
+/// The place in `Stay.all` of these joints, which come to stand if they do not. None for joints without a mark, and where there is no room.
+fn Batch.stood(mut b: Batch, model: u32, joints: [math.Mat4]) -> Option<u64> {
+    if joints.len() == 0 || b.stay.off { return .None }
+    let first = joints[0]
+    let mark = (first.x_axis.w.to_bits(), first.y_axis.w.to_bits(), first.z_axis.w.to_bits())
+    // Marks are far smaller than any number that a matrix comes to have there.
+    if mark.0 == 0 || (mark.0 | mark.1 | mark.2) > 0x7fffff { return .None }
+    // Whatever changes a mesh gives its part another stamp.
+    let shape = model
+    for p in b.models[model.to_u64()] { shape = shape.wrapping_mul(31).wrapping_add(b.parts[p.to_u64()].stamp) }
+    let ladder = b.ladder_of[model.to_u64()]
+    if b.stay.slots.len() < b.stay.all.len() * 2 + 2 { b.stay.widen() }
+    let mask = b.stay.slots.len() - 1
+    let s = (mark.0 ^ shape.wrapping_mul(0x9e3779b1)).to_u64() & mask
+    while b.stay.slots[s] != 0 {
+        let i = (b.stay.slots[s] - 1).to_u64()
+        let q = b.stay.all[i]
+        if q.mark == mark && q.model == shape && q.ladder == ladder && q.joints.to_u64() == joints.len() {
+            // A copy with a hand moved still has the mark.
+            return if same_joints(b.palette, (q.word - 1).to_u64() * 12, joints) { .Some(i) } else { .None }
+        }
+        s = (s + 1) & mask
+    }
+    if b.stay.floats / 12 + joints.len() * (b.stay.fresh.len() + 1) > STAY_MOST {
+        b.stay.full = true
+        return .None
+    }
+    let i = b.stay.all.len()
+    let word = b.begin_set()
+    b.push_joints(joints)
+    b.stay.all.push(Stood { mark, model: shape, ladder, word, joints: joints.len().to_u32(), ball: b.stay.balls.len().to_u32() })
+    b.stay.slots[s] = i.to_u32() + 1
+    b.stay.fresh.push(i.to_u32())
+    for p in b.models[model.to_u64()] {
+        let q = b.parts[p.to_u64()]
+        b.stay.balls.push(carried(q.centre, q.radius, math.Mat4.IDENTITY, joints))
+    }
+    if ladder != NONE { b.stay.balls.push(carried(b.ladders[ladder.to_u64()].centre, b.ladders[ladder.to_u64()].radius, math.Mat4.IDENTITY, joints)) }
+    .Some(i)
+}
+fn Stay.widen(mut t: Stay) {
+    t.slots = Vec.filled(std.num.max(t.slots.len() * 2, 1024), 0u32)
+    let mask = t.slots.len() - 1
+    for i in 0..t.all.len() {
+        let q = t.all[i]
+        let s = (q.mark.0 ^ q.model.wrapping_mul(0x9e3779b1)).to_u64() & mask
+        while t.slots[s] != 0 { s = (s + 1) & mask }
+        t.slots[s] = i.to_u32() + 1
+    }
+}
+/// Whether these joints are the ones that lie there. A joint that was turned or moved differs in one of six numbers of its twelve.
+fn same_joints(palette: [f32], at: u64, joints: [math.Mat4]) -> bool {
+    let there = palette[at..at + joints.len() * 12]
+    for i in 0..joints.len() {
+        let (j, o) = (joints[i], i * 12)
+        if there[o + 3] != j.w_axis.x || there[o + 7] != j.w_axis.y || there[o + 11] != j.w_axis.z || there[o] != j.x_axis.x || there[o + 5] != j.y_axis.y || there[o + 2] != j.z_axis.x { return false }
+    }
+    true
+}
+/// The ball around a model that stands somewhere.
+fn Ball.moved(k: Ball, m: math.Mat4) -> Ball { Ball { at: m.transform_point3(k.at), radius: k.radius * largest_scale(m) } }

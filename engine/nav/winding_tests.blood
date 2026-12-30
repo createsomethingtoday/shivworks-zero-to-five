@@ -1,0 +1,61 @@
+namespace nav
+
+/// A label of `Mesh.search` keeps the length of its way without walking it. Whatever the land does, that is the length of the way that comes out.
+test "a way is as long as the search believed" {
+    provide { std.tasks.PoolTasks } {
+        let s = Search.new()
+        let (ways, wrong, worst): (u32, u32, f32) = (0, 0, 0.0)
+        let said = ""
+        for seed in 0..10u64 {
+            let k = seed.to_f32()
+            let g = geo.Heights.from_fn(161, 1.25) { x, z => (x * 0.11 + k).sin() * (z * 0.09 - k * 0.7).cos() * 5.0 + (x * 0.37 + z * 0.21 + k * 2.1).sin() * 1.2 + (x * 0.9 - z * 0.7 + k).sin() * 0.35 }
+            let w = World.new()
+            w.ground(g)
+            let m = Mesh.bake(w, Bake { cell: 0.3, walker: Walker { radius: 0.35, step: 0.4, slope: 0.6, jump_up: 0.0, jump_far: 0.0, drop: 0.0 } })
+            for i in 0..300u64 {
+                let (a, b) = (math.Vec3.new(noise(1, i) * 190.0 - 95.0, 0.0, noise(2, i) * 190.0 - 95.0), math.Vec3.new(noise(3, i) * 190.0 - 95.0, 0.0, noise(4, i) * 190.0 - 95.0))
+                a.y = g.height(a.x, a.z)
+                b.y = g.height(b.x, b.z)
+                let p = m.path(mut s, a, b, Filter {})
+                if p.partial || p.turns.len() == 0 { continue }
+                ways += 1
+                // Corners are set onto the ground afterwards, which makes a little more of it.
+                let more = p.length - p.cost
+                if more > 0.5 + p.cost * 0.02 {
+                    wrong += 1
+                    if more > worst {
+                        worst = more
+                        said = "land $seed way $i: ${p.length} m, believed ${p.cost}, ${p.turns.len()} turns, ${p.polys.len()} pieces"
+                    }
+                }
+            }
+        }
+        assert "$wrong of $ways; $said" == "0 of $ways; "
+    }
+}
+/// Who stands on the border of two tiles has both ends of the first crossing on one line with himself.
+test "nobody who starts on a tile border goes to its end and back" {
+    provide { std.tasks.PoolTasks } {
+        let s = Search.new()
+        for seed in 0..4u64 {
+            let k = seed.to_f32()
+            let g = geo.Heights.from_fn(61, 1.25) { x, z => (x * 0.11 + k).sin() * (z * 0.09 - k * 0.7).cos() * 2.0 + k * 3.7 }
+            g.origin_x += noise(8, seed) * 50.0 - 300.0
+            g.origin_z += noise(9, seed) * 50.0 + 200.0
+            let w = World.new()
+            w.ground(g)
+            let m = Mesh.bake(w, Bake { cell: 0.3, walker: Walker { radius: 0.35, step: 0.4, slope: 0.8, jump_up: 0.0, jump_far: 0.0, drop: 0.0 } })
+            for i in 0..600u64 {
+                let (tx, tz) = ((noise(1, i) * 3.0).floor() + 1.0, (noise(2, i) * 3.0).floor() + 1.0)
+                let a = math.Vec3.new(m.ox + (tx + (if i % 2 == 0 { 0.0 } else { noise(3, i) })) * m.side, 0.0, m.oz + (tz + (if i % 2 == 1 { 0.0 } else { noise(3, i) })) * m.side)
+                let b = math.Vec3.new(a.x + noise(4, i) * 12.0 - 6.0, 0.0, a.z + noise(5, i) * 12.0 - 6.0)
+                a.y = g.height(a.x, a.z)
+                b.y = g.height(b.x, b.z)
+                for (u, v) in [(a, b), (b, a)] {
+                    let p = m.path(mut s, u, v, Filter {})
+                    assert p.partial || p.length < u.distance(v) * 1.1 + 0.3
+                }
+            }
+        }
+    }
+}

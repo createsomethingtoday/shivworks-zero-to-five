@@ -1,0 +1,35 @@
+namespace standee
+
+fn small() -> sprite.Art { sprite.Art.from_text([".kk.", "krrk", "krrk", ".kk."], [("k", 0x201018), ("r", 0xd04040)]) }
+/// Without a card: what is there to ask it for.
+test "pictures keep their points on the page, and the edge around them stays clear" {
+    let p = Page { ink: Vec.filled((PAGE * PAGE * 4).to_u64(), 0u8), form: [] }
+    let a = small()
+    for y in 0..4u64 { for x in 0..4u64 { for k in 0..4u64 { p.ink[((y + 8) * PAGE.to_u64() + x + 8) * 4 + k] = a.px[(y * 4 + x) * 4 + k] } } }
+    p.bleed(8, 8, 4, 4)
+    // The corner takes the colour of its neighbour and stays clear.
+    let corner = (8 * PAGE.to_u64() + 8) * 4
+    assert p.ink[corner] == 0x20 && p.ink[corner + 3] == 0
+    let half = halved(p.ink, PAGE)
+    assert half.len() == (PAGE * PAGE).to_u64()
+    // Three full points of four.
+    assert half[(4 * PAGE.to_u64() / 2 + 4) * 4 + 3] == 191
+}
+fn at(x: u64, y: u64) -> u64 { (y * 24 + x) * 4 }
+test "a figure looks round: left, right, up, and flat in its middle" {
+    let a = sprite.Art.new(24, 24)
+    a.dome(12.0, 12.0, 11.0, 11.0, [0x404040, 0x808080], 0.0, false)
+    let f = form_of(a, 0, 0, 24, 24, [0x808080])
+    assert f[at(2, 12)] < 80 && f[at(21, 12)] > 175
+    assert f[at(12, 2) + 1] > f[at(12, 21) + 1]
+    assert f[at(12, 12)] == 127
+}
+test "a kin shows the pose of its clip, over and over or once" {
+    let k = Kin { look: sprite.Look { w: 8.0, h: 8.0 } }
+    k.look.add("walk", [3u32, 4, 5, 6], 4.0, 0)
+    k.look.add("fall", [7u32, 8], 2.0, 1)
+    assert k.look.poses[k.pose("walk", 0.3).to_u64()].cell == 4
+    assert k.pose("walk", 0.3) == k.pose("walk", 8.3)
+    assert k.look.poses[k.pose("fall", 99.0).to_u64()].cell == 8
+    assert k.pose("nothing", 1.0) == 0
+}

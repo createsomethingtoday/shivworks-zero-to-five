@@ -1,0 +1,361 @@
+/// The rules of the crypt: no graphics, no clocks, so that tests can play whole runs. Places and speeds are in cells, x to the right, y down.
+/// Which rooms, keys, foes and chests a floor has is said in `assets/crypt.level`; what they do is said here.
+namespace start_rogue
+
+pub const FLOORS: u32 = 5
+const WALK: f32 = 4.4
+const DASH: f32 = 13.0
+/// Ticks a dash lasts and ticks until the next; ticks of a blow, and how far it reaches.
+const DASH_FOR: u32 = 9
+const DASH_REST: u32 = 40
+const BLOW_FOR: u32 = 16
+const REACH: f32 = 1.45
+/// Ticks without harm after a wound.
+const SAFE: u32 = 70
+const TICK: f32 = kit.TICK
+
+/// A sort of foe. `wind` is the warning before it leaps with speed `leap` or, when that is 0, throws `shots` bones.
+pub struct Breed { pub name: str, pub hearts: u32, speed: f32 = 0.0, sight: i32 = 0, near: f32 = 0.0, wind: u32 = 0, leap: f32 = 0.0, shots: u32 = 0, rest: u32 = 0, gold: u32 = 0 }
+/// `place foe NAME` of the level text names one of these. A barrel is a foe that stands still.
+pub const BREEDS: [Breed; 5] = [
+    Breed { name: "barrel", hearts: 1, gold: 1 }
+    Breed { name: "rat", hearts: 1, speed: 3.1, sight: 9, near: 1.6, wind: 16, leap: 8.0, rest: 40, gold: 2 }
+    Breed { name: "archer", hearts: 2, speed: 1.7, sight: 11, near: 6.0, wind: 34, shots: 1, rest: 80, gold: 4 }
+    Breed { name: "guard", hearts: 4, speed: 2.1, sight: 8, near: 2.3, wind: 30, leap: 10.0, rest: 55, gold: 8 }
+    Breed { name: "king", hearts: 12, speed: 2.3, sight: 12, near: 5.0, wind: 36, leap: 11.0, shots: 10, rest: 50, gold: 60 }
+]
+@derive(Copy, Eq) pub enum Act { Rests, Hunts, Aims, Leaps }
+pub struct Foe { id: str, pub kind: u64, pub x: f32, pub y: f32, pub hearts: u32, pub act: Act = Act.Rests, turn: f32 = 1.57, walk: f32 = 0.0, wait: u32 = 0, px: f32 = 0.0, py: f32 = 0.0, hurt: u32 = 0, luck: seed.Seed, turns: u32 = 0 }
+/// Something to take: a key, a potion, a chest, the altar.
+pub struct Thing { id: str, pub name: str, pub x: f32, pub y: f32, pub taken: bool = false, luck: seed.Seed }
+/// A gate that is shut: with a key, or from the other side.
+struct Gate { id: str, x: i32, y: i32, key: str, way: u8, open: bool = false }
+@derive(Copy) struct Shot { x: f32, y: f32, vx: f32, vy: f32, life: u32 = 200 }
+/// A spark; `z` is its height.
+@derive(Copy) struct Mote { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, life: f32, color: u32 }
+@derive(Copy) pub struct Wish { x: f32 = 0.0, y: f32 = 0.0, strike: bool = false, dash: bool = false }
+@derive(Copy, Eq) pub enum End { None, Down, Won, Lost }
+
+/// Everything that a save holds. The floor itself is made again from the seed; `gone` has the ids of what was taken, slain or opened there.
+@derive(logic.State) pub struct Kept {
+    pub seed: u64 = 1, pub floor: u32 = 1, pub ticks: u32 = 0
+    pub hearts: u32 = 4, pub most: u32 = 4, pub gold: u32 = 0, pub slain: u32 = 0
+    /// What chests gave: damage of a blow, speed, reach of the light.
+    pub blade: u32 = 1, pub boots: u32 = 0, pub lamp: u32 = 0
+    pub keys: Vec<str> = [], pub gone: Vec<str> = []
+    /// Where the hero is; 0, 0 on the way down the stairs.
+    pub x: f32 = 0.0, pub y: f32 = 0.0
+}
+/// A floor and who is on it.
+pub struct Run {
+    pub level: gen.Level, pub me: Kept
+    pub foes: Vec<Foe> = [], pub things: Vec<Thing> = [], gates: Vec<Gate> = [], shots: Vec<Shot> = [], motes: Vec<Mote> = []
+    turn: f32 = 1.57, walk: f32 = 0.0, blow: u32 = 0, dash: u32 = 0, rest: u32 = 0, safe: u32 = 0
+    /// Steps from every cell to the hero, and the cell they were counted from.
+    steps: Vec<i32> = [], from: i32 = -1
+    /// Cells the hero has seen, for the map.
+    seen: Vec<bool> = []
+    stop: logic.HitStop = logic.HitStop {}
+    pub end: End = End.None, pub after: u32 = 0, tick: u32 = 0
+    /// Blows hurt but take no heart: for the playtester, who is no fighter. Set CALM=1.
+    calm: bool = false
+    /// Sounds of this tick, and the last thing worth a sentence.
+    cues: Vec<str> = [], said: str = "", said_at: u32 = 0
+}
+/// What the text of the levels calls this floor.
+pub fn depth(floor: u32) -> str { if floor >= FLOORS { "last" } else if floor > 2 { "deep" } else { "upper" } }
+/// The maker of a floor. It works in slices: `while b.step() {}`, then `b.finish()`.
+pub fn digging(rules: gen.Rules, run: u64, floor: u32) -> gen.Builder<gen.Feet> {
+    let r = rules.clone()
+    let _ = r.choose("depth", depth(floor))
+    r.builder(seed.Seed.new(run).of("floor", floor.to_u64()))
+}
+pub fn dug(rules: gen.Rules, run: u64, floor: u32) -> gen.Level { digging(rules, run, floor).finish() }
+
+/// Walks onto a floor, or back onto one that was saved.
+pub fn Run.enter(move level: gen.Level, move me: Kept) -> Run {
+    let r = Run { level, me }
+    if r.me.x == 0.0 { r.me.x = r.level.start.0.to_f32() + 0.5; r.me.y = r.level.start.1.to_f32() + 0.5 }
+    for s in r.level.spots {
+        if r.me.gone.contains(s.id) { continue }
+        let (x, y) = (s.x.to_f32() + 0.5, s.y.to_f32() + 0.5)
+        if s.role == "foe" { for k in 0..BREEDS.len() { if BREEDS[k].name == s.name { r.foes.push(Foe { id: s.id.clone(), kind: k, x, y, hearts: BREEDS[k].hearts, luck: s.seed }) } } } else if s.role != "light" { r.things.push(Thing { id: s.id.clone(), name: s.name.clone(), x, y, luck: s.seed }) }
+    }
+    for i in 0..r.level.doors.len() {
+        let d = r.level.doors[i].clone()
+        if d.key.is_empty() && d.way == 0 { continue }
+        let id = "gate $i"
+        let open = r.me.gone.contains(id)
+        // A shut gate is a wall to everybody, and to the ways that foes find.
+        if !open { r.level.put(d.x, d.y, '#') }
+        r.gates.push(Gate { id, x: d.x, y: d.y, key: d.key, way: d.way, open })
+    }
+    r.seen = Vec.filled(r.level.cells.len(), false)
+    r
+}
+fn cell(x: f32, y: f32) -> (i32, i32) { (x.floor().to_i32(), y.floor().to_i32()) }
+pub fn near(ax: f32, ay: f32, bx: f32, by: f32) -> f32 { std.f32.hypot(ax - bx, ay - by) }
+fn Run.free(r: Run, x: f32, y: f32) -> bool {
+    for q in [(-0.27f32, -0.2f32), (0.27, -0.2), (-0.27, 0.27), (0.27, 0.27)] { let c = cell(x + q.0, y + q.1); if !r.level.open(c.0, c.1) { return false } }
+    true
+}
+/// Where somebody comes to who moves by `d`: along walls, and round corners towards the middle of an open cell.
+fn Run.slide(r: Run, at: (f32, f32), d: (f32, f32)) -> (f32, f32) {
+    let ((x, y), (dx, dy)) = (at, d)
+    let (mx, my) = (x.floor() + 0.5, y.floor() + 0.5)
+    if r.free(x + dx, y) { x += dx } else if dx.abs() > dy.abs() && r.free(x + dx, my) { y += (my - y).clamp(-dx.abs(), dx.abs()) }
+    if r.free(x, y + dy) { y += dy } else if dy.abs() > dx.abs() && r.free(mx, y + dy) { x += (mx - x).clamp(-dy.abs(), dy.abs()) }
+    (x, y)
+}
+/// Water and rubble slow everybody down.
+fn Run.pace(r: Run, x: f32, y: f32) -> f32 { let c = cell(x, y); if r.level.means(r.level.at(c.0, c.1)) & gen.SLOW != 0 { 0.6 } else { 1.0 } }
+/// Whether nothing solid stands between two places.
+fn Run.clear(r: Run, ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    let n = (near(ax, ay, bx, by) * 4.0).to_u32() + 1
+    for i in 0..n { let t = i.to_f32() / n.to_f32(); let c = cell(ax + (bx - ax) * t, ay + (by - ay) * t); if !r.level.open(c.0, c.1) { return false } }
+    true
+}
+/// Steps on foot from a cell to the hero, -1 where there is no way.
+fn Run.steps_at(r: Run, x: i32, y: i32) -> i32 { if r.level.has(x, y) && !r.steps.is_empty() { r.steps[(y * r.level.w + x).to_u64()] } else { -1 } }
+fn Run.puff(mut r: Run, x: f32, y: f32, count: i32, color: u32) {
+    for i in 0..count {
+        let n = [sprite.noise(i, r.tick.to_i32(), k) for k in 0..4u32]
+        let (a, v) = (n[0] * std.f32.TAU, 0.5 + n[1] * 2.5)
+        r.motes.push(Mote { x, y, z: 0.4, vx: a.cos() * v, vy: a.sin() * v, vz: 1.0 + n[2] * 2.0, life: 0.35 + n[3] * 0.45, color })
+    }
+}
+fn Run.say(mut r: Run, words: str) { r.said = words.clone(); r.said_at = r.me.ticks }
+
+/// What has to be done next to get down: the first step of the level's proof that is still open. For tools and tests; it is what a careful player does.
+pub fn Run.next(r: Run) -> (i32, i32) {
+    for s in r.level.proof.steps {
+        let done = if s.what == "take" { !r.things.any { t => !t.taken && cell(t.x, t.y) == (s.x, s.y) } } else { !r.gates.any { g => !g.open && (g.x, g.y) == (s.x, s.y) } }
+        if !done || s.what == "goal" { return (s.x, s.y) }
+    }
+    r.level.goal
+}
+/// The cells from the hero to a cell or, when that is a shut gate, to the cell before it.
+pub fn Run.way(r: Run, to: (i32, i32)) -> Vec<(i32, i32)> {
+    let l = r.level.clone()
+    if !l.open(to.0, to.1) { l.put(to.0, to.1, '+') }
+    let me = cell(r.me.x, r.me.y)
+    l.way_back(l.steps([to]), me.0, me.1)
+}
+/// How a simple player plays: along the way that the proof of the level found, a blow for whoever comes near, a dash when somebody is about to leap. For tests, and in the game with PILOT=1.
+pub fn Run.bot(r: Run) -> Wish {
+    let way = r.way(r.next())
+    let to = if way.len() > 1 { way[1] } else if way.len() == 1 { way[0] } else { r.level.goal }
+    let (x, y) = (to.0.to_f32() + 0.5 - r.me.x, to.1.to_f32() + 0.5 - r.me.y)
+    let d = std.f32.hypot(x, y).max(0.01)
+    let w = Wish { x: x / d, y: y / d }
+    for f in r.foes {
+        let far = near(f.x, f.y, r.me.x, r.me.y)
+        if f.kind == 0 || far > 2.2 { continue }
+        w.dash = w.dash || f.act == .Aims && f.wait < 8 && r.rest == 0
+        w.strike = w.strike || far < REACH - 0.15 && r.blow == 0
+    }
+    w
+}
+
+/// One sixtieth of a second. `w.x`, `w.y` is where the player pushes, no longer than 1.
+pub fn Run.step(mut r: Run, w: Wish) {
+    r.cues.clear()
+    if r.stop.step() { return }
+    r.tick += 1
+    for m in mut r.motes { m.life -= TICK; m.x += m.vx * TICK; m.y += m.vy * TICK; m.z += m.vz * TICK; m.vz -= 9.0 * TICK }
+    r.motes.retain { m => m.life > 0.0 }
+    if r.end != .None { r.after += 1; return }
+    r.me.ticks += 1
+    r.hero(w)
+    r.take()
+    r.unlock()
+    let c = cell(r.me.x, r.me.y)
+    if c.1 * r.level.w + c.0 != r.from { r.look(c) }
+    for i in 0..r.foes.len() { if r.foes[i].hearts > 0 { r.think(i) } }
+    r.foes.retain { f => f.hearts > 0 }
+    r.fly()
+    if near(r.me.x, r.me.y, r.level.goal.0.to_f32() + 0.5, r.level.goal.1.to_f32() + 0.5) < 0.6 && r.end == .None {
+        r.end = if r.me.floor >= FLOORS { .Won } else { .Down }
+        r.cues.push(if r.end == .Won { "win" } else { "stairs" })
+    }
+}
+/// The hero stands in a new cell: from there foes count their steps, and the map learns what one sees.
+fn Run.look(mut r: Run, c: (i32, i32)) {
+    r.from = c.1 * r.level.w + c.0
+    r.steps = r.level.steps([c])
+    let q = r.level.room_at(c.0, c.1)
+    for y in 0..r.level.h { for x in 0..r.level.w {
+        let inside = q >= 0 && { let a: view gen.Room = r.level.rooms[q.to_u64()]; x >= a.x - 1 && y >= a.y - 1 && x <= a.x + a.w && y <= a.y + a.h }
+        if inside || std.num.max((x - c.0).abs(), (y - c.1).abs()) < 3 { r.seen[(y * r.level.w + x).to_u64()] = true }
+    } }
+}
+fn Run.go(mut r: Run, dx: f32, dy: f32) { let (x, y) = r.slide((r.me.x, r.me.y), (dx, dy)); r.me.x = x; r.me.y = y }
+fn Run.hero(mut r: Run, w: Wish) {
+    r.rest -= std.num.min(r.rest, 1)
+    r.safe -= std.num.min(r.safe, 1)
+    r.blow -= std.num.min(r.blow, 1)
+    let push = std.f32.hypot(w.x, w.y)
+    if push > 0.1 && r.blow < BLOW_FOR / 2 { r.turn = w.y.atan2(w.x) }
+    let before = (r.walk * 4.0).floor()
+    r.walk = if push > 0.1 { r.walk + TICK * push } else { 0.0 }
+    if push > 0.1 && (r.walk * 4.0).floor() != before { r.cues.push(if r.pace(r.me.x, r.me.y) < 1.0 { "wade" } else { "step" }) }
+    if w.dash && r.rest == 0 { r.dash = DASH_FOR; r.rest = DASH_REST; r.cues.push("dash") }
+    let (vx, vy) = if r.dash > 0 { (r.turn.cos() * DASH, r.turn.sin() * DASH) } else {
+        let v = (WALK + r.me.boots.to_f32() * 0.5) * r.pace(r.me.x, r.me.y) * (if r.blow > 0 { 0.6 } else { 1.0 })
+        (w.x * v, w.y * v)
+    }
+    if r.dash > 0 { r.dash -= 1; r.puff(r.me.x, r.me.y, 1, 0x8fb4d8) }
+    r.go(vx * TICK, vy * TICK)
+    if !w.strike || r.blow > 0 { return }
+    // A blow turns to the nearest foe in reach: nobody has to aim on a touch screen.
+    r.blow = BLOW_FOR
+    r.cues.push("swing")
+    let least = REACH + 0.3
+    for f in r.foes { let d = near(f.x, f.y, r.me.x, r.me.y); if d < least { least = d; r.turn = (f.y - r.me.y).atan2(f.x - r.me.x) } }
+    for i in 0..r.foes.len() {
+        let (dx, dy) = (r.foes[i].x - r.me.x, r.foes[i].y - r.me.y)
+        let d = std.f32.hypot(dx, dy)
+        if d > REACH || d > 0.4 && (dx * r.turn.cos() + dy * r.turn.sin()) / d < 0.2 || !r.clear(r.me.x, r.me.y, r.foes[i].x, r.foes[i].y) { continue }
+        r.wound(i, r.me.blade)
+        let k = if r.foes[i].kind >= 3 { 3.5f32 } else { 7.0 }
+        r.foes[i].px = r.turn.cos() * k
+        r.foes[i].py = r.turn.sin() * k
+    }
+    // It also knocks bones out of the air.
+    for s in mut r.shots { if near(s.x, s.y, r.me.x, r.me.y) < REACH { s.vx = r.turn.cos() * 9.0; s.vy = r.turn.sin() * 9.0; s.life = 25 } }
+}
+fn Run.wound(mut r: Run, i: u64, by: u32) {
+    let f = r.foes[i].clone()
+    let b: view Breed = BREEDS[f.kind]
+    f.hearts -= std.num.min(by, f.hearts)
+    f.hurt = 8
+    if f.act == .Rests && b.speed > 0.0 { f.act = .Hunts }
+    r.stop.hold(2)
+    if f.hearts > 0 { r.cues.push("hit"); r.puff(f.x, f.y, 6, 0xfff0d0) } else {
+        r.cues.push(if f.kind == 0 { "crack" } else { "slain" })
+        r.puff(f.x, f.y, 14, if f.kind == 0 { 0xb07a48 } else { 0xe8dcc0 })
+        r.puff(f.x, f.y, b.gold.to_i32(), 0xffd24a)
+        r.me.gold += b.gold
+        r.me.slain += if f.kind > 0 { 1 } else { 0 }
+        r.me.gone.push(f.id.clone())
+        if f.kind == 4 { r.say("The king is dust. The crown is yours") }
+    }
+    r.foes[i] = f
+}
+/// The hero is hit from a direction.
+fn Run.suffer(mut r: Run, dx: f32, dy: f32) {
+    if r.safe > 0 || r.dash > 0 { return }
+    if !r.calm { r.me.hearts -= 1 }
+    r.safe = SAFE
+    r.cues.push("hurt")
+    r.puff(r.me.x, r.me.y, 12, 0xff5a4a)
+    let d = std.f32.hypot(dx, dy).max(0.01)
+    for _ in 0..6u32 { r.go(dx / d * 0.1, dy / d * 0.1) }
+    if r.me.hearts == 0 { r.end = .Lost; r.cues.push("lost") }
+}
+fn Run.take(mut r: Run) {
+    for i in 0..r.things.len() {
+        let t = r.things[i].clone()
+        if t.taken || near(t.x, t.y, r.me.x, r.me.y) > 0.75 || r.me.hearts == r.me.most && (t.name == "potion" || t.name == "altar") { continue }
+        r.things[i].taken = true
+        r.me.gone.push(t.id.clone())
+        match t.name {
+            "potion" => { r.me.hearts += 1; r.cues.push("drink"); r.puff(t.x, t.y, 12, 0xe28af0) }
+            "altar" => { r.me.hearts = r.me.most; r.cues.push("bless"); r.puff(t.x, t.y, 40, 0x9fe8ff); r.say("The altar heals you") }
+            "chest" => r.open_chest(t)
+            _ => { r.me.keys.push(t.name.clone()); r.cues.push("key"); r.puff(t.x, t.y, 14, 0xffe27a); r.say("A key: it fits the barred gate") }
+        }
+    }
+}
+/// What is in a chest is decided by the seed of its place: the same floor holds the same treasure.
+fn Run.open_chest(mut r: Run, t: Thing) {
+    r.cues.push("chest")
+    r.puff(t.x, t.y, 24, 0xffd24a)
+    let d = t.luck.dice()
+    match d.pick([3, 3, 2, 2, 2]) {
+        0 => { r.me.gold += 25; r.say("25 pieces of gold") }
+        1 => { r.me.most += 1; r.me.hearts += 1; r.say("A heart of ruby: you bear one wound more") }
+        2 => { r.me.blade += 1; r.say("A sharper blade") }
+        3 => { r.me.boots += 1; r.say("Lighter boots") }
+        _ => { r.me.lamp += 1; r.say("Oil: your lantern reaches farther") }
+    }
+}
+fn Run.unlock(mut r: Run) {
+    for i in 0..r.gates.len() {
+        let g = r.gates[i].clone()
+        let (dx, dy) = (r.me.x - g.x.to_f32() - 0.5, r.me.y - g.y.to_f32() - 0.5)
+        if g.open || std.f32.hypot(dx, dy) > 1.15 { continue }
+        let mine = if g.key.is_empty() { let s = gen.SIDES[(g.way - 1).to_u64()]; dx * s.1.to_f32() + dy * s.2.to_f32() < 0.0 } else { r.me.keys.contains(g.key) }
+        if !mine {
+            if r.me.ticks > r.said_at + 200 || r.said.is_empty() { r.cues.push("shut"); r.say(if g.key.is_empty() { "Barred from the other side" } else { "Locked. The key is on this floor" }) }
+            continue
+        }
+        r.gates[i].open = true
+        r.level.put(g.x, g.y, '+')
+        r.me.gone.push(g.id.clone())
+        r.from = -1
+        r.cues.push("gate")
+    }
+}
+/// What a foe does: it rests until the hero is a few steps away, comes nearer, warns, then leaps or throws.
+fn Run.think(mut r: Run, i: u64) {
+    let f = r.foes[i].clone()
+    let b: view Breed = BREEDS[f.kind]
+    f.hurt -= std.num.min(f.hurt, 1)
+    f.wait -= std.num.min(f.wait, 1)
+    if b.speed == 0.0 { r.foes[i] = f; return }
+    let (dx, dy) = (r.me.x - f.x, r.me.y - f.y)
+    let far = std.f32.hypot(dx, dy).max(0.01)
+    let c = cell(f.x, f.y)
+    let (vx, vy) = (0.0f32, 0.0f32)
+    match f.act {
+        .Rests => { let n = r.steps_at(c.0, c.1); if n >= 0 && n <= b.sight { f.act = .Hunts; f.wait = 20; r.cues.push("wake") } }
+        .Hunts => {
+            let sees = r.clear(f.x, f.y, r.me.x, r.me.y)
+            if f.wait == 0 && far < b.near && sees { f.act = .Aims; f.wait = b.wind; r.cues.push("warn") } else if !sees || b.shots == 0 || b.leap > 0.0 || far > b.near * 0.7 {
+                // To the hero when it is in view, else to the neighbour with the fewest steps.
+                let (tx, ty) = (r.me.x, r.me.y)
+                if !sees { for s in gen.SIDES { let n = r.steps_at(c.0 + s.1, c.1 + s.2); if n >= 0 && n < r.steps_at(c.0, c.1) { tx = (c.0 + s.1).to_f32() + 0.5; ty = (c.1 + s.2).to_f32() + 0.5 } } }
+                let d = near(tx, ty, f.x, f.y).max(0.01)
+                let v = b.speed * r.pace(f.x, f.y) * (if f.wait > 0 { 0.45 } else { 1.0 })
+                if far > 0.8 { vx = (tx - f.x) / d * v; vy = (ty - f.y) / d * v; f.turn = vy.atan2(vx); f.walk += TICK * b.speed * 0.4 }
+            }
+        }
+        .Aims => {
+            f.turn = dy.atan2(dx)
+            if f.wait == 0 {
+                f.turns += 1
+                if b.leap == 0.0 || b.shots > 0 && f.turns % 2 == 0 {
+                    for k in 0..b.shots { let a = f.turn + k.to_f32() / b.shots.to_f32() * std.f32.TAU; r.shots.push(Shot { x: f.x, y: f.y, vx: a.cos() * 5.5, vy: a.sin() * 5.5 }) }
+                    f.act = .Hunts; f.wait = b.rest; r.cues.push("throw")
+                } else { f.act = .Leaps; f.wait = 13; r.cues.push("leap") }
+            }
+        }
+        .Leaps => {
+            vx = f.turn.cos() * b.leap
+            vy = f.turn.sin() * b.leap
+            if far < 0.75 { r.suffer(dx, dy) }
+            if f.wait == 0 { f.act = .Hunts; f.wait = b.rest }
+        }
+    }
+    // Nobody stands in the same place as another.
+    for j in 0..r.foes.len() { if j != i && r.foes[j].kind > 0 { let q: view Foe = r.foes[j]; let d = near(q.x, q.y, f.x, f.y); if d < 0.7 && d > 0.01 { vx += (f.x - q.x) / d * 2.0; vy += (f.y - q.y) / d * 2.0 } } }
+    let (x, y) = r.slide((f.x, f.y), ((vx + f.px) * TICK, (vy + f.py) * TICK))
+    f.x = x
+    f.y = y
+    f.px *= 0.85
+    f.py *= 0.85
+    r.foes[i] = f
+}
+fn Run.fly(mut r: Run) {
+    for i in 0..r.shots.len() {
+        let s = r.shots[i]
+        s.life -= std.num.min(s.life, 1)
+        s.x += s.vx * TICK
+        s.y += s.vy * TICK
+        let c = cell(s.x, s.y)
+        if !r.level.open(c.0, c.1) { s.life = 0; r.puff(s.x, s.y, 4, 0xe8dcc0) } else if near(s.x, s.y, r.me.x, r.me.y) < 0.45 && r.dash == 0 { s.life = 0; r.suffer(s.vx, s.vy) }
+        r.shots[i] = s
+    }
+    r.shots.retain { s => s.life > 0 }
+}

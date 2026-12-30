@@ -1,0 +1,52 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "image"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:bee8780476b76997296784ad15dbf615c57e1adab89f4223d501029fb91e6af0"
+      path: "pkg/image"
+    }
+    LockedDep {
+      name: "kv"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:dedd98c6fabe3ceabe14b6c2ca57e55202c6ffeabf9b3885c8b6a5f0acbc798a"
+      path: "pkg/kv"
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "math"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:6dba10b7f9e0aef2f515c07d23c228e647f38ad3ec5876fc211a4ec369fcfbf1"
+      path: "pkg/math"
+    }
+    LockedDep {
+      name: "tls"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:d93e44a6d2fa149207fed7d2b40b3f12e86bec681b75b3934ff607aa8d1a4136"
+      path: "pkg/tls"
+      test_only: true
+      caps: [.Fs]
+    }
+    LockedDep {
+      name: "toml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.25"
+      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
+      hash: "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
+      path: "pkg/toml"
+    }
+  ]
+}

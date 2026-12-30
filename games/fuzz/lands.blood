@@ -1,0 +1,308 @@
+namespace fuzz
+
+const TERRAIN: [str; 6] = ["terrain/recipe", "terrain/build", "terrain/describe", "terrain/raw", "terrain/png", "worlds/log"]
+const TOWN: [str; 6] = ["town/recipe", "town/build", "town/house", "town/describe", "town/sketch", "town/drawing"]
+const DUNGEON: [str; 3] = ["dungeon/recipe", "dungeon/build", "dungeon/describe"]
+const CRYPT: str = """
+dungeon The Undercroft
+seed 5
+style crypt
+rooms 12
+storeys 2
+locks 2
+loops 0.4
+gate stair up=6 turn=20 back=8 hood=4
+room vault for=treasury behind=26,9 A=altar o=pillar
+  #########
+  #A.....$#
+  #..o.o..#
+  +.......#
+  +..o.o..#
+  #k.....!#
+  ####++###
+room hall for=goal far turns o=pillar
+  ###########
+  #.o..*..o.#
+  #.........#
+  #.o.....o.#
+  ####++#####
+
+  #######
+  #.....#
+  #.....#
+  #.....#
+  ##+++##
+room here at=3,4 storey=1
+  #####
+  #...#
+  #...#
+  #...#
+  #####
+"""
+const LODGE: str = """
+name Lodge
+style stone
+cell 0.5 1
+floor
+|hhhhhhhhhhhkkkkkkk|
+|hhhhhhhhhhhkkkkkkk|
+|hhhhhhhhhhhkkkkkkk|
+|hhhhhhhhhhhkkkkkkk|
+|hhhhhhhhhhh.......|
+floor
+|bbbbbbbbbbb|
+|bbbbbbbbbbb|
+|bbbbbbbbbbb|
+|bbbbbbbbbbb|
+|bbbbbbbbbbb|
+room h hall
+room k kitchen
+room b bedroom "Miller's room"
+door h south 0.25
+door h k
+stairs h b
+window b north
+"""
+const CITY: [str; 4] = ["city/plan", "city/osm", "city/build", "city/osm_build"]
+
+const LAND: str = """
+# every step once
+terrain name=x seed=9 size=512 samples=33 sea=1.5 rain=0.9 pond=900
+level height=3
+slope rise=10 angle=30
+valley depth=20 width=100 wander=0.4
+noise kind=ridged join=max height=30 scale=200 seed=4
+mountains height=80 scale=200 cover=0.8 sharp=0.4
+island radius=200 height=20 depth=10
+canyon depth=30 width=60 scale=200
+dunes height=6 spacing=40
+terraces step=5 sharp=0.8
+crater x=10 z=-20 radius=40 depth=10 rim=3
+volcano x=0 z=0 radius=100 height=90 mouth=10
+import file=a.png low=0 high=20
+erode amount=0.5
+thermal angle=40 passes=4
+smooth scale=10 amount=0.5
+flatten x=50 z=50 radius=20 blend=20
+road path=-200,0,0,20,200,10 width=6
+river path=-200,50,200,-50 width=8 depth=3 meander=0.5
+towers height=40 width=50 spacing=120 cover=0.7 top=0.5 foot=0.3 vary=0.5 patch=300 shallow=0 seed=3
+scarp height=20 x=10 z=5 angle=200 foot=0.4 wander=0.5
+atoll x=0 z=0 radius=180 width=30 height=4 lagoon=6 depth=30
+rivers catchment=0.01
+lake x=-60 z=60 radius=30 depth=6
+shore width=30
+ground kind=grass
+ground kind=rock slope=36..91~9
+ground kind=snow height=40..9000~10 cover=0.6 patch=40
+tint kind=rock r=0.2 g=0.2 b=0.25
+"""
+const WORDS: str = "alpine valley with a lake and snowy peaks\nvast desert canyon, red mesas\nsmall tropical island with a volcano\nrugged coast cliffs village moon craters\ngentle rolling hills and terraced fields without rivers\nkarst towers, autumn forest with a waterfall\nmeandering river delta, archipelago, coral atoll\nsnowy badlands with an oasis in the savanna swamp\nun paysage étrange 木 not a mountain at all\n"
+const VILLAGE: str = """
+# a place
+village Mill Brook
+seed 7
+style stone
+houses 6
+at 10 -4.5
+ways 3
+square yes
+river yes
+wall yes
+well no
+stalls 3
+gardens 0.5
+trees 12
+fields 2
+lamps 16
+building chapel "St Anne" style stone size 8 9 roof hip seed 4
+building inn "The Gilded Goose" storeys 3 with balcony flowers without sign
+building tower
+"""
+const PLAN: str = """
+name Old_Town
+region european
+drive left
+road avenue lanes=2+2 walk=4 median=1 name=High_Street : 0 0 120 4 260 0
+road street level=1 form=bridge lit=yes speed=9 lane=3 edge=1 : 260 0 300 60
+road alley : 120 4 120 90
+building use=office height=40 levels=11 base=3 roof=flat seed=4 : 10 20 30 20 30 45 10 45
+area park : 40 40 90 40 90 80 40 80
+area water : 140 40 190 40 190 80 140 80
+signal : 260 0
+tree : 12 14 20 14
+"""
+const MAP: str = """
+<?xml version="1.0"?>
+<!-- small -->
+<osm version="0.6">
+<node id="1" lat="54.5005" lon="9.9986"><tag k="highway" v="traffic_signals"/></node>
+<node id="2" lat="54.5015" lon="9.9986"/>
+<node id="3" lat="54.5015" lon="10.0006"/>
+<node id="4" lat="54.5005" lon="10.0006"/>
+<node id="5" lat="54.5009" lon="9.9996"><tag k="natural" v="tree"/></node>
+<way id="10"><nd ref="1"/><nd ref="2"/><nd ref="3"/><tag k="highway" v="primary"/><tag k="lanes" v="5"/><tag k="lanes:backward" v="2"/><tag k="lanes:forward" v="3"/><tag k="name" v="A &amp; B"/><tag k="maxspeed" v="30 mph"/><tag k="bridge" v="yes"/><tag k="layer" v="1"/></way>
+<way id="11"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="4"/><nd ref="1"/><tag k="building" v="office"/><tag k="height" v="40 m"/><tag k="building:levels" v="9"/><tag k="min_height" v="3"/></way>
+<way id="12"><nd ref="1"/><nd ref="2"/><nd ref="3"/></way>
+<way id="13"><nd ref="3"/><nd ref="4"/><nd ref="1"/></way>
+<relation id="20"><member type="way" ref="12" role="outer"/><member type="way" ref="13" role="outer"/><tag k="type" v="multipolygon"/><tag k="natural" v="water"/></relation>
+</osm>
+"""
+fn heights_png() -> Vec<u8> {
+    let g = geo.Heights.flat(9, 1.0)
+    for i in 0..81u64 { g.h[i] = (i % 7).to_f32() }
+    gltf.write_heights(g, 0.0, 10.0)
+}
+fn land_samples(name: str) -> (bool, Vec<Vec<u8>>) {
+    match name {
+        "terrain/describe" => (true, of(WORDS.lines()))
+        "terrain/raw" => (false, [Vec.filled(18, 7u8)])
+        "terrain/png" => (false, [heights_png()])
+        "town/recipe" | "town/build" => (true, of([VILLAGE]))
+        "town/house" => (true, of(["chapel \"St Anne\" style stone size 8 9 roof hip seed 4", "inn \"The Gilded Goose\" storeys 3 with balcony flowers without sign", "palace", "tower style asian"]))
+        "town/describe" => (true, of(["large walled river village with a chapel, an inn and a market", "Small desert town, 12 houses", "floating islands with a palace", "a city without walls, 900 stalls, temple pagoda"]))
+        "town/sketch" => (true, of([LODGE]))
+        "town/drawing" => (false, [drawing()])
+        "dungeon/recipe" | "dungeon/build" => (true, of([CRYPT, "style mine\ngate door up=2\nrooms 80\nstoreys 6\nlocks 6\nloops 1\n"]))
+        "dungeon/describe" => (true, of(["a small dark crypt on two storeys with three locked doors", "a huge flooded sewer without foes, seed 12", "space station with 40 rooms and 9 keys"]))
+        "city/plan" | "city/build" => (true, of([PLAN]))
+        "city/osm" | "city/osm_build" => (true, of([MAP]))
+        "worlds/log" => (true, of([worlds.Endless.new(seed.Seed.new(7), worlds.Rules {}).log.text(), LAND_LOG]))
+        _ => (true, of([LAND]))
+    }
+}
+fn land_call(name: str, b: [u8]) -> str needs { std.tasks.Tasks } {
+    let t = std.text.from_utf8_lossy(b)
+    match name {
+        "terrain/recipe" | "terrain/describe" => {
+            let r = try { if name == "terrain/recipe" { terrain.Recipe.parse(t)? } else { terrain.Recipe.describe(t)? } } catch { e => return told(e.why) }
+            if !r.problem().is_empty() { return "a recipe that was read has a problem: ${r.problem()}" }
+            let again = terrain.Recipe.parse(r.print()) catch { e => return "a printed recipe is refused: ${e.why}" }
+            same(r.print(), again.print())
+        }
+        "terrain/build" => {
+            let r = terrain.Recipe.parse(t) catch { e => return told(e.why) }
+            if r.samples > 65 { r.samples = 65 }
+            built(r, [terrain.File { name: "a.png", bytes: heights_png() }])
+        }
+        "terrain/raw" | "terrain/png" => built(terrain.Recipe { size: 64.0, samples: 33, steps: [.Import(terrain.Import { file: "a.png" })] }, [terrain.File { name: "a.png", bytes: b.to_vec() }])
+        "worlds/log" => {
+            let w = worlds.Endless.new(seed.Seed.new(7), worlds.Rules { plants: [worlds.Plant { thing: "oak", tall: true }], things: [worlds.Thing { name: "oak" }] })
+            w.load(t) catch { worlds.Refused { why } => return told(why) }
+            // The ground at every change is asked for, and the text comes back out as it went in.
+            for k in 0..std.num.min(w.log.digs.len(), 20) {
+                let d = w.log.digs[k]
+                let y = w.spot(d.x.to_f32() * 0.5, d.z.to_f32() * 0.5).y
+                if !(y.abs() < 1.0e6) { return "the ground at a hole lies at $y" }
+            }
+            let all = w.log.text()
+            w.load(all) catch { worlds.Refused { why } => return "a saved land is refused: $why" }
+            same(all, w.log.text())
+        }
+        "town/house" => match town.House.parse(t.replace("\n", " ")) {
+            .Err(e) => told(e)
+            .Ok(h) => {
+                let _ = h.build().triangles()
+                match town.House.parse(h.text()) {
+                    .Err(e) => "a printed house is refused: $e, from ${h.text()}"
+                    .Ok(q) => same(h.text(), q.text())
+                }
+            }
+        }
+        "town/sketch" => match town.Kit.sketch(t) {
+            .Err(e) => told(e)
+            .Ok(k) => {
+                let _ = k.check()
+                for i in 0..2u32 { let bad = housed(k.plan(i)); if !bad.is_empty() { return bad } }
+                ""
+            }
+        }
+        "town/drawing" => {
+            let r = floorplan.read(b, floorplan.Read { width: 4.0 }) catch { floorplan.Unreadable { why } => return told(why) }
+            housed(r.plan)
+        }
+        "dungeon/recipe" | "dungeon/build" | "dungeon/describe" => {
+            let r = dungeon.Recipe {}
+            if name == "dungeon/describe" { r = dungeon.Recipe.describe(t) } else {
+                match dungeon.Recipe.parse(t) {
+                    .Err(e) => return told(e)
+                    .Ok(q) => r = q
+                }
+            }
+            if !r.problem().is_empty() { return "a recipe that was read has a problem: ${r.problem()}" }
+            match dungeon.Recipe.parse(r.text()) {
+                .Err(e) => return "a printed recipe is refused: $e"
+                .Ok(q) => {
+                    let bad = same(r.text(), q.text())
+                    if !bad.is_empty() { return bad }
+                }
+            }
+            if name == "dungeon/build" {
+                let d = r.build()
+                let wrong = d.check()
+                if wrong.len() > 0 { return "the level is not sound: ${wrong[0]}" }
+                // What is not there has to be told.
+                for p in r.pieces { if d.area_named(p.name) < 0 && !(d.notes.any { n => n.contains(p.name) }) { return "nothing is said of the missing room ${p.name}" } }
+                if d.mouth is .Some(m) { let _ = d.opening(m.put(math.Vec3.ZERO)) { x, z => x * 0.1 + z * 0.2 } }
+            }
+            ""
+        }
+        "town/recipe" | "town/build" | "town/describe" => {
+            let r = town.Recipe {}
+            if name == "town/describe" { r = town.Town.describe(t) } else {
+                match town.Recipe.parse(t) {
+                    .Err(e) => return told(e)
+                    .Ok(q) => r = q
+                }
+            }
+            if !r.problem().is_empty() { return "a recipe that was read has a problem: ${r.problem()}" }
+            match town.Recipe.parse(r.text()) {
+                .Err(e) => return "a printed recipe is refused: $e"
+                .Ok(q) => {
+                    let bad = same(r.text(), q.text())
+                    if !bad.is_empty() { return bad }
+                }
+            }
+            if name == "town/build" {
+                let t = r.build(geo.Heights.flat(65, 4.0))
+                let _ = t.summary()
+            }
+            ""
+        }
+        _ => {
+            let osm = name.starts_with("city/osm")
+            let p = try { if osm { city.parse_osm(t)? } else { city.parse_plan(t)? } } catch { e => return if e.line == 0 { "the error has no line" } else { told(e.why) } }
+            let again = city.parse_plan(p.write()) catch { e => return "a written plan is refused at line ${e.line}: ${e.why}" }
+            let bad = same(p.write(), again.write())
+            if !bad.is_empty() { return bad }
+            if again.name != p.name { return "the name \"${p.name}\" became \"${again.name}\"" }
+            if name.ends_with("build") {
+                let c = city.City.build(p, geo.Heights.flat(65, 10.0))
+                let _ = c.collision(math.Vec2.new(-100.0, -100.0), math.Vec2.new(100.0, 100.0))
+            }
+            ""
+        }
+    }
+}
+/// The smallest sample plan as a PNG file.
+fn drawing() -> Vec<u8> { image.png_encode(floorplan.draw(floorplan.sample("hut") ?? plans.Plan {}, floorplan.Sketch { scale: 25.0 })) catch { _ => [] } }
+/// Everything a plan is good for, without a trap.
+fn housed(p: plans.Plan) -> str {
+    let _ = floorplan.critique(p, floorplan.Taste {})
+    if p.rooms.is_empty() { return "" }
+    let h = floorplan.build(p, floorplan.Build {})
+    for v in h.solid.pos { if !v.is_finite() { return "the house has a corner that is not a number" } }
+    match town.Kit.from_plan("a", p, town.Style { name: "plain" }, 1) { .Ok(_) => "", .Err(e) => if e.len() < 12 { "the error says too little: $e" } else { "" } }
+}
+fn built(r: terrain.Recipe, files: [terrain.File]) -> str needs { std.tasks.Tasks } {
+    let m = terrain.build_with(r, files) catch { e => return told(e.why) }
+    for h in m.heights.h { if !h.is_finite() { return "the land holds a height that is not a number" } }
+    ""
+}
+const LAND_LOG: str = """
+land 7 maker 1 rules 12345
+cut 4 -9 216 -486
+bare -120 355
+dig -40 12 6 -150
+dig 1000000 -900000 9 80
+"""

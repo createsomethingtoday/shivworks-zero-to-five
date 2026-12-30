@@ -1,0 +1,94 @@
+namespace agent
+
+fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+/// Someone at `who` seen from `off` away, looked at in the middle.
+fn seen(who: math.Vec3, off: math.Vec3) -> Shown {
+    let mid = who.add(at(0.0, 0.85, 0.0))
+    let c = gfx.Camera { eye: mid.add(off), target: mid }
+    let e = eye_of(c)
+    Shown { eye: e.pos, rot: e.rot, fov: e.fov, aspect: 1.777, who, tall: 1.7, from: .Some(mid) }
+}
+fn Agent.shoot(mut s: Agent, c: Shown) { s.past(c, false) }
+fn Agent.past(mut s: Agent, c: Shown, wall: bool) {
+    s.tick += 1
+    s.films(.Some(c), { _, _ => wall })
+}
+fn Agent.filmed(s: Agent) -> str {
+    let o = ""
+    for f in s.film.faults { o.push(match f.what { .Jumps => "jumps ", .Walled => "walled ", .Gone => "gone ", .Hidden => "hidden " }) }
+    o
+}
+fn watched() -> Agent { Agent { on: true, prof: Profile.new(), play: Play.new() } }
+
+test "a camera that comes in fast does not jump, and one that hops does, once" {
+    let s = watched()
+    for i in 0..12u64 { s.shoot(seen(math.Vec3.ZERO, at(0.0, 0.0, 5.0 - i.to_f32() * 0.35))) }
+    assert s.filmed() == ""
+    for _i in 0..10 { s.shoot(seen(math.Vec3.ZERO, at(0.0, 0.0, 5.0))) }
+    assert s.filmed() == "jumps "
+    let o = ""
+    s.push_film(mut o)
+    assert o.contains("\"faults\":[[\"jumps\",13.0,")
+    for _i in 0..40 { s.shoot(seen(math.Vec3.ZERO, at(0.0, 0.0, 5.0))) }
+    assert s.filmed() == ""
+    // A hop to the side, far less than one in depth has to be.
+    let c = seen(math.Vec3.ZERO, at(0.0, 0.0, 5.0))
+    s.shoot(Shown { eye: c.eye.add(at(0.5, 0.0, 0.0)), ..c })
+    assert s.filmed() == "jumps "
+}
+test "a turn, a cut, a player put elsewhere and a held player are no jump" {
+    let s = watched()
+    for i in 0..200u64 {
+        let a = i.to_f32() * 0.12
+        s.shoot(seen(at(i.to_f32() * 0.12, 0.0, 0.0), at(a.sin() * 5.0, 1.0, a.cos() * 5.0)))
+    }
+    assert s.filmed() == ""
+    s.shoot(Shown { cut: true, ..seen(at(24.0, 0.0, 0.0), at(0.0, 12.0, 3.0)) })
+    s.shoot(seen(at(24.0, 0.0, 0.0), at(0.0, 12.0, 3.0)))
+    // Put back to the start, the camera flies after them for a while, with walls between.
+    for i in 0..30u64 { s.past(seen(math.Vec3.ZERO, at(24.0 - i.to_f32() * 0.8, 12.0, 3.0)), true) }
+    assert s.filmed() == ""
+    for _i in 0..60 { s.shoot(seen(math.Vec3.ZERO, at(0.0, 1.0, 5.0))) }
+    // A car that is put back onto the road, a metre and a half away.
+    s.shoot(seen(at(0.0, 0.0, 1.4), at(0.0, 1.0, 3.6)))
+    assert s.filmed() == ""
+    for _i in 0..70 { s.shoot(seen(math.Vec3.ZERO, at(0.0, 1.0, 5.0))) }
+    s.busy("scene")
+    s.shoot(seen(math.Vec3.ZERO, at(0.0, 8.0, 15.0)))
+    assert s.filmed() == ""
+}
+test "behind a wall counts after a post would have passed, and a lost player after a second" {
+    let s = watched()
+    let c = seen(math.Vec3.ZERO, at(0.0, 1.0, 5.0))
+    for k in 0..20 { for _i in 0..20 { s.past(c, k % 2 == 0) } }
+    assert s.filmed() == ""
+    for _i in 0..WALLED { s.past(c, true) }
+    assert s.filmed() == "walled "
+    for _i in 0..40 { s.shoot(c) }
+    // Looks away from them.
+    let away = Shown { rot: c.rot.mul(math.Quat.from_rotation_y(2.0)), ..c }
+    for _i in 0..GONE - 1 { s.shoot(away) }
+    assert s.filmed() == ""
+    s.shoot(away)
+    assert s.filmed() == "gone "
+    let flat = watched()
+    for _i in 0..GONE * 2 { flat.shoot(away) }
+    assert flat.filmed() == ""
+    for _i in 0..40 { s.shoot(c) }
+    // From above through a roof, by a camera that knows no walls.
+    for _i in 0..HIDDEN { s.past(Shown { from: .None, ..c }, true) }
+    assert s.filmed() == "hidden "
+}
+test "a game that only calls view is watched too, and nothing is when no tool listens" {
+    let s = watched()
+    for z in [5.0f32, 5.0, 2.0, 2.0] {
+        s.tick += 1
+        s.player(math.Vec3.ZERO, 0.0)
+        let _ = s.view(gfx.Camera { eye: at(0.0, 0.85, z), target: at(0.0, 0.85, 0.0) })
+    }
+    assert s.filmed() == "jumps "
+    s.on = false
+    s.film = Films {}
+    s.shoot(seen(math.Vec3.ZERO, at(0.0, 1.0, 5.0)))
+    assert s.film.last.is_none()
+}

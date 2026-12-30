@@ -1,0 +1,29 @@
+/// Painted pixel art
+namespace recipes
+
+pub struct Grove { batch: sprite.Batch, land: u32, look: sprite.Look, me: sprite.Actor, pub x: f32 = 100.0 }
+/// Once. A painter takes a ramp: the colours of one stuff from dark to light, here out of a palette.
+pub fn Grove.new() -> Grove {
+    let p = sprite.palette("meadow") ?? sprite.Palette { name: "" }
+    let (green, wood, stone, red) = (p.ramp(0x58a048, 6), p.ramp(0xa87040, 5), p.ramp(0x8890a0, 5), p.ramp(0xd85848, 4))
+    let (a, things, b) = (sprite.Art.new(256, 144), sprite.Art.new(256, 144), sprite.Batch.new())
+    a.bands(110, p.ramp(0x4c94d0, 6)[3..], 0.8)
+    a.cloud(190.0, 40.0, 70.0, 18.0, p.ramp_with(0xfffbe8, 4, sprite.Shift { dark: 0.6 }), 2)
+    a.hills(116, 40.0, 60.0, green, 7)
+    things.trunk(60, 116, 44, 5, wood)
+    things.crown(60.0, 58.0, 70.0, 46.0, green, 3); things.crate(150, 116, 18, wood, 1)
+    things.rim(-1.0, -1.0, 0.8); a.stamp(things, 0, 0)
+    a.bricks(0, 117, 256, 27, stone, sprite.Course { w: 16, h: 9 }, 2); a.to_palette(p, 0.0)
+    let look = sprite.Doll { tall: 24, head: 0.4, coat: red.clone(), hat: red.clone(), brim: 0.7, peak: 0.5, only: p.colors.clone() }.look(mut b.sheet, 1)
+    Grove { land: b.sheet.add(a), look, me: sprite.Actor.new("idle"), batch: b }
+}
+/// Every picture; `go` from -1 to 1. Then `paint.draw(mut grove.batch, sprite.Sky { exact: true }, mut cmd)` with a `sprite.Painter`.
+pub fn Grove.show(mut g: Grove, go: f32, dt: f32, w: u32, h: u32) {
+    if go != 0.0 { g.me.flip = go < 0.0 }
+    g.x = (g.x + go * 70.0 * dt).clamp(8.0, 248.0)
+    g.me.play(if go == 0.0 { "idle" } else { "run" }); g.me.tick(g.look, dt)
+    g.batch.begin(sprite.Camera { x: 128.0, y: 72.0, min_w: 256.0, min_h: 144.0 }.view(w, h))
+    g.batch.put(sprite.Sprite { cell: g.land, px: 0.0, py: 0.0, glow: 1.0 })
+    g.batch.put(sprite.Sprite { x: g.x.round(), y: 117.0, layer: 1, glow: 1.0, ..g.me.sprite(g.look) })
+}
+// Change the name of the palette (`handheld`, `8-bit`, `dusk`), the last numbers, which are seeds, and the doll.

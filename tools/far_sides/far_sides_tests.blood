@@ -1,0 +1,38 @@
+namespace far_sides
+
+/// The same mesh, each triangle the other way round, and in the mesh `m` if that has any.
+fn with_turned(m: geo.Mesh, g: geo.Mesh, scale: f32) -> geo.Mesh {
+    let out = m.clone()
+    let n = m.vertex_count().to_u32()
+    for i in 0..g.vertex_count() { let _ = out.add(g.at(i).scale(scale), math.Vec3.Y, 0.0, 0.0) }
+    for i in 0..g.idx.len() / 3 { out.tri(n + g.idx[i * 3], n + g.idx[i * 3 + 2], n + g.idx[i * 3 + 1]) }
+    out
+}
+test "rays see the far sides of what is open or inside out, and none of what is solid" {
+    let (box, ball) = (geo.box(math.Vec3.new(1.0, 2.0, 0.01)), geo.sphere(1.0, 12))
+    assert seen(box, 300) == 0 && seen(ball, 300) == 0
+    // Inside out; then as a hollow in a ball, where nobody comes to see it.
+    // At its lower pole the ball has triangles a ten millionth wide; what passes through those does not count.
+    assert seen(with_turned(geo.Mesh {}, ball, 1.0), 300) >= 290 && seen(with_turned(ball, ball, 0.5), 300) == 0
+    // One triangle in the middle is missing. Only few rays find the hole.
+    let gone = ball.triangle_count() / 2
+    let hole = ball.clone()
+    hole.idx = [ball.idx[k] for k in 0..ball.idx.len() if k / 3 != gone]
+    let n = seen(hole, 2000)
+    assert n > 0 && n < 400
+}
+test "no far side can be seen of what is drawn without them" {
+    provide { std.tasks.PoolTasks } {
+        let s = Set {}
+        s.shapes()
+        s.vehicles()
+        let l = Set { cases: [Case { from: c.from.clone(), mesh: c.mesh.clone() } for c in s.cases], levels: true }
+        s.judge(150)
+        l.judge(150)
+        assert s.wrong() == 0 && l.wrong() == 0
+        // And that is said of many, so the rays had something to judge.
+        let n: u64 = 0
+        for c in s.cases { if c.bare { n += 1 } }
+        assert n * 2 > s.cases.len() && l.cases.len() > 20
+    }
+}

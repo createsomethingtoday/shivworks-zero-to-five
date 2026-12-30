@@ -1,0 +1,146 @@
+namespace terrain
+
+/// Mixes a lattice point and a seed into 32 random bits. The WGSL twin in `render_wgsl.blood` gives the same bits.
+@overflow(wrap)
+@inline
+pub fn hash(x: i32, z: i32, seed: u32) -> u32 {
+    let a: u32 = x.to_u32() * 0x8da6b343u32
+    let b: u32 = z.to_u32() * 0xd8163841u32
+    let h: u32 = a ^ b ^ (seed * 0xcb1ab31fu32)
+    h = (h ^ (h >> 15u32)) * 0x2c1b3c6du32
+    h = (h ^ (h >> 12u32)) * 0x297a2d39u32
+    h ^ (h >> 15u32)
+}
+/// `hash` of four places at once.
+@overflow(wrap)
+@inline
+fn hash4(x: [i32; 4], z: [i32; 4], seed: simd<u32, 4>) -> simd<u32, 4> {
+    let a = std.simd.u32x4.from_array([x[0].to_u32(), x[1].to_u32(), x[2].to_u32(), x[3].to_u32()]) * std.simd.u32x4.splat(0x8da6b343)
+    let b = std.simd.u32x4.from_array([z[0].to_u32(), z[1].to_u32(), z[2].to_u32(), z[3].to_u32()]) * std.simd.u32x4.splat(0xd8163841)
+    let h = a ^ b ^ (seed * std.simd.u32x4.splat(0xcb1ab31f))
+    let half = std.simd.u32x4.splat(15)
+    h = (h ^ (h >> half)) * std.simd.u32x4.splat(0x2c1b3c6d)
+    h = (h ^ (h >> std.simd.u32x4.splat(12))) * std.simd.u32x4.splat(0x297a2d39)
+    h ^ (h >> half)
+}
+/// 0..1 from random bits.
+@inline
+fn unit(h: u32) -> f32 { (h >> 8u32).to_f32() * (1.0 / 16777216.0) }
+@inline
+fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+@inline
+fn sat(x: f32) -> f32 { std.f32.min(std.f32.max(x, 0.0), 1.0) }
+@inline
+fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = sat((x - lo) / (hi - lo))
+    t * t * (3.0 - 2.0 * t)
+}
+/// Smooth gradient noise, about -1..1, zero on average, features one unit wide.
+@inline
+pub fn noise(x: f32, z: f32, seed: u32) -> f32 {
+    let (fx, fz) = (x.floor(), z.floor())
+    let (ix, iz) = (fx.to_i32(), fz.to_i32())
+    let (u, v) = (x - fx, z - fz)
+    // The four corners at once: each has a slope along x and one along z.
+    let h = hash4([ix, ix + 1, ix, ix + 1], [iz, iz, iz + 1, iz + 1], std.simd.u32x4.splat(seed))
+    let (one, k) = (std.simd.f32x4.splat(1.0), std.simd.f32x4.splat(1.0 / 32767.5))
+    let gx = std.simd.u32x4.to_f32(h & std.simd.u32x4.splat(0xffff)) * k - one
+    let gz = std.simd.u32x4.to_f32(h >> std.simd.u32x4.splat(16)) * k - one
+    let g = std.simd.f32x4.to_array(gx * std.simd.f32x4.from_array([u, u - 1.0, u, u - 1.0]) + gz * std.simd.f32x4.from_array([v, v, v - 1.0, v - 1.0]))
+    let su = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    let sv = v * v * v * (v * (v * 6.0 - 15.0) + 10.0)
+    lerp(lerp(g[0], g[1], su), lerp(g[2], g[3], su), sv) * 1.6
+}
+/// Sum of octaves of `noise`, each turned so the lattice never shows. About -1..1.
+pub fn fbm(x: f32, z: f32, seed: u32, octaves: u32, gain: f32) -> f32 {
+    let (px, pz) = (x, z)
+    let sum: f32 = 0.0
+    let amp: f32 = 1.0
+    let total: f32 = 0.0
+    for o in 0..octaves {
+        sum += noise(px, pz, seed + o) * amp
+        total += amp
+        amp *= gain
+        let nx = (px * 0.8 - pz * 0.6) * 2.03 + 17.3
+        pz = (px * 0.6 + pz * 0.8) * 2.03 - 9.1
+        px = nx
+    }
+    sum / total * 1.4
+}
+/// Sharp crests with smooth valleys between, 0..1. Detail gathers on the crests, after Musgrave's ridged multifractal.
+pub fn ridged(x: f32, z: f32, seed: u32, octaves: u32, gain: f32) -> f32 {
+    let (px, pz) = (x, z)
+    let sum: f32 = 0.0
+    let amp: f32 = 1.0
+    let total: f32 = 0.0
+    let weight: f32 = 1.0
+    for o in 0..octaves {
+        let r = 1.0 - (noise(px, pz, seed + o) * 1.25).abs()
+        let s = std.f32.max(r, 0.0)
+        let k = s * s * weight
+        weight = sat(k * 1.8)
+        sum += k * amp
+        total += amp
+        amp *= gain
+        let nx = (px * 0.8 - pz * 0.6) * 2.03 + 17.3
+        pz = (px * 0.6 + pz * 0.8) * 2.03 - 9.1
+        px = nx
+    }
+    sum / total * 1.15
+}
+/// Distances to the nearest and second nearest random points, one point per unit cell.
+pub fn cells(x: f32, z: f32, seed: u32) -> (f32, f32) {
+    let (fx, fz) = (x.floor(), z.floor())
+    let (ix, iz) = (fx.to_i32(), fz.to_i32())
+    let near: f32 = 9.0
+    let next: f32 = 9.0
+    for j in 0..3i32 {
+        for i in 0..3i32 {
+            let (cx, cz) = (ix + i - 1, iz + j - 1)
+            let h = hash(cx, cz, seed)
+            let dx = cx.to_f32() + (h & 0xffffu32).to_f32() * (1.0 / 65536.0) - x
+            let dz = cz.to_f32() + (h >> 16u32).to_f32() * (1.0 / 65536.0) - z
+            let d = dx * dx + dz * dz
+            if d < near {
+                next = near
+                near = d
+            } else if d < next {
+                next = d
+            }
+        }
+    }
+    (near.sqrt(), next.sqrt())
+}
+
+test "noise stays in range and has no bias" {
+    let (lo, hi, sum): (f32, f32, f32) = (9.0, -9.0, 0.0)
+    for i in 0..4000 {
+        let v = fbm(i.to_f32() * 0.37, i.to_f32() * 0.11 + 5.0, 3, 5, 0.5)
+        lo = std.f32.min(lo, v)
+        hi = std.f32.max(hi, v)
+        sum += v
+        let r = ridged(i.to_f32() * 0.37, i.to_f32() * 0.11, 3, 5, 0.5)
+        assert r >= 0.0 && r <= 1.2
+    }
+    assert lo > -1.3 && lo < -0.4 && hi < 1.3 && hi > 0.4 && (sum / 4000.0).abs() < 0.1
+}
+test "the hash is the one the shaders use" {
+    assert hash(3, -7, 11) == hash(3, -7, 11) && hash(3, -7, 11) != hash(-7, 3, 11)
+}
+
+/// The slope of one corner, for the test below.
+fn slope(ix: i32, iz: i32, seed: u32, u: f32, v: f32) -> f32 {
+    let h = hash(ix, iz, seed)
+    ((h & 0xffffu32).to_f32() * (1.0 / 32767.5) - 1.0) * u + ((h >> 16u32).to_f32() * (1.0 / 32767.5) - 1.0) * v
+}
+test "four corners at once are the four corners" {
+    for i in 0..4000i32 {
+        let (x, z) = ((i * 7919 % 1601 - 800).to_f32() * 0.731, (i * 104729 % 2003 - 1000).to_f32() * 0.317)
+        let (ix, iz, seed) = (x.floor().to_i32(), z.floor().to_i32(), i.to_u32() * 77)
+        let (u, v) = (x - x.floor(), z - z.floor())
+        let (su, sv) = (u * u * u * (u * (u * 6.0 - 15.0) + 10.0), v * v * v * (v * (v * 6.0 - 15.0) + 10.0))
+        let near = lerp(slope(ix, iz, seed, u, v), slope(ix + 1, iz, seed, u - 1.0, v), su)
+        let far = lerp(slope(ix, iz + 1, seed, u, v - 1.0), slope(ix + 1, iz + 1, seed, u - 1.0, v - 1.0), su)
+        assert noise(x, z, seed).to_bits() == (lerp(near, far, sv) * 1.6).to_bits()
+    }
+}

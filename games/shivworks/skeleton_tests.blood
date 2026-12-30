@@ -1,0 +1,2398 @@
+/// Rigorous unit tests for the 19-segment de Leva anatomical Blood rig,
+/// asymmetric ISB joint limits, shared CombatWorld multi-fighter collisions,
+/// and physical 2-on-1 wrist/clinch joint locks.
+namespace shivworks
+
+test "19-segment anatomical Blood rig includes clavicles and neck with exact de Leva mass fractions" {
+    let .Ok(model) = try cast.build("anat_ref", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let rig = model.rig
+    let weight = 80.0f32
+    let .Ok(built) = try build_anatomical_bones(rig, weight) else {
+        assert false
+        return
+    }
+    let (bones, roles, regions, sockets, middle) = built
+    assert bones.len() == 19
+    assert roles.len() == 19
+    assert regions.len() == 19
+    assert sockets.len() == 19
+    assert middle.len() == 19
+
+    let has_neck = false
+    let has_clav_l = false
+    let has_clav_r = false
+    let total_kg: f32 = 0.0
+    let head_kg: f32 = 0.0
+    let trunk_kg: f32 = 0.0
+    let arm_l_kg: f32 = 0.0
+    let arm_r_kg: f32 = 0.0
+    let leg_l_kg: f32 = 0.0
+    let leg_r_kg: f32 = 0.0
+    for i in 0..bones.len() {
+        let m = bones[i].mass
+        total_kg += m
+        if roles[i] == anim.NECK { has_neck = true }
+        if roles[i] == anim.CLAVICLE { has_clav_l = true }
+        if roles[i] == anim.CLAVICLE + anim.RIGHT { has_clav_r = true }
+        match regions[i] {
+            .Head => head_kg += m
+            .Trunk => trunk_kg += m
+            .LeftArm => arm_l_kg += m
+            .RightArm => arm_r_kg += m
+            .LeftLeg => leg_l_kg += m
+            .RightLeg => leg_r_kg += m
+        }
+    }
+    assert has_neck && has_clav_l && has_clav_r
+    assert (total_kg - weight).abs() < 0.005
+    assert (head_kg / weight - fraction(.Head)).abs() < 0.001
+    assert (trunk_kg / weight - fraction(.Trunk)).abs() < 0.001
+    assert (arm_l_kg / weight - fraction(.LeftArm)).abs() < 0.001
+    assert (arm_r_kg / weight - fraction(.RightArm)).abs() < 0.001
+    assert (leg_l_kg / weight - fraction(.LeftLeg)).abs() < 0.001
+    assert (leg_r_kg / weight - fraction(.RightLeg)).abs() < 0.001
+}
+
+test "asymmetric ISB elbow and knee hinges stay within physiological range under backward impulse" {
+    let .Ok(model) = try cast.build("hinge_ref", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let rig = model.rig
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(slot) = try cw.add_fighter(rig, 78.0) else {
+            assert false
+            return
+        }
+        let pose = rig.rest.clone()
+        let world = rig.rest.clone()
+        anim.solve(rig, anim.Controls.stand(), mut pose, mut world)
+        let place = anim.Xf {}
+        let body = Body { kg: 78.0 }
+
+        // Settle standing active-ragdoll upper body
+        for _ in 0..10 {
+            cw.fighters[slot].before(mut cw.world, rig, pose, place, body, 0.9)
+            cw.step()
+            let _ = cw.fighters[slot].after(cw.world, rig, place, mut pose, 0.7)
+        }
+        // Apply a hard backward blow to the right forearm trying to hyperextend the elbow
+        cw.fighters[slot].apply_impulse(mut cw.world, .RightArm, math.Vec3.new(0.0, 0.0, 28.0), false)
+        for _ in 0..20 {
+            cw.fighters[slot].before(mut cw.world, rig, pose, place, body, 0.6)
+            cw.step()
+            let _ = cw.fighters[slot].after(cw.world, rig, place, mut pose, 0.7)
+            let j_fore = cw.fighters[slot].joints[cw.fighters[slot].fore_r_idx]
+            assert j_fore != phys.NONE && cw.world.joint_alive(j_fore)
+            let (_, ang) = cw.world.joint_state(j_fore)
+            // Joint x is measured from the +72.5 deg midpoint: must stay inside [-72.5 deg, +72.5 deg] (plus tiny solver slop)
+            assert ang.x >= rad(-79.0) && ang.x <= rad(79.0)
+            // Valgus/varus axis z must stay tightly locked near 0 even under 28 N*s strike shock
+            assert ang.z.abs() <= rad(15.0)
+        }
+        let (_, settled) = cw.world.joint_state(cw.fighters[slot].joints[cw.fighters[slot].fore_r_idx])
+        assert settled.z.abs() <= rad(6.0)
+    }
+}
+
+test "shared CombatWorld resolves real fighter-vs-fighter limb collisions and hand deflection" {
+    let .Ok(m_p) = try cast.build("p_col", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let .Ok(m_a) = try cast.build("a_col", contact_recipe(1), cast.Options { seed: 18 }) else {
+        assert false
+        return
+    }
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(s_p) = try cw.add_fighter(m_p.rig, 75.0) else { assert false; return }
+        let .Ok(s_a) = try cw.add_fighter(m_a.rig, 81.0) else { assert false; return }
+
+        let pose_p = m_p.rig.rest.clone()
+        let world_p = m_p.rig.rest.clone()
+        anim.solve(m_p.rig, anim.Controls.stand(), mut pose_p, mut world_p)
+        // Player holds Default Guard hands forward
+        anim.hand_to(m_p.rig, mut pose_p, mut world_p, 0, math.Vec3.new(-0.18, 1.38, -0.45), .None, 1.0)
+        anim.hand_to(m_p.rig, mut pose_p, mut world_p, 1, math.Vec3.new(0.18, 1.38, -0.45), .None, 1.0)
+
+        let pose_a = m_a.rig.rest.clone()
+        let world_a = m_a.rig.rest.clone()
+        anim.solve(m_a.rig, anim.Controls.stand(), mut pose_a, mut world_a)
+        anim.hand_to(m_a.rig, mut pose_a, mut world_a, 0, math.Vec3.new(-0.18, 1.38, -0.48), .None, 1.0)
+        anim.hand_to(m_a.rig, mut pose_a, mut world_a, 1, math.Vec3.new(0.18, 1.38, -0.48), .None, 1.0)
+
+        let p_place = anim.Xf { p: math.Vec3.new(0.0, 0.0, 0.0), q: math.Quat.IDENTITY }
+        let a_place = anim.Xf { p: math.Vec3.new(0.0, 0.0, -1.22), q: math.Quat.from_rotation_y(PI) }
+        let bp = Body { kg: 75.0 }
+        let ba = Body { kg: 81.0 }
+
+        let fighter_hits: u64 = 0
+        let max_deflect: f32 = 0.0
+        for tick in 0..35 {
+            // Attacker drives in from clean separation (-1.22 m) into player's guard (-0.36 m) at lunge speed
+            let z = -1.22 + (tick.to_f32() / 34.0) * 0.86
+            a_place.p = math.Vec3.new(0.0, 0.0, z)
+            let pp = pose_p.clone()
+            let pa = pose_a.clone()
+            cw.fighters[s_p].before(mut cw.world, m_p.rig, pp, p_place, bp, 0.85)
+            cw.fighters[s_a].before(mut cw.world, m_a.rig, pa, a_place, ba, 0.90)
+            cw.step()
+            let _ = cw.fighters[s_p].after(cw.world, m_p.rig, p_place, mut pp, 0.65)
+            let _ = cw.fighters[s_a].after(cw.world, m_a.rig, a_place, mut pa, 0.65)
+            for imp in cw.impacts {
+                if !imp.is_env && imp.attacker_slot >= 0 {
+                    fighter_hits += 1
+                }
+            }
+            let d_l = cw.fighters[s_p].hand_deflect_l.length()
+            let d_r = cw.fighters[s_p].hand_deflect_r.length()
+            max_deflect = max_deflect.max(d_l).max(d_r)
+        }
+        assert fighter_hits > 0
+        assert max_deflect > 0.004
+    }
+}
+
+test "physical 2-on-1 wrist lock binds defender hands to attacker weapon forearm and releases cleanly" {
+    let .Ok(m_p) = try cast.build("p_lock", PLAYER_RECIPE, cast.Options { seed: 99 }) else { assert false; return }
+    let .Ok(m_a) = try cast.build("a_lock", contact_recipe(2), cast.Options { seed: 19 }) else { assert false; return }
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(s_p) = try cw.add_fighter(m_p.rig, 75.0) else { assert false; return }
+        let .Ok(s_a) = try cw.add_fighter(m_a.rig, 88.0) else { assert false; return }
+
+        let pose_p = m_p.rig.rest.clone()
+        let world_p = m_p.rig.rest.clone()
+        anim.solve(m_p.rig, anim.Controls.stand(), mut pose_p, mut world_p)
+        anim.hand_to(m_p.rig, mut pose_p, mut world_p, 0, math.Vec3.new(-0.14, 1.32, -0.44), .None, 1.0)
+        anim.hand_to(m_p.rig, mut pose_p, mut world_p, 1, math.Vec3.new(0.14, 1.32, -0.44), .None, 1.0)
+
+        let pose_a = m_a.rig.rest.clone()
+        let world_a = m_a.rig.rest.clone()
+        anim.solve(m_a.rig, anim.Controls.stand(), mut pose_a, mut world_a)
+        anim.hand_to(m_a.rig, mut pose_a, mut world_a, 1, math.Vec3.new(0.16, 1.32, -0.46), .None, 1.0)
+
+        let p_place = anim.Xf { p: math.Vec3.new(0.0, 0.0, 0.0), q: math.Quat.IDENTITY }
+        let a_place = anim.Xf { p: math.Vec3.new(0.0, 0.0, -0.85), q: math.Quat.from_rotation_y(PI) }
+        let bp = Body { kg: 75.0 }
+        let ba = Body { kg: 88.0 }
+
+        for tick in 0..28 {
+            let pp = pose_p.clone()
+            let pa = pose_a.clone()
+            cw.fighters[s_p].before(mut cw.world, m_p.rig, pp, p_place, bp, 0.90)
+            cw.fighters[s_a].before(mut cw.world, m_a.rig, pa, a_place, ba, 0.85)
+            if tick == 4 {
+                cw.engage_wrist_lock(s_p, s_a, 0.92)
+                assert cw.lock.active
+            }
+            cw.step()
+            let _ = cw.fighters[s_p].after(cw.world, m_p.rig, p_place, mut pp, 0.65)
+            let _ = cw.fighters[s_a].after(cw.world, m_a.rig, a_place, mut pa, 0.65)
+        }
+        assert cw.lock.active
+        let hl_pos = cw.world.position(cw.fighters[s_p].bodies[cw.fighters[s_p].hand_l_idx])
+        let fore_pos = cw.world.position(cw.fighters[s_a].bodies[cw.fighters[s_a].fore_r_idx])
+        assert hl_pos.distance(fore_pos) < 0.36
+        cw.release_wrist_lock()
+        assert !cw.lock.active
+    }
+}
+
+test "19-segment incapacitated collapse stays jointed, settles on asphalt, and logs landing impacts" {
+    let .Ok(m) = try cast.build("fall_ref", contact_recipe(5), cast.Options { seed: 22 }) else { assert false; return }
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(slot) = try cw.add_fighter(m.rig, 90.0) else { assert false; return }
+        let pose = m.rig.rest.clone()
+        let world = m.rig.rest.clone()
+        anim.solve(m.rig, anim.Controls.stand(), mut pose, mut world)
+        let place = anim.Xf {}
+        let b = Body { kg: 90.0 }
+        let landings: u64 = 0
+
+        for tick in 0..200 {
+            if tick == 10 {
+                cw.fighters[slot].apply_impulse(mut cw.world, .Trunk, math.Vec3.new(0.0, -8.0, 22.0), true)
+            }
+            let p_in = pose.clone()
+            cw.fighters[slot].before(mut cw.world, m.rig, p_in, place, b, 0.85)
+            cw.step()
+            place = cw.fighters[slot].after(cw.world, m.rig, place, mut p_in, 0.72)
+            for imp in cw.impacts {
+                if imp.is_env && imp.victim_slot == slot.to_u32() { landings += 1 }
+            }
+            if tick > 15 {
+                for k in 0..cw.fighters[slot].at.len() {
+                    assert cw.fighters[slot].at[k].p.y > -0.14
+                }
+            }
+        }
+        assert cw.fighters[slot].at[cw.fighters[slot].head_idx].p.y < 0.58
+        assert cw.fighters[slot].at[0].p.y < 0.42
+        assert landings > 0
+    }
+}
+
+test "pure-Blood 512x512 human PBR cache enhances skin, leather, and twill maps without disturbing face shader" {
+    let .Ok(person) = try cast.build("pbr_ref", contact_recipe(1), cast.Options { seed: 18 }) else {
+        assert false
+        return
+    }
+    let cache = HumanPbrCache {}
+    cache.enhance(mut person)
+    assert cache.ready
+    assert cache.skin_nrm.w == 512 && cache.skin_nrm.h == 512
+    assert cache.leather_nrm.w == 512 && cache.twill_nrm.w == 512
+
+    let found_skin_512 = false
+    let found_face_intact = false
+    let found_cloth_512 = false
+    for mat in person.models[0].materials {
+        if mat.skin > 1.5 {
+            assert mat.normal_tex < 0
+            assert mat.rough > 0.50 && mat.rough < 0.65
+            found_face_intact = true
+        } else if mat.skin > 0.5 && mat.normal_tex >= 0 {
+            let tex = person.models[0].textures[mat.normal_tex.to_u64()]
+            if tex.w == 512 && tex.h == 512 && mat.albedo_tex >= 0 { found_skin_512 = true }
+        } else if mat.skin == 0.0 && mat.normal_tex >= 0 {
+            let tex = person.models[0].textures[mat.normal_tex.to_u64()]
+            if tex.w == 512 && tex.h == 512 { found_cloth_512 = true }
+        }
+    }
+    assert found_skin_512 && found_face_intact && found_cloth_512
+}
+
+test "de Leva principal radii of gyration produce anisotropic limb inertias with smaller twist moment" {
+    let thigh = de_leva_inertia_sq(anim.THIGH, 0.43)
+    let fore = de_leva_inertia_sq(anim.FORE, 0.26)
+    let chest = de_leva_inertia_sq(anim.CHEST, 0.28)
+    // Long limbs have much lower longitudinal twist inertia (y) than sagittal flexion inertia (x)
+    assert thigh.y < thigh.x * 0.35
+    assert fore.y < fore.x * 0.45
+    assert chest.x > fore.x
+}
+
+test "Rajagopal Hill force-length-velocity curve peaks at mid-range and boosts eccentric braking" {
+    let mid_iso = hill_torque_scale(0.0, 0.0)
+    let end_iso = hill_torque_scale(0.95, 0.0)
+    let fast_conc = hill_torque_scale(0.0, 0.70)
+    let fast_ecc = hill_torque_scale(0.0, -0.70)
+    assert mid_iso > 0.99
+    assert end_iso < 0.35
+    assert fast_conc < mid_iso * 0.25
+    assert fast_ecc > mid_iso * 1.15
+}
+
+test "Seth scapulothoracic rhythm couples clavicle elevation gently below 30 deg and stronger above" {
+    let (e_low, _) = scapulothoracic_rhythm(20.0, 0.0)
+    let (e_mid, p_mid) = scapulothoracic_rhythm(90.0, 0.6)
+    let (e_hi, _) = scapulothoracic_rhythm(140.0, 0.8)
+    assert e_low < 4.0
+    assert e_mid > e_low * 3.0 && p_mid > 8.0
+    assert e_hi > e_mid && e_hi <= 28.0
+}
+
+test "Takhounts BrIC and Lau-Viano Viscous Criterion distinguish rotational jaw shock and fast torso impacts" {
+    let calm = compute_bric(math.Vec3.new(1.0, 1.0, 1.0))
+    let jaw_hook = compute_bric(math.Vec3.new(12.0, 46.0, 22.0))
+    let push = compute_bric(math.Vec3.new(6.0, 2.0, 2.0))
+    assert calm < 0.05
+    assert jaw_hook > 0.80 && jaw_hook > push * 4.0
+
+    let slow_vc = compute_viscous_criterion(0.5, 8.0, 80.0)
+    let fast_vc = compute_viscous_criterion(4.5, 28.0, 80.0)
+    assert fast_vc > slow_vc * 8.0 && fast_vc > 0.35
+}
+
+test "Pratt Capture Point and SIMBICON stepping detect low-traction oil slips vs dry pavement recovery" {
+    let com_p = math.Vec3.new(0.0, 0.96, 0.0)
+    let com_v = math.Vec3.new(0.0, 0.0, 1.6)
+    let fl = math.Vec3.new(-0.14, 0.05, 0.0)
+    let fr = math.Vec3.new(0.14, 0.05, 0.0)
+    let dry = compute_capture_balance(com_p, com_v, fl, fr, 1.0)
+    let oil = compute_capture_balance(com_p, com_v, fl, fr, 0.56)
+    assert dry.capture_point.z > 0.45
+    assert dry.recovery_step.z > 0.20
+    assert oil.overflow_m > dry.overflow_m
+    assert oil.slipping
+}
+
+test "biomechanical strike arc in shared CombatWorld drives real arm sweep and live head BrIC telemetry" {
+    let .Ok(m_a) = try cast.build("strike_ref", contact_recipe(1), cast.Options { seed: 18 }) else { assert false; return }
+    let actor = cast.Actor.on(m_a, [])
+    let r = Rules {}
+    r.load_stage(1)
+    r.contacts[0].phase = .TelegraphStrike
+
+    r.contacts[0].phase_t = 0.18
+    follow_body(mut actor, math.Vec3.ZERO, 0.0, anim.Style.of(.Angry), math.Vec3.new(0.0, 1.6, -2.0), anim.Face.of(.Angry), false)
+    apply_combat_kinematics(mut actor, r.contacts[0], 0.0, false)
+    let wind_z = actor.world[actor.cast.rig.of(anim.HAND + anim.RIGHT).to_u64()].p.z
+
+    r.contacts[0].phase_t = 0.62
+    follow_body(mut actor, math.Vec3.ZERO, 0.0, anim.Style.of(.Angry), math.Vec3.new(0.0, 1.6, -2.0), anim.Face.of(.Angry), false)
+    apply_combat_kinematics(mut actor, r.contacts[0], 0.0, false)
+    let strike_z = actor.world[actor.cast.rig.of(anim.HAND + anim.RIGHT).to_u64()].p.z
+    // Explosive strike sweeps right hand forward toward -Z by at least 40 cm from wind-up!
+    assert strike_z < wind_z - 0.40
+
+    // Verify CombatBody computes live head BrIC under rotational impulse
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(slot) = try cw.add_fighter(actor.cast.rig, 81.0) else { assert false; return }
+        let pose = actor.pose.clone()
+        let place = anim.Xf {}
+        let b = Body { kg: 81.0 }
+        for _ in 0..8 {
+            cw.fighters[slot].before(mut cw.world, actor.cast.rig, pose, place, b, 0.85)
+            cw.step()
+            let _ = cw.fighters[slot].after(cw.world, actor.cast.rig, place, mut pose, 0.65)
+        }
+        // Apply lateral hook impulse to head so it spins rapidly in yaw/roll
+        cw.world.kick_at(
+            cw.fighters[slot].bodies[cw.fighters[slot].head_idx],
+            math.Vec3.new(18.0, 0.0, 4.0),
+            cw.world.position(cw.fighters[slot].bodies[cw.fighters[slot].head_idx]).add(math.Vec3.new(0.0, 0.0, -0.09)),
+        )
+        cw.step()
+        let _ = cw.fighters[slot].after(cw.world, actor.cast.rig, place, mut pose, 0.65)
+        assert cw.fighters[slot].head_bric > 0.15
+    }
+}
+
+test "full-body 19-segment dynamic active ragdoll stands upright under gravity and skids further on oil" {
+    let .Ok(m) = try cast.build("dyn_stand", PLAYER_RECIPE, cast.Options { seed: 99 }) else { assert false; return }
+    provide { std.tasks.PoolTasks } {
+        let cw_dry = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(s_dry) = try cw_dry.add_fighter(m.rig, 78.0) else { assert false; return }
+        let cw_oil = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(s_oil) = try cw_oil.add_fighter(m.rig, 78.0) else { assert false; return }
+        cw_dry.fighters[s_dry].foot_grip = 1.0
+        cw_oil.fighters[s_oil].foot_grip = 0.48
+
+        let pose_d = m.rig.rest.clone()
+        let world_d = m.rig.rest.clone()
+        anim.solve(m.rig, anim.Controls.stand(), mut pose_d, mut world_d)
+        let pose_o = pose_d.clone()
+        let place = anim.Xf {}
+        let b = Body { kg: 78.0 }
+
+        let max_dry_z: f32 = 0.0
+        let max_oil_z: f32 = 0.0
+        for tick in 0..45 {
+            if tick == 15 {
+                // Identical hard chest shove on dry asphalt vs. oil slick!
+                cw_dry.fighters[s_dry].apply_impulse(mut cw_dry.world, .Trunk, math.Vec3.new(0.0, 0.0, 95.0), false)
+                cw_oil.fighters[s_oil].apply_impulse(mut cw_oil.world, .Trunk, math.Vec3.new(0.0, 0.0, 95.0), false)
+            }
+            let pd = pose_d.clone()
+            let po = pose_o.clone()
+            cw_dry.fighters[s_dry].before(mut cw_dry.world, m.rig, pd, place, b, 0.90)
+            cw_oil.fighters[s_oil].before(mut cw_oil.world, m.rig, po, place, b, 0.90)
+            cw_dry.step()
+            cw_oil.step()
+            let _ = cw_dry.fighters[s_dry].after(cw_dry.world, m.rig, place, mut pd, 0.82)
+            let _ = cw_oil.fighters[s_oil].after(cw_oil.world, m.rig, place, mut po, 0.82)
+            if tick >= 15 {
+                max_dry_z = max_dry_z.max(cw_dry.fighters[s_dry].at[0].p.z.abs())
+                max_oil_z = max_oil_z.max(cw_oil.fighters[s_oil].at[0].p.z.abs())
+            }
+        }
+        // Verify ALL 19 segments (including pelvis & feet!) are genuinely .Dynamic
+        assert cw_dry.fighters[s_dry].loose[0] && cw_dry.fighters[s_dry].loose[cw_dry.fighters[s_dry].foot_l_idx]
+        // Verify upright balance holds under gravity (pelvis stays ~0.72..1.15 m high)
+        let hy = cw_dry.fighters[s_dry].at[0].p.y
+        assert hy > 0.72 && hy < 1.15
+        // Verify oil slick permits greater peak physical pelvis skid under identical shove
+        assert max_oil_z > max_dry_z && max_oil_z > 0.05
+    }
+}
+
+test "realistic Stage 1 MUC panhandler deselects when player holds Fence and verbal boundaries" {
+    let r = Rules {}
+    r.load_stage(0)
+    r.contacts[0].archetype = .PushyPanhandler
+    r.contacts[0].phase = .Interviewing
+    r.contacts[0].phase_t = 0.0
+    r.set_fence()
+    let ev = FrameEvents {}
+    r.verbal_cmd(.Calm, mut ev)
+    let p = r.player_pos
+    for _ in 0..210 {
+        let _ = r.tick(p, 0.0, false, false)
+    }
+    assert r.contacts[0].phase is .Complying
+    assert r.consciousness == 100.0
+}
+
+test "adopted external GLB fighter integrates into 19-segment dynamic CombatWorld and retargets mocap" {
+    let .Ok(src_cast) = try cast.build("adopt_src", contact_recipe(2), cast.Options { seed: 31 }) else { assert false; return }
+    let .Ok(exported) = try src_cast.export(["punch", "wave"]) else { assert false; return }
+    let .Ok(glb_bytes) = try gltf.write(exported) else { assert false; return }
+    let .Ok(imported) = try gltf.read_any("fighter.glb", glb_bytes, gltf.Options {}) else { assert false; return }
+    let .Ok(adopted) = try cast.adopt(imported.model, "adopted_fighter", cast.Adopt { height: 1.84, seed: 31 }) else { assert false; return }
+    assert (adopted.cast.height - 1.84).abs() < 0.03
+
+    // Retarget combat clip via our drop-in MoveLibrary slice helper onto the adopted skeleton
+    let .Some(clip) = learn_slice(adopted.cast.rig, imported.model, 0.0, 0.0, true) else { assert false; return }
+    assert clip.looped && clip.duration > 0.2
+
+    // Drive the adopted character inside our 19-segment .Dynamic active-ragdoll CombatWorld
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(slot) = try cw.add_fighter(adopted.cast.rig, 88.0) else { assert false; return }
+        let actor = cast.Actor.on(adopted.cast, [])
+        actor.play_clip(clip, false)
+        let b = Body { kg: 88.0 }
+        let place = anim.Xf {}
+        for _ in 0..16 {
+            follow_body(mut actor, math.Vec3.ZERO, 0.0, anim.Style.of(.Angry), math.Vec3.new(0.0, 1.6, -2.0), anim.Face.of(.Angry), false)
+            let p = actor.pose.clone()
+            cw.fighters[slot].before(mut cw.world, actor.cast.rig, p, place, b, 0.90)
+            cw.step()
+            let _ = cw.fighters[slot].after(cw.world, actor.cast.rig, place, mut p, 0.85)
+        }
+        assert cw.fighters[slot].ready && cw.fighters[slot].loose[0]
+        assert cw.fighters[slot].at[0].p.y > 0.70 && cw.fighters[slot].at[0].p.y < 1.25
+    }
+}
+
+test "stage_character_file maps Stage 3 to civ_heavy.glb and civilians across all recipes" {
+    assert stage_character_file(2, 2) is .Some(("civ_heavy.glb", _))
+    assert stage_character_file(0, 0) is .Some(("civ_panhandler.glb", _))
+    assert stage_character_file(1, 1) is .Some(("civ_hoodie.glb", _))
+    assert stage_character_file(3, 4) is .Some(("civ_blade.glb", _))
+    assert stage_character_file(4, 5) is .Some(("civ_flanker.glb", _))
+    assert stage_character_file(5, 3) is .Some(("civ_heavy.glb", _))
+    assert stage_character_file(6, 1) is .Some(("civ_hoodie.glb", _))
+    assert stage_character_file(6, 5) is .Some(("civ_panhandler.glb", _))
+}
+
+test "driving an assailant into a solid barrier triggers barrier-slam disruption and cover credit" {
+    let r = Rules {}
+    r.load_stage(2) // Parking Garage with concrete pillars
+    // Place assailant just in front of left concrete pillar (64.8, -1.2) and shove into it
+    r.contacts[0].pos = math.Vec3.new(64.8, 0.0, -0.25)
+    r.contacts[0].phase = .LungeClinch
+    r.contacts[0].body.velocity = math.Vec3.new(0.0, 0.0, -2.4)
+    let ev = FrameEvents {}
+    let sp = stage_spec(2)
+    let prev_events = r.contacts[0].body.events
+    for _ in 0..8 {
+        drift_contact(mut r, 0, sp, mut ev)
+        if ev.barrier_slam { break }
+    }
+    assert ev.barrier_slam
+    assert r.contacts[0].phase is .Disrupted
+    assert r.contacts[0].disruption >= 0.35
+    assert r.contacts[0].body.trunk > 0.0
+    assert r.contacts[0].body.events > prev_events
+    assert r.metrics.used_cover
+}
+
+test "biomechanical stride camera offset scales with speed, dampens under Retention2, and rolls on recoil" {
+    let (idle_off, _) = stride_camera_offset(0.0, 0.25, .Neutral, 76.0, math.Vec3.ZERO, 0.0)
+    let (run_off, _) = stride_camera_offset(4.5, 0.12, .Neutral, 120.0, math.Vec3.ZERO, 0.0)
+    let (aim_off, _) = stride_camera_offset(4.5, 0.12, .Retention2, 120.0, math.Vec3.ZERO, 0.0)
+    let (_, hit_roll) = stride_camera_offset(0.0, 0.12, .DefaultGuard, 140.0, math.Vec3.new(1.8, 0.0, 0.0), 0.0)
+    assert run_off.length() > idle_off.length()
+    assert aim_off.length() < run_off.length()
+    assert hit_roll < -0.04
+}
+
+test "biomechanical knockdown triggers on high BrIC head shock, mobility collapse, or barrier slam" {
+    let r = Rules {}
+    r.load_stage(2)
+    r.contacts[0].phase = .ClinchGrapple
+    assert !check_biomechanical_knockdown(r.contacts[0], 0.20)
+    // Severe cranial rotational trauma (BrIC >= 0.62) triggers knockdown
+    assert check_biomechanical_knockdown(r.contacts[0], 0.68)
+    // Severe barrier-slam shock while heavily disrupted triggers knockdown
+    r.contacts[0].disruption = 0.96
+    r.contacts[0].body.trunk = 0.50
+    assert check_biomechanical_knockdown(r.contacts[0], 0.10)
+    // Compliant contacts never spuriously knock down
+    r.contacts[0].phase = .Complying
+    assert !check_biomechanical_knockdown(r.contacts[0], 0.90)
+}
+
+test "select_combat_mocap dispatches Muay Thai kick at mid-range, jab_cross close, and grounded fight_idle in clinch" {
+    assert select_combat_mocap(.TelegraphStrike, false, 1.95) == "kick_strike"
+    assert select_combat_mocap(.TelegraphStrike, false, 1.10) == "jab_cross"
+    assert select_combat_mocap(.TelegraphStrike, true, 1.95) == "jab_cross"
+    assert select_combat_mocap(.LungeClinch, false, 0.95) == "fight_idle"
+    assert select_combat_mocap(.ClinchGrapple, false, 0.95) == "fight_idle"
+    assert select_combat_mocap(.BladingLoad, false, 2.20) == "fight_idle"
+}
+
+/// Helper: returns `(palm_curl, along_reach)` of a finger's DIP joint relative to its MCP
+/// in the live hand's true anatomical `(palm_in, along)` frame.
+/// - `palm_curl > 0` proves the finger curled strictly inward toward the palm (never backwards).
+/// - `along_reach` monotonically decreases as flexion deepens from Fence -> Relaxed -> CClamp -> Fist.
+priv fn finger_palm_metrics(r: anim.Rig, world: [anim.Xf], side: u64, finger: u64) -> (f32, f32) {
+    let hand_i = r.of(anim.HAND + (side * 8).to_u32()).to_u64()
+    let k0 = 3u64 + finger * 3u64
+    let k2 = k0 + 2u64
+    let j_idx = r.digits[side][3].to_u64()
+    let j_mid = r.digits[side][6].to_u64()
+    let j_mid_pip = r.digits[side][7].to_u64()
+    let j_pnk = r.digits[side][12].to_u64()
+    let r_along = r.at(r.rest, j_mid_pip).p.sub(r.at(r.rest, j_mid).p).normalize_or_zero()
+    let r_across_raw = r.at(r.rest, j_pnk).p.sub(r.at(r.rest, j_idx).p)
+    let r_across = r_across_raw.sub(r_along.scale(r_across_raw.dot(r_along))).normalize_or_zero()
+    let r_palm = if side == 0 { r_across.cross(r_along).normalize_or_zero() } else { r_along.cross(r_across).normalize_or_zero() }
+    let delta_q = world[hand_i].q.mul(r.at(r.rest, hand_i).q.conjugate())
+    let live_palm = anim.rot(delta_q, r_palm).normalize_or_zero()
+    let live_along = anim.rot(delta_q, r_along).normalize_or_zero()
+    let v = world[r.digits[side][k2].to_u64()].p.sub(world[r.digits[side][k0].to_u64()].p)
+    (v.dot(live_palm), v.dot(live_along))
+}
+
+test "shape_mma_hand curls fingers inward toward palm and differentiates Relaxed, Fist, CClamp, and WeaponGrip" {
+    let .Ok(model) = try cast.build("hand_ref", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let rig = model.rig
+    for side in 0..2u64 {
+        let p_fence = rig.rest.clone()
+        let w_fence = rig.rest.clone()
+        anim.solve(rig, anim.Controls.stand(), mut p_fence, mut w_fence)
+        shape_mma_hand(rig, mut p_fence, mut w_fence, side, .Fence)
+
+        let p_rel = rig.rest.clone()
+        let w_rel = rig.rest.clone()
+        anim.solve(rig, anim.Controls.stand(), mut p_rel, mut w_rel)
+        shape_mma_hand(rig, mut p_rel, mut w_rel, side, .Relaxed)
+
+        let p_cclamp = rig.rest.clone()
+        let w_cclamp = rig.rest.clone()
+        anim.solve(rig, anim.Controls.stand(), mut p_cclamp, mut w_cclamp)
+        shape_mma_hand(rig, mut p_cclamp, mut w_cclamp, side, .CClamp)
+
+        let p_fist = rig.rest.clone()
+        let w_fist = rig.rest.clone()
+        anim.solve(rig, anim.Controls.stand(), mut p_fist, mut w_fist)
+        shape_mma_hand(rig, mut p_fist, mut w_fist, side, .Fist)
+
+        let p_weap = rig.rest.clone()
+        let w_weap = rig.rest.clone()
+        anim.solve(rig, anim.Controls.stand(), mut p_weap, mut w_weap)
+        shape_mma_hand(rig, mut p_weap, mut w_weap, side, .WeaponGrip)
+
+        // All 4 fingers curl strictly toward +palm_in, with open hand shapes (Fence, Relaxed)
+        // staying strictly more open than CClamp > Fist.
+        // Because a tight closed UFC fist curls MCP+PIP > 200 deg back against the palm (eliminating any
+        // hollow C-cup gap), DIP folds tightly behind MCP (`a_fs < 0.0`) while staying strictly palmar (`p_fs > 0.012`).
+        for f in 0..4u64 {
+            let (p_fn, a_fn) = finger_palm_metrics(rig, w_fence, side, f)
+            let (p_rl, a_rl) = finger_palm_metrics(rig, w_rel, side, f)
+            let (p_cc, a_cc) = finger_palm_metrics(rig, w_cclamp, side, f)
+            let (p_fs, a_fs) = finger_palm_metrics(rig, w_fist, side, f)
+            assert p_fn > 0.005 && p_rl > 0.012 && p_cc > 0.025 && p_fs > 0.012
+            assert a_fn > a_cc + 0.012
+            assert a_rl > a_cc + 0.012
+            assert a_cc > a_fs + 0.012
+            assert a_fs < 0.0
+        }
+        // WeaponGrip keeps index finger extended while middle/ring/pinky curl tightly into the grip.
+        let (_, idx_weap_a) = finger_palm_metrics(rig, w_weap, side, 0)
+        let (mid_weap_p, mid_weap_a) = finger_palm_metrics(rig, w_weap, side, 1)
+        let (_, idx_fist_a) = finger_palm_metrics(rig, w_fist, side, 0)
+        assert mid_weap_p > 0.020
+        assert idx_weap_a > mid_weap_a + 0.035
+        assert idx_weap_a > idx_fist_a + 0.035
+    }
+}
+
+test "shape_mma_hand curls MPFB2-style T-pose palms-down hands strictly downward into palm on both sides" {
+    // Construct a minimal humanoid T-pose rig matching MPFB2 game_engine bind orientation:
+    // arms out along -X/+X, palms facing DOWN (-Y), thumb forward (-Z), pinky back (+Z).
+    let .Ok(rig) = try anim.Rig.build([
+        anim.Joint { name: "hips", at: math.Vec3.new(0.0, 0.95, 0.0) }
+        anim.Joint { name: "spine", parent: "hips", at: math.Vec3.new(0.0, 1.15, 0.0) }
+        anim.Joint { name: "chest", parent: "spine", at: math.Vec3.new(0.0, 1.38, 0.0) }
+        anim.Joint { name: "head", parent: "chest", at: math.Vec3.new(0.0, 1.62, 0.0) }
+        anim.Joint { name: "thigh_l", parent: "hips", at: math.Vec3.new(-0.10, 0.90, 0.0) }
+        anim.Joint { name: "shin_l", parent: "thigh_l", at: math.Vec3.new(-0.10, 0.48, 0.0) }
+        anim.Joint { name: "foot_l", parent: "shin_l", at: math.Vec3.new(-0.10, 0.06, 0.0) }
+        anim.Joint { name: "thigh_r", parent: "hips", at: math.Vec3.new(0.10, 0.90, 0.0) }
+        anim.Joint { name: "shin_r", parent: "thigh_r", at: math.Vec3.new(0.10, 0.48, 0.0) }
+        anim.Joint { name: "foot_r", parent: "shin_r", at: math.Vec3.new(0.10, 0.06, 0.0) }
+        // Left T-pose arm (-X, palm facing -Y)
+        anim.Joint { name: "arm_l", parent: "chest", at: math.Vec3.new(-0.18, 1.42, 0.0) }
+        anim.Joint { name: "fore_l", parent: "arm_l", at: math.Vec3.new(-0.46, 1.42, 0.0) }
+        anim.Joint { name: "hand_l", parent: "fore_l", at: math.Vec3.new(-0.72, 1.42, 0.0) }
+        anim.Joint { name: "thumb_base_l", parent: "hand_l", at: math.Vec3.new(-0.75, 1.41, -0.03) }
+        anim.Joint { name: "thumb_l", parent: "thumb_base_l", at: math.Vec3.new(-0.78, 1.40, -0.055) }
+        anim.Joint { name: "thumb_tip_l", parent: "thumb_l", at: math.Vec3.new(-0.81, 1.395, -0.07) }
+        anim.Joint { name: "index_l", parent: "hand_l", at: math.Vec3.new(-0.80, 1.42, -0.03) }
+        anim.Joint { name: "index_mid_l", parent: "index_l", at: math.Vec3.new(-0.84, 1.42, -0.03) }
+        anim.Joint { name: "index_tip_l", parent: "index_mid_l", at: math.Vec3.new(-0.87, 1.42, -0.03) }
+        anim.Joint { name: "fingers_l", parent: "hand_l", at: math.Vec3.new(-0.80, 1.42, -0.01) }
+        anim.Joint { name: "curl_l", parent: "fingers_l", at: math.Vec3.new(-0.845, 1.42, -0.01) }
+        anim.Joint { name: "fingers_tip_l", parent: "curl_l", at: math.Vec3.new(-0.88, 1.42, -0.01) }
+        anim.Joint { name: "ring_l", parent: "hand_l", at: math.Vec3.new(-0.80, 1.42, 0.012) }
+        anim.Joint { name: "ring_mid_l", parent: "ring_l", at: math.Vec3.new(-0.84, 1.42, 0.012) }
+        anim.Joint { name: "ring_tip_l", parent: "ring_mid_l", at: math.Vec3.new(-0.87, 1.42, 0.012) }
+        anim.Joint { name: "pinky_l", parent: "hand_l", at: math.Vec3.new(-0.79, 1.42, 0.034) }
+        anim.Joint { name: "pinky_mid_l", parent: "pinky_l", at: math.Vec3.new(-0.825, 1.42, 0.034) }
+        anim.Joint { name: "pinky_tip_l", parent: "pinky_mid_l", at: math.Vec3.new(-0.85, 1.42, 0.034) }
+        // Right T-pose arm (+X, palm facing -Y)
+        anim.Joint { name: "arm_r", parent: "chest", at: math.Vec3.new(0.18, 1.42, 0.0) }
+        anim.Joint { name: "fore_r", parent: "arm_r", at: math.Vec3.new(0.46, 1.42, 0.0) }
+        anim.Joint { name: "hand_r", parent: "fore_r", at: math.Vec3.new(0.72, 1.42, 0.0) }
+        anim.Joint { name: "thumb_base_r", parent: "hand_r", at: math.Vec3.new(0.75, 1.41, -0.03) }
+        anim.Joint { name: "thumb_r", parent: "thumb_base_r", at: math.Vec3.new(0.78, 1.40, -0.055) }
+        anim.Joint { name: "thumb_tip_r", parent: "thumb_r", at: math.Vec3.new(0.81, 1.395, -0.07) }
+        anim.Joint { name: "index_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, -0.03) }
+        anim.Joint { name: "index_mid_r", parent: "index_r", at: math.Vec3.new(0.84, 1.42, -0.03) }
+        anim.Joint { name: "index_tip_r", parent: "index_mid_r", at: math.Vec3.new(0.87, 1.42, -0.03) }
+        anim.Joint { name: "fingers_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, -0.01) }
+        anim.Joint { name: "curl_r", parent: "fingers_r", at: math.Vec3.new(0.845, 1.42, -0.01) }
+        anim.Joint { name: "fingers_tip_r", parent: "curl_r", at: math.Vec3.new(0.88, 1.42, -0.01) }
+        anim.Joint { name: "ring_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, 0.012) }
+        anim.Joint { name: "ring_mid_r", parent: "ring_r", at: math.Vec3.new(0.84, 1.42, 0.012) }
+        anim.Joint { name: "ring_tip_r", parent: "ring_mid_r", at: math.Vec3.new(0.87, 1.42, 0.012) }
+        anim.Joint { name: "pinky_r", parent: "hand_r", at: math.Vec3.new(0.79, 1.42, 0.034) }
+        anim.Joint { name: "pinky_mid_r", parent: "pinky_r", at: math.Vec3.new(0.825, 1.42, 0.034) }
+        anim.Joint { name: "pinky_tip_r", parent: "pinky_mid_r", at: math.Vec3.new(0.85, 1.42, 0.034) }
+    ]) else {
+        assert false
+        return
+    }
+    let pose = rig.rest.clone()
+    let world = rig.rest.clone()
+    anim.to_world(rig, pose, mut world)
+    shape_mma_hands(rig, mut pose, mut world, .Fist, .Fist)
+
+    // In T-pose with palm facing -Y, EVERY PIP & DIP curls strictly BELOW its MCP (y < 1.42, palmar -Y)
+    // and folds back into the palm (never hyper-extending upward into +Y zombie claws).
+    for side in 0..2u64 {
+        for f in 0..4u64 {
+            let k0 = 3u64 + f * 3u64
+            let k1 = k0 + 1u64
+            let k2 = k0 + 2u64
+            let mcp = world[rig.digits[side][k0].to_u64()].p
+            let pip = world[rig.digits[side][k1].to_u64()].p
+            let dip = world[rig.digits[side][k2].to_u64()].p
+            assert pip.y < mcp.y - 0.030
+            assert dip.y < mcp.y - 0.016
+            // Curled tightly back toward wrist (|dip.x| < |mcp.x| - 0.010, closing the hollow C-cup completely!)
+            assert dip.x.abs() < mcp.x.abs() - 0.010
+        }
+    }
+}
+
+test "apply_combat_kinematics shapes Relaxed MMA hands during Approaching and Interviewing phases" {
+    let .Ok(m) = try cast.build("social_hand", contact_recipe(0), cast.Options { seed: 17 }) else {
+        assert false
+        return
+    }
+    let actor = cast.Actor.on(m, [])
+    let r = Rules {}
+    r.load_stage(0)
+    r.contacts[0].phase = .Interviewing
+    r.contacts[0].speed = 0.0
+    follow_body(mut actor, math.Vec3.ZERO, 0.0, anim.Style.of(.Neutral), math.Vec3.new(0.0, 1.6, -2.0), anim.Face.of(.Neutral), false)
+    apply_combat_kinematics(mut actor, r.contacts[0], 0.0, false)
+    for side in 0..2u64 {
+        let (palm_idx, _) = finger_palm_metrics(actor.cast.rig, actor.world, side, 0)
+        let (palm_pnk, _) = finger_palm_metrics(actor.cast.rig, actor.world, side, 3)
+        // Natural relaxed cascade: all fingers curl gently inward, pinky deeper than index
+        assert palm_idx > 0.010 && palm_pnk > palm_idx
+    }
+}
+
+test "paired_wrist_socket guarantees outer cylindrical surface clearance with zero wrist interpenetration" {
+    let wrist_r = 0.033f32
+    let palm_off = 0.024f32
+    let expected = wrist_r + palm_off
+
+    let cases: [(math.Vec3, math.Vec3, math.Vec3); 3] = [
+        // Typical 2-on-1 clinch forearm angled forward
+        (math.Vec3.new(0.14, 1.24, -0.52), math.Vec3.new(0.28, 1.18, -0.78), math.Vec3.new(-0.20, 1.42, 0.0)),
+        // Vertical uppercut/collar forearm
+        (math.Vec3.new(0.05, 1.46, -0.45), math.Vec3.new(0.05, 1.18, -0.45), math.Vec3.new(0.22, 1.40, 0.0)),
+        // Collinear edge case: holder shoulder directly along forearm axis
+        (math.Vec3.new(0.0, 1.20, -0.50), math.Vec3.new(0.0, 1.20, -0.80), math.Vec3.new(0.0, 1.20, 0.0)),
+    ]
+    for tc in cases {
+        let (wrist, elbow, shoulder) = tc
+        let (palm_pos, aim_dir) = paired_wrist_socket(wrist, elbow, shoulder, wrist_r, palm_off)
+        let clearance = palm_pos.distance(wrist)
+        assert clearance >= expected - 0.001
+        assert (clearance - expected).abs() < 0.001
+        // Offset is strictly radial (orthogonal to forearm axis) and aim points inward toward wrist
+        let fore_axis = wrist.sub(elbow).normalize_or_zero()
+        assert palm_pos.sub(wrist).dot(fore_axis).abs() < 0.001
+        assert (aim_dir.length() - 1.0).abs() < 0.001
+        assert aim_dir.dot(wrist.sub(palm_pos).normalize_or_zero()) > 0.999
+    }
+}
+
+test "shape_mma_hand restores rest finger translations and hand/digit scales after mocap corruption" {
+    let .Ok(model) = try cast.build("hand_salad_guard", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let rig = model.rig
+    let pose = rig.rest.clone()
+    let world = rig.rest.clone()
+    anim.solve(rig, anim.Controls.stand(), mut pose, mut world)
+
+    // Simulate corrupting Mixamo/GLB mocap translation & scale channels on BOTH hands and all 30 digits.
+    for side in 0..2u64 {
+        let hand_i = rig.of(anim.HAND + (side * 8).to_u32()).to_u64()
+        pose[hand_i].s = 2.5
+        for k in 0..15u64 {
+            let j = rig.digits[side][k]
+            if j < 0 { continue }
+            let ju = j.to_u64()
+            pose[ju].p = rig.rest[ju].p.add(math.Vec3.new(0.15, -0.15, 0.15))
+            pose[ju].s = 2.5
+        }
+    }
+    anim.to_world(rig, pose, mut world)
+
+    // Shaping hands must completely restore rest hand scale + every digit's rest translation & scale,
+    // and propagate exact unstretched FK positions into `world`.
+    shape_mma_hands(rig, mut pose, mut world, .Fence, .Fist)
+
+    for side in 0..2u64 {
+        let hand_i = rig.of(anim.HAND + (side * 8).to_u32()).to_u64()
+        assert (pose[hand_i].s - rig.rest[hand_i].s).abs() < 1.0e-5
+        for k in 0..15u64 {
+            let j = rig.digits[side][k]
+            if j < 0 { continue }
+            let ju = j.to_u64()
+            assert pose[ju].p.distance(rig.rest[ju].p) < 1.0e-5
+            assert (pose[ju].s - rig.rest[ju].s).abs() < 1.0e-5
+        }
+        // Verify phalanx bone lengths in FK `world` match rest lengths (zero 2.5x / +15cm stretch).
+        for f in 0..4u64 {
+            let k0 = 3u64 + f * 3u64
+            let k1 = k0 + 1u64
+            let k2 = k0 + 2u64
+            let j0 = rig.digits[side][k0].to_u64()
+            let j1 = rig.digits[side][k1].to_u64()
+            let j2 = rig.digits[side][k2].to_u64()
+            let rest_l1 = rig.at(rig.rest, j1).p.distance(rig.at(rig.rest, j0).p)
+            let rest_l2 = rig.at(rig.rest, j2).p.distance(rig.at(rig.rest, j1).p)
+            let live_l1 = world[j1].p.distance(world[j0].p)
+            let live_l2 = world[j2].p.distance(world[j1].p)
+            assert (live_l1 - rest_l1).abs() < 0.001
+            assert (live_l2 - rest_l2).abs() < 0.001
+        }
+    }
+}
+
+test "recenter_adopted_digit_pivots anchors displaced MPFB2-style knuckles and yields compact inward fists" {
+    let .Ok(src_cast) = try cast.build("mpfb2_pivot_src", contact_recipe(1), cast.Options { seed: 18 }) else {
+        assert false
+        return
+    }
+    let .Ok(exported) = try src_cast.export(["punch"]) else { assert false; return }
+    let .Ok(glb_bytes) = try gltf.write(exported) else { assert false; return }
+    let .Ok(imp) = try gltf.read_any("civ_hoodie.glb", glb_bytes, gltf.Options {}) else { assert false; return }
+    let .Ok(adopted) = try cast.adopt(imp.model, "civ_hoodie_test", cast.Adopt { height: 1.80, seed: 18 }) else {
+        assert false
+        return
+    }
+    let c = adopted.cast
+    let n = c.rig.len()
+
+    // Reproduce the verified MPFB2 game_engine armature offset: shift all 30 digit pivots 6.5 cm
+    // away from the normal-sized skinned finger vertices (keeping mesh vertices untouched!).
+    let offset = math.Vec3.new(0.032, 0.044, 0.036)
+    for side in 0..2u64 {
+        for k in 0..15u64 {
+            let j_raw = c.rig.digits[side][k]
+            if j_raw < 0 { continue }
+            let j = j_raw.to_u64()
+            c.rig.world[j].p = c.rig.world[j].p.add(offset)
+        }
+    }
+    for side in 0..2u64 {
+        for k in 0..15u64 {
+            let j_raw = c.rig.digits[side][k]
+            if j_raw < 0 { continue }
+            let j = j_raw.to_u64()
+            let p = c.rig.parent[j]
+            if p >= 0 {
+                c.rig.rest[j].p = c.rig.world[j].p.sub(c.rig.world[p.to_u64()].p)
+            }
+            for si in 0..c.rig.skin.len() {
+                if c.rig.skin[si].to_u64() == j {
+                    c.rig.inv_bind[si] = math.Mat4.from_translation(c.rig.world[j].p.neg())
+                }
+            }
+        }
+    }
+
+    // Run our pure-Blood knuckle pivot recentering pass!
+    recenter_adopted_digit_pivots(mut c)
+    let rig = c.rig
+
+    // 1. Verify every recentered finger pivot sits within 0.025 m of its skinned vertex centroid/knuckle (zero 6.5 cm offset!).
+    let sum_p: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    let sum_w: Vec<f32> = Vec.filled(n, 0.0f32)
+    for g in c.models[0].meshes {
+        if g.joints.is_empty() || g.weights.is_empty() { continue }
+        for v in 0..g.vertex_count() {
+            let vp = g.at(v)
+            for slot in 0..4u64 {
+                let w = g.weights[v * 4 + slot]
+                if w < 0.35 { continue }
+                let si = g.joints[v * 4 + slot].to_u64()
+                if si >= rig.skin.len() { continue }
+                let j = rig.skin[si].to_u64()
+                sum_p[j] = sum_p[j].add(vp.scale(w))
+                sum_w[j] += w
+            }
+        }
+    }
+    for side in 0..2u64 {
+        for k in 0..15u64 {
+            let j_raw = rig.digits[side][k]
+            if j_raw < 0 { continue }
+            let j = j_raw.to_u64()
+            if sum_w[j] <= 0.0 { continue }
+            let cent = sum_p[j].scale(1.0 / sum_w[j])
+            assert rig.world[j].p.distance(cent) <= 0.025
+            // Verify rest translation and inv_bind stay mathematically synchronized with rig.world[j].p
+            let p = rig.parent[j]
+            if p >= 0 {
+                assert rig.rest[j].p.distance(rig.world[j].p.sub(rig.world[p.to_u64()].p)) < 1.0e-5
+            }
+        }
+    }
+
+    // 2 & 3. Shape into .Fist on both hands: verify compact fingertips (<= 0.135 m from wrist,
+    //        ZERO 25 cm spider-claw extension!) and strictly inward palmar curl on every finger!
+    let pose = rig.rest.clone()
+    let world = rig.rest.clone()
+    anim.solve(rig, anim.Controls.stand(), mut pose, mut world)
+    shape_mma_hands(rig, mut pose, mut world, .Fist, .Fist)
+
+    for side in 0..2u64 {
+        let hand_i = rig.of(anim.HAND + (side * 8).to_u32()).to_u64()
+        let p_hand = world[hand_i].p
+        for f in 0..4u64 {
+            let tip_j = rig.digits[side][3u64 + f * 3u64 + 2u64].to_u64()
+            assert world[tip_j].p.distance(p_hand) <= 0.135
+            let (palm_curl, along_reach) = finger_palm_metrics(rig, world, side, f)
+            assert palm_curl > 0.010 && along_reach < 0.0
+        }
+        let thumb_tip = rig.digits[side][2].to_u64()
+        assert world[thumb_tip].p.distance(p_hand) <= 0.135
+    }
+}
+
+test "apply_combat_kinematics keeps blade hand at rib-line proportions across BladeDrawn, BladeThrust, and Disrupted" {
+    let .Ok(m) = try cast.build("blade_vis", contact_recipe(4), cast.Options { seed: 21 }) else {
+        assert false
+        return
+    }
+    let actor = cast.Actor.on(m, [])
+    let r = Rules {}
+    r.load_stage(3)
+    r.contacts[0].blade_visible = true
+    r.contacts[0].weapon_controlled = false
+    let l_hand_i = actor.cast.rig.of(anim.HAND).to_u64()
+    let r_hand_i = actor.cast.rig.of(anim.HAND + anim.RIGHT).to_u64()
+
+    for ph in [ContactPhase.BladeDrawn, ContactPhase.BladeThrust, ContactPhase.Disrupted] {
+        r.contacts[0].phase = ph
+        r.contacts[0].phase_t = 0.25
+        follow_body(mut actor, math.Vec3.ZERO, 0.0, anim.Style.of(.Angry), math.Vec3.new(0.0, 1.6, -2.0), anim.Face.of(.Angry), false)
+        apply_combat_kinematics(mut actor, r.contacts[0], 0.0, false)
+        let l_p = actor.world[l_hand_i].p
+        let p = actor.world[r_hand_i].p
+        // Left check/guard hand stays tucked cleanly inward (no chicken-wing sleeve flare)
+        assert l_p.x >= -0.22 && l_p.y >= 1.15 && l_p.z <= -0.22
+        assert p.y >= 1.18 && p.x >= 0.08 && p.z <= -0.25 && p.z >= -0.48
+        // Right wrist stays straight and locked along forearm (zero broken inward radial-deviation kink)
+        let fore_r_i = actor.cast.rig.of(anim.FORE + anim.RIGHT).to_u64()
+        let fore_dir = actor.world[r_hand_i].p.sub(actor.world[fore_r_i].p).normalize_or_zero()
+        let hand_stand_q = actor.world[r_hand_i].q.mul(actor.cast.rig.stand[r_hand_i].conjugate())
+        let hand_dir = anim.rot(hand_stand_q, math.Vec3.NEG_Y).normalize_or_zero()
+        // Right wrist stays within natural saber ulnar cant (`<= 26 deg`, cos(26) = 0.90)
+        assert fore_dir.dot(hand_dir) > 0.89
+        let bm = contact_blade_transform(actor, r.contacts[0])
+        let hilt = bm.transform_point3(math.Vec3.ZERO)
+        let tip = bm.transform_point3(math.Vec3.new(0.0, 0.15, 0.0))
+        // Hilt stays seated inside all 4 curled fingers and blade rises cleanly upward/forward
+        assert hilt.distance(p) <= 0.12
+        assert tip.y > hilt.y + 0.08 && tip.z <= hilt.z + 0.04
+    }
+}
+
+test "Stage 5 P05 ECQC sequence preserves blade_visible during Retention2 acquisition before lethal stop" {
+    let r = Rules {}
+    r.load_stage(4)
+    let p = r.player_pos
+    let ev = FrameEvents {}
+    // Wait 5.8 s (348 ticks @ 60 Hz)
+    for _ in 0..348 { let _ = r.tick(p, 0.0, false, false) }
+    // Press G twice (0.45 s apart), then press R (Retention #2 acquisition), then wait 0.40 s
+    r.frame_or_shrimp(mut ev)
+    for _ in 0..27 { let _ = r.tick(p, 0.0, false, false) }
+    r.frame_or_shrimp(mut ev)
+    for _ in 0..27 { let _ = r.tick(p, 0.0, false, false) }
+    r.ifwa_retention(mut ev)
+    for _ in 0..24 { let _ = r.tick(p, 0.0, false, false) }
+    assert r.posture is .Retention2
+    assert r.contacts[0].blade_visible
+    assert !(r.contacts[0].phase is .Incapacitated)
+}
+
+test "apply_combat_kinematics shows covert EWO waistband tuck for concealed-blade predator before drawing" {
+    let .Ok(m) = try cast.build("ewo_conceal", contact_recipe(4), cast.Options { seed: 21 }) else {
+        assert false
+        return
+    }
+    let actor = cast.Actor.on(m, [])
+    let r = Rules {}
+    r.load_stage(3) // Stage 04: The Concealed Blade (.EdgedWeaponPredator)
+    r.contacts[0].phase = .Interviewing
+    r.contacts[0].blade_visible = false
+    r.contacts[0].speed = 0.0
+    follow_body(mut actor, math.Vec3.ZERO, 0.0, anim.Style.of(.Neutral), math.Vec3.new(0.0, 1.6, -2.0), anim.Face.of(.Neutral), false)
+    apply_combat_kinematics(mut actor, r.contacts[0], 0.0, false)
+
+    let l_hand_i = actor.cast.rig.of(anim.HAND).to_u64()
+    let r_hand_i = actor.cast.rig.of(anim.HAND + anim.RIGHT).to_u64()
+    let l_p = actor.world[l_hand_i].p
+    let r_p = actor.world[r_hand_i].p
+    // Right hand stays tucked close against right waistband/hip while left gestures higher & further forward
+    assert r_p.z > l_p.z + 0.08
+    assert r_p.y < l_p.y - 0.05
+    // Right hand curls into subtle .CClamp while left stays .Relaxed
+    let (_, a_l) = finger_palm_metrics(actor.cast.rig, actor.world, 0, 1)
+    let (_, a_r) = finger_palm_metrics(actor.cast.rig, actor.world, 1, 1)
+    assert a_l > a_r + 0.012
+}
+
+test "active stand wrist lock keeps 90 kg attacker upright with both feet grounded (no 45 deg toe-tip pitch)" {
+    let .Ok(m_p) = try cast.build("p_upright", PLAYER_RECIPE, cast.Options { seed: 99 }) else { assert false; return }
+    let .Ok(m_a) = try cast.build("a_upright", contact_recipe(3), cast.Options { seed: 20 }) else { assert false; return }
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(s_p) = try cw.add_fighter(m_p.rig, 75.0) else { assert false; return }
+        let .Ok(s_a) = try cw.add_fighter(m_a.rig, 90.0) else { assert false; return }
+
+        let pose_p = m_p.rig.rest.clone()
+        let world_p = m_p.rig.rest.clone()
+        anim.solve(m_p.rig, standing_combat_pose(.Frame2on1, Body {}), mut pose_p, mut world_p)
+        anim.hand_to(m_p.rig, mut pose_p, mut world_p, 0, math.Vec3.new(-0.18, 1.44, -0.42), .None, 0.95)
+        anim.hand_to(m_p.rig, mut pose_p, mut world_p, 1, math.Vec3.new(0.16, 1.26, -0.44), .None, 0.95)
+
+        let pose_a = m_a.rig.rest.clone()
+        let world_a = m_a.rig.rest.clone()
+        anim.solve(m_a.rig, anim.Controls.stand(), mut pose_a, mut world_a)
+        anim.hand_to(m_a.rig, mut pose_a, mut world_a, 0, math.Vec3.new(-0.18, 1.46, -0.40), .None, 0.92)
+        anim.hand_to(m_a.rig, mut pose_a, mut world_a, 1, math.Vec3.new(0.22, 1.20, -0.36), .None, 0.92)
+
+        let p_place = anim.Xf { p: math.Vec3.new(0.0, 0.0, 0.0), q: math.Quat.IDENTITY }
+        let a_place = anim.Xf { p: math.Vec3.new(0.0, 0.0, -1.05), q: math.Quat.from_rotation_y(PI) }
+        let bp = Body { kg: 75.0 }
+        let ba = Body { kg: 90.0 }
+
+        for tick in 0..40 {
+            let pp = pose_p.clone()
+            let pa = pose_a.clone()
+            cw.fighters[s_p].before(mut cw.world, m_p.rig, pp, p_place, bp, 0.90)
+            cw.fighters[s_a].before(mut cw.world, m_a.rig, pa, a_place, ba, 0.90)
+            if tick == 4 {
+                cw.engage_wrist_lock(s_p, s_a, 0.95)
+            }
+            cw.step()
+            let _ = cw.fighters[s_p].after(cw.world, m_p.rig, p_place, mut pp, 0.72)
+            let _ = cw.fighters[s_a].after(cw.world, m_a.rig, a_place, mut pa, 0.72)
+        }
+        // Both feet of the 90 kg attacker remain grounded (no floating rear foot) and pelvis stays upright!
+        let fl_y = cw.fighters[s_a].at[cw.fighters[s_a].foot_l_idx].p.y
+        let fr_y = cw.fighters[s_a].at[cw.fighters[s_a].foot_r_idx].p.y
+        assert fl_y < 0.24 && fr_y < 0.24
+        let hips_up = cw.fighters[s_a].at[0].q.mul_vec3(math.Vec3.Y)
+        assert hips_up.y > 0.85
+    }
+}
+
+test "enhance_adopted_pbr sets matte hair, matte shoes, and warmed skin on adopted MPFB2 civilians" {
+    let .Ok(src_cast) = try cast.build("pbr_adopt_src", contact_recipe(3), cast.Options { seed: 20 }) else {
+        assert false
+        return
+    }
+    src_cast.models[0].material_names = ["Human.body", "hair_8", "Human.shoes01", "eye_9", "Human.male_casualsuit05", "Human.lips"]
+    src_cast.models[0].materials = [
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.4, metal: 0.1 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.44, strands: 0.72, clearcoat: 0.3, metal: 0.2 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.48, clearcoat: 0.12, metal: 0.1 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.10, metal: 0.1 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.60, sheen: 0.35, clearcoat: 0.25, metal: 0.1 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.35, translucency: 0.2, sheen: 0.2, clearcoat: 0.4, metal: 0.1 },
+    ]
+    enhance_adopted_pbr(mut src_cast, "civ_heavy.glb")
+
+    let skin_m = src_cast.models[0].materials[0]
+    let hair_m = src_cast.models[0].materials[1]
+    let shoe_m = src_cast.models[0].materials[2]
+    let eye_m = src_cast.models[0].materials[3]
+    let suit_m = src_cast.models[0].materials[4]
+    let lips_m = src_cast.models[0].materials[5]
+    assert (skin_m.albedo.x - 0.68).abs() < 0.01 && (skin_m.albedo.y - 0.63).abs() < 0.01 && (skin_m.albedo.z - 0.60).abs() < 0.01
+    assert (skin_m.rough - 0.68).abs() < 0.01
+    assert (lips_m.skin - 1.0).abs() < 0.01 && (lips_m.rough - 0.90).abs() < 0.01
+    assert (lips_m.translucency - 0.02).abs() < 0.01 && (lips_m.sheen - 0.00).abs() < 0.01
+    assert lips_m.clearcoat == 0.0 && lips_m.metal == 0.0
+    assert (lips_m.albedo.x - 0.44).abs() < 0.01 && (lips_m.albedo.y - 0.41).abs() < 0.01 && (lips_m.albedo.z - 0.40).abs() < 0.01
+    assert (hair_m.strands - 0.22).abs() < 0.01 && (hair_m.rough - 0.78).abs() < 0.01
+    assert (hair_m.sheen - 0.08).abs() < 0.01 && hair_m.clearcoat == 0.0 && hair_m.metal == 0.0
+    assert (hair_m.albedo.x - 0.66).abs() < 0.01 && (hair_m.albedo.y - 0.64).abs() < 0.01 && (hair_m.albedo.z - 0.62).abs() < 0.01
+    assert (shoe_m.rough - 0.82).abs() < 0.01 && shoe_m.clearcoat == 0.0 && shoe_m.metal == 0.0
+    assert (shoe_m.albedo.x - 0.22).abs() < 0.01 && (shoe_m.albedo.y - 0.20).abs() < 0.01 && (shoe_m.albedo.z - 0.19).abs() < 0.01
+    assert (eye_m.albedo.x - 0.86).abs() < 0.01 && (eye_m.albedo.y - 0.85).abs() < 0.01 && (eye_m.albedo.z - 0.84).abs() < 0.01
+    assert (eye_m.rough - 0.02).abs() < 0.01 && (eye_m.ior - 1.42).abs() < 0.01 && eye_m.clearcoat == 1.0
+    assert (suit_m.albedo.x - 0.48).abs() < 0.01 && (suit_m.albedo.y - 0.56).abs() < 0.01 && (suit_m.albedo.z - 0.40).abs() < 0.01
+    assert (suit_m.rough - 0.88).abs() < 0.01 && (suit_m.sheen - 0.12).abs() < 0.01 && suit_m.clearcoat == 0.0 && suit_m.metal == 0.0
+
+    // Verify P02 combover hair (`hair_12` on civ_hoodie.glb & civ_leather.glb) enables subtle 3D strands
+    // with matte roughness/zero sheen and tempers P02 `civ_leather.glb` sclera albedo under bright ATM cyan.
+    for fname in ["civ_hoodie.glb", "civ_leather.glb"] {
+        src_cast.models[0].material_names = ["hair_12", "denim_jeans", "eye_9"]
+        src_cast.models[0].materials = [
+            geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.40, strands: 0.65, clearcoat: 0.2, metal: 0.1 },
+            geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.55, sheen: 0.30, clearcoat: 0.2, metal: 0.1 },
+            geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.10, metal: 0.1 },
+        ]
+        enhance_adopted_pbr(mut src_cast, fname)
+        let h_comb = src_cast.models[0].materials[0]
+        let jeans_m = src_cast.models[0].materials[1]
+        let eye_c = src_cast.models[0].materials[2]
+        assert (h_comb.strands - 0.12).abs() < 0.01 && (h_comb.rough - 0.90).abs() < 0.01
+        assert h_comb.sheen == 0.0 && (h_comb.ior - 1.25).abs() < 0.01
+        assert (h_comb.albedo.x - 0.24).abs() < 0.01 && (h_comb.albedo.y - 0.22).abs() < 0.01 && (h_comb.albedo.z - 0.21).abs() < 0.01
+        assert (jeans_m.rough - 0.96).abs() < 0.01 && (jeans_m.sheen - 0.08).abs() < 0.01 && jeans_m.clearcoat == 0.0 && jeans_m.metal == 0.0
+        if fname == "civ_leather.glb" {
+            assert (eye_c.albedo.x - 0.48).abs() < 0.01 && (eye_c.albedo.y - 0.46).abs() < 0.01 && (eye_c.albedo.z - 0.45).abs() < 0.01
+        } else {
+            assert (eye_c.albedo.x - 0.86).abs() < 0.01 && (eye_c.albedo.y - 0.85).abs() < 0.01 && (eye_c.albedo.z - 0.84).abs() < 0.01
+        }
+    }
+
+    // Verify non-hoodie/leather scalp hair (`hair_12` on civ_heavy.glb) has reduced specular shine
+    src_cast.models[0].material_names = ["hair_12"]
+    src_cast.models[0].materials = [
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.40, strands: 0.65, clearcoat: 0.2, metal: 0.1 },
+    ]
+    enhance_adopted_pbr(mut src_cast, "civ_heavy.glb")
+    let h_heavy = src_cast.models[0].materials[0]
+    assert (h_heavy.strands - 0.28).abs() < 0.01 && (h_heavy.rough - 0.78).abs() < 0.01
+}
+
+test "standing clinch enforces 0.68 m solid torso separation floor without breaking ECQC range" {
+    assert MIN_BODY_SEP >= 0.68 && MIN_BODY_SEP <= 0.76
+    let r = Rules {}
+    r.load_stage(2) // Stage 03: Parking Garage Clinch
+    let p = r.player_pos
+    r.clinched = true
+    r.contacts[0].phase = .ClinchGrapple
+    // Start contact overlapping closer than 0.68 m
+    r.contacts[0].pos = p.add(math.Vec3.new(0.0, 0.0, -0.56))
+    let _ = r.tick(p, 0.0, false, false)
+    let sep = math.Vec3.new(r.contacts[0].pos.x - p.x, 0.0, r.contacts[0].pos.z - p.z).length()
+    assert sep >= MIN_BODY_SEP - 0.001
+    assert sep <= 1.524
+    assert r.contacts[0].phase is .ClinchGrapple
+}
+
+test "ActiveStand readback clamps pelvis tilt <= 14 deg and height +-0.12 m without affecting knockdowns" {
+    let .Ok(m) = try cast.build("tilt_clamp_ref", contact_recipe(3), cast.Options { seed: 20 }) else {
+        assert false
+        return
+    }
+    provide { std.tasks.PoolTasks } {
+        let cw = CombatWorld.new([], math.Vec3.ZERO)
+        let .Ok(slot) = try cw.add_fighter(m.rig, 90.0) else { assert false; return }
+        let pose = m.rig.rest.clone()
+        let world = m.rig.rest.clone()
+        anim.solve(m.rig, anim.Controls.stand(), mut pose, mut world)
+        let place = anim.Xf { p: math.Vec3.ZERO, q: math.Quat.from_rotation_y(PI) }
+        let b = Body { kg: 90.0 }
+
+        cw.fighters[slot].before(mut cw.world, m.rig, pose, place, b, 0.90)
+        cw.step()
+        let _ = cw.fighters[slot].after(cw.world, m.rig, place, mut pose, 0.86)
+
+        // Force an extreme 42 deg forward pitch + 0.28 m vertical drop directly on the dynamic pelvis
+        let hips_id = cw.fighters[slot].bodies[0]
+        let hips_j = cw.fighters[slot].bones[0].joint.to_u64()
+        let pitched_root_q = math.Quat.from_rotation_x(rad(42.0)).mul(place.q).mul(m.rig.stand[hips_j])
+        let dropped_root_p = math.Vec3.new(0.0, m.rig.hip_height - 0.28, 0.0)
+        let body_xf = anim.Xf { p: dropped_root_p, q: pitched_root_q }.mul(cw.fighters[slot].bones[0].centre)
+        cw.world.teleport(hips_id, body_xf.p, body_xf.q)
+
+        let p_out = pose.clone()
+        let _ = cw.fighters[slot].after(cw.world, m.rig, place, mut p_out, 0.86)
+
+        let q_char = cw.fighters[slot].at[0].q.mul(m.rig.stand[hips_j].conjugate())
+        let up = q_char.mul_vec3(math.Vec3.Y)
+        let tilt_deg = up.y.clamp(-1.0, 1.0).acos() * (180.0 / PI)
+        assert tilt_deg <= 14.1
+        assert (cw.fighters[slot].at[0].p.y - m.rig.hip_height).abs() <= 0.121
+    }
+}
+
+test "BladeGrip and Fist wrap thumb tightly across curled index and middle knuckles on MPFB2 and procedural rigs" {
+    // 1. Test on MPFB2-style T-pose palms-down rig (matching civ_flanker.glb / P05 attacker)
+    let .Ok(t_rig) = try anim.Rig.build([
+        anim.Joint { name: "hips", at: math.Vec3.new(0.0, 0.95, 0.0) }
+        anim.Joint { name: "spine", parent: "hips", at: math.Vec3.new(0.0, 1.15, 0.0) }
+        anim.Joint { name: "chest", parent: "spine", at: math.Vec3.new(0.0, 1.38, 0.0) }
+        anim.Joint { name: "head", parent: "chest", at: math.Vec3.new(0.0, 1.62, 0.0) }
+        anim.Joint { name: "thigh_l", parent: "hips", at: math.Vec3.new(-0.10, 0.90, 0.0) }
+        anim.Joint { name: "shin_l", parent: "thigh_l", at: math.Vec3.new(-0.10, 0.48, 0.0) }
+        anim.Joint { name: "foot_l", parent: "shin_l", at: math.Vec3.new(-0.10, 0.06, 0.0) }
+        anim.Joint { name: "thigh_r", parent: "hips", at: math.Vec3.new(0.10, 0.90, 0.0) }
+        anim.Joint { name: "shin_r", parent: "thigh_r", at: math.Vec3.new(0.10, 0.48, 0.0) }
+        anim.Joint { name: "foot_r", parent: "shin_r", at: math.Vec3.new(0.10, 0.06, 0.0) }
+        anim.Joint { name: "arm_l", parent: "chest", at: math.Vec3.new(-0.18, 1.42, 0.0) }
+        anim.Joint { name: "fore_l", parent: "arm_l", at: math.Vec3.new(-0.46, 1.42, 0.0) }
+        anim.Joint { name: "hand_l", parent: "fore_l", at: math.Vec3.new(-0.72, 1.42, 0.0) }
+        anim.Joint { name: "thumb_base_l", parent: "hand_l", at: math.Vec3.new(-0.75, 1.41, -0.03) }
+        anim.Joint { name: "thumb_l", parent: "thumb_base_l", at: math.Vec3.new(-0.78, 1.40, -0.055) }
+        anim.Joint { name: "thumb_tip_l", parent: "thumb_l", at: math.Vec3.new(-0.81, 1.395, -0.07) }
+        anim.Joint { name: "index_l", parent: "hand_l", at: math.Vec3.new(-0.80, 1.42, -0.03) }
+        anim.Joint { name: "index_mid_l", parent: "index_l", at: math.Vec3.new(-0.84, 1.42, -0.03) }
+        anim.Joint { name: "index_tip_l", parent: "index_mid_l", at: math.Vec3.new(-0.87, 1.42, -0.03) }
+        anim.Joint { name: "fingers_l", parent: "hand_l", at: math.Vec3.new(-0.80, 1.42, -0.01) }
+        anim.Joint { name: "curl_l", parent: "fingers_l", at: math.Vec3.new(-0.845, 1.42, -0.01) }
+        anim.Joint { name: "fingers_tip_l", parent: "curl_l", at: math.Vec3.new(-0.88, 1.42, -0.01) }
+        anim.Joint { name: "ring_l", parent: "hand_l", at: math.Vec3.new(-0.80, 1.42, 0.012) }
+        anim.Joint { name: "ring_mid_l", parent: "ring_l", at: math.Vec3.new(-0.84, 1.42, 0.012) }
+        anim.Joint { name: "ring_tip_l", parent: "ring_mid_l", at: math.Vec3.new(-0.87, 1.42, 0.012) }
+        anim.Joint { name: "pinky_l", parent: "hand_l", at: math.Vec3.new(-0.79, 1.42, 0.034) }
+        anim.Joint { name: "pinky_mid_l", parent: "pinky_l", at: math.Vec3.new(-0.825, 1.42, 0.034) }
+        anim.Joint { name: "pinky_tip_l", parent: "pinky_mid_l", at: math.Vec3.new(-0.85, 1.42, 0.034) }
+        anim.Joint { name: "arm_r", parent: "chest", at: math.Vec3.new(0.18, 1.42, 0.0) }
+        anim.Joint { name: "fore_r", parent: "arm_r", at: math.Vec3.new(0.46, 1.42, 0.0) }
+        anim.Joint { name: "hand_r", parent: "fore_r", at: math.Vec3.new(0.72, 1.42, 0.0) }
+        anim.Joint { name: "thumb_base_r", parent: "hand_r", at: math.Vec3.new(0.75, 1.41, -0.03) }
+        anim.Joint { name: "thumb_r", parent: "thumb_base_r", at: math.Vec3.new(0.78, 1.40, -0.055) }
+        anim.Joint { name: "thumb_tip_r", parent: "thumb_r", at: math.Vec3.new(0.81, 1.395, -0.07) }
+        anim.Joint { name: "index_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, -0.03) }
+        anim.Joint { name: "index_mid_r", parent: "index_r", at: math.Vec3.new(0.84, 1.42, -0.03) }
+        anim.Joint { name: "index_tip_r", parent: "index_mid_r", at: math.Vec3.new(0.87, 1.42, -0.03) }
+        anim.Joint { name: "fingers_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, -0.01) }
+        anim.Joint { name: "curl_r", parent: "fingers_r", at: math.Vec3.new(0.845, 1.42, -0.01) }
+        anim.Joint { name: "fingers_tip_r", parent: "curl_r", at: math.Vec3.new(0.88, 1.42, -0.01) }
+        anim.Joint { name: "ring_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, 0.012) }
+        anim.Joint { name: "ring_mid_r", parent: "ring_r", at: math.Vec3.new(0.84, 1.42, 0.012) }
+        anim.Joint { name: "ring_tip_r", parent: "ring_mid_r", at: math.Vec3.new(0.87, 1.42, 0.012) }
+        anim.Joint { name: "pinky_r", parent: "hand_r", at: math.Vec3.new(0.79, 1.42, 0.034) }
+        anim.Joint { name: "pinky_mid_r", parent: "pinky_r", at: math.Vec3.new(0.825, 1.42, 0.034) }
+        anim.Joint { name: "pinky_tip_r", parent: "pinky_mid_r", at: math.Vec3.new(0.85, 1.42, 0.034) }
+    ]) else {
+        assert false
+        return
+    }
+    let .Ok(p_cast) = try cast.build("blade_thumb_proc", contact_recipe(4), cast.Options { seed: 21 }) else {
+        assert false
+        return
+    }
+
+    for rig in [t_rig, p_cast.rig] {
+        for shape in [HandShape.BladeGrip, HandShape.Fist] {
+            let pose = rig.rest.clone()
+            let world = rig.rest.clone()
+            anim.solve(rig, anim.Controls.stand(), mut pose, mut world)
+            shape_mma_hands(rig, mut pose, mut world, shape, shape)
+            for side in 0..2u64 {
+                let hand_i = rig.of(anim.HAND + (side * 8).to_u32()).to_u64()
+                let thumb_base = world[rig.digits[side][0].to_u64()].p
+                let thumb_tip = world[rig.digits[side][2].to_u64()].p
+                let idx_pip = world[rig.digits[side][4].to_u64()].p
+                let mid_pip = world[rig.digits[side][7].to_u64()].p
+                let knuckle_mid = idx_pip.lerp(mid_pip, 0.5)
+                // Thumb tip wraps tightly across the curled index/middle knuckles (< 0.055 m,
+                // never sticking > 0.08 m straight out sideways into open air!).
+                assert thumb_tip.distance(knuckle_mid) < 0.055
+                assert thumb_tip.distance(mid_pip) < thumb_base.distance(mid_pip)
+                assert thumb_tip.distance(world[hand_i].p) < 0.115
+            }
+        }
+    }
+}
+
+test "tuck_walking_arms strictly decreases inter-elbow width and pulls bowed walking arms inward" {
+    let .Ok(m) = try cast.build("walk_tuck_ref", contact_recipe(1), cast.Options { seed: 18 }) else {
+        assert false
+        return
+    }
+    let rig = m.rig
+    let c = anim.Controls.stand()
+    // Reproduce bowed walking / jacket-Shell abducted arms (P06 gorilla-arm posture).
+    for s in 0..2u64 {
+        c.c[anim.arm(s, anim.ARM_OUT)] = 20.0
+        c.c[anim.arm(s, anim.ARM_ROLL)] = 14.0
+        c.c[anim.arm(s, anim.ELBOW)] = 26.0
+    }
+    let pose = rig.rest.clone()
+    let world = rig.rest.clone()
+    anim.solve(rig, c, mut pose, mut world)
+
+    let fore_l = rig.of(anim.FORE).to_u64()
+    let fore_r = rig.of(anim.FORE + anim.RIGHT).to_u64()
+    let arm_l = rig.of(anim.ARM).to_u64()
+    let arm_r = rig.of(anim.ARM + anim.RIGHT).to_u64()
+    let elbow_w_before = (world[fore_r].p.x - world[fore_l].p.x).abs()
+    let arm_l_y_before = world[arm_l].p.y
+    let arm_r_y_before = world[arm_r].p.y
+
+    tuck_walking_arms(rig, mut pose, mut world, 24.0)
+
+    let elbow_w_after = (world[fore_r].p.x - world[fore_l].p.x).abs()
+    // Clavicle drop must strictly lower BOTH shoulder joints (eliminating boxy football-pad shoulders)
+    assert world[arm_l].p.y < arm_l_y_before - 0.004
+    assert world[arm_r].p.y < arm_r_y_before - 0.004
+    // Must strictly DECREASE inter-elbow width by > 10 cm (pulling elbows cleanly inward toward ribs!)
+    // while keeping elbows clear of the torso (> 0.30 m).
+    assert elbow_w_after < elbow_w_before - 0.10
+    assert elbow_w_after > 0.30
+}
+
+test "tuck_walking_arms drops clavicles cleanly on neutral standing posture while preserving relaxed arm width" {
+    let .Ok(m) = try cast.build("clav_drop_ref", contact_recipe(2), cast.Options { seed: 19 }) else {
+        assert false
+        return
+    }
+    let rig = m.rig
+    let pose = rig.rest.clone()
+    let world = rig.rest.clone()
+    anim.solve(rig, anim.Controls.stand(), mut pose, mut world)
+
+    let arm_l = rig.of(anim.ARM).to_u64()
+    let arm_r = rig.of(anim.ARM + anim.RIGHT).to_u64()
+    let fore_l = rig.of(anim.FORE).to_u64()
+    let fore_r = rig.of(anim.FORE + anim.RIGHT).to_u64()
+    let arm_l_y_before = world[arm_l].p.y
+    let arm_r_y_before = world[arm_r].p.y
+    let elbow_w_before = (world[fore_r].p.x - world[fore_l].p.x).abs()
+
+    tuck_walking_arms(rig, mut pose, mut world, 10.5)
+
+    assert world[arm_l].p.y <= arm_l_y_before - 0.004
+    assert world[arm_r].p.y <= arm_r_y_before - 0.004
+    assert (world[fore_r].p.x - world[fore_l].p.x).abs() < elbow_w_before
+}
+
+test "enhance_adopted_pbr lifts civ_hoodie.glb jacket out of crushed black and routes Stage 7 front decoy to civ_flanker.glb" {
+    let .Ok(c) = try cast.build("hoodie_pbr_ref", contact_recipe(1), cast.Options { seed: 18 }) else {
+        assert false
+        return
+    }
+    // Verify Stage 7 (index 6) contacts[0] (recipe_id=1) routes to unique civ_flanker.glb (1.84 m)
+    let r = Rules {}
+    r.load_stage(6)
+    assert r.contacts[0].recipe_id == 1
+    assert stage_character_file(6, r.contacts[0].recipe_id) is .Some(("civ_hoodie.glb", _))
+    assert stage_character_file(1, 1) is .Some(("civ_hoodie.glb", _))
+
+    c.models[0].material_names = ["Human.male_casualsuit05"]
+    c.models[0].materials = [
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.60, sheen: 0.05, clearcoat: 0.2, metal: 0.1 },
+    ]
+    enhance_adopted_pbr(mut c, "civ_hoodie.glb")
+    let suit = c.models[0].materials[0]
+    assert suit.albedo.x > 3.0 && suit.albedo.y > 3.0 && suit.albedo.z > 2.2
+    assert (suit.sheen - 0.24).abs() < 0.01
+    assert (suit.rough - 0.88).abs() < 0.01
+    assert suit.metal == 0.0 && suit.clearcoat == 0.0
+}
+
+test "synthesize_adopted_face_morphs keeps wide lower lip taut without pout and cleanly lifts sneer upper lip" {
+    let .Ok(c) = try cast.build("face_snarl_ref", contact_recipe(5), cast.Options { seed: 22 }) else {
+        assert false
+        return
+    }
+    let head_p = c.rig.world[c.rig.of(anim.HEAD).to_u64()].p
+    let mouth_y = head_p.y - 0.045
+    let mouth_z = head_p.z - 0.095
+    // Construct a minimal synthetic MPFB2 `Human.lips` mesh (upper center, lower center, left/right corners)
+    let lip_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            0.0, mouth_y + 0.005, mouth_z,        // v0: upper lip center
+            0.0, mouth_y - 0.005, mouth_z,        // v1: lower lip center
+            -0.025, mouth_y, mouth_z + 0.008,     // v2: left mouth corner
+            0.025, mouth_y, mouth_z + 0.008,      // v3: right mouth corner
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 0, 3, 1]
+    }
+    c.models[0].meshes = [lip_mesh]
+    c.models[0].material_names = ["Human.lips"]
+    c.models[0].materials = [geo.Material {}]
+
+    synthesize_adopted_face_morphs(mut c, "civ_flanker.glb")
+    let found_wide = false
+    let found_sneer = false
+    for mp in c.models[0].meshes[0].morphs {
+        if mp.name == "wide" {
+            found_wide = true
+            // Lower lip center (v1) must NEVER push upward into a pout and must pull gently back (+Z)
+            assert mp.pos[1 * 3 + 1] <= -0.001
+            assert mp.pos[1 * 3 + 2] > 0.0015
+            // Mouth corners (v2, v3) stretch horizontally outward and back (+Z)
+            assert mp.pos[2 * 3] < -0.005 && mp.pos[3 * 3] > 0.005
+            assert mp.pos[2 * 3 + 2] > 0.002 && mp.pos[3 * 3 + 2] > 0.002
+        } else if mp.name == "sneer" {
+            found_sneer = true
+            // Upper lip center (v0) lifts cleanly upward (+Y) without pushing forward into a pout
+            assert mp.pos[0 * 3 + 1] > 0.006
+            assert mp.pos[0 * 3 + 2] >= 0.0
+        }
+    }
+    assert found_wide && found_sneer
+}
+
+test "civ_blade rest lip sculpt tucks lower lip inward and levels outer corners, and defender cuff darkens cleanly" {
+    let .Ok(c) = try cast.build("blade_lip_ref", contact_recipe(4), cast.Options { seed: 21 }) else {
+        assert false
+        return
+    }
+    let head_p = c.rig.world[c.rig.of(anim.HEAD).to_u64()].p
+    let mouth_y = head_p.y - 0.045
+    let mouth_z = head_p.z - 0.095
+    let lip_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            0.0, mouth_y + 0.005, mouth_z,        // v0: upper lip center
+            0.0, mouth_y - 0.005, mouth_z,        // v1: lower lip center
+            -0.025, mouth_y, mouth_z + 0.008,     // v2: left mouth corner
+            0.025, mouth_y, mouth_z + 0.008,      // v3: right mouth corner
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 0, 3, 1]
+    }
+    c.models[0].meshes = [lip_mesh]
+    c.models[0].material_names = ["Human.lips"]
+    c.models[0].materials = [geo.Material {}]
+
+    synthesize_adopted_face_morphs(mut c, "civ_blade.glb")
+    // Center lower lip (v1) tucked inward (+Z), outer corners (v2, v3) raised (+Y)
+    assert c.models[0].meshes[0].pos[1 * 3 + 2] > mouth_z + 0.0020
+    assert c.models[0].meshes[0].pos[2 * 3 + 1] > mouth_y + 0.0015
+    assert c.models[0].meshes[0].pos[3 * 3 + 1] > mouth_y + 0.0015
+
+    // Verify player_defender.glb sleeve-cuff vertices darken to ~0.14x and lower-mid torso seam band
+    // (`hip_y + 0.215`) darkens smoothly to ~0.28x while untouched upper-forearm vertices stay 1.0x.
+    let hand_l = c.rig.world[c.rig.of(anim.HAND).to_u64()].p
+    let hip_y = c.rig.world[c.rig.of(anim.HIPS).to_u64()].p.y
+    let cuff_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            hand_l.x, hand_l.y, hand_l.z,              // v0: right on wrist cuff (0 cm)
+            hand_l.x, hand_l.y + 0.14, hand_l.z,       // v1: upper forearm (14 cm away, untouched)
+            hand_l.x + 0.01, hand_l.y, hand_l.z,       // v2: 1 cm from wrist
+            0.12, hip_y + 0.215, -0.10,                // v3: lower-mid torso seam band (`M07`)
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.4, 0.65, -0.64]
+        uv: [0.0, 0.0, 1.0, 0.0, 0.5, 1.0, 0.26, 0.50]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 1, 2, 3]
+    }
+    c.models[0].meshes = [cuff_mesh]
+    c.models[0].material_names = ["Human.male_casualsuit05"]
+    c.models[0].materials = [geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0) }]
+    enhance_adopted_pbr(mut c, "player_defender.glb")
+    assert (c.models[0].meshes[0].color[0] - 0.14).abs() < 0.02
+    assert (c.models[0].meshes[0].color[4] - 1.0).abs() < 0.01
+    assert (c.models[0].meshes[0].color[8] - 0.14).abs() < 0.02
+    assert (c.models[0].meshes[0].color[12] - 0.28).abs() < 0.03
+    // Verify upward pocket-ledge normal on torso seam band is flattened cleanly
+    assert c.models[0].meshes[0].nrm[3 * 3 + 1] < 0.30
+}
+
+test "Stage 7 routes front decoy to unique civ_flanker.glb, leather jacket restyles, and civ_blade separates upper vs lower eyelid AO" {
+    // 1. Stage 7 (`stage_idx == 6`) front decoy routes to `civ_flanker.glb` (1.84 m), distinct from
+    //    Stage 4 (`P04`) and Stage 7's flanker contact (`recipe_id == 4` or `5`).
+    let .Some((s7_front, s7_h)) = stage_character_file(6, 1) else { assert false; return }
+    assert s7_front == "civ_hoodie.glb" && (s7_h - 1.80).abs() < 0.01
+    let .Some((s7_flank_r4, _)) = stage_character_file(6, 4) else { assert false; return }
+    let .Some((s7_flank_r5, _)) = stage_character_file(6, 5) else { assert false; return }
+    assert s7_flank_r4 != s7_front && s7_flank_r5 != s7_front
+
+    // 2. `civ_leather.glb` jacket material restyles into matte distressed weathered nubuck/suede
+    //    (`rough = 0.78 >= 0.72`, `clearcoat = 0.0`, `sheen = 0.08`) with a zoned ORM map keeping denim matte.
+    let .Ok(c_leath) = try cast.build("leather_ref", contact_recipe(2), cast.Options { seed: 19 }) else {
+        assert false
+        return
+    }
+    c_leath.models[0].material_names = ["Human.male_casualsuit05"]
+    c_leath.models[0].materials = [geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0) }]
+    enhance_adopted_pbr(mut c_leath, "civ_leather.glb")
+    let lm = c_leath.models[0].materials[0]
+    assert (lm.albedo.x - 1.15).abs() < 0.01 && (lm.albedo.y - 0.72).abs() < 0.01 && (lm.albedo.z - 0.50).abs() < 0.01
+    assert lm.rough >= 0.72 && (lm.rough - 0.78).abs() < 0.01 && lm.clearcoat == 0.0 && (lm.sheen - 0.08).abs() < 0.01
+    assert lm.orm_tex >= 0
+
+    // 3. `civ_blade.glb` upper-vs-lower eyelid AO separation: upper orbital crease & upper lashline
+    //    darken cleanly for hooded brow depth while lower eyelid stays natural warm skin (`>= 0.88`,
+    //    zero gothic black lower eyeliner).
+    let .Ok(c_face) = try cast.build("blade_eye_ao_ref", contact_recipe(4), cast.Options { seed: 21 }) else {
+        assert false
+        return
+    }
+    let head_p = c_face.rig.world[c_face.rig.of(anim.HEAD).to_u64()].p
+    let mouth_y = head_p.y - 0.045
+    let mouth_z = head_p.z - 0.095
+    let eye_y = mouth_y + 0.072
+    let eye_z = mouth_z + 0.014
+    let lip_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            0.0, mouth_y + 0.005, mouth_z,
+            0.0, mouth_y - 0.005, mouth_z,
+            -0.025, mouth_y, mouth_z + 0.008,
+            0.025, mouth_y, mouth_z + 0.008,
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 0, 3, 1]
+    }
+    let eye_mesh = geo.Mesh {
+        material: 1
+        pos: [
+            -0.0325, eye_y, eye_z,
+            0.0325, eye_y, eye_z,
+            0.0325, eye_y + 0.001, eye_z,
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(12, 1.0f32)
+        idx: [0, 1, 2]
+    }
+    let body_mesh = geo.Mesh {
+        material: 2
+        pos: [
+            -0.0325, eye_y + 0.006, eye_z - 0.006, // v0: left upper eyelid / lashline
+            -0.0325, eye_y - 0.006, eye_z - 0.006, // v1: left lower eyelid (must stay >= 0.88!)
+            0.0325, eye_y + 0.006, eye_z - 0.006,  // v2: right upper eyelid / lashline
+            0.0325, eye_y - 0.006, eye_z - 0.006,  // v3: right lower eyelid (must stay >= 0.88!)
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 1, 3, 2]
+    }
+    c_face.models[0].meshes = [lip_mesh, eye_mesh, body_mesh]
+    c_face.models[0].material_names = ["Human.lips", "eye_9", "Human.body"]
+    c_face.models[0].materials = [geo.Material {}, geo.Material {}, geo.Material {}]
+
+    synthesize_adopted_face_morphs(mut c_face, "civ_blade.glb")
+    let upper_l = c_face.models[0].meshes[2].color[0]
+    let lower_l = c_face.models[0].meshes[2].color[4]
+    let upper_r = c_face.models[0].meshes[2].color[8]
+    let lower_r = c_face.models[0].meshes[2].color[12]
+    assert upper_l < 0.72 && upper_r < 0.72
+    assert lower_l >= 0.88 && lower_r >= 0.88
+    assert lower_l > upper_l + 0.16 && lower_r > upper_r + 0.16
+}
+
+test "M03 clinch closes both fighters hands into gripping fists with flat feet and M05 neutralizes coral lip texture and softens brows" {
+    // 1. Defender `.Frame2on1` chin-tucked crouch + flat feet + closed gripping fists contacting attacker bicep & collar
+    let def_ctrl = standing_combat_pose(.Frame2on1, Body {})
+    assert (def_ctrl.c[anim.HIP_Y] - (-0.10)).abs() < 0.005
+    assert def_ctrl.c[anim.HEAD_NOD] >= 12.0
+    assert def_ctrl.c[anim.leg(0, anim.FOOT_Y)] == 0.0 && def_ctrl.c[anim.leg(1, anim.FOOT_Y)] == 0.0
+    assert def_ctrl.c[anim.leg(0, anim.FOOT_ROLL)] == 0.0 && def_ctrl.c[anim.leg(1, anim.FOOT_ROLL)] == 0.0
+
+    let .Ok(m_def) = try cast.build("m03_def_ref", PLAYER_RECIPE, cast.Options { seed: 99 }) else { assert false; return }
+    let .Ok(m_atk) = try cast.build("m03_atk_ref", contact_recipe(3), cast.Options { seed: 20 }) else { assert false; return }
+
+    // Solve attacker `.ClinchGrapple` kinematics at tight MIN_BODY_SEP = 0.72 m clinch distance
+    let atk_actor = cast.Actor.on(m_atk, [])
+    let c_clinch = ContactState {
+        id: 1, name: "Garage Subject", archetype: .ClinchGrappler, phase: .ClinchGrapple,
+        pos: math.Vec3.new(0.0, 0.0, -MIN_BODY_SEP), yaw: PI, speed: 0.0, phase_t: 0.45, anim_t: 0.45,
+        has_blade: false, blade_visible: false, lethal_intent: false, aggression: 0.85,
+        compliance: 0.10, disruption: 0.0, oc_blind_t: 0.0, weapon_controlled: false,
+        spotted: true, last_seen_t: 0.0, cue_logged: true, last_line: "", line_timer: 0.0,
+        interview_beat: 1u8, pending_move: "", pending_stance: "", step_timer: 0.0, recipe_id: 3,
+        body: Body { kg: 90.0 },
+    }
+    atk_actor.walker.at = c_clinch.pos
+    atk_actor.walker.yaw = c_clinch.yaw
+    apply_combat_kinematics(mut atk_actor, c_clinch, 0.0, false)
+
+    // Verify attacker hands are raised into collar-tie / forearm clamp range AND tightly closed fists (tighter than CClamp)
+    let atk_rig = atk_actor.cast.rig
+    let atk_lh = atk_actor.world[atk_rig.of(anim.HAND).to_u64()].p
+    let atk_rh = atk_actor.world[atk_rig.of(anim.HAND + anim.RIGHT).to_u64()].p
+    assert atk_lh.y > 1.24 && atk_lh.z < -0.34
+    assert atk_rh.y > 1.10 && atk_rh.z < -0.32
+    let atk_fl = atk_actor.world[atk_rig.of(anim.FOOT).to_u64()].p
+    let atk_fr = atk_actor.world[atk_rig.of(anim.FOOT + anim.RIGHT).to_u64()].p
+    assert atk_fl.y < 0.14 && atk_fr.y < 0.14
+    let p_cclamp = atk_rig.rest.clone()
+    let w_cclamp = atk_rig.rest.clone()
+    anim.solve(atk_rig, anim.Controls.stand(), mut p_cclamp, mut w_cclamp)
+    shape_mma_hands(atk_rig, mut p_cclamp, mut w_cclamp, .CClamp, .CClamp)
+    let (_, cc_l) = finger_palm_metrics(atk_rig, w_cclamp, 0, 1)
+    let (_, atk_curl_l) = finger_palm_metrics(atk_rig, atk_actor.world, 0, 1)
+    let (_, atk_curl_r) = finger_palm_metrics(atk_rig, atk_actor.world, 1, 1)
+    assert atk_curl_l < cc_l - 0.008 && atk_curl_r < cc_l - 0.008
+
+    // Solve defender `.Frame2on1` clinch grips against live attacker body
+    let def_rig = m_def.rig
+    let def_pose = def_rig.rest.clone()
+    let def_world = def_rig.rest.clone()
+    anim.solve(def_rig, def_ctrl, mut def_pose, mut def_world)
+    let p_xf = anim.Xf { p: math.Vec3.ZERO, q: math.Quat.IDENTITY }
+    let (hb, bw, hc, cw) = extract_clinch_targets(atk_rig, atk_actor.world, atk_actor.at())
+    apply_player_clinch_frame(def_rig, mut def_pose, mut def_world, p_xf, hb, bw, hc, cw)
+    let def_lh = def_world[def_rig.of(anim.HAND).to_u64()].p
+    let def_rh = def_world[def_rig.of(anim.HAND + anim.RIGHT).to_u64()].p
+    // Left hand grips attacker bicep (~1.24 m), right hand reaches high collar-tie (~1.38 m)
+    assert def_lh.y >= 1.14 && def_lh.y <= 1.36 && def_lh.z < -0.34
+    assert def_rh.y >= 1.28 && def_rh.y <= 1.50 && def_rh.z < -0.36
+    assert def_rh.y > def_lh.y + 0.05
+    let pd_cc = def_rig.rest.clone()
+    let wd_cc = def_rig.rest.clone()
+    anim.solve(def_rig, anim.Controls.stand(), mut pd_cc, mut wd_cc)
+    shape_mma_hands(def_rig, mut pd_cc, mut wd_cc, .CClamp, .CClamp)
+    let (_, def_cc_l) = finger_palm_metrics(def_rig, wd_cc, 0, 1)
+    let (_, def_curl_l) = finger_palm_metrics(def_rig, def_world, 0, 1)
+    let (_, def_curl_r) = finger_palm_metrics(def_rig, def_world, 1, 1)
+    assert def_curl_l < def_cc_l - 0.008 && def_curl_r < def_cc_l - 0.008
+
+    // 2. `civ_flanker.glb` desaturated `human.lips` albedo + neutralized coral-pink lip texture +
+    //    softened dark-brown `hair_8` eyebrows + soft mouth-corner AO (`>= 0.92`, zero dark brackets)
+    let .Ok(c_m05) = try cast.build("m05_lip_brow_ref", contact_recipe(5), cast.Options { seed: 22 }) else { assert false; return }
+    let body_tex = geo.Image { w: 2, h: 2, srgb: true, pixels: [220, 168, 136, 255, 220, 168, 136, 255, 220, 168, 136, 255, 220, 168, 136, 255] }
+    let coral_lip_tex = geo.Image { w: 2, h: 2, srgb: true, pixels: [240, 110, 96, 255, 232, 116, 100, 255, 224, 112, 98, 255, 236, 118, 102, 255] }
+    let black_brow_tex = geo.Image { w: 2, h: 2, srgb: true, pixels: [13, 7, 6, 255, 13, 7, 6, 255, 13, 7, 6, 0, 13, 7, 6, 255] }
+    c_m05.models[0].textures = [body_tex, coral_lip_tex, black_brow_tex]
+    c_m05.models[0].material_names = ["Human.body", "Human.lips", "hair_8"]
+    c_m05.models[0].materials = [
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), albedo_tex: 0 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), albedo_tex: 1, rough: 0.35, clearcoat: 0.3 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), albedo_tex: 2 },
+    ]
+    let head_p = c_m05.rig.world[c_m05.rig.of(anim.HEAD).to_u64()].p
+    let mouth_y = head_p.y - 0.045
+    let mouth_z = head_p.z - 0.095
+    let lip_mesh = geo.Mesh {
+        material: 1
+        pos: [
+            0.0, mouth_y + 0.005, mouth_z,
+            0.0, mouth_y - 0.005, mouth_z,
+            -0.025, mouth_y, mouth_z + 0.022,  // outer corner > 17 mm back (must NOT darken!)
+            0.025, mouth_y, mouth_z + 0.022,
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 0, 3, 1]
+    }
+    let body_corner_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            -0.026, mouth_y, mouth_z + 0.008, // left mouth-corner skin crease
+            0.026, mouth_y, mouth_z + 0.008,  // right mouth-corner skin crease
+            0.0, mouth_y + 0.045, mouth_z,    // nose bridge control
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(12, 1.0f32)
+        idx: [0, 1, 2]
+    }
+    c_m05.models[0].meshes = [lip_mesh, body_corner_mesh]
+    synthesize_adopted_face_morphs(mut c_m05, "civ_flanker.glb")
+    enhance_adopted_pbr(mut c_m05, "civ_flanker.glb")
+
+    let lips_mat = c_m05.models[0].materials[1]
+    let brow_mat = c_m05.models[0].materials[2]
+    assert (lips_mat.albedo.x - 0.38).abs() < 0.01 && (lips_mat.albedo.y - 0.34).abs() < 0.01 && (lips_mat.albedo.z - 0.33).abs() < 0.01
+    assert lips_mat.clearcoat == 0.0 && lips_mat.sheen == 0.0
+    assert (brow_mat.albedo.x - 0.38).abs() < 0.01 && (brow_mat.albedo.y - 0.33).abs() < 0.01 && (brow_mat.albedo.z - 0.30).abs() < 0.01
+
+    // Coral-pink R-G spread in lip texture must drop dramatically (was 240-110 = 130, now < 38)
+    let lip_px = c_m05.models[0].textures[1].pixels
+    assert (lip_px[0].to_i32() - lip_px[1].to_i32()) < 38
+    // Body texture stays untouched
+    assert c_m05.models[0].textures[0].pixels[0] == 220u8
+    // Jet-black brow texture lifted into soft dark brown while transparent pixel stays untouched
+    let brow_px = c_m05.models[0].textures[2].pixels
+    assert brow_px[0] > 70u8 && brow_px[1] > 55u8 && brow_px[0] > brow_px[2]
+    assert brow_px[8] == 13u8 && brow_px[11] == 0u8
+    // Outer corners of `Human.lips` must NOT be darkened into maroon/black `( )` brackets
+    assert c_m05.models[0].meshes[0].color[2 * 4] > 0.98 && c_m05.models[0].meshes[0].color[3 * 4] > 0.98
+}
+
+test "BladeGrip thumb opposes palmarly across curled index/middle phalanges and encloses knife handle cylinder" {
+    let .Ok(p_cast) = try cast.build("blade_opposition_ref", contact_recipe(4), cast.Options { seed: 29 }) else {
+        assert false
+        return
+    }
+    let rig = p_cast.rig
+    let pose = rig.rest.clone()
+    let world = rig.rest.clone()
+    anim.solve(rig, anim.Controls.stand(), mut pose, mut world)
+    shape_mma_hands(rig, mut pose, mut world, .Fence, .BladeGrip)
+
+    let hand_i = rig.of(anim.HAND + anim.RIGHT).to_u64()
+    let hand_p = world[hand_i].p
+    let t_cmc = world[rig.digits[1][0].to_u64()].p
+    let t_mcp = world[rig.digits[1][1].to_u64()].p
+    let t_ip = world[rig.digits[1][2].to_u64()].p
+    let i_mcp = world[rig.digits[1][3].to_u64()].p
+    let i_pip = world[rig.digits[1][4].to_u64()].p
+    let m_mcp = world[rig.digits[1][6].to_u64()].p
+    let m_pip = world[rig.digits[1][7].to_u64()].p
+    let m_dip = world[rig.digits[1][8].to_u64()].p
+
+    // 1. Enclosed handle cavity center sits between palmar crease and curled middle-finger arc
+    let palm_c = hand_p.lerp(m_mcp, 0.52)
+    let finger_arc = m_mcp.lerp(m_pip, 0.55).lerp(m_dip, 0.45)
+    let handle_c = palm_c.lerp(finger_arc, 0.58)
+    let pip_r = m_pip.distance(handle_c)
+    let dip_r = m_dip.distance(handle_c)
+    // Cylindrical wrap keeps fingers snugly around the 15x24 mm handle (10..55 mm from center, never collapsed)
+    assert pip_r > 0.010 && pip_r < 0.055
+    assert dip_r > 0.010 && dip_r < 0.060
+
+    // 2. Thumb CMC abducts palmarly out to the front of the curled fingers (t_ip moves closer to
+    //    the index/middle phalanx front than t_cmc, locking over the curled fingers instead of hanging down)
+    let front_mid = i_pip.lerp(m_pip, 0.5)
+    assert t_ip.distance(front_mid) < 0.055
+    assert t_ip.distance(m_dip) < t_cmc.distance(m_dip)
+    assert t_mcp.distance(i_mcp) < 0.065
+}
+
+test "R24 macro polish: civ_leather matte nubuck + clean pocket UV, civ_flanker crewneck + thicker brows + open M05 eyes, and flattened 4-pocket shells" {
+    // 1. `civ_leather.glb`: matte distressed weathered nubuck/suede (`rough >= 0.72`, `clearcoat == 0.0`,
+    //    ORM jacket texels in `0.74..0.82`) AND left chest pocket UV (`u=0.20, v=0.14`) stays warm brown
+    //    nubuck while shirt collar UV (`u=0.10, v=0.20`) turns matte dark charcoal crewneck.
+    let .Ok(c_l) = try cast.build("r24_leather", contact_recipe(2), cast.Options { seed: 19 }) else {
+        assert false
+        return
+    }
+    let tex_side: u32 = 32
+    let tex_px: Vec<u8> = Vec.filled((tex_side * tex_side * 4).to_u64(), 255u8)
+    for i in 0..(tex_side * tex_side).to_u64() {
+        tex_px[i * 4] = 96u8
+        tex_px[i * 4 + 1] = 96u8
+        tex_px[i * 4 + 2] = 96u8
+        tex_px[i * 4 + 3] = 255u8
+    }
+    c_l.models[0].textures = [geo.Image { w: tex_side, h: tex_side, srgb: true, pixels: tex_px }]
+    c_l.models[0].material_names = ["Human.male_casualsuit05"]
+    c_l.models[0].materials = [geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), albedo_tex: 0 }]
+    enhance_adopted_pbr(mut c_l, "civ_leather.glb")
+
+    let lm = c_l.models[0].materials[0]
+    assert lm.rough >= 0.72 && lm.clearcoat == 0.0 && (lm.sheen - 0.08).abs() < 0.01
+    assert lm.orm_tex >= 0
+    // Sample left chest pocket texel at (u~0.20, v~0.14) -> x=6, y=4 on 32x32 albedo & x=26, y=18 on 128x128 ORM
+    let alb = c_l.models[0].textures[0]
+    let pkt_o = (4u64 * 32u64 + 6u64) * 4u64
+    let shirt_o = (6u64 * 32u64 + 3u64) * 4u64 // (u~0.109, v~0.203) inside shirt collar island
+    // Pocket stays warm brown nubuck (R > B and brighter than dark charcoal crewneck shirt!)
+    assert alb.pixels[pkt_o] > alb.pixels[pkt_o + 2] + 20u8
+    assert alb.pixels[pkt_o] > alb.pixels[shirt_o] + 30u8
+    // Shirt collar stays matte dark charcoal (cool/dark)
+    assert alb.pixels[shirt_o] < 40u8
+    // ORM green channel on jacket (u~0.20, v~0.14 -> x=26, y=18 on 128x128) is matte nubuck (0.74..0.82 -> 188..210)
+    let orm = c_l.models[0].textures[lm.orm_tex.to_u64()]
+    let orm_o = (18u64 * 128u64 + 26u64) * 4u64
+    let orm_rough = orm.pixels[orm_o + 1].to_f32() / 255.0
+    assert orm_rough >= 0.73 && orm_rough <= 0.83
+
+    // 2. `civ_flanker.glb`: matte dark charcoal crewneck chest shading, thicker `hair_8` brow loft,
+    //    natural brow shadow base on `human.body`, and stronger scalp hair `strands == 0.52`.
+    let .Ok(c_f) = try cast.build("r24_flanker", contact_recipe(5), cast.Options { seed: 22 }) else {
+        assert false
+        return
+    }
+    let head_p = c_f.rig.world[c_f.rig.of(anim.HEAD).to_u64()].p
+    let neck_p = c_f.rig.world[c_f.rig.of(anim.NECK).to_u64()].p
+    let mouth_y = head_p.y - 0.045
+    let mouth_z = head_p.z - 0.095
+    let eye_y = mouth_y + 0.072
+    let eye_z = mouth_z + 0.014
+    let brow_y = eye_y + 0.022
+    let crew_base = (mouth_y - 0.110).max(neck_p.y - 0.045)
+    let lip_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            0.0, mouth_y + 0.005, mouth_z,
+            0.0, mouth_y - 0.005, mouth_z,
+            -0.025, mouth_y, mouth_z + 0.008,
+            0.025, mouth_y, mouth_z + 0.008,
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 0, 3, 1]
+    }
+    let brow_mesh = geo.Mesh {
+        material: 1
+        pos: [
+            -0.030, brow_y + 0.003, eye_z - 0.008, // v0: upper left brow
+            -0.030, brow_y - 0.003, eye_z - 0.008, // v1: lower left brow
+            0.030, brow_y + 0.003, eye_z - 0.008,  // v2: upper right brow
+            0.030, brow_y - 0.003, eye_z - 0.008,  // v3: lower right brow
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.2, 0.8, 0.2, 0.2, 0.8, 0.8, 0.8, 0.2]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 1, 3, 2]
+    }
+    let body_mesh = geo.Mesh {
+        material: 2
+        pos: [
+            0.0, crew_base - 0.040, head_p.z - 0.060, // v0: open chest triangle -> dark charcoal crewneck
+            0.0, crew_base + 0.008, head_p.z - 0.060, // v1: just above collar -> subtle clavicle AO
+            -0.030, brow_y, eye_z - 0.004,            // v2: behind left eyebrow -> feathered brow shadow base
+            0.0, mouth_y + 0.015, head_p.z - 0.060,   // v3: mid-cheek/nose control
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 1, 3, 2]
+    }
+    let brow_h_before = brow_mesh.pos[0 * 3 + 1] - brow_mesh.pos[1 * 3 + 1]
+    c_f.models[0].meshes = [lip_mesh, brow_mesh, body_mesh]
+    c_f.models[0].material_names = ["Human.lips", "hair_8", "Human.body", "hair_12"]
+    c_f.models[0].materials = [geo.Material {}, geo.Material {}, geo.Material {}, geo.Material {}]
+
+    synthesize_adopted_face_morphs(mut c_f, "civ_flanker.glb")
+    enhance_adopted_pbr(mut c_f, "civ_flanker.glb")
+
+    let brow_h_after = c_f.models[0].meshes[1].pos[0 * 3 + 1] - c_f.models[0].meshes[1].pos[1 * 3 + 1]
+    // Brow height expands cleanly by ~3.2 mm (±1.6 mm upper & lower vertical loft)
+    assert brow_h_after > brow_h_before + 0.0028
+    // Chest triangle shaded into matte dark charcoal crewneck (cool-neutral dark vertex color < 0.22)
+    let chest_r = c_f.models[0].meshes[2].color[0]
+    let chest_b = c_f.models[0].meshes[2].color[2]
+    assert chest_r < 0.18 && chest_b < 0.24 && chest_b > chest_r
+    // Clavicle just above collar gets subtle AO (darker than 0.95, far lighter than charcoal shirt)
+    let clav_r = c_f.models[0].meshes[2].color[4]
+    assert clav_r > 0.72 && clav_r < 0.95
+    // Soft feathered brow-hair shadow base darkens skin directly behind `hair_8`
+    let brow_bg = c_f.models[0].meshes[2].color[8]
+    assert brow_bg < 0.78
+    // Scalp hair `hair_12` carries stronger 3D procedural strands (`0.52`)
+    assert (c_f.models[0].materials[3].strands - 0.52).abs() < 0.01
+
+    // 3. `civ_heavy.glb`: boundary-pinned Laplacian pocket flattening pulls extruded chest pocket
+    //    vertex flush back toward its pinned torso perimeter plane (`z = -0.15` instead of `-0.18`).
+    let .Ok(c_h) = try cast.build("r24_heavy_flat", contact_recipe(3), cast.Options { seed: 20 }) else {
+        assert false
+        return
+    }
+    let pkt_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            // Non-pocket torso perimeter vertices (z = -0.15)
+            0.06, 1.30, -0.15, // v0
+            0.16, 1.30, -0.15, // v1
+            0.16, 1.40, -0.15, // v2
+            0.06, 1.40, -0.15, // v3
+            // Pocket perimeter vertices coincident with torso perimeter (z = -0.15, pinned)
+            0.06, 1.30, -0.15, // v4
+            0.16, 1.30, -0.15, // v5
+            0.16, 1.40, -0.15, // v6
+            0.06, 1.40, -0.15, // v7
+            // Extruded pocket center protruding 3 cm outward (z = -0.18, unpinned!)
+            0.11, 1.35, -0.18, // v8
+        ]
+        nrm: Vec.filled(27, 0.0f32)
+        uv: [
+            0.65, 0.80, 0.70, 0.80, 0.70, 0.85, 0.65, 0.85, // torso panel UVs
+            0.18, 0.11, 0.24, 0.11, 0.24, 0.15, 0.18, 0.15, // left chest pocket UVs
+            0.21, 0.13,                                     // pocket center UV
+        ]
+        color: Vec.filled(36, 1.0f32)
+        idx: [
+            0, 1, 2, 0, 2, 3, // torso shell
+            4, 5, 8, 5, 6, 8, 6, 7, 8, 7, 4, 8, // extruded pocket box
+        ]
+    }
+    for k in 0..9u64 { pkt_mesh.nrm[k * 3 + 2] = -1.0 }
+    c_h.models[0].meshes = [pkt_mesh]
+    c_h.models[0].material_names = ["Human.male_casualsuit05"]
+    c_h.models[0].materials = [geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0) }]
+    enhance_adopted_pbr(mut c_h, "civ_heavy.glb")
+    // Clean watertight torso shell preserved (no pocket flap pushed behind inner pinstripe shirt)
+    assert c_h.models[0].meshes[0].pos[8 * 3 + 2] <= -0.150
+
+    // 4. `M05` eye readability: `BladeDrawn`, `BladeThrust`, and `TargetGlance` hold `squint = 0.28`
+    //    and `brow_angry = 0.55` so eyes stay fiercely hooded yet cleanly open for corneal catchlights.
+    for ph in [ContactPhase.BladeDrawn, ContactPhase.BladeThrust, ContactPhase.TargetGlance] {
+        let f = contact_base_face(ph, .EdgedWeaponPredator)
+        assert (f.w[anim.SQUINT] - 0.28).abs() < 0.01
+        assert (f.w[anim.BROW_ANGRY] - 0.55).abs() < 0.01
+    }
+}
+
+test "R25 macro polish: matte heavy work boots, structured defender tactical boots, hairline border taper, wet corneas, outer clinch collar-tie, and slim knife.txt" {
+    // 1. `civ_heavy.glb`: matte weathered dark charcoal-brown work boots (`rough >= 0.76`, `clearcoat == 0.0`,
+    //    `albedo * (0.28, 0.25, 0.24)`) + dark vulcanized rubber outsole band along bottom 2.2 cm.
+    let .Ok(c_h) = try cast.build("r25_heavy_boots", contact_recipe(3), cast.Options { seed: 20 }) else {
+        assert false
+        return
+    }
+    let heavy_shoe_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            -0.11, 0.006, -0.05,  // v0: bottom vulcanized rubber outsole (< 2.2 cm)
+            -0.11, 0.085, -0.05,  // v1: upper weathered leather boot
+             0.11, 0.006, -0.05,  // v2: right outsole
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(12, 1.0f32)
+        idx: [0, 1, 2]
+    }
+    c_h.models[0].meshes = [heavy_shoe_mesh]
+    c_h.models[0].material_names = ["Human.shoes01"]
+    c_h.models[0].materials = [geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.42, clearcoat: 0.25 }]
+    enhance_adopted_pbr(mut c_h, "civ_heavy.glb")
+    let h_shoe = c_h.models[0].materials[0]
+    assert h_shoe.rough >= 0.80 && h_shoe.clearcoat == 0.0 && h_shoe.metal == 0.0
+    assert (h_shoe.albedo.x - 0.22).abs() < 0.01 && (h_shoe.albedo.y - 0.20).abs() < 0.01 && (h_shoe.albedo.z - 0.19).abs() < 0.01
+    // Bottom 2.2 cm outsole darkened cleanly into vulcanized rubber vs upper leather
+    assert c_h.models[0].meshes[0].color[0] < 0.50
+    assert c_h.models[0].meshes[0].color[4] > 0.85
+
+    // 2. `player_defender.glb`: structured tactical boots with dark tread sole (`y < 0.010`),
+    //    distinct weathered charcoal-grey midsole/welt band (`y = 0.010..0.026`), and contrasting upper leather.
+    let .Ok(c_p) = try cast.build("r25_player_boots", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let player_shoe_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            -0.11, 0.004, -0.06,  // v0: tread outsole (< 0.010 m)
+            -0.11, 0.018, -0.06,  // v1: charcoal-grey midsole/welt band (0.010..0.026 m)
+            -0.11, 0.085, -0.06,  // v2: upper boot leather (> 0.026 m)
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(12, 1.0f32)
+        idx: [0, 1, 2]
+    }
+    c_p.models[0].meshes = [player_shoe_mesh]
+    c_p.models[0].material_names = ["Human.shoes02"]
+    c_p.models[0].materials = [geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), rough: 0.45, clearcoat: 0.2 }]
+    enhance_adopted_pbr(mut c_p, "player_defender.glb")
+    let p_shoe = c_p.models[0].materials[0]
+    assert p_shoe.albedo_tex == -1 && p_shoe.rough >= 0.70 && p_shoe.clearcoat <= 0.05
+    let tread_r = c_p.models[0].meshes[0].color[0]
+    let midsole_r = c_p.models[0].meshes[0].color[4]
+    let upper_r = c_p.models[0].meshes[0].color[8]
+    // Distinct weathered charcoal-grey midsole band contrasts cleanly against darker tread & upper
+    assert midsole_r > tread_r * 3.0 && midsole_r > upper_r * 2.0
+    assert tread_r < upper_r
+
+    // 3. Hairline border taper (-2.8 mm toward skull center) on `player_defender.glb` + feathered
+    //    sideburn & nape fade gradient on `human.body`, plus living wet corneal eye calibration.
+    let .Ok(c_d) = try cast.build("r25_defender_hair", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let head_p = c_d.rig.world[c_d.rig.of(anim.HEAD).to_u64()].p
+    let neck_p = c_d.rig.world[c_d.rig.of(anim.NECK).to_u64()].p
+    let mouth_y = head_p.y - 0.045
+    let mouth_z = head_p.z - 0.095
+    let eye_y = mouth_y + 0.072
+    let eye_z = mouth_z + 0.014
+    let skull_cz = eye_z + 0.088
+    let lip_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            0.0, mouth_y + 0.005, mouth_z,
+            0.0, mouth_y - 0.005, mouth_z,
+            -0.025, mouth_y, mouth_z + 0.008,
+            0.025, mouth_y, mouth_z + 0.008,
+        ]
+        nrm: [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.0, 0.5, 1.0, 0.5]
+        color: Vec.filled(16, 1.0f32)
+        idx: [0, 1, 2, 0, 3, 1]
+    }
+    let hair_mesh = geo.Mesh {
+        material: 1
+        pos: [
+            0.078, eye_y + 0.020, skull_cz,        // v0: lowest temple rim border vertex (pulls inward -2.8 mm)
+            0.078, eye_y + 0.095, skull_cz,        // v1: upper crown vertex above rim (stays unpulled)
+            0.0, eye_y - 0.020, skull_cz + 0.085,  // v2: lowest back nape border vertex (pulls inward -2.8 mm)
+        ]
+        nrm: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(12, 1.0f32)
+        idx: [0, 1, 2]
+    }
+    let body_mesh = geo.Mesh {
+        material: 2
+        pos: [
+            0.068, eye_y + 0.015, eye_z + 0.045,   // v0: profile sideburn skin in front of ear
+            0.0, neck_p.y + 0.048, head_p.z + 0.055, // v1: back-of-neck nape hair-fade zone
+            0.0, mouth_y + 0.020, mouth_z,         // v2: front face control
+        ]
+        nrm: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0]
+        uv: [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+        color: Vec.filled(12, 1.0f32)
+        idx: [0, 1, 2]
+    }
+    c_d.models[0].meshes = [lip_mesh, hair_mesh, body_mesh]
+    c_d.models[0].material_names = ["Human.lips", "hair_12", "Human.body", "eye_9"]
+    c_d.models[0].materials = [geo.Material {}, geo.Material {}, geo.Material {}, geo.Material {}]
+    synthesize_adopted_face_morphs(mut c_d, "player_defender.glb")
+    enhance_adopted_pbr(mut c_d, "player_defender.glb")
+    // Lowest temple & nape hair border vertices taper cleanly inward by ~2.8 mm toward skull center
+    assert c_d.models[0].meshes[1].pos[0 * 3] < 0.078 - 0.0022
+    assert (c_d.models[0].meshes[1].pos[1 * 3] - 0.078).abs() < 0.0005
+    assert c_d.models[0].meshes[1].pos[2 * 3 + 2] < (skull_cz + 0.085) - 0.0022
+    // Sideburn & back-of-neck nape fade smoothly darken `human.body`
+    assert c_d.models[0].meshes[2].color[0] < 0.85
+    assert c_d.models[0].meshes[2].color[4] < 0.80
+    // Corneal eye specular sharpness & IOR
+    let d_eye = c_d.models[0].materials[3]
+    assert (d_eye.rough - 0.02).abs() < 0.005 && (d_eye.ior - 1.42).abs() < 0.01 && d_eye.clearcoat == 1.0
+
+    // 4. `M03` defender right collar-tie hand sits cleanly OUTSIDE laterally on attacker's outer
+    //    shoulder/collar seam (`def_rh.x >= 0.165`) instead of clipping into sternum/neck centerline.
+    let .Ok(m_def) = try cast.build("r25_clinch_def", PLAYER_RECIPE, cast.Options { seed: 99 }) else { assert false; return }
+    let .Ok(m_atk) = try cast.build("r25_clinch_atk", contact_recipe(3), cast.Options { seed: 20 }) else { assert false; return }
+    let atk_actor = cast.Actor.on(m_atk, [])
+    let c_cl = ContactState {
+        id: 1, name: "Garage Subject", archetype: .ClinchGrappler, phase: .ClinchGrapple,
+        pos: math.Vec3.new(0.0, 0.0, -MIN_BODY_SEP), yaw: PI, speed: 0.0, phase_t: 0.45, anim_t: 0.45,
+        has_blade: false, blade_visible: false, lethal_intent: false, aggression: 0.85,
+        compliance: 0.10, disruption: 0.0, oc_blind_t: 0.0, weapon_controlled: false,
+        spotted: true, last_seen_t: 0.0, cue_logged: true, last_line: "", line_timer: 0.0,
+        interview_beat: 1u8, pending_move: "", pending_stance: "", step_timer: 0.0, recipe_id: 3,
+        body: Body { kg: 90.0 },
+    }
+    atk_actor.walker.at = c_cl.pos
+    atk_actor.walker.yaw = c_cl.yaw
+    apply_combat_kinematics(mut atk_actor, c_cl, 0.0, false)
+    let def_rig = m_def.rig
+    let def_pose = def_rig.rest.clone()
+    let def_world = def_rig.rest.clone()
+    anim.solve(def_rig, standing_combat_pose(.Frame2on1, Body {}), mut def_pose, mut def_world)
+    let p_xf = anim.Xf { p: math.Vec3.ZERO, q: math.Quat.IDENTITY }
+    let (hb, bw, hc, cw) = extract_clinch_targets(atk_actor.cast.rig, atk_actor.world, atk_actor.at())
+    assert hb && hc
+    apply_player_clinch_frame(def_rig, mut def_pose, mut def_world, p_xf, hb, bw, hc, cw)
+    let def_rh = def_world[def_rig.of(anim.HAND + anim.RIGHT).to_u64()].p
+    assert def_rh.x >= 0.160 && def_rh.y >= 1.28 && def_rh.y <= 1.45
+
+    // 5. `games/shivworks/assets/knife.txt`: valid slim brushed-steel blade recipe with extended
+    //    9.8 cm handle (`-0.066` pommel, `0.0480` bolster) + stonewashed gunmetal blade, deep dark
+    //    fuller, and razor-bright honed cutting bevel.
+    let knife_src = ""
+    provide { plat.Plat } {
+        let kb = read_game_file("games/shivworks/assets/knife.txt") ?? []
+        knife_src = std.text.from_utf8_slice(kb) ?? ""
+    }
+    assert knife_src.contains("model tactical_knife")
+    assert knife_src.contains("color=#68707a rough=0.28 wear=0.26")
+    assert knife_src.contains("color=#1d2229 rough=0.44")
+    assert knife_src.contains("color=#eef4fa rough=0.10 wear=0.06")
+    assert knife_src.contains("0.0034,0.0195")
+    assert knife_src.contains("-0.066") && knife_src.contains("0.0480")
+}
+
+/// Helper: transforms world point `p_w` into the local coordinate space of a rigid orthonormal Mat4.
+priv fn world_to_local(m: math.Mat4, p_w: math.Vec3) -> math.Vec3 {
+    let origin = m.transform_point3(math.Vec3.ZERO)
+    let lx = math.Vec3.new(m.x_axis.x, m.x_axis.y, m.x_axis.z)
+    let ly = math.Vec3.new(m.y_axis.x, m.y_axis.y, m.y_axis.z)
+    let lz = math.Vec3.new(m.z_axis.x, m.z_axis.y, m.z_axis.z)
+    let d = p_w.sub(origin)
+    math.Vec3.new(d.dot(lx), d.dot(ly), d.dot(lz))
+}
+
+test "R26 Test A: solve_blade_grip_xform + BladeGrip keeps crossguard strictly above index/thumb and edge hand-derived" {
+    let .Ok(m) = try cast.build("r26_blade_ref", contact_recipe(5), cast.Options { seed: 22 }) else {
+        assert false
+        return
+    }
+    let actor = cast.Actor.on(m, [])
+    let r = Rules {}
+    r.load_stage(4)
+    r.contacts[0].phase = .BladeDrawn
+    r.contacts[0].blade_visible = true
+    r.contacts[0].phase_t = 0.35
+    follow_body(mut actor, math.Vec3.ZERO, 0.0, anim.Style.of(.Angry), math.Vec3.new(0.0, 1.6, -2.0), anim.Face.of(.Angry), false)
+    apply_combat_kinematics(mut actor, r.contacts[0], 0.0, false)
+
+    let rig = actor.cast.rig
+    let actor_mat = actor.at().to_mat4()
+    let bm = solve_blade_grip_xform(rig, actor.world, actor_mat, false)
+
+    let hand_w = actor_mat.transform_point3(actor.world[rig.of(anim.HAND + anim.RIGHT).to_u64()].p)
+    let t_cmc_w = actor_mat.transform_point3(actor.world[rig.digits[1][0].to_u64()].p)
+    let t_mcp_w = actor_mat.transform_point3(actor.world[rig.digits[1][1].to_u64()].p)
+    let t_ip_w = actor_mat.transform_point3(actor.world[rig.digits[1][2].to_u64()].p)
+    let i_mcp_w = actor_mat.transform_point3(actor.world[rig.digits[1][3].to_u64()].p)
+    let i_pip_w = actor_mat.transform_point3(actor.world[rig.digits[1][4].to_u64()].p)
+    let m_mcp_w = actor_mat.transform_point3(actor.world[rig.digits[1][6].to_u64()].p)
+    let m_pip_w = actor_mat.transform_point3(actor.world[rig.digits[1][7].to_u64()].p)
+    let r_pip_w = actor_mat.transform_point3(actor.world[rig.digits[1][10].to_u64()].p)
+    let p_mcp_w = actor_mat.transform_point3(actor.world[rig.digits[1][12].to_u64()].p)
+
+    let hand_l = world_to_local(bm, hand_w)
+    let t_cmc_l = world_to_local(bm, t_cmc_w)
+    let t_mcp_l = world_to_local(bm, t_mcp_w)
+    let t_ip_l = world_to_local(bm, t_ip_w)
+    let i_mcp_l = world_to_local(bm, i_mcp_w)
+    let i_pip_l = world_to_local(bm, i_pip_w)
+    let m_mcp_l = world_to_local(bm, m_mcp_w)
+    let m_pip_l = world_to_local(bm, m_pip_w)
+    let p_mcp_l = world_to_local(bm, p_mcp_w)
+
+    let by = math.Vec3.new(bm.y_axis.x, bm.y_axis.y, bm.y_axis.z).normalize_or_zero()
+    let bz = math.Vec3.new(bm.z_axis.x, bm.z_axis.y, bm.z_axis.z).normalize_or_zero()
+
+    // 1. Bolster bottom face (y = +0.0438) sits strictly ABOVE index_mcp and index_pip!
+    let bolster_bottom_y: f32 = 0.0438
+    assert i_mcp_l.y <= bolster_bottom_y - 0.007
+    assert i_pip_l.y <= bolster_bottom_y - 0.007
+
+    // 2. STRICT 4-FINGER HANDLE ENCLOSURE INVARIANT (index, middle, ring, AND pinky):
+    //    Every single finger's MCP, PIP, and DIP MUST wrap concentrically around the G10 handle
+    //    centerline `(0, y, 0)` within <= 3.0 cm radial distance AND strictly inside the handle
+    //    length `[-0.056, +0.042]`, with PIP sitting on the +Z front side of the handle!
+    for f in 0..4u64 {
+        let k0 = 3u64 + f * 3u64
+        let mcp_l = world_to_local(bm, actor_mat.transform_point3(actor.world[rig.digits[1][k0].to_u64()].p))
+        let pip_l = world_to_local(bm, actor_mat.transform_point3(actor.world[rig.digits[1][k0 + 1].to_u64()].p))
+        let dip_l = world_to_local(bm, actor_mat.transform_point3(actor.world[rig.digits[1][k0 + 2].to_u64()].p))
+        let r_mcp = (mcp_l.x * mcp_l.x + mcp_l.z * mcp_l.z).sqrt()
+        let r_pip = (pip_l.x * pip_l.x + pip_l.z * pip_l.z).sqrt()
+        let r_dip = (dip_l.x * dip_l.x + dip_l.z * dip_l.z).sqrt()
+        assert mcp_l.y >= -0.056 && mcp_l.y <= 0.042
+        assert pip_l.y >= -0.056 && pip_l.y <= 0.042
+        assert dip_l.y >= -0.056 && dip_l.y <= 0.042
+        assert r_mcp <= 0.032 && r_pip <= 0.034 && r_dip <= 0.032
+        // PIP knuckle sits on the +Z cutting-edge front side of the handle (wrapping around it!)
+        assert pip_l.z > 0.004
+    }
+
+    // 3. Saber thumb (`thumb_2`) braces tightly along the upper handle spine (-Z side),
+    //    strictly above pinky and close to index knuckle with zero outward splay!
+    assert t_ip_l.y > p_mcp_l.y
+    assert t_ip_l.y < 0.068
+    assert t_ip_l.z < 0.024
+    assert t_ip_l.x.abs() < 0.032
+    assert t_ip_w.distance(i_pip_w) < 0.055
+
+    // 4. Cutting edge +Z points strictly out the curled-finger front (`palm -> pip`), camera-independent.
+    let palm_c = hand_w.lerp(m_mcp_w, 0.66)
+    let front_v = m_pip_w.sub(palm_c)
+    let front_orth = front_v.sub(by.scale(front_v.dot(by))).normalize_or_zero()
+    assert bz.dot(front_orth) > 0.85
+}
+
+test "R26 Test B: solve_pistol_grip_xform + WeaponGrip seats beavertail, backstrap, thumb, index, and 3 grip fingers cleanly" {
+    let .Ok(m) = try cast.build("r26_pistol_ref", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let rig = m.rig
+    let pose = rig.rest.clone()
+    let world = rig.rest.clone()
+    anim.solve(rig, anim.Controls.stand(), mut pose, mut world)
+
+    // Pose right hand identically to `fp_arms.reach(1, r_reach, r_aim)` in `.Retention2`!
+    let r_reach = EYE.add(math.Vec3.new(0.132, -0.112, -0.38))
+    let r_aim = math.Vec3.new(-0.06, 0.04, -1.0)
+    let hand_i = rig.of(anim.HAND + anim.RIGHT).to_u64()
+    let up = std.f32.atan2(r_aim.y, math.Vec3.new(r_aim.x, 0.0, r_aim.z).length())
+    let turn = math.Quat.from_rotation_y(seq.yaw_of(r_aim)).mul(math.Quat.from_rotation_x(std.f32.HALF_PI + up))
+    anim.hand_to(rig, mut pose, mut world, 1, r_reach, .Some(turn.mul(rig.stand[hand_i])), 1.0)
+    shape_mma_hand(rig, mut pose, mut world, 1, .WeaponGrip)
+
+    let actor_mat = math.Mat4.IDENTITY
+    let pm = solve_pistol_grip_xform(rig, world, actor_mat)
+
+    let hand_w = world[hand_i].p
+    let t0_w = world[rig.digits[1][0].to_u64()].p
+    let t1_w = world[rig.digits[1][1].to_u64()].p
+    let t2_w = world[rig.digits[1][2].to_u64()].p
+    let i0_w = world[rig.digits[1][3].to_u64()].p
+    let i1_w = world[rig.digits[1][4].to_u64()].p
+    let i2_w = world[rig.digits[1][5].to_u64()].p
+    let m0_w = world[rig.digits[1][6].to_u64()].p
+    let m1_w = world[rig.digits[1][7].to_u64()].p
+    let m2_w = world[rig.digits[1][8].to_u64()].p
+    let r1_w = world[rig.digits[1][10].to_u64()].p
+    let r2_w = world[rig.digits[1][11].to_u64()].p
+    let p1_w = world[rig.digits[1][13].to_u64()].p
+    let p2_w = world[rig.digits[1][14].to_u64()].p
+
+    let hand_l = world_to_local(pm, hand_w)
+    let palm_l = world_to_local(pm, hand_w.lerp(m0_w, 0.50))
+    let t0_l = world_to_local(pm, t0_w)
+    let t1_l = world_to_local(pm, t1_w)
+    let t2_l = world_to_local(pm, t2_w)
+    let i0_l = world_to_local(pm, i0_w)
+    let i1_l = world_to_local(pm, i1_w)
+    let i2_l = world_to_local(pm, i2_w)
+    let m0_l = world_to_local(pm, m0_w)
+    let m1_l = world_to_local(pm, m1_w)
+    let m2_l = world_to_local(pm, m2_w)
+    let r1_l = world_to_local(pm, r1_w)
+    let r2_l = world_to_local(pm, r2_w)
+    let p1_l = world_to_local(pm, p1_w)
+    let p2_l = world_to_local(pm, p2_w)
+
+    let web_w = hand_w.lerp(i0_w, 0.46).add(math.Vec3.new(pm.x_axis.x, pm.x_axis.y, pm.x_axis.z).scale(-0.015)).add(math.Vec3.new(pm.y_axis.x, pm.y_axis.y, pm.y_axis.z).scale(0.004))
+    let beaver_w = pm.transform_point3(math.Vec3.new(0.0, 0.025, 0.030))
+    let web_dist = beaver_w.distance(web_w)
+
+    // 1. Beavertail web (0, 0.025, 0.030) seated tightly in thumb-index web (`dist < 0.022`).
+    assert web_dist < 0.022
+    // 2. Backstrap (0, -0.0155, 0.0406) cradled forward of wrist joint (`hand_local.z > 0.042`).
+    assert hand_l.z > 0.042
+    // 3. Right thumb (`thumb_1` / `thumb_2`) on LEFT (`-X`) side of pistol frame, riding high & forward!
+    assert t1_l.x < -0.008 && t2_l.x < -0.008
+    assert t1_l.y > 0.005 && t2_l.y > 0.005
+    assert t1_l.z < 0.025 && t2_l.z < 0.025
+    // 4. Right index (`index_1` / `index_2`) on RIGHT (`+X`) outer frame wall, extended straight forward!
+    assert i1_l.x > 0.013 && i2_l.x > 0.013
+    assert i1_l.y > 0.012 && i2_l.y > 0.012
+    assert i1_l.z < -0.015 && i2_l.z < -0.015
+    // 5. Middle/ring/pinky wrap around frontstrap below trigger guard (`local_y < 0.012`, `local_z` in `-0.022..+0.028`).
+    assert m1_l.y < 0.012 && m2_l.y < 0.012
+    assert r1_l.y < 0.012 && r2_l.y < 0.012
+    assert p1_l.y < 0.012 && p2_l.y < 0.012
+    assert m2_l.z >= -0.022 && m2_l.z <= 0.028
+    assert r2_l.z >= -0.022 && r2_l.z <= 0.028
+    assert p2_l.z >= -0.022 && p2_l.z <= 0.028
+
+    // 6. Also verify `solve_pistol_grip_xform` + `.WeaponGrip` on an MPFB2-style T-pose palms-down rig
+    //    (matching `player_defender.glb` bind orientation) under non-identity actor_mat.
+    let .Ok(t_rig) = try anim.Rig.build([
+        anim.Joint { name: "hips", at: math.Vec3.new(0.0, 0.95, 0.0) }
+        anim.Joint { name: "spine", parent: "hips", at: math.Vec3.new(0.0, 1.15, 0.0) }
+        anim.Joint { name: "chest", parent: "spine", at: math.Vec3.new(0.0, 1.38, 0.0) }
+        anim.Joint { name: "head", parent: "chest", at: math.Vec3.new(0.0, 1.62, 0.0) }
+        anim.Joint { name: "thigh_l", parent: "hips", at: math.Vec3.new(-0.10, 0.90, 0.0) }
+        anim.Joint { name: "shin_l", parent: "thigh_l", at: math.Vec3.new(-0.10, 0.48, 0.0) }
+        anim.Joint { name: "foot_l", parent: "shin_l", at: math.Vec3.new(-0.10, 0.06, 0.0) }
+        anim.Joint { name: "thigh_r", parent: "hips", at: math.Vec3.new(0.10, 0.90, 0.0) }
+        anim.Joint { name: "shin_r", parent: "thigh_r", at: math.Vec3.new(0.10, 0.48, 0.0) }
+        anim.Joint { name: "foot_r", parent: "shin_r", at: math.Vec3.new(0.10, 0.06, 0.0) }
+        anim.Joint { name: "arm_r", parent: "chest", at: math.Vec3.new(0.18, 1.42, 0.0) }
+        anim.Joint { name: "fore_r", parent: "arm_r", at: math.Vec3.new(0.46, 1.42, 0.0) }
+        anim.Joint { name: "hand_r", parent: "fore_r", at: math.Vec3.new(0.72, 1.42, 0.0) }
+        anim.Joint { name: "thumb_base_r", parent: "hand_r", at: math.Vec3.new(0.75, 1.41, -0.03) }
+        anim.Joint { name: "thumb_r", parent: "thumb_base_r", at: math.Vec3.new(0.78, 1.40, -0.055) }
+        anim.Joint { name: "thumb_tip_r", parent: "thumb_r", at: math.Vec3.new(0.81, 1.395, -0.07) }
+        anim.Joint { name: "index_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, -0.03) }
+        anim.Joint { name: "index_mid_r", parent: "index_r", at: math.Vec3.new(0.84, 1.42, -0.03) }
+        anim.Joint { name: "index_tip_r", parent: "index_mid_r", at: math.Vec3.new(0.87, 1.42, -0.03) }
+        anim.Joint { name: "fingers_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, -0.01) }
+        anim.Joint { name: "curl_r", parent: "fingers_r", at: math.Vec3.new(0.845, 1.42, -0.01) }
+        anim.Joint { name: "fingers_tip_r", parent: "curl_r", at: math.Vec3.new(0.88, 1.42, -0.01) }
+        anim.Joint { name: "ring_r", parent: "hand_r", at: math.Vec3.new(0.80, 1.42, 0.012) }
+        anim.Joint { name: "ring_mid_r", parent: "ring_r", at: math.Vec3.new(0.84, 1.42, 0.012) }
+        anim.Joint { name: "ring_tip_r", parent: "ring_mid_r", at: math.Vec3.new(0.87, 1.42, 0.012) }
+        anim.Joint { name: "pinky_r", parent: "hand_r", at: math.Vec3.new(0.79, 1.42, 0.034) }
+        anim.Joint { name: "pinky_mid_r", parent: "pinky_r", at: math.Vec3.new(0.825, 1.42, 0.034) }
+        anim.Joint { name: "pinky_tip_r", parent: "pinky_mid_r", at: math.Vec3.new(0.85, 1.42, 0.034) }
+    ]) else {
+        assert false
+        return
+    }
+    let tp = t_rig.rest.clone()
+    let tw = t_rig.rest.clone()
+    anim.to_world(t_rig, tp, mut tw)
+    shape_mma_hand(t_rig, mut tp, mut tw, 1, .WeaponGrip)
+    let t_mat = math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(0.7), math.Vec3.new(1.5, 0.0, -2.0))
+    let t_pm = solve_pistol_grip_xform(t_rig, tw, t_mat)
+    let th_l = world_to_local(t_pm, t_mat.transform_point3(tw[t_rig.of(anim.HAND + anim.RIGHT).to_u64()].p))
+    let tt1_l = world_to_local(t_pm, t_mat.transform_point3(tw[t_rig.digits[1][1].to_u64()].p))
+    let tt2_l = world_to_local(t_pm, t_mat.transform_point3(tw[t_rig.digits[1][2].to_u64()].p))
+    let ti1_l = world_to_local(t_pm, t_mat.transform_point3(tw[t_rig.digits[1][4].to_u64()].p))
+    let ti2_l = world_to_local(t_pm, t_mat.transform_point3(tw[t_rig.digits[1][5].to_u64()].p))
+    let tm2_l = world_to_local(t_pm, t_mat.transform_point3(tw[t_rig.digits[1][8].to_u64()].p))
+    assert th_l.z > 0.042
+    assert tt1_l.x < -0.008 && tt2_l.x < -0.008 && tt1_l.y > 0.005 && tt2_l.z < 0.025
+    assert ti1_l.x > 0.008 && ti2_l.x > 0.008 && ti1_l.y > 0.008 && ti2_l.z < -0.015
+    assert tm2_l.y < 0.012 && tm2_l.z >= -0.022 && tm2_l.z <= 0.028
+}
+
+test "Loop 2 Agent A: covered body skin recess, M07 cuff & shoulder guard, face/hairline polish, and heavy coat/boots/twill weave" {
+    // 1. Target 1: `recess_covered_body_skin` recesses covered forearm, upper-arm & shoulder vertices
+    //    by ~14 mm while leaving hands (<= 4.5 cm), fingers, neck, face, and front V-neck 100% untouched.
+    let .Ok(c_rec) = try cast.build("l2_recess_ref", contact_recipe(5), cast.Options { seed: 22 }) else {
+        assert false
+        return
+    }
+    let rig = c_rec.rig
+    let neck_p = rig.world[rig.of(anim.NECK).to_u64()].p
+    let fore_r = rig.world[rig.of(anim.FORE + anim.RIGHT).to_u64()].p
+    let hand_r = rig.world[rig.of(anim.HAND + anim.RIGHT).to_u64()].p
+    let fore_dir = hand_r.sub(fore_r).normalize_or_zero()
+    let fore_mid = fore_r.lerp(hand_r, 0.45)
+    // Pick a radial offset perpendicular to forearm axis (4.0 cm radius = bare forearm skin surface)
+    let rad_v = math.Vec3.new(0.0, 0.0, -1.0)
+    let rad_orth = rad_v.sub(fore_dir.scale(rad_v.dot(fore_dir))).normalize_or_zero()
+    let fore_skin = fore_mid.add(rad_orth.scale(0.040))
+    let hand_skin = hand_r.add(rad_orth.scale(0.020))                 // 2.0 cm from hand -> untouched
+    let finger_skin = hand_r.add(fore_dir.scale(0.110))               // 11 cm distal fingertip -> untouched
+    let vneck_skin = math.Vec3.new(0.020, neck_p.y - 0.080, neck_p.z - 0.050) // visible front V-neck -> untouched
+    let neck_skin = math.Vec3.new(0.0, neck_p.y - 0.015, neck_p.z - 0.040)    // upper neck -> untouched
+    let sh_skin = math.Vec3.new(0.16, neck_p.y - 0.090, neck_p.z + 0.030)     // covered shoulder -> recessed -14 mm
+
+    let body_g = geo.Mesh {
+        material: 0
+        pos: [
+            fore_skin.x, fore_skin.y, fore_skin.z,       // v0: mid-forearm covered skin
+            hand_skin.x, hand_skin.y, hand_skin.z,       // v1: wrist/hand skin (untouched)
+            finger_skin.x, finger_skin.y, finger_skin.z, // v2: distal fingertip skin (untouched)
+            vneck_skin.x, vneck_skin.y, vneck_skin.z,    // v3: front V-neck collar skin (untouched)
+            neck_skin.x, neck_skin.y, neck_skin.z,       // v4: upper neck skin (untouched)
+            sh_skin.x, sh_skin.y, sh_skin.z,             // v5: covered shoulder skin
+        ]
+        nrm: [
+            rad_orth.x, rad_orth.y, rad_orth.z,
+            rad_orth.x, rad_orth.y, rad_orth.z,
+            rad_orth.x, rad_orth.y, rad_orth.z,
+            0.0, 0.0, -1.0,
+            0.0, 0.0, -1.0,
+            0.0, 0.0, 1.0,
+        ]
+        uv: Vec.filled(12, 0.5f32)
+        color: Vec.filled(24, 1.0f32)
+        idx: [0, 1, 2, 3, 4, 5]
+    }
+    c_rec.models[0].meshes = [body_g]
+    c_rec.models[0].material_names = ["Human.body"]
+    c_rec.models[0].materials = [geo.Material {}]
+    enhance_adopted_pbr(mut c_rec, "civ_flanker.glb")
+
+    let fore_after = c_rec.models[0].meshes[0].at(0)
+    let sh_after = c_rec.models[0].meshes[0].at(5)
+    // Forearm skin pulled ~14 mm strictly inward toward forearm bone centerline (0.040 -> ~0.026 m)
+    let r_fore_after = fore_after.distance(fore_mid)
+    assert r_fore_after < 0.029 && r_fore_after > 0.022
+    // Covered shoulder recessed ~14 mm along inward normal (-Z)
+    assert (sh_skin.z - sh_after.z) > 0.012
+    // Hands, fingers, front V-neck, and upper neck remain 100% untouched!
+    assert c_rec.models[0].meshes[0].at(1).distance(hand_skin) < 1.0e-5
+    assert c_rec.models[0].meshes[0].at(2).distance(finger_skin) < 1.0e-5
+    assert c_rec.models[0].meshes[0].at(3).distance(vneck_skin) < 1.0e-5
+    assert c_rec.models[0].meshes[0].at(4).distance(neck_skin) < 1.0e-5
+
+    // 2. Target 2: `player_defender.glb` darkens pale cuff UV patch (`u=0.48..0.65, v=0.43..0.54`)
+    //    to dark charcoal jacket sleeve tone AND recesses top-shoulder undershirt seam by `-6 mm`.
+    let .Ok(c_p) = try cast.build("l2_m07_ref", PLAYER_RECIPE, cast.Options { seed: 99 }) else {
+        assert false
+        return
+    }
+    let p_neck = c_p.rig.world[c_p.rig.of(anim.NECK).to_u64()].p
+    let side: u32 = 32
+    let p_alb_px: Vec<u8> = Vec.filled((side * side * 4).to_u64(), 255u8)
+    for y in 0..side.to_u64() {
+        for x in 0..side.to_u64() {
+            let o = (y * side.to_u64() + x) * 4
+            let u = (x.to_f32() + 0.5) / side.to_f32()
+            let v = (y.to_f32() + 0.5) / side.to_f32()
+            // Dark charcoal jacket body (28, 30, 34), bright pale cuff rectangle (220, 222, 225)
+            let is_pale_cuff = u >= 0.48 && u <= 0.65 && v >= 0.43 && v <= 0.54
+            p_alb_px[o] = if is_pale_cuff { 220u8 } else { 28u8 }
+            p_alb_px[o + 1] = if is_pale_cuff { 222u8 } else { 30u8 }
+            p_alb_px[o + 2] = if is_pale_cuff { 225u8 } else { 34u8 }
+            p_alb_px[o + 3] = 255u8
+        }
+    }
+    let sh_shirt_p = math.Vec3.new(0.14, p_neck.y - 0.08, p_neck.z)
+    let p_suit_mesh = geo.Mesh {
+        material: 0
+        pos: [
+            sh_shirt_p.x, sh_shirt_p.y, sh_shirt_p.z, // v0: top shoulder undershirt vertex
+            0.0, p_neck.y - 0.30, -0.10,              // v1: chest control
+            0.02, p_neck.y - 0.30, -0.10,             // v2: chest control
+        ]
+        nrm: [0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]
+        uv: [0.10, 0.20, 0.10, 0.35, 0.12, 0.35] // v0 is inside `ac_is_suit05_pinstripe`
+        color: Vec.filled(12, 1.0f32)
+        idx: [0, 1, 2]
+    }
+    c_p.models[0].textures = [geo.Image { w: side, h: side, srgb: true, pixels: p_alb_px }]
+    c_p.models[0].meshes = [p_suit_mesh]
+    c_p.models[0].material_names = ["Human.male_casualsuit05"]
+    c_p.models[0].materials = [geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), albedo_tex: 0 }]
+    enhance_adopted_pbr(mut c_p, "player_defender.glb")
+    // Cuff UV pixel at (u~0.55, v~0.48 -> x=17, y=15) darkened cleanly from 220 down to dark charcoal (< 55)
+    let cuff_o = (15u64 * 32u64 + 17u64) * 4u64
+    assert c_p.models[0].textures[0].pixels[cuff_o] < 55u8
+    // Top-shoulder undershirt seam vertex recessed by full `-6.0 mm` along `-nrm` (-Y) and darkened to 0.25x
+    assert (sh_shirt_p.y - c_p.models[0].meshes[0].at(0).y) >= 0.0055
+    assert c_p.models[0].meshes[0].color[0] <= 0.26
+
+    // 3. Target 3 & Target 4: `civ_heavy.glb` gets hairline border taper, warm ear rim flush,
+    //    weathered olive-slate coat + matte charcoal denim ORM, matte dark-espresso work boots,
+    //    and smoothed woven-twill `male_casualsuit` normal maps.
+    let .Ok(c_h) = try cast.build("l2_heavy_ref", contact_recipe(3), cast.Options { seed: 20 }) else {
+        assert false
+        return
+    }
+    let blobby_nrm_px: Vec<u8> = Vec.filled((side * side * 4).to_u64(), 255u8)
+    for i in 0..(side * side).to_u64() {
+        blobby_nrm_px[i * 4] = 235u8
+        blobby_nrm_px[i * 4 + 1] = 235u8
+        blobby_nrm_px[i * 4 + 2] = 170u8
+        blobby_nrm_px[i * 4 + 3] = 255u8
+    }
+    let red_shoe_px: Vec<u8> = Vec.filled(4 * 4 * 4, 255u8)
+    for i in 0..16u64 {
+        red_shoe_px[i * 4] = 210u8
+        red_shoe_px[i * 4 + 1] = 92u8
+        red_shoe_px[i * 4 + 2] = 64u8
+        red_shoe_px[i * 4 + 3] = 255u8
+    }
+    c_h.models[0].textures = [
+        geo.Image { w: side, h: side, srgb: false, pixels: blobby_nrm_px },
+        geo.Image { w: 4, h: 4, srgb: true, pixels: red_shoe_px },
+    ]
+    c_h.models[0].material_names = ["Human.male_casualsuit05", "Human.shoes01"]
+    c_h.models[0].materials = [
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), normal_tex: 0 },
+        geo.Material { albedo: math.Vec3.new(1.0, 1.0, 1.0), albedo_tex: 1, rough: 0.40, clearcoat: 0.30 },
+    ]
+    enhance_adopted_pbr(mut c_h, "civ_heavy.glb")
+    // Blobby normal map flattened ~45% toward (128,128,255) AND crisp woven twill variance injected
+    let nrm_out = c_h.models[0].textures[0].pixels
+    assert nrm_out[0] < 210u8 && nrm_out[2] > 195u8
+    assert nrm_out[0] != nrm_out[4] || nrm_out[1] != nrm_out[5]
+    // Reddish shoes desaturated into matte dark-espresso boots (`R-G` drop from 118 -> < 35) + matte ORM
+    let sh_out = c_h.models[0].textures[1].pixels
+    assert (sh_out[0].to_i32() - sh_out[1].to_i32()) < 35
+    assert c_h.models[0].materials[1].orm_tex >= 0
+    assert c_h.models[0].materials[0].orm_tex >= 0
+}

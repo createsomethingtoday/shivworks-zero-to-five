@@ -1,0 +1,196 @@
+namespace kit
+
+/// The drawn look of a game and the cameras that film it: which were asked for, their files on their way, and what the frame wears.
+struct Dress {
+    /// `NAME KEY=VALUE … + NAME …`, by the game and by its scene; the scene's counts while it is there.
+    asked: str = ""
+    scene: str = ""
+    /// Which styles the files below are for, and what is on; `gentle` for a player who wants less motion.
+    of: Vec<str> = []
+    worn: str = ""
+    /// There was no such style, or it said something wrong.
+    refused: bool = false
+    gentle: bool = false
+    parts: Vec<Garment> = []
+    game: style.Game = style.Game { id: "" }
+}
+/// One of the styles that were asked for, with its files.
+struct Garment {
+    file: Option<Paper> = Option.None
+    code: Option<Paper> = Option.None
+    style: Option<style.Style> = Option.None
+    text: str = ""
+}
+/// A small text on its way, with the place where it lies in a checkout, seen from games/NAME/assets, when the game has no own.
+struct Paper { ticket: u32, other: str }
+fn Kit.paper(k: Kit, file: str) -> Paper needs { plat.Plat } { Paper { ticket: plat.Plat.file_open(k.path("styles/$file")), other: if plat.Plat.is_web() != 0 { "" } else { k.path("../../../library/styles/$file") } } }
+/// The text once it is there, empty when it is nowhere.
+fn Paper.read(mut p: Paper) -> Option<str> needs { plat.Plat } {
+    let n = plat.Plat.file_size(p.ticket)
+    if n == -1 { return .None }
+    // Reading gives the ticket back, of a file that is not there or empty as well: there are 255 of them.
+    let b: Vec<u8> = Vec.filled(std.num.max(n, 0).to_u64(), 0u8)
+    let _ = plat.Plat.file_read(p.ticket, mut b)
+    if n < 0 {
+        if p.other.is_empty() { return .Some("") }
+        p.ticket = plat.Plat.file_open(p.other)
+        p.other = ""
+        return p.read()
+    }
+    .Some(std.text.from_utf8_slice(b) ?? "")
+}
+/// Draws the game in an art style from now on: `k.draw_as("pencil line=3 main=#c04020")`, a name of library/styles/ or of the game's own styles/NAME.style, and what differs
+/// from it. Several stand behind each other with a plus between them, first the drawn look and then the cameras that film it: `k.draw_as("cel + tape slip=0.3")`. An empty
+/// text brings the light of the engine back. What a scene says by `style art=NAME` counts first. A change of numbers alone needs no files, but new pipelines: a hitch, so
+/// not every frame.
+pub fn Kit.draw_as(mut k: Kit, words: str) { k.dress.asked = words.clone() }
+/// The style that is drawn now, with all its numbers (`k.worn().number("beat")`); its `id` is empty while there is none.
+pub fn Kit.worn(k: Kit) -> view style.Game { k.dress.game }
+/// Whether the game is drawn in the style that `draw_as` was told with these words, cameras too. False while its files are on their way, and when there is no such style.
+pub fn Kit.wears(k: Kit, words: str) -> bool { k.dress.worn == words && !k.dress.refused }
+fn first_word(t: str) -> str { t.split(" ")[0].clone() }
+
+/// Reads the files of a style. None: they are on their way. An error is why there is no such style.
+fn Garment.arrive(mut g: Garment, k: Kit, name: str) -> Option<str> needs { plat.Plat } {
+    if g.style is .None {
+        let .Some(f) = g.file.take() else { return .Some("$name has no file") }
+        let .Some(t) = f.read() else {
+            g.file = .Some(f)
+            return .None
+        }
+        if t.is_empty() { return .Some("there is no style `$name`: neither styles/$name.style among the game's files nor library/styles/$name.style; `bones style list` names them") }
+        let s = style.parse(t) catch { style.Bad { text } => { return .Some("styles/$name.style: $text") } }
+        if !s.plays && !s.films { return .Some("the style $name has no line `game` or `camera`, so it is for models and drawings only") }
+        let code = ""
+        for q in s.game { if q.0 == "shader" { code = q.1.clone() } }
+        for q in s.camera { if q.0 == "shader" { code = q.1.clone() } }
+        g.style = .Some(s)
+        g.code = if code.is_empty() { .None } else { .Some(k.paper("$code.wgsl")) }
+    }
+    if g.code.take() is .Some(c0) {
+        let c = Paper { ticket: c0.ticket, other: c0.other.clone() }
+        let .Some(t) = c.read() else {
+            g.code = .Some(c)
+            return .None
+        }
+        let into = with_of(g.text)
+        if t.is_empty() { return .Some(if into is .Some(w) { "`//@with ${w.1}`: there is no such file, neither among the game's styles nor in library/styles" } else { "the shader that the style $name names is not beside it" }) }
+        g.text = if into is .Some(w) { "${g.text[0..w.0]}$t\n${g.text[w.2..g.text.len()]}" } else { t }
+        // Texts that several looks share, each on its way after the one that names it.
+        if with_of(g.text) is .Some(w) {
+            if g.text.len() > 400000 { return .Some("`//@with ${w.1}` brings itself in without an end") }
+            g.code = .Some(k.paper(w.1))
+            return .None
+        }
+    }
+    .Some("")
+}
+/// Puts on what was asked for once its files have come. True while they are on their way.
+fn Kit.put_on(mut k: Kit) -> bool needs { rhi.Host, plat.Plat } {
+    let gentle = k.settings.access.reduced_motion
+    let same = if k.dress.scene.is_empty() { k.dress.asked == k.dress.worn } else { k.dress.scene == k.dress.worn }
+    if same && gentle == k.dress.gentle { return false }
+    let want = if k.dress.scene.is_empty() { k.dress.asked.clone() } else { k.dress.scene.clone() }
+    let all = style.several(want)
+    let names = [first_word(w) for w in all]
+    if names != k.dress.of {
+        k.dress.parts = []
+        for n in names { k.dress.parts.push(Garment { file: .Some(k.paper("$n.style")) }) }
+        k.dress.of = names.clone()
+    }
+    let waits = false
+    for i in 0..names.len() {
+        let g = std.mem.replace(mut k.dress.parts[i], Garment {})
+        let said = g.arrive(k, k.dress.of[i])
+        k.dress.parts[i] = g
+        if said is .Some(why) { if !why.is_empty() { return k.no_style(want, why) } } else { waits = true }
+    }
+    if waits { return true }
+    let look: Option<gfx.Ink> = .None
+    let game = style.Game { id: "" }
+    let films: Vec<gfx.Filter> = []
+    let eyes: Vec<style.Game> = []
+    for i in 0..all.len() {
+        let .Some(s) = k.dress.parts[i].style else { continue }
+        let said = "${all[i][k.dress.of[i].len()..all[i].len()]}${if gentle { s.at_rest() } else { "" }}"
+        let (drawn, shot) = gfx.film_half(k.dress.parts[i].text)
+        if s.plays {
+            if look.is_some() || films.len() > 0 { return k.no_style(want, "${s.id} is a drawn look: there is one at most, and it stands before the cameras, as in `cel + tape`") }
+            let g = s.play(said) catch { style.Bad { text } => { return k.no_style(want, text) } }
+            if g.shown() {
+                look = .Some(gfx.Ink { name: s.id.clone(), code: drawn, set: constants(g), glow: g.number("glow"), creases: g.number("creases"), calm: g.number("calm"), beat: g.number("beat") })
+                game = g
+            }
+        }
+        if s.films {
+            let own = s.film(said) catch { style.Bad { text } => { return k.no_style(want, text) } }
+            if own.shown() {
+                films.push(gfx.Filter { name: s.id.clone(), code: shot, set: constants(own), bend: own.number("bend"), wide: own.number("wide"), rate: own.number("rate") })
+                eyes.push(own)
+            }
+        }
+    }
+    k.frame.wear(look)
+    k.dress.game = game
+    k.film_by(films, eyes)
+    k.dress.worn = want
+    k.dress.refused = false
+    k.dress.gentle = gentle
+    false
+}
+/// The first line `//@with FILE` of a shader: where it begins, the file, and where the line ends.
+fn with_of(t: str) -> Option<(u64, str, u64)> {
+    let mark = "//@with "
+    // At the beginning of a line: a remark may speak of it.
+    let at = if t.starts_with(mark) { 0u64 } else { (t.find("\n$mark") ?? t.len()) + 1 }
+    if at > t.len() { return .None }
+    let rest = t[at + mark.len()..t.len()]
+    let n = rest.find("\n") ?? rest.len()
+    .Some((at, rest[0..n].trim().clone(), at + mark.len() + n))
+}
+fn Kit.no_style(mut k: Kit, want: str, why: str) -> bool needs { plat.Plat } {
+    app.mistake("style: $why")
+    k.dress.worn = want.clone()
+    k.dress.refused = true
+    k.dress.gentle = k.settings.access.reduced_motion
+    false
+}
+/// The numbers of a style as its shader reads them.
+fn constants(g: style.Game) -> str {
+    let out = ""
+    for s in g.settings {
+        let name = capitals(s.name)
+        if s.color is .Some(c) { out.push("const LOOK_$name = vec3f(${part(c >> 16)}, ${part(c >> 8)}, ${part(c)});\n") } else { out.push("const LOOK_$name: f32 = ${decimal(s.x)};\n") }
+    }
+    out
+}
+fn part(c: u32) -> str {
+    let v = (c & 255).to_f32() / 255.0
+    decimal(if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) })
+}
+fn capitals(t: str) -> str { std.text.from_utf8_slice([if c >= 'a' && c <= 'z' { c - 32 } else { c } for c in std.bytes.of_str(t)]) ?? "" }
+/// A number as WGSL reads it: never without a point.
+fn decimal(x: f32) -> str {
+    let t = "$x"
+    if t.contains(".") || t.contains("e") { t } else { "$t.0" }
+}
+/// The lines `style` of a scene, one behind the other, without that word; empty when there is none.
+fn style_of(f: scene.Flat) -> str {
+    let out = ""
+    for i in f.items { for b in i.blocks { if b.word == "style" {
+        if !out.is_empty() { out.push(" + ") }
+        out.push(b.raw("art"))
+        for a in b.args { if a.key != "art" { out.push(" ${a.key}=${a.value}") } }
+    } } }
+    out
+}
+
+test "numbers and colours of a style become constants of its shader" {
+    let g = style.Game { id: "x", settings: [style.Setting { name: "line", x: 2.0 }, style.Setting { name: "cool", color: .Some(0xff0000) }] }
+    assert constants(g) == "const LOOK_LINE: f32 = 2.0;\nconst LOOK_COOL = vec3f(1.0, 0.0, 0.0);\n"
+}
+test "a shader names the texts that it shares with others" {
+    assert with_of("fn a() {}\n//@with paint.wgsl\n//@light\n") == .Some((10, "paint.wgsl", 28))
+    assert with_of("//@with a.wgsl") == .Some((0, "a.wgsl", 14)) && with_of("//@light") is .None
+    assert with_of("// see //@with a.wgsl\n//@with b.wgsl") == .Some((22, "b.wgsl", 36))
+}

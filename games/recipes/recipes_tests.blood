@@ -1,0 +1,348 @@
+/// What the recipes promise, without a GPU. That the rest compiles is a test as well: `docs/RECIPES.md` is made from these files.
+namespace recipes
+
+fn keys(k: [u32]) -> app.Input {
+    let i = app.Input.new()
+    for c in k { i.apply(app.Event { kind: 1, code: c }) }
+    i
+}
+fn valley() -> geo.Heights { geo.Heights.from_fn(65, 1.0) { x, z => (x * 0.13).sin() * (z * 0.11).cos() * 2.0 } }
+
+test "the door opens for somebody near and shuts behind them" {
+    let d = Door { at: math.Vec3.ZERO }
+    for _ in 0..60 { assert !d.tick(v3(0.0, 0.0, 5.0)) }
+    for _ in 0..60 { let _ = d.tick(v3(0.0, 0.0, 1.0)) }
+    assert d.open == 1.0
+    for _ in 0..60 { let _ = d.tick(v3(0.0, 0.0, 5.0)) }
+    assert d.open == 0.0
+}
+test "the car drives off over the hills" {
+    let car = vehicle.Car.new(vehicle.rally_car())
+    let land = valley()
+    let r = Ride { body: car.desc.body(v3(0.0, land.height(0.0, 0.0), 0.0), 0.0), car, shell: 0, wheel: 0 }
+    for _ in 0..180 { r.tick(keys([app.KEY_W]), land) }
+    assert r.body.pos.z < -8.0 && r.body.up().y > 0.8
+}
+test "the lamp flickers and never goes dark" {
+    let (lo, hi) = (1.0e9f32, 0.0f32)
+    for k in 0..1200u32 {
+        let c = flicker_lamp(math.Vec3.ZERO, k.to_f64() / 60.0, 0.0).color.x
+        lo = lo.min(c)
+        hi = hi.max(c)
+    }
+    assert lo > 3.0 && hi < 50.0 && lo < hi * 0.3
+}
+test "progress survives a save" {
+    let p = Progress { level: 3, gold: 12, pos: v3(1.0, 2.0, 3.0), bag: ["rope"] }
+    let q = Progress {}
+    assert logic.from_bytes(mut q, logic.to_bytes(p)) == 0
+    assert q.level == 3 && q.gold == 12 && q.pos.z == 3.0 && q.bag == ["rope"]
+}
+test "the music warms up near a foe and cools down slowly" {
+    let m = mixer.Mixer.new()
+    let t = Tension.new(mut m)
+    for _ in 0..180 { t.tick(mut m, math.Vec3.ZERO, [v3(1.0, 0.0, 0.0)]) }
+    assert t.heat > 0.9
+    for _ in 0..180 { t.tick(mut m, math.Vec3.ZERO, []) }
+    assert t.heat > 0.5 && t.heat < 0.8
+}
+test "the smoke is an effect without mistakes" { assert vfx.parse(CHIMNEY).errors.is_empty() }
+test "both players see the same duel, also after going back" {
+    let d = Duel {}
+    let run = [net.Input { bits: 2, here: true }, net.Input { bits: 1 | 4, here: true }]
+    for _ in 0..60 { net.Game.tick(mut d, run) }
+    assert (d.at[0].x - 2.0).abs() < 0.01 && (d.at[1].x + 2.0).abs() < 0.01 && (d.at[1].z + 5.0).abs() < 0.01
+}
+test "the hiker's hips stay over the ground" {
+    let c = anim.HumanDesc {}.make()
+    let n = c.rig.len()
+    let h = Hiker { model: 0, pose: Vec.filled(n, anim.Xf {}), world: Vec.filled(n, anim.Xf {}), skin: Vec.filled(c.rig.skin.len(), math.Mat4.IDENTITY), rig: c.rig.clone() }
+    let land = valley()
+    for _ in 0..300 { h.tick(keys([app.KEY_W]), land) }
+    assert h.walker.at.z < -6.0 && (h.walker.at.y - land.height(h.walker.at.x, h.walker.at.z)).abs() < 0.3
+}
+test "the cutscene runs and gives the controls back" {
+    let cast = [seq.Subject { name: "hero", pos: v3(-0.7, 0.0, 0.0) }, seq.Subject { name: "friend", pos: v3(0.7, 0.0, 0.0) }]
+    let made = Cutscene.new(cast)
+    assert made is .Ok(_)
+    if made is .Ok(c) {
+        let shown = 0u32
+        for _ in 0..700 { if c.camera(1.0f32 / 60.0, cast, geo.Heights.flat(3, 10.0)) is .Some(_) { shown += 1u32 } }
+        assert shown > 530 && shown < 550
+    }
+}
+test "a thrown ball brings the crates down" {
+    provide { std.tasks.PoolTasks } {
+        let y = Yard.new()
+        for _ in 0..60 { y.tick() }
+        let top = y.crates[14]
+        assert y.world.position(top).y > 4.3
+        y.throw(v3(0.0, 3.5, 6.0), v3(0.0, 0.0, -1.0))
+        for _ in 0..240 { y.tick() }
+        assert y.world.position(top).y < 4.0
+    }
+}
+test "a stone breaks as a building does" {
+    provide { std.tasks.PoolTasks } {
+        let w = phys.World.new()
+        let r = ruin.Ruins.new(mut w, ruin.Options {})
+        let m = geo.box(v3(0.8, 3.0, 0.8))
+        for i in 0..m.vertex_count() { m.pos[i * 3 + 1] += 1.5 }
+        let id = r.add(mut w, breakable(m, .Stone, 40), math.Vec3.ZERO, math.Quat.IDENTITY) ?? 9
+        let whole = r.standing(id).0
+        assert id == 0 && whole > 20
+        assert r.hit(mut w, v3(0.0, 0.8, 0.4), v3(0.0, 0.0, -1.0), 60000.0) > 0
+        for _ in 0..60 { r.step(mut w) }
+        assert r.standing(id).0 < whole - 5
+    }
+}
+test "the guard sees what is in front, not what is behind a wall" {
+    let w = phys.World.new()
+    let g = Guard { pos: math.Vec3.ZERO, facing: v3(0.0, 0.0, -1.0) }
+    for _ in 0..120 { g.tick(v3(0.0, 0.0, 6.0), 1.0, w) }
+    assert g.alert.mood == .Calm
+    let wall = w.add(phys.BodyDesc { shape: w.box(v3(6.0, 4.0, 0.3)), kind: .Static, pos: v3(0.0, 2.0, -3.0) })
+    w.refresh()
+    for _ in 0..120 { g.tick(v3(0.0, 0.0, -6.0), 1.0, w) }
+    assert g.alert.mood == .Calm
+    w.remove(wall)
+    w.refresh()
+    for _ in 0..120 { g.tick(v3(0.0, 0.0, -6.0), 1.0, w) }
+    assert g.alert.mood == .Alarmed && g.pos.z < -0.5
+}
+test "the pack finds its way round the wall" {
+    provide { std.tasks.PoolTasks } {
+        let p = Pack.new(geo.Heights.flat(41, 1.0), [(v3(0.0, 1.0, 0.0), v3(10.0, 2.0, 0.5))], [v3(0.0, 0.0, 5.0), v3(1.0, 0.0, 5.0)])
+        for _ in 0..600 { p.tick(v3(0.0, 0.0, -5.0)) }
+        for id in p.ids { assert p.crowd.pos(id).distance(v3(0.0, p.crowd.pos(id).y, -5.0)) < 2.0 }
+    }
+}
+test "Mira's lines are sound" {
+    let c = Chat {}
+    let f = logic.Facts {}
+    c.start(mut f)
+    assert c.lines.problem == "" && c.lines.unreached().is_empty() && c.talk.who == "Mira" && f.get("met") == 1.0
+}
+test "steps sound once a foot" {
+    let m = mixer.Mixer.new()
+    let s = Steps.new(mut m)
+    let w = anim.Walker { go: anim.Move { forward: 1.4 } }
+    for k in 0..60u8 {
+        w.contacts = if k / 10 % 2 == 0 { 1 } else { 2 }
+        s.tick(mut m, w, geo.Heights.flat(3, 10.0))
+    }
+    assert s.count >= 5 && s.count <= 6
+}
+test "coins in a row are worth more" {
+    let c = Coins { left: [v3(0.0, 0.0, 0.0), v3(3.0, 0.0, 0.0), v3(9.0, 0.0, 0.0)] }
+    assert c.tick(v3(0.2, 0.0, 0.0)) == 1 && c.tick(v3(3.0, 0.0, 0.0)) == 1 && c.tick(v3(3.0, 0.0, 0.0)) == 0
+    assert c.left.len() == 1 && c.score.points == 30
+}
+test "the hero runs, jumps and stops at a wall" {
+    provide { std.tasks.PoolTasks } {
+        let w = phys.World.new()
+        let _ = w.add(phys.BodyDesc { shape: w.box(v3(40.0, 1.0, 40.0)), kind: .Static, pos: v3(0.0, -0.5, 0.0) })
+        let _ = w.add(phys.BodyDesc { shape: w.box(v3(10.0, 6.0, 1.0)), kind: .Static, pos: v3(0.0, 3.0, -5.0) })
+        let h = Hero.new(mut w, math.Vec3.ZERO)
+        let top = 0.0f32
+        for k in 0..240 {
+            h.tick(keys([app.KEY_W]), k == 20, 0.0, mut w)
+            w.step()
+            top = top.max(h.body.pos.y)
+        }
+        assert top > 1.0 && top < 1.4 && h.body.pos.z > -4.4 && h.body.pos.z < -3.8
+    }
+}
+test "the interface recipes fit every screen" {
+    let f = logic.Facts {}
+    let c = Chat {}
+    c.start(mut f)
+    let bad = ui.check_screen(mut ui.Ui.new(), ui.check_sizes()) { u => health_bar(mut u, logic.Health {}) }
+    assert bad.is_empty()
+}
+
+test "the pause menu opens at Escape and closes at the next" {
+    let (u, i, p) = (ui.Ui.new(), app.Input.new(), ui.Pause {})
+    provide { plat.Plat } {
+        for k in 0..8u32 {
+            i.clear_edges()
+            if k % 4 == 1 { i.apply(app.Event { kind: app.EV_KEY_DOWN, code: app.KEY_ESCAPE }) }
+            if k % 4 == 3 { i.apply(app.Event { kind: app.EV_KEY_UP, code: app.KEY_ESCAPE }) }
+            u.begin(i, ui.Pad.new(), 1280, 720, 0.02)
+            assert pause_menu(mut p, mut u) == .Nothing
+            u.finish()
+            assert p.on == (k >= 1 && k < 5)
+        }
+    }
+}
+
+test "a gamepad turns the camera, and the words name its button" {
+    let (h, u, i) = (Hands.new(), ui.Ui.new(), app.Input.new())
+    let v: Vec<f32> = Vec.filled(21, 0.0f32)
+    v[2] = 1.0
+    provide { plat.Plat } {
+        assert jump_words(u) == "Space jumps"
+        for _ in 0..30u32 {
+            plat.Plat.gamepad_set(0, v)
+            h.step(1.0, false, 1.0 / 60.0)
+            u.begin(i, h.pad, 1280, 720, 1.0 / 60.0)
+            u.finish()
+        }
+        let was = h.turn
+        plat.Plat.gamepad_set(0, v)
+        h.step(0.0, true, 1.0 / 60.0)
+        assert was > 1.0 && h.turn == was && ui.sign_words(jump_words(u)) == "[A] jumps"
+        v[2] = 0.0
+        plat.Plat.gamepad_set(0, v)
+    }
+}
+
+test "a dash counts in the town even after a stutter, and nobody stays when they leave" {
+    provide { std.sys.Host } {
+        let (t, s, store) = (Town {}, net.Server.new(town_desc().server), realm.Store.in_memory()?)
+        assert realm.World.admit(mut t, mut store, realm.Login {}) == .Ok(1u32)
+        realm.World.enter(mut t, mut s, mut store, 1)
+        let (c, me) = (net.Client.new(net.ClientDesc {}), Settler {})
+        // Sixty steps to the right come at once, each unlike the next, and one of them is a dash.
+        for n in 0..60u64 { c.drive(mut me, 1, if n == 20 { 18 } else { 2 + n % 2 * 8 }) }
+        assert s.hear(1, c.report())
+        for n in 1..20u32 {
+            s.tick = n
+            realm.World.tick(mut t, mut s, mut store, n)
+        }
+        assert t.settlers[0].1.x > 3.0
+        realm.World.leave(mut t, mut s, mut store, 1)
+        assert s.count() == 0
+    }
+}
+test "the hero in pixels lands, walks to the step and jumps onto it" {
+    let c = Cave.new()
+    for _ in 0..60 { c.tick(keys([])) }
+    assert c.me.ground && c.me.y == 128.0
+    for _ in 0..200 { c.tick(keys([app.KEY_D])) }
+    assert c.me.wall == 1 && c.me.x < 176.0
+    for _ in 0..40 { c.tick(keys([app.KEY_D, app.KEY_SPACE])) }
+    assert c.me.y <= 112.0 && c.me.x > 176.0
+}
+test "the painted grove keeps to its palette, and its hero runs to the edge and looks left" {
+    let g = Grove.new()
+    let p = sprite.palette("meadow") ?? sprite.Palette { name: "" }
+    for _ in 0..200 { g.show(-1.0, 1.0 / 60.0, 1280, 720) }
+    assert g.x == 8.0 && g.me.flip
+    assert g.batch.faults(sprite.Craft { palette: .Some(p) }).is_empty()
+}
+test "the caret walks from letter to letter, from the right in Arabic too" {
+    let s = letters.Shaper.new()
+    for (name, text, script, rtl) in [(letters.LATIN, "To", "Latn", false), (letters.ARABIC, "انساني", "Arab", true)] {
+        let face = letters.Face.parse("small", letters.sample(name))
+        assert face is .Ok
+        let .Ok(f) = face else { continue }
+        let l = Line.new(mut s, f, text, script, rtl)
+        let (first, last) = (l.caret(0), l.caret(l.bytes))
+        assert l.width > 0.5 && (if rtl { (first - l.width).abs() < 0.001 && last == 0.0 } else { first == 0.0 && (last - l.width).abs() < 0.001 })
+        for g in l.glyphs { assert l.hit(l.caret(g.cluster.to_u64())) == g.cluster.to_u64() }
+        assert l.hit(if rtl { -9.0 } else { 9.0 }) == l.bytes
+    }
+}
+test "a menu greets in the player's language and turns round for Arabic" {
+    provide { rhi.Host, plat.Plat } {
+        let u = ui.Ui.new()
+        learn(mut u)
+        for l in [("en", "Good evening, Lina!", false), ("ar", "مساء الخير يا \u{2068}Lina\u{2069}!", true), ("ja", "Linaさん、こんばんは！", false)] {
+            assert u.strings.use_language(l.0)
+            u.begin(app.Input.new(), ui.Pad.new(), 1280, 720, 0.02)
+            greet(mut u, "Lina", 2)
+            u.finish()
+            u.canvas.speak()
+            assert u.dump().contains(l.1) && u.rtl == l.2
+        }
+        assert u.strings.missing.is_empty()
+    }
+}
+test "the figure from text walks, and wears its armour when told" {
+    let b = sprite.Batch.new()
+    let k = Keeper.new(mut b.sheet) catch { puppet.Bad { why } => { assert why == ""; return } }
+    for i in 0..120u32 { k.tick(1.0, i == 60) }
+    assert k.me.x == 180.0 && k.me.walk.speed > 80.0
+    assert k.me.wears(k.kind, "guard") && k.me.point(k.kind, "hand") is .Some(_)
+    k.tick(-1.0, true)
+    assert k.me.left && !k.me.wears(k.kind, "guard")
+}
+test "the picture with pins waves, and its tip goes where it is pulled" {
+    let b = sprite.Batch.new()
+    let f = Pennant.new(mut b.sheet, pennant()) catch { puppet.Bad { why } => { assert why == ""; return } }
+    let (low, high) = (0.0f32, -1000.0f32)
+    for _i in 0..192u32 {
+        f.tick(.None)
+        let y = match f.me.point(f.kind, "tip") { .Some(m) => m.y, .None => std.f32.NAN }
+        low = low.min(y)
+        high = high.max(y)
+    }
+    assert high - low > 6.0 && high - low < 30.0
+    f.tick(.Some((40.0, -10.0)))
+    assert f.me.point(f.kind, "tip") is .Some(m) && (m.x - 40.0).abs() < 0.01 && (m.y + 10.0).abs() < 0.01
+}
+test "a picture for pins comes from a file whole and in no sheet" {
+    provide { plat.Plat, std.sys.Host } {
+        let (there, none) = (art.Png.ask("games/recipes/knight.png"), art.Png.ask("games/recipes/nowhere.png"))
+        let a = sprite.Art.new(0, 0)
+        let start = std.perf.now_ns()
+        while a.w == 0 && std.perf.now_ns() - start < 20_000_000_000 {
+            if there.take() is .Some(p) { a = p }
+            assert none.take() is .None
+        }
+        assert a.w == 16 && a.h == 16 && a.px.len() == (a.w * a.h * 4).to_u64()
+        assert there.take() is .None
+        let p = puppet.bent(move a, "picture knight\npin a 4 4") catch { puppet.Bad { why } => { assert why == ""; return } }
+        assert p.pictures.len() == 1
+    }
+}
+test "a hero whose files are missing is no trap, and says so" {
+    provide { plat.Plat, std.sys.Host } {
+        let w = Walk.new("games/recipes/nowhere/")
+        // Files are read on another thread; a busy machine takes its time.
+        let start = std.perf.now_ns()
+        while w.files.errors().len() < 2 && std.perf.now_ns() - start < 20_000_000_000 { assert w.tick(keys([app.KEY_D])).len() == 0 }
+        for _ in 0..60 { assert w.tick(keys([app.KEY_D])).len() == 0 }
+        assert w.files.errors().len() == 2 && w.files.errors()[1].contains("nowhere/hero.aseprite")
+    }
+}
+test "a figure from an FBX arrives with its colours, and what hangs on its bones goes along" {
+    provide { rhi.Host, plat.Plat, std.sys.Host } {
+        let files = asset.Store.new(asset.StoreDesc { pack: "" })
+        let f = Figure { name: "knight.fbx", file: files.load("games/recipes/knight.fbx") }
+        let b = gfx.Batch.new(gfx.Frame.new())
+        assert !f.ready(files, mut b)
+        files.wait()
+        assert files.error(f.file) == "" && files.warnings(f.file).is_empty()
+        assert f.ready(files, mut b) && f.ready(files, mut b)
+        assert f.m.textures.len() == 1 && f.moves.len() == 2 && f.moves[0].name == "march"
+        // The shield has no weights: only the matrices of the nodes carry it.
+        let node: u64 = 0
+        for i in 0..f.m.nodes.len() { if f.m.nodes[i].name == "shield" { node = i } }
+        assert node > 0 && f.m.meshes[f.m.nodes[node].mesh.to_u64()].joints.is_empty()
+        let went: f32 = 0.0
+        for t in [0.0f32, 0.25, 0.5, 0.75] {
+            f.push(0, t, math.Mat4.IDENTITY, math.Vec4.splat(1.0), mut b)
+            let (hand, shield) = (f.hold("hand_l", math.Mat4.IDENTITY).w_axis, f.rig.nodes(f.world, f.m)[node].w_axis)
+            assert (hand.x - shield.x).abs() + (hand.y - shield.y).abs() + (hand.z - shield.z).abs() < 0.001
+            went = went.max((hand.z - f.rig.world[f.rig.find("hand_l").to_u64()].p.z).abs())
+        }
+        assert went > 0.05
+        assert f.hold("no such bone", at(1.0, 2.0, 3.0)).w_axis.y == 2.0
+    }
+}
+test "a figure file without a skeleton is no figure, and is looked at once" {
+    provide { rhi.Host, plat.Plat, std.sys.Host } {
+        let _ = (try std.sys.Fs.make_dir_all("build/test_recipes")).is_ok()
+        let m = geo.Model { name: "", meshes: [geo.box(math.Vec3.ONE)], materials: [geo.Material {}] }
+        m.nodes = [geo.Node { name: "crate", local: math.Transform.IDENTITY, mesh: 0 }]
+        std.sys.Fs.write("build/test_recipes/crate.fbx", gltf.fbx.write(m, gltf.fbx.How {})?)?
+        let files = asset.Store.new(asset.StoreDesc { pack: "" })
+        let f = Figure { name: "crate.fbx", file: files.load("build/test_recipes/crate.fbx") }
+        files.wait()
+        let b = gfx.Batch.new(gfx.Frame.new())
+        assert !f.ready(files, mut b) && f.tried && !f.ready(files, mut b) && f.moves.is_empty()
+        assert (try anim.Rig.from_model(m, 0)) is .Err(e) && e.why.contains("no skeleton") && e.why.contains("export it again")
+    }
+}

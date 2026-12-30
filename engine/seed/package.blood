@@ -1,0 +1,7 @@
+/// `seed`: one seed for a whole game, and a tree of seeds below it: by name, by number, by place. Dice that decide with whole numbers. Plain data, nothing else needed.
+Package {
+    name: "seed"
+    src: "."
+    caps: []
+    deps: []
+}

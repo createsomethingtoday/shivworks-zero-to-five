@@ -1,0 +1,56 @@
+namespace model
+
+// What the turntable shows when somebody asks for more than the model at rest: a moment of a clip, a clip from its beginning to its end, or the model cut open.
+
+/// How to look at a model. As it is: at rest, whole.
+pub struct Sight {
+    /// A clip, and seconds in it. Without a time the turntable shows twelve moments of the clip instead of twelve sides.
+    pub clip: str = ""
+    pub time: Option<f32> = .None
+    /// Cut open: the half towards the camera is left away.
+    pub cut: Option<Plane> = .None
+}
+/// What of the model stays in this view.
+fn Sight.half(q: Sight, v: View) -> Option<Half> { if q.cut is .Some(c) { c.half(v) } else { .None } }
+/// The view of this sight: cut open, when it is.
+pub fn Sight.view(q: Sight, v: View) -> View { View { half: q.half(v), ..v } }
+/// A clip of the model and maybe a time in it, from words such as `open 0.8`; without words the model at rest.
+pub fn sight_of(m: geo.Model, words: str) -> Sight fails { Bad } {
+    let w = [q.clone() for q in words.trim().split(" ") if !q.is_empty()]
+    if w.is_empty() { return Sight {} }
+    let names = [c.name.clone() for c in m.clips]
+    for c in m.clips { if c.name == w[0] {
+        if w.len() == 1 { return Sight { clip: c.name.clone() } }
+        let t = (std.num.parse_f64(w[1]) ?? -1.0).to_f32()
+        if w.len() > 2 || !(t >= 0.0 && t <= c.duration + 0.0005) { fail Bad { text: "clip `${c.name}` lasts ${fine(c.duration)} s; write a time from 0 to that, such as \"${c.name} ${fine(c.duration * 0.5)}\"" } }
+        // A clip loops, so its end would be its beginning.
+        return Sight { clip: c.name.clone(), time: .Some(fmin(t, c.duration * 0.99999)) }
+    } }
+    fail Bad { text: if names.is_empty() { "this model has no clips; `anim NAME PART …` makes one" } else { "there is no clip `${brief(w[0])}`${meant(w[0], names)}; it has ${std.text.join(names, ", ")}" } }
+}
+/// The model at that moment; a clip without a time is taken in its middle.
+pub fn Sight.scene(q: Sight, m: geo.Model) -> Scene {
+    let half: f32 = 0.0
+    for c in m.clips { if c.name == q.clip { half = c.duration * 0.5 } }
+    q.scene_at(m, q.time ?? half)
+}
+fn Sight.scene_at(q: Sight, m: geo.Model, t: f32) -> Scene {
+    let s = Scene.new(m, q.clip, t)
+    if q.cut.is_some() { s.open_up(m) }
+    s
+}
+struct Strip { names: Vec<str>, view: View, scenes: Vec<Scene> }
+/// Twelve moments of a clip, evenly from its beginning, for one camera that holds them all.
+fn Sight.strip(q: Sight, m: geo.Model, v: View) -> Option<Strip> {
+    if q.clip.is_empty() || q.time.is_some() { return .None }
+    let long: f32 = 0.0
+    for c in m.clips { if c.name == q.clip { long = c.duration } }
+    let all = [q.scene_at(m, long * i.to_f32() / 12.0) for i in 0..12u32]
+    let whole = Scene { light: Curve { at: [], slope: [] }, bytes: geo.Steps.new { _x => 0u8 }, tree: Bvh {}, lo: all[0].lo, hi: all[0].hi }
+    for s in all {
+        whole.lo = whole.lo.min(s.lo)
+        whole.hi = whole.hi.max(s.hi)
+        for p in s.pos { whole.pos.push(p) }
+    }
+    .Some(Strip { names: ["${q.clip} ${fine(long * i.to_f32() / 12.0)} s" for i in 0..12u32], view: View { eye: .Some(whole.eye(v, 1.0)), ..v }, scenes: move all })
+}

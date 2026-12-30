@@ -1,0 +1,503 @@
+/// The land in layers. Each is worked out from the seed and from lower layers alone, within a margin that is known, so it comes out the same
+/// in any order, from any side, on any day; forgetting changes nothing.
+///
+/// | layer | one for each | reads | from how far |
+/// | --- | --- | --- | --- |
+/// | 0 regions, bare land | point | nothing | |
+/// | 1 plots, seats | cell of 360 m; region | 0 | the cell; the region |
+/// | places | cell | plots, seats | the region |
+/// | 2 trails: where a road could go | pair of neighbouring cells | 0, plots | the two cells |
+/// | 3 great roads | pair of neighbouring regions | 1, 2 | the two regions and one cell round them |
+/// | 4 roads | pair of neighbouring cells | 2, 3 | two regions |
+/// | 5 ground | point | 0, 1, 4, the log | 48 m |
+/// | 6 plants, furniture | cell | 5 | 2 m; 48 m |
+namespace worlds
+
+/// Metres of the cells in which places lie, and how many of them a region has on a side.
+pub const CELL: f32 = 360.0
+const ACROSS: i32 = 5
+const NOBODY: u32 = 255
+/// Farthest that a road or a place changes the ground.
+const HEM: f32 = 48.0
+/// Half the width of a road, and of a great one.
+const HALF: f32 = 1.7
+const GREAT_HALF: f32 = 2.5
+/// Height of the bed below which a road needs a bridge: water of half a metre is filled up.
+const DAM: f32 = -0.5
+/// Metres of water that a bridge may cross.
+const LONGEST: f32 = 64.0
+const LANES: i32 = 19
+const LANE: f32 = 11.0
+/// Metres that a road climbs for each metre ahead, at most.
+const STEEPEST: f32 = 0.33
+/// Metres that the ground is cut or filled for it, at most.
+const DEEPEST: f32 = 13.0
+
+/// One seed for each purpose, worked out once.
+@derive(Copy) struct Seeds { land: u32, river: u32, zone: u32, place: u32, road: u32, tall: u32, small: u32, look: u32 }
+fn Seeds.of(s: seed.Seed) -> Seeds { Seeds { land: base(s, "land"), river: base(s, "river"), zone: base(s, "region"), place: base(s, "place"), road: base(s, "road"), tall: base(s, "tall"), small: base(s, "small"), look: base(s, "look") } }
+// Room above for the numbers that a purpose adds to its seed.
+fn base(s: seed.Seed, name: str) -> u32 { s.of(name, 0).small() >> 1 }
+
+/// Division that rounds down, for cells left of 0.
+fn down(a: i32, b: i32) -> i32 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+/// Which regions have a say at a point, at most three, with their shares. Where there are none it is 0 alone.
+@derive(Copy) struct Mixed { who: [u32; 3] = [0; 3], share: [f32; 3] = [0.0; 3], n: u64 = 1 }
+fn region_pick(r: Rules, i: i32, j: i32, s: u32) -> u32 {
+    let all: f32 = 0.0
+    for g in r.regions { all += g.share }
+    let x = chance(i, j, s + 2) * all
+    for k in 0..r.regions.len() {
+        x -= r.regions[k].share
+        if x < 0.0 { return k.to_u32() }
+    }
+    0
+}
+/// The middle of a region, somewhere in its cell.
+fn region_mid(i: i32, j: i32, s: u32) -> (f32, f32) { ((i.to_f32() + 0.2 + 0.6 * chance(i, j, s)) * CELL * ACROSS.to_f32(), (j.to_f32() + 0.2 + 0.6 * chance(i, j, s + 1)) * CELL * ACROSS.to_f32()) }
+fn mixed(r: Rules, x: f32, z: f32, s: Seeds) -> Mixed {
+    let out = Mixed { share: [1.0, 0.0, 0.0] }
+    if r.regions.len() < 2 { return out }
+    // Nobody draws a border with a ruler.
+    let u = x + terrain.fbm(x * 0.0022, z * 0.0022, s.zone + 10, 3, 0.5) * 210.0
+    let v = z + terrain.fbm(x * 0.0022, z * 0.0022, s.zone + 20, 3, 0.5) * 210.0
+    let side = CELL * ACROSS.to_f32()
+    let (ci, cj) = ((u / side).floor().to_i32(), (v / side).floor().to_i32())
+    let d: [f32; 9] = [0.0; 9]
+    let least: f32 = 1.0e9
+    for k in 0i32..9 {
+        let (a, b) = region_mid(ci - 1 + k % 3, cj - 1 + k / 3, s.zone)
+        d[k.to_u64()] = ((a - u) * (a - u) + (b - v) * (b - v)).sqrt()
+        least = least.min(d[k.to_u64()])
+    }
+    out.n = 0
+    let sum: f32 = 0.0
+    for k in 0i32..9 {
+        let w = 1.0 - (d[k.to_u64()] - least) / 260.0
+        if w <= 0.0 { continue }
+        let who = region_pick(r, ci - 1 + k % 3, cj - 1 + k / 3, s.zone)
+        let at: u64 = 0
+        while at < out.n && out.who[at] != who { at += 1 }
+        if at == 3 { continue }
+        if at == out.n {
+            out.who[at] = who
+            out.share[at] = 0.0
+            out.n += 1
+        }
+        out.share[at] += w * w
+        sum += w * w
+    }
+    for k in 0..out.n { out.share[k] /= sum }
+    out
+}
+/// Metres to the middle line of a river, roughly: a river runs where a slow noise is zero. Such lines never end and never cross a pass.
+fn river(x: f32, z: f32, s: u32) -> f32 { (terrain.noise(x * 0.0007, z * 0.0007, s) + terrain.noise(x * 0.004, z * 0.004, s + 1) * 0.05).abs() }
+/// Height of the land before anybody came.
+fn wild(r: Rules, x: f32, z: f32, s: Seeds, m: Mixed) -> f32 {
+    let h: f32 = 0.0
+    if r.regions.len() == 0 { h = height_of(r.height, s.land, x, z) } else { for k in 0..m.n {
+        let own = m.who[k].to_u64()
+        h += m.share[k] * (if r.regions[own].height.len() > 0 { height_of(r.regions[own].height, s.land, x, z) } else { height_of(r.height, s.land, x, z) })
+    } }
+    h = if h > -400.0 { h.min(3000.0) } else { -400.0 }
+    if r.rivers > 0.0 { blend(-3.2, h, ease(0.008, 0.16, river(x * r.rivers, z * r.rivers, s.river))) } else { h }
+}
+fn wild_at(r: Rules, x: f32, z: f32, s: Seeds) -> f32 { wild(r, x, z, s, mixed(r, x, z, s)) }
+
+/// Somewhere worth a visit. `kind`: its number in `Rules.places`.
+@derive(Copy) pub struct Site { pub kind: u32, pub i: i32, pub j: i32, pub at: math.Vec3, pub radius: f32, pub turn: f32, pub seat: bool = false }
+pub fn Site.empty(s: Site) -> bool { s.kind == NOBODY }
+/// The best ground of a cell, whatever will stand there. `cost`: metres that it rises and falls; above 1000 there is none.
+@derive(Copy) struct Plot { at: math.Vec3, cost: f32 }
+fn Plot.new(r: Rules, i: i32, j: i32, s: Seeds) -> Plot {
+    let best = Plot { at: v3((i.to_f32() + 0.5) * CELL, 0.0, (j.to_f32() + 0.5) * CELL), cost: 1.0e9 }
+    // The best of eight tries: level, dry, and not where the next cell begins.
+    for t in 0i32..8 {
+        let (x, z) = ((i.to_f32() + 0.2 + 0.6 * chance(i * 8 + t, j, s.place)) * CELL, (j.to_f32() + 0.2 + 0.6 * chance(i * 8 + t, j, s.place + 1)) * CELL)
+        let (lo, hi, sum): (f32, f32, f32) = (10000.0, -10000.0, 0.0)
+        for (dx, dz) in [(0.0f32, 0.0f32), (22.0, 0.0), (-22.0, 0.0), (0.0, 22.0), (0.0, -22.0)] {
+            let h = wild_at(r, x + dx, z + dz, s)
+            lo = lo.min(h)
+            hi = hi.max(h)
+            sum += h * 0.2
+        }
+        if lo >= 0.7 && hi - lo < best.cost { best = Plot { at: v3(x, sum.max(1.8), z), cost: hi - lo } }
+    }
+    best
+}
+/// How likely each kind of place is on a plot, against the others; `seat`: only those that can be one.
+fn Plot.fits(p: Plot, r: Rules, s: Seeds, seat: bool) -> Vec<f32> {
+    let m = mixed(r, p.at.x, p.at.z, s)
+    let here = if r.regions.len() > 0 { r.regions[m.who[0].to_u64()].places.clone() } else { [] }
+    [if (here.is_empty() || here.contains(q.name)) && p.at.y >= q.low && p.at.y <= q.high && p.cost <= q.rough && (!seat || q.seat) { if seat { q.share.max(0.001) } else { q.share.max(0.0) } } else { 0.0 } for q in r.places]
+}
+/// What stands on a plot. `seat`: this is the seat of its region.
+fn site_new(r: Rules, i: i32, j: i32, s: Seeds, p: Plot, seat: bool) -> Site {
+    let best = Site { kind: NOBODY, i, j, at: v3(p.at.x, 0.0, p.at.z), radius: 0.0, turn: 0.0 }
+    if p.cost > 1000.0 { return best }
+    let fits = p.fits(r, s, seat)
+    let all: f32 = 0.0
+    for f in fits { all += f }
+    let x = chance(i, j, s.place + 2) * all
+    for k in 0..fits.len() {
+        if fits[k] > 0.0 && best.kind == NOBODY && x < fits[k] { best.kind = k.to_u32() }
+        x -= fits[k]
+    }
+    if best.kind == NOBODY { return best }
+    best.at.y = p.at.y
+    best.seat = seat
+    best.radius = r.places[best.kind.to_u64()].radius
+    best.turn = chance(i, j, s.place + 3) * 6.2831855
+    best
+}
+
+/// Where a road from one place to its neighbour could go. `cost` below 0: nowhere.
+struct Trail { line: Vec<math.Vec3> = [], cost: f32 = -1.0 }
+/// The best way through a lens between the two ends: at every 14 m one of nineteen lanes, 11 m apart, each step at most three lanes over.
+fn Trail.new(r: Rules, a: Plot, b: Plot, s: Seeds) -> Trail {
+    let none = Trail {}
+    let (dx, dz) = (b.at.x - a.at.x, b.at.z - a.at.z)
+    let long = (dx * dx + dz * dz).sqrt()
+    let n = std.num.max((long / 14.0).to_i32(), 2)
+    let (ux, uz) = (dx / long, dz / long)
+    let most: i32 = LANES / 2
+    let (height, cost, from): (Vec<f32>, Vec<f32>, Vec<i32>) = ([], [], [])
+    // Who has a say changes slowly: it is asked once for each step, on the middle line. `DEEPEST` is checked with the true heights.
+    let m = Mixed {}
+    for k in 0..=n { for o in -most..=most {
+        if o == -most { m = mixed(r, a.at.x + dx * k.to_f32() / n.to_f32(), a.at.z + dz * k.to_f32() / n.to_f32(), s) }
+        let reach = std.num.min(k, n - k).to_f32() * 14.0
+        let side = o.to_f32() * LANE
+        let t = k.to_f32() / n.to_f32()
+        let open = side.abs() <= reach
+        let h: f32 = if !open { 0.0 } else if k == 0 { a.at.y } else if k == n { b.at.y } else { wild(r, a.at.x + dx * t - uz * side, a.at.z + dz * t + ux * side, s, m) }
+        height.push(h)
+        let (best, who): (f32, i32) = (1.0e9, -1)
+        if k == 0 { best = if o == 0 { 0.0 } else { 1.0e9 } } else if open {
+            for w in std.num.max(o - 3, -most)..=std.num.min(o + 3, most) {
+                let q = ((k - 1) * LANES + w + most).to_u64()
+                if cost[q] > 1.0e8 { continue }
+                let g = (h.max(1.0) - height[q].max(1.0)) / 14.0
+                let step = (196.0 + ((w - o) * (w - o)).to_f32() * LANE * LANE).sqrt()
+                let c = cost[q] + step * (1.0 + 60.0 * g * g + if h < DAM { 5.0f32 } else if h < 0.7 { 1.0 } else { 0.0 })
+                if c < best {
+                    best = c
+                    who = w
+                }
+            }
+        }
+        cost.push(best)
+        from.push(who)
+    } }
+    let whole = cost[(n * LANES + most).to_u64()]
+    if whole > 1.0e8 { return none }
+    let line: Vec<math.Vec3> = []
+    let (o, wet): (i32, f32) = (0, 0.0)
+    for back in 0..=n {
+        let k = n - back
+        let q = (k * LANES + o + most).to_u64()
+        let (t, side) = (k.to_f32() / n.to_f32(), o.to_f32() * LANE)
+        let p = v3(a.at.x + dx * t - uz * side, height[q].max(1.9), a.at.z + dz * t + ux * side)
+        // Nobody builds a bridge over a lake.
+        if back > 0 {
+            let e = line[line.len() - 1]
+            for f in [0.5f32, 1.0] {
+                wet = if wild_at(r, e.x + (p.x - e.x) * f, e.z + (p.z - e.z) * f, s) < DAM { wet + (p.x - e.x).hypot(p.z - e.z) * 0.5 } else { 0.0 }
+                if wet > (if r.deck.is_empty() { 0.0f32 } else { LONGEST }) { return Trail { cost: -3.0 } }
+            }
+        }
+        line.push(p)
+        o = from[q]
+    }
+    line = smoothed(line)
+    for p in line { if (p.y - wild_at(r, p.x, p.z, s).max(1.9)).abs() > DEEPEST { return Trail { cost: -2.0 } } }
+    Trail { line, cost: whole }
+}
+/// Corners are cut twice; heights settle so that nobody climbs.
+fn smoothed(rough: [math.Vec3]) -> Vec<math.Vec3> {
+    let line = rough.to_vec()
+    for _ in 0..2u32 {
+        let next: Vec<math.Vec3> = [line[0]]
+        for k in 1..line.len() - 1 {
+            next.push(line[k].mix(line[k - 1], 0.25))
+            next.push(line[k].mix(line[k + 1], 0.25))
+        }
+        next.push(line[line.len() - 1])
+        line = next
+    }
+    let (y, was): (Vec<f32>, Vec<f32>) = ([p.y for p in line], [])
+    for _ in 0..40u32 {
+        was = y.clone()
+        for k in 1..y.len() - 1 { y[k] = blend(was[k], (was[k - 1] + was[k + 1]) * 0.5, 0.6).max(1.9) }
+    }
+    // No steeper than allowed: halfway between the highest such line below the heights and the lowest one above them.
+    let n = y.len()
+    let (low, high) = (y.clone(), y.clone())
+    let on: Vec<f32> = [0.0]
+    for k in 1..n {
+        let d = (line[k].x - line[k - 1].x).hypot(line[k].z - line[k - 1].z) * STEEPEST
+        on.push(on[k - 1] + d)
+        low[k] = low[k].min(low[k - 1] + d)
+        high[k] = high[k].max(high[k - 1] - d)
+    }
+    for q in 1..n {
+        let (k, d) = (n - 1 - q, on[n - q] - on[n - 1 - q])
+        low[k] = low[k].min(low[k + 1] + d)
+        high[k] = high[k].max(high[k + 1] - d)
+    }
+    // At both ends it meets the ground of the place, as far as the way is long enough for that.
+    let (first, last, all) = (y[0], y[n - 1], on[n - 1])
+    [v3(line[k].x, ((low[k] + high[k]) * 0.5).max(last - (all - on[k])).min(last + (all - on[k])).max(first - on[k]).min(first + on[k]).max(1.8), line[k].z) for k in 0..n]
+}
+/// A road that is there: its middle line with the height at which it lies.
+pub struct Track { pub line: Vec<math.Vec3> = [], pub half: f32 = 0.0, x0: f32 = 1.0e9, z0: f32 = 1.0e9, x1: f32 = -1.0e9, z1: f32 = -1.0e9 }
+fn Track.new(t: Trail, half: f32) -> Track {
+    let out = Track { half, line: t.line.clone() }
+    for p in t.line {
+        out.x0 = out.x0.min(p.x)
+        out.z0 = out.z0.min(p.z)
+        out.x1 = out.x1.max(p.x)
+        out.z1 = out.z1.max(p.z)
+    }
+    out
+}
+
+/// The layers as far as they were worked out. The number of a trail or road: that of its western or northern cell twice over, plus 1 when it goes south.
+pub struct Land {
+    seeds: Seeds
+    plots: Map<i64, Plot>
+    /// The cell of a region's seat; `.None`: it has none.
+    seats: Map<i64, Option<(i32, i32)>>
+    sites: Map<i64, Site>
+    trails: Map<i64, Trail>
+    great: Map<i64, Vec<i64>>
+    tracks: Map<i64, Track>
+}
+fn Land.new(s: seed.Seed) -> Land { Land { seeds: Seeds.of(s), plots: Map.new(), seats: Map.new(), sites: Map.new(), trails: Map.new(), great: Map.new(), tracks: Map.new() } }
+fn Land.site(mut l: Land, r: Rules, i: i32, j: i32) -> Site {
+    if l.sites.lookup(key(i, j)) is .Some(p) { return p }
+    let seat = l.seat(r, down(i, ACROSS), down(j, ACROSS)) == .Some((i, j))
+    let p = site_new(r, i, j, l.seeds, l.plot(r, i, j), seat)
+    l.sites.insert(key(i, j), p)
+    p
+}
+fn Land.plot(mut l: Land, r: Rules, i: i32, j: i32) -> Plot {
+    if l.plots.lookup(key(i, j)) is .Some(p) { return p }
+    let p = if r.places.len() == 0 { Plot { at: v3(0.0, 0.0, 0.0), cost: 1.0e9 } } else { Plot.new(r, i, j, l.seeds) }
+    l.plots.insert(key(i, j), p)
+    p
+}
+/// Where the seat of a region lies: in the cell nearest to its middle that has ground for one.
+fn Land.seat(mut l: Land, r: Rules, i: i32, j: i32) -> Option<(i32, i32)> {
+    if l.seats.lookup(key(i, j)) is .Some(c) { return c }
+    let (best, far): (Option<(i32, i32)>, f32) = (.None, 1.0e9)
+    if r.places.any({ p => p.seat }) {
+        let (x, z) = region_mid(i, j, l.seeds.zone)
+        for b in j * ACROSS..(j + 1) * ACROSS { for a in i * ACROSS..(i + 1) * ACROSS {
+            let d = ((a.to_f32() + 0.5) * CELL - x).hypot((b.to_f32() + 0.5) * CELL - z)
+            if d >= far { continue }
+            let p = l.plot(r, a, b)
+            if p.cost > 1000.0 || p.fits(r, l.seeds, true).all({ f => f <= 0.0 }) { continue }
+            best = .Some((a, b))
+            far = d
+        } }
+    }
+    l.seats.insert(key(i, j), best)
+    best
+}
+/// The plot at the other end of a trail.
+fn Land.over(mut l: Land, r: Rules, i: i32, j: i32, way: i32) -> Plot { if way == 0 { l.plot(r, i + 1, j) } else { l.plot(r, i, j + 1) } }
+/// A trail may also cross a cell in which nothing stands: great roads lead over passes.
+fn Land.trail(mut l: Land, r: Rules, i: i32, j: i32, way: i32) -> bool {
+    let k = key(i * 2 + way, j)
+    if l.trails.contains(k) { return false }
+    let (a, b) = (l.plot(r, i, j), l.over(r, i, j, way))
+    l.trails.insert(k, if a.cost > 1000.0 || b.cost > 1000.0 { Trail {} } else { Trail.new(r, a, b, l.seeds) })
+    true
+}
+/// The cells that a great road may use: those of its two regions and one round them.
+fn realm(i: i32, j: i32, way: i32) -> (i32, i32, i32, i32) { (i * ACROSS - 1, j * ACROSS - 1, (if way == 0 { i + 2 } else { i + 1 }) * ACROSS, (if way == 1 { j + 2 } else { j + 1 }) * ACROSS) }
+/// One step towards the great road from the region (i, j) to the next one east or south; false when it is known.
+fn Land.route(mut l: Land, r: Rules, i: i32, j: i32, way: i32) -> bool {
+    let k = key(i * 2 + way, j)
+    if l.great.contains(k) { return false }
+    let (i0, j0, i1, j1) = realm(i, j, way)
+    let (a, b) = (l.seat(r, i, j), if way == 0 { l.seat(r, i + 1, j) } else { l.seat(r, i, j + 1) })
+    if a.is_none() || b.is_none() {
+        l.great.insert(k, [])
+        return true
+    }
+    let (from, to) = (a ?? (0, 0), b ?? (0, 0))
+    for y in j0..=j1 { for x in i0..=i1 { for w in 0i32..2 { if (w == 1 || x < i1) && (w == 0 || y < j1) && l.trail(r, x, y, w) { return true } } } }
+    // Dijkstra's shortest way over so few cells needs no heap. Ties go to the lower number.
+    let (nx, n) = (i1 - i0 + 1, ((i1 - i0 + 1) * (j1 - j0 + 1)).to_u64())
+    let (far, done, back): (Vec<f32>, Vec<bool>, Vec<i64>) = (Vec.filled(n, 1.0e9f32), Vec.filled(n, false), Vec.filled(n, 0i64))
+    let goal = ((to.1 - j0) * nx + to.0 - i0).to_u64()
+    far[((from.1 - j0) * nx + from.0 - i0).to_u64()] = 0.0
+    while true {
+        let at = n
+        for q in 0..n { if !done[q] && far[q] < 1.0e9 && (at == n || far[q] < far[at]) { at = q } }
+        if at == n || at == goal { break }
+        done[at] = true
+        let (x, y) = (at.to_i32() % nx + i0, at.to_i32() / nx + j0)
+        for (tx, ty, e) in [(x + 1, y, key(x * 2, y)), (x, y + 1, key(x * 2 + 1, y)), (x - 1, y, key((x - 1) * 2, y)), (x, y - 1, key(x * 2 + 1, y - 1))] {
+            if tx < i0 || ty < j0 || tx > i1 || ty > j1 { continue }
+            let c: f32 = if l.trails.get_view(e) is .Some(t) { t.cost } else { -1.0 }
+            let q = ((ty - j0) * nx + tx - i0).to_u64()
+            if c < 0.0 || far[at] + c >= far[q] { continue }
+            far[q] = far[at] + c
+            back[q] = e
+        }
+    }
+    let list: Vec<i64> = []
+    let q = goal
+    while far[goal] < 1.0e9 && far[q] > 0.0 {
+        let e = back[q]
+        list.push(e)
+        let (a, y) = unkey(e)
+        let (x, south) = (a >> 1, a & 1)
+        let one = ((y - j0) * nx + x - i0).to_u64()
+        let two = if south == 1 { one + nx.to_u64() } else { one + 1 }
+        q = if q == one { two } else { one }
+    }
+    l.great.insert(k, list)
+    true
+}
+/// One step towards the road that leaves a cell to the east (0) or south (1); false when it is known.
+fn Land.survey(mut l: Land, r: Rules, i: i32, j: i32, way: i32) -> bool {
+    let k = key(i * 2 + way, j)
+    if l.tracks.contains(k) { return false }
+    let great = false
+    let (ri, rj) = (down(i, ACROSS), down(j, ACROSS))
+    for b in rj - 2..=rj + 1 { for a in ri - 2..=ri + 1 { for w in 0i32..2 {
+        let (i0, j0, i1, j1) = realm(a, b, w)
+        if i < i0 || j < j0 || i > i1 || j > j1 { continue }
+        if l.route(r, a, b, w) { return true }
+        if l.great.get_view(key(a * 2 + w, b)) is .Some(list) { if list.contains(k) { great = true } }
+    } } }
+    let other = if way == 0 { l.site(r, i + 1, j) } else { l.site(r, i, j + 1) }
+    if !great && (chance(i * 2 + way, j, l.seeds.road) >= r.roads || l.site(r, i, j).empty() || other.empty()) {
+        l.tracks.insert(k, Track {})
+        return true
+    }
+    if l.trail(r, i, j, way) { return true }
+    let track = Track {}
+    if l.trails.get_view(k) is .Some(t) { if t.cost >= 0.0 { track = Track.new(t, if great { GREAT_HALF } else { HALF }) } }
+    l.tracks.insert(k, track)
+    true
+}
+/// Drops what lies farther than `reach` from all of these points.
+fn Land.forget(mut l: Land, eyes: [math.Vec3], reach: f32) {
+    let old = [k for k in l.plots.keys_view() if out_of(k, 1, CELL, eyes, reach)]
+    for k in old { let _ = l.plots.remove(k) }
+    old = [k for k in l.seats.keys_view() if out_of(k, 1, CELL * ACROSS.to_f32(), eyes, reach)]
+    for k in old { let _ = l.seats.remove(k) }
+    old = [k for k in l.sites.keys_view() if out_of(k, 1, CELL, eyes, reach)]
+    for k in old { let _ = l.sites.remove(k) }
+    old = [k for k in l.trails.keys_view() if out_of(k, 2, CELL, eyes, reach)]
+    for k in old { let _ = l.trails.remove(k) }
+    old = [k for k in l.tracks.keys_view() if out_of(k, 2, CELL, eyes, reach)]
+    for k in old { let _ = l.tracks.remove(k) }
+    old = [k for k in l.great.keys_view() if out_of(k, 2, CELL * ACROSS.to_f32(), eyes, reach)]
+    for k in old { let _ = l.great.remove(k) }
+}
+fn out_of(k: i64, ways: i32, side: f32, eyes: [math.Vec3], reach: f32) -> bool {
+    let (a, j) = unkey(k)
+    let (x, z) = ((down(a, ways).to_f32() + 0.5) * side, (j.to_f32() + 0.5) * side)
+    for e in eyes { if (e.x - x).abs() < reach + side && (e.z - z).abs() < reach + side { return false } }
+    true
+}
+
+/// A stretch of a road.
+@derive(Copy) struct Leg { a: math.Vec3, b: math.Vec3, half: f32 }
+/// All that counts for the ground in a rectangle.
+struct Near { sites: Vec<Site> = [], legs: Vec<Leg> = [], digs: Vec<(math.Vec3, f32)> = [] }
+/// The cells whose places and roads can touch a rectangle.
+fn cells_of(x0: f32, z0: f32, x1: f32, z1: f32) -> (i32, i32, i32, i32) { (((x0 - HEM) / CELL).floor().to_i32() - 1, ((z0 - HEM) / CELL).floor().to_i32() - 1, ((x1 + HEM) / CELL).floor().to_i32() + 1, ((z1 + HEM) / CELL).floor().to_i32() + 1) }
+/// One step towards all that `near` needs; false when it is all there.
+fn Land.need(mut l: Land, r: Rules, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+    if r.places.len() == 0 { return false }
+    let (i0, j0, i1, j1) = cells_of(x0, z0, x1, z1)
+    for j in j0..=j1 { for i in i0..=i1 { for way in 0i32..2 { if l.survey(r, i, j, way) { return true } } } }
+    false
+}
+fn Land.near(mut l: Land, r: Rules, log: Log, x0: f32, z0: f32, x1: f32, z1: f32) -> Near {
+    while l.need(r, x0, z0, x1, z1) {}
+    let out = Near { digs: log.dug_in(x0, z0, x1, z1) }
+    if r.places.len() == 0 { return out }
+    let (i0, j0, i1, j1) = cells_of(x0, z0, x1, z1)
+    // Always in the same order, so that sums come out the same whatever the rectangle.
+    for j in j0..=j1 { for i in i0..=i1 {
+        let p = l.site(r, i, j)
+        let e = p.radius + HEM
+        if !p.empty() && p.at.x + e > x0 && p.at.x - e < x1 && p.at.z + e > z0 && p.at.z - e < z1 { out.sites.push(p) }
+        for way in 0i32..2 { if l.tracks.get_view(key(i * 2 + way, j)) is .Some(t) {
+            if t.line.len() == 0 || t.x1 + HEM < x0 || t.x0 - HEM > x1 || t.z1 + HEM < z0 || t.z0 - HEM > z1 { continue }
+            for k in 1..t.line.len() {
+                let (a, b) = (t.line[k - 1], t.line[k])
+                if a.x.max(b.x) + HEM < x0 || a.x.min(b.x) - HEM > x1 || a.z.max(b.z) + HEM < z0 || a.z.min(b.z) - HEM > z1 { continue }
+                out.legs.push(Leg { a, b, half: t.half })
+            }
+        } }
+    } }
+    out
+}
+/// One point of the ground.
+@derive(Copy) pub struct Spot {
+    pub y: f32
+    /// Metres to the edge of the nearest road and of the nearest place, at most 48; below 0 on it.
+    pub road: f32
+    pub place: f32
+    /// Height of the land before anybody came. Below 0 there is water.
+    pub bare: f32
+    mix: Mixed
+}
+fn Near.spot(n: Near, r: Rules, s: Seeds, x: f32, z: f32) -> Spot {
+    let m = mixed(r, x, z, s)
+    let bare = wild(r, x, z, s, m)
+    let out = Spot { y: bare, road: HEM, place: HEM, bare, mix: m }
+    for p in n.sites {
+        let d = ((x - p.at.x) * (x - p.at.x) + (z - p.at.z) * (z - p.at.z)).sqrt() - p.radius
+        if d < HEM {
+            out.y = blend(p.at.y, out.y, ease(0.0, 30.0, d))
+            out.place = out.place.min(d)
+        }
+    }
+    // Every stretch near the point has a say, the nearer the louder: so no line shows where two meet.
+    let (sum, all, most, level): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, out.y)
+    for l in n.legs {
+        let (a, b) = (l.a, l.b)
+        if z - HEM > a.z.max(b.z) || z + HEM < a.z.min(b.z) || x - HEM > a.x.max(b.x) || x + HEM < a.x.min(b.x) { continue }
+        let (ex, ez) = (b.x - a.x, b.z - a.z)
+        let t = (((x - a.x) * ex + (z - a.z) * ez) / (ex * ex + ez * ez).max(0.001)).clamp(0.0, 1.0)
+        let (gx, gz) = (x - a.x - ex * t, z - a.z - ez * t)
+        let q = gx * gx + gz * gz
+        if q > HEM * HEM { continue }
+        let (d, y) = (q.sqrt(), a.y + (b.y - a.y) * t)
+        out.road = out.road.min(d - l.half)
+        // The deeper it cuts, the wider the banks.
+        let wide = (5.0 + 2.2 * (y - level).abs()).min(HEM - l.half - 1.0)
+        let w = 1.0 - ease(l.half + 0.6, l.half + 0.6 + wide, d)
+        if w > 0.0 {
+            let loud = w * w * w / (0.3 + d)
+            sum += y * loud
+            all += loud
+            most = most.max(w)
+        }
+    }
+    // Over deep water the road is a bridge, and the ground stays where it is. Shallow water gets a dam.
+    if all > 0.0 { out.y = blend(level, sum / all, most * ease(DAM - 0.4, DAM + 0.4, bare)) }
+    for (p, up) in n.digs {
+        let d = ((x - p.x) * (x - p.x) + (z - p.z) * (z - p.z)).sqrt()
+        if d < p.y { out.y += up * (1.0 - ease(0.0, p.y, d)) }
+    }
+    out
+}
+/// How much wood a place wants, 0 to about 1.
+fn wood(r: Rules, x: f32, z: f32, s: Seeds, m: Mixed) -> f32 {
+    let k: f32 = 0.0
+    if r.regions.len() == 0 { k = 1.0 } else { for q in 0..m.n { k += m.share[q] * r.regions[m.who[q].to_u64()].woods } }
+    if k <= 0.0 { return 0.0 }
+    // More wood means that it begins sooner, not that it stands denser.
+    ease(0.02, 0.4, terrain.fbm(x * 0.0024, z * 0.0024, s.tall + 60, 3, 0.5) + (k - 1.0) * 0.28) * k.min(1.0)
+}

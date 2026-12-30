@@ -1,0 +1,44 @@
+// A yard with a house, a pond, trees and people.
+scene yard min=-40,-4,-40 max=40,22,40
+entity air
+  sun azimuth=215 height=36 power=6 color=#fff0dc
+entity ground
+  terrain size=140 relief=5 scale=34 flat=22 seed=7 color=#5c8034 second=#7d7444
+  material say=grass
+  cover meadow
+  vary
+entity walk
+  path points=0,16;0,5;-2,-3;-9,-6 width=2.4 of=cobbles
+entity start at=0,0,7
+  spawn who=player
+entity house at=-10,0,-9 yaw=-40
+  building kind=cottage style=timber seed=8
+entity barn at=12,0,-12 yaw=35
+  building kind=house style=stone seed=3
+entity pond at=6.5,-0.12,-1
+  water size=8,7 depth=1.2 waves=0.05
+entity well at=-4.6,0,2.4 yaw=20
+  model file=well.txt
+  place on ground
+entity barrel_1 at=-5.6,0,-3
+  model file=barrel.txt
+  place on ground
+entity barrel_2 at=-6.4,0,-2.3 yaw=70
+  model file=barrel.txt
+  place on ground
+entity crates at=3,0,-7
+  model file=crate.txt
+  place row of 3 every 1.15 on ground
+entity ada at=2.6,0,3.2 yaw=150
+  npc who=florist-2 seed=12 does=stand say="Everything here is drawn."
+entity finn at=-2.6,0,-1.5 yaw=-20
+  npc who=farmer-9 seed=33 does=wander reach=5 say="Even me."
+entity trees tags=soft
+  model file=tree.txt
+  place ring of 13 around 0,-2 radius 21 turn 14 on ground
+entity near_tree at=-6.5,0,7
+  model file=tree.txt
+  place on ground
+entity flowers tags=ghost,soft
+  model file=flowers.txt with="petal=#e8452f"
+  place scatter 22 in -12,-8,12,12 on ground avoiding walk,house,pond,well seed 4 scale 0.8..1.4

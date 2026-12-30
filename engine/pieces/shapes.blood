@@ -1,0 +1,216 @@
+/// The pieces as triangles: bent into their cells, one mesh for each material and district, without the faces that nobody sees.
+namespace pieces
+
+/// Triangles of one look, by its name in the recipe, drawn with one of the materials.
+struct Part { mesh: geo.Mesh, look: u32, material: u32, tags: Vec<u8> }
+/// One piece: its meshes, and which of its faces close a whole side, storey by storey (bits 0 to 3), its underside (first storey, 16) or its top (last, 32).
+struct Shape { parts: Vec<Part> = [], full: Vec<u8> = [] }
+pub struct Shapes {
+    pub materials: Vec<geo.Material> = []
+    pub textures: Vec<geo.Image> = []
+    /// Names of the looks, as the recipes call their materials: what `paint` can name. Those that differ only in colour share a material.
+    pub looks: Vec<str> = []
+    shapes: Vec<Shape> = []
+}
+/// The text for `model`: what the set puts before every piece, and the piece.
+pub fn Set.recipe(s: Set, i: u64) -> str { "model ${s.pieces[i].name}\n${s.look}${s.pieces[i].recipe}" }
+pub fn Shapes.new(s: Set) -> Shapes { Shapes { shapes: [Shape { full: Vec.filled(p.sides.len(), 0u8) } for p in s.pieces] } }
+
+const RIM: f32 = 0.06
+/// Gives piece `i` its look: what `model` made of `Set.recipe`, baked with `apart` so that its materials keep their names, or a model from anywhere else, `cell`
+/// metres wide about the origin, with its floor at y = 0 and its front towards -z.
+pub fn Shapes.take(mut k: Shapes, s: Set, i: u64, m: geo.Model) {
+    let (half, tall) = (s.cell * 0.5, s.pieces[i].sides.len())
+    let shape = Shape { full: Vec.filled(tall, 0u8) }
+    // Where each mesh stands: by the nodes that carry it, or as it is.
+    let (at, stand): (Vec<math.Transform>, Vec<(u64, math.Transform)>) = ([], [])
+    for n in m.nodes {
+        at.push(if n.parent < 0 { n.local } else { at[n.parent.to_u64()].mul(n.local) })
+        if n.mesh >= 0 { stand.push((n.mesh.to_u64(), at[at.len() - 1])) }
+    }
+    if m.nodes.len() == 0 { for j in 0..m.meshes.len() { stand.push((j, math.Transform.IDENTITY)) } }
+    for (which, stands_at) in stand {
+        let x = m.meshes[which].clone()
+        if x.idx.len() == 0 { continue }
+        for v in 0..x.vertex_count() {
+            let (p, n) = (stands_at.transform_point3(x.at(v)), stands_at.transform_vector3(x.normal_at(v)).normalize_or_zero())
+            for (j, a, b) in [(0u64, p.x, n.x), (1u64, p.y, n.y), (2u64, p.z, n.z)] {
+                x.pos[v * 3 + j] = a
+                x.nrm[v * 3 + j] = b
+            }
+        }
+        let name = m.material_name(x.material.to_u64())
+        // `stone_wall` is what `material wall = stone` comes as.
+        let cut = name.find("_") ?? name.len()
+        let short = if cut < name.len() { name[cut + 1..name.len()].clone() } else { name.clone() }
+        let look = place(k.looks, short) ?? k.looks.len()
+        if look == k.looks.len() { k.looks.push(short) }
+        let (material, colour) = k.material(m, m.materials[x.material.to_u64()])
+        if x.color.len() == 0 { for _ in 0..x.vertex_count() { for c in [colour.x, colour.y, colour.z, 1.0f32] { x.color.push(c) } } } else { for v in 0..x.vertex_count() { for (j, c) in [(0u64, colour.x), (1u64, colour.y), (2u64, colour.z)] { x.color[v * 4 + j] = x.color[v * 4 + j] * c } } }
+        // Which side of the piece each triangle lies in: 0 none, 1 + side + 8 * storey, 5 below, 6 above.
+        let tags: Vec<u8> = []
+        for t in 0..x.idx.len() / 3 {
+            let (a, b, c) = (x.at(x.idx[t * 3].to_u64()), x.at(x.idx[t * 3 + 1].to_u64()), x.at(x.idx[t * 3 + 2].to_u64()))
+            let (lo, hi) = (a.min(b).min(c), a.max(b).max(c))
+            let storey = (lo.y / s.high + 0.02).max(0.0).to_u64()
+            let one = if hi.z < RIM - half { 1u8 } else if lo.x > half - RIM { 2 } else if lo.z > half - RIM { 3 } else if hi.x < RIM - half { 4 } else { 0 }
+            tags.push(if one > 0 && storey < tall && hi.y < (storey + 1).to_f32() * s.high + RIM { one + storey.to_u8() * 8 } else if hi.y < RIM && lo.y > -RIM { 5 } else if lo.y > tall.to_f32() * s.high - RIM { 6 } else { 0 })
+        }
+        shape.parts.push(Part { mesh: x, look: look.to_u32(), material, tags })
+    }
+    for storey in 0..tall { for side in 0..6u64 {
+        if side == 4 && storey > 0 || side == 5 && storey + 1 < tall { continue }
+        let tag = if side < 4 { 1 + side + storey * 8 } else { side + 1 }
+        if shape.covers(tag.to_u8(), side, half, storey.to_f32() * s.high, s.high) { shape.full[storey] |= bit(side) }
+    } }
+    k.shapes[i] = move shape
+}
+/// The material to draw with, and the colour that goes into the corners instead: one for all that have the same pictures and surface.
+fn Shapes.material(mut k: Shapes, m: geo.Model, a: geo.Material) -> (u32, math.Vec3) {
+    let own: [i32; 4] = [-1, -1, -1, -1]
+    for (j, w) in [(0u64, a.albedo_tex), (1u64, a.normal_tex), (2u64, a.orm_tex), (3u64, a.emissive_tex)] { if w >= 0 {
+        let x = m.textures[w.to_u64()]
+        for i in 0..k.textures.len() { if own[j] < 0 && k.textures[i].w == x.w && k.textures[i].h == x.h && k.textures[i].srgb == x.srgb && k.textures[i].pixels == x.pixels && k.textures[i].ktx == x.ktx { own[j] = i.to_i32() } }
+        if own[j] < 0 {
+            own[j] = k.textures.len().to_i32()
+            k.textures.push(x.clone())
+        }
+    } }
+    let b = geo.Material { albedo: v3(1.0, 1.0, 1.0), albedo_tex: own[0], normal_tex: own[1], orm_tex: own[2], emissive_tex: own[3], ..a }
+    for i in 0..k.materials.len() { if alike(k.materials[i], b) { return (i.to_u32(), a.albedo) } }
+    k.materials.push(b)
+    ((k.materials.len() - 1).to_u32(), a.albedo)
+}
+fn alike(a: geo.Material, b: geo.Material) -> bool {
+    let same = a.albedo_tex == b.albedo_tex && a.normal_tex == b.normal_tex && a.orm_tex == b.orm_tex && a.emissive_tex == b.emissive_tex && a.alpha == b.alpha && a.double_sided == b.double_sided && a.casts == b.casts && a.paint == b.paint && a.groups == b.groups
+    let (x, y) = (surface(a), surface(b))
+    for i in 0..x.len() { if (x[i] - y[i]).abs() > 0.004 { same = false } }
+    same
+}
+fn surface(m: geo.Material) -> [f32; 16] { [m.opacity, m.cutoff, m.rough, m.metal, m.emissive.x, m.emissive.y, m.emissive.z, m.clearcoat, m.sheen, m.translucency, m.transmission, m.ior, m.skin, m.strands, m.contour, 0.0] }
+/// Whether the triangles with a tag hide the whole of a side: looked at in 8 by 8 places.
+fn Shape.covers(p: Shape, tag: u8, side: u64, half: f32, low: f32, high: f32) -> bool {
+    let left: Vec<bool> = Vec.filled(64, true)
+    for r in p.parts { for t in 0..r.tags.len() { if r.tags[t] == tag {
+        let q: [(f32, f32); 3] = [(0.0f32, 0.0f32), (0.0f32, 0.0f32), (0.0f32, 0.0f32)]
+        for k in 0..3u64 { let v = r.mesh.at(r.mesh.idx[t * 3 + k].to_u64()); q[k] = if side >= 4 { (v.x, v.z) } else { (if side % 2 == 0 { v.x } else { v.z }, v.y) } }
+        for i in 0..64u64 { if left[i] {
+            let (x, y) = (((i % 8).to_f32() + 0.5) / 8.0 * 2.0 * half - half, if side >= 4 { ((i / 8).to_f32() + 0.5) / 8.0 * 2.0 * half - half } else { low + ((i / 8).to_f32() + 0.5) / 8.0 * high })
+            if within(q, x, y) { left[i] = false }
+        } }
+    } } }
+    !left.contains(true)
+}
+fn within(q: [(f32, f32); 3], x: f32, y: f32) -> bool {
+    let (plus, minus) = (false, false)
+    for k in 0..3u64 {
+        let (a, b) = (q[k], q[(k + 1) % 3])
+        let d = (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0)
+        if d > 0.0001 { plus = true } else if d < -0.0001 { minus = true }
+    }
+    !(plus && minus)
+}
+
+/// Districts: about four columns each, drawn as one model, so that a change makes only a few of them anew.
+pub fn Town.parts(t: Town) -> u64 { let w = t.wide(); w * w }
+fn Town.wide(t: Town) -> u64 { std.num.clamp((t.columns.len().to_f32() / 4.0).sqrt().ceil().to_u64(), 1, 20) }
+pub fn Town.part(t: Town, q: u64) -> u64 {
+    let (w, r) = (t.wide(), t.grid.reach + 0.01)
+    row(t.grid.middle[q].y / r, w) * w + row(t.grid.middle[q].x / r, w)
+}
+fn row(x: f32, w: u64) -> u64 { std.num.min(((x * 0.5 + 0.5) * w.to_f32()).max(0.0).to_u64(), w - 1) }
+fn full_at(k: Shapes, s: Set, tile: u8, side: u64) -> bool {
+    if tile == 0 { return false }
+    let v = s.tiles[tile.to_u64()]
+    let f = k.shapes[v.piece.to_u64()].full[v.storey.to_u64()]
+    f & bit(if side < 4 { (side + 4 - v.turn.to_u64()) % 4 } else { side }) != 0
+}
+/// The colour of a material in a column, times its own: from the `paint` lines that the choice allows.
+fn Town.tint(t: Town, s: Set, name: str, q: u64) -> math.Vec3 {
+    let out = v3(1.0, 1.0, 1.0)
+    for i in 0..s.paints.len() {
+        if s.paints[i].material != name || s.paints[i].cond >= 0 && !t.chose(s, s.paints[i].cond) { continue }
+        let c = t.columns[q]
+        let house = c.use_ == Use.House || c.use_ == Use.Way && c.tall > 0
+        let r = if s.paints[i].per == 0 { if house { t.seed.of("paint", c.lot.to_u64()) } else { t.seed.of("paint", 100000 + q) } } else if s.paints[i].per == 1 { t.seed.of("quarter paint", c.quarter.to_u64()) } else { t.seed.of("town paint", 0) }
+        out = s.paints[i].colours[r.of(name, 0).n % s.paints[i].colours.len()]
+    }
+    out
+}
+/// Whether word number `n` of all picks was taken.
+fn Town.chose(t: Town, s: Set, n: i32) -> bool {
+    let k: i32 = 0
+    for p in 0..s.picks.len() { for w in s.picks[p].words {
+        if k == n { return p < t.picked.len() && t.picked[p] == w }
+        k += 1
+    } }
+    false
+}
+/// All that stands in a district, bent and in place: one mesh for each material, in the order of `Shapes.materials`, for `Batch.add` and `Batch.remesh`.
+/// Its textures are left out: give a new model `Shapes.textures`.
+pub fn Shapes.model(k: Shapes, s: Set, t: Town, part: u64) -> geo.Model {
+    let n = t.columns.len()
+    let out = geo.Model { name: "district $part", materials: k.materials.clone() }
+    for i in 0..k.materials.len() { out.meshes.push(geo.Mesh { material: i.to_u32() }) }
+    for q in 0..n {
+        if t.part(q) != part { continue }
+        let tints = [t.tint(s, name, q) for name in k.looks]
+        for l in 0..t.levels {
+            let v = s.tiles[t.cells[l * n + q].to_u64()]
+            if t.cells[l * n + q] == 0 || v.storey > 0 { continue }
+            let hid = k.hidden(s, t, q, l)
+            for p in k.shapes[v.piece.to_u64()].parts { bend(mut out.meshes[p.material.to_u64()], p, t.grid, q, v.turn.to_u64(), l.to_f32() * s.high, s.cell, hid, tints[p.look.to_u64()]) }
+        }
+    }
+    // A material that nothing here has keeps a triangle without size: its mesh may fill later.
+    for m in mut out.meshes { if m.idx.len() == 0 {
+        let a = m.add(v3(0.0, -2.0, 0.0), v3(0.0, 1.0, 0.0), 0.0, 0.0)
+        for _ in 0..4u32 { m.color.push(1.0) }
+        m.tri(a, a, a)
+    } }
+    out
+}
+/// The same as one mesh, for `phys` and `nav`.
+pub fn Shapes.solid(k: Shapes, s: Set, t: Town, part: u64) -> geo.Mesh {
+    let (n, out) = (t.columns.len(), geo.Mesh {})
+    for q in 0..n { if t.part(q) == part { for l in 0..t.levels {
+        let v = s.tiles[t.cells[l * n + q].to_u64()]
+        if t.cells[l * n + q] == 0 || v.storey > 0 { continue }
+        let hid = k.hidden(s, t, q, l)
+        for p in k.shapes[v.piece.to_u64()].parts { bend(mut out, p, t.grid, q, v.turn.to_u64(), l.to_f32() * s.high, s.cell, hid, v3(1.0, 1.0, 1.0)) }
+    } } }
+    out
+}
+/// The tags of faces that lie against something that closes them off.
+fn Shapes.hidden(k: Shapes, s: Set, t: Town, q: u64, l: u64) -> [bool; 64] {
+    let (n, hid) = (t.columns.len(), [false; 64])
+    let v = s.tiles[t.cells[l * n + q].to_u64()]
+    let tall = s.pieces[v.piece.to_u64()].sides.len()
+    for up in 0..tall { if l + up < t.levels { for side in 0..4u64 {
+        let (b, j) = t.grid.next[q][(side + v.turn.to_u64()) % 4]
+        if b >= 0 && full_at(k, s, t.cells[(l + up) * n + b.to_u64()], j.to_u64()) { hid[1 + side + up * 8] = true }
+    } } }
+    hid[5] = l == 0 || full_at(k, s, t.cells[(l - 1) * n + q], 5)
+    hid[6] = l + tall < t.levels && full_at(k, s, t.cells[(l + tall) * n + q], 4)
+    hid
+}
+fn bend(mut o: geo.Mesh, p: Part, g: Grid, q: u64, turn: u64, y: f32, cell: f32, hid: [bool; 64], tint: math.Vec3) {
+    let first = o.vertex_count().to_u32()
+    let f = 1.0 / cell
+    // The corners of the cell, the piece's own first corner first.
+    let c = g.quads[q]
+    let (a, b, d, e) = (g.points[c[turn].to_u64()], g.points[c[(turn + 1) % 4].to_u64()], g.points[c[(turn + 2) % 4].to_u64()], g.points[c[(turn + 3) % 4].to_u64()])
+    let has = p.mesh.color.len() > 0
+    for i in 0..p.mesh.vertex_count() {
+        let (u, v, nx, nz) = (p.mesh.pos[i * 3] * f + 0.5, p.mesh.pos[i * 3 + 2] * f + 0.5, p.mesh.nrm[i * 3], p.mesh.nrm[i * 3 + 2])
+        // How the cell lies at this point: along its front and along its left side.
+        let (ux, uz) = (((b.x - a.x) * (1.0 - v) + (d.x - e.x) * v) * f, ((b.y - a.y) * (1.0 - v) + (d.y - e.y) * v) * f)
+        let (vx, vz) = (((e.x - a.x) * (1.0 - u) + (d.x - b.x) * u) * f, ((e.y - a.y) * (1.0 - u) + (d.y - b.y) * u) * f)
+        let k = 1.0 / (ux * vz - uz * vx).max(0.05)
+        let nrm = v3((nx * vz - nz * uz) * k, p.mesh.nrm[i * 3 + 1], (nz * ux - nx * vx) * k).normalize_or_zero()
+        let at = v3((a.x * (1.0 - u) + b.x * u) * (1.0 - v) + (e.x * (1.0 - u) + d.x * u) * v, y + p.mesh.pos[i * 3 + 1], (a.y * (1.0 - u) + b.y * u) * (1.0 - v) + (e.y * (1.0 - u) + d.y * u) * v)
+        let _ = o.add(at, nrm, p.mesh.uv[i * 2], p.mesh.uv[i * 2 + 1])
+        for (k, x) in [(0u64, tint.x), (1u64, tint.y), (2u64, tint.z), (3u64, 1.0f32)] { o.color.push(if has { p.mesh.color[i * 4 + k] * x } else { x }) }
+    }
+    for t in 0..p.tags.len() { if !hid[p.tags[t].to_u64()] { for k in 0..3u64 { o.idx.push(first + p.mesh.idx[t * 3 + k]) } } }
+}

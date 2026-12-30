@@ -1,0 +1,159 @@
+/// The plants of `Woods` on the graphics card: pages of 64 that plots take when they come and give back when they go.
+namespace foliage
+
+/// What lies on the card for the plots of `Woods`.
+struct Held {
+    on: bool = false
+    /// Pages there is room for, and those between others that nobody has; the last is taken first.
+    room: u32 = 0
+    free: Vec<u32> = []
+    /// Pages of each plot, and how many plants of each kind it has.
+    of: Map<u64, Lent>
+    /// Plants of each kind there are draws for.
+    most: Vec<u32> = []
+}
+struct Lent { pages: Vec<u32>, counts: Vec<u32> }
+fn Held.new() -> Held { Held { of: Map.new() } }
+/// A chunk that no view ever sees.
+const NOBODY: [u32; 8] = [0, 0, 0, 0xce6e6b28, 0, 0, 0, 0]
+
+/// Shows the plants of `w`: sends what came, went and changed since the last call. Call it once a frame, before `compute`; it costs nothing when
+/// nothing changed. Room for more is made when it is needed, half as much again, and stays. A forest shows a `Scatter` (`place`) or `Woods`.
+pub fn Forest.follow(mut o: Forest, mut w: Woods) needs { rhi.Host } {
+    // Also woods that it has not shown yet, such as those of a loaded game.
+    if !o.held.on || !w.watched {
+        o.open(w)
+        w.watched = true
+        w.news.clear()
+        return
+    }
+    if w.news.is_empty() { return }
+    // Every plot is looked at once, as it stands now: `whole` when it came or went since, else only its pages that changed.
+    let news = std.mem.take(mut w.news)
+    news.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for i in 0..news.len() {
+        let (key, what) = news[i]
+        if i > 0 && news[i - 1].0 == key { continue }
+        let stale: Vec<u32> = []
+        let _ = w.plots.modify(key) { mut p => stale = std.mem.take(mut p.stale) }
+        if what != 2 { o.let_go(key) }
+        if w.plots.get_view(key) is .Some(p) { if !(if what == 2 { o.mend(key, p, stale) } else { o.take(key, p) }) {
+            // Everything that stands is sent anew, so the rest of the news is told with it.
+            o.open(w)
+            return
+        } }
+    }
+}
+fn Plot.counts(p: Plot, kinds: u32) -> Vec<u32> {
+    let n: Vec<u32> = Vec.filled(kinds.to_u64(), 0u32)
+    for s in p.stems { n[s.species.to_u64()] += 1 }
+    n
+}
+/// Makes room for all that stands and half as much again, and sends it.
+fn Forest.open(mut o: Forest, w: Woods) needs { rhi.Host } {
+    let pages: u32 = 0
+    let n: Vec<u32> = Vec.filled(o.kinds.to_u64(), 0u32)
+    for k in w.plots.keys_view() { if w.plots.get_view(k) is .Some(p) {
+        pages += p.pages.len().to_u32()
+        let c = p.counts(o.kinds)
+        for i in 0..c.len() { n[i] += c[i] }
+    } }
+    let h = Held.new()
+    h.on = true
+    h.room = std.num.max(o.held.room, pages + pages / 2 + o.desc.spare / 64 + 16)
+    for i in 0..n.len() {
+        let had = if i < o.held.most.len() { o.held.most[i] } else { 0 }
+        h.most.push(if had == 0 || n[i] + n[i] / 8 > had { n[i] + n[i] / 2 + o.desc.spare } else { had })
+    }
+    o.lay(h.room * 64, h.room, h.most)
+    o.held = h
+    o.goes_by_place()
+    o.chunks = 0
+    o.used = 0
+    o.counts = Vec.filled(o.kinds.to_u64(), 0u32)
+    if o.by_hand {
+        o.hand.words = Vec.filled(o.held.room.to_u64() * 256, 0u32)
+        o.hand.chunks = []
+    }
+    for k in w.plots.keys_view() { if w.plots.get_view(k) is .Some(p) { let _ = o.take(k, p) } }
+}
+/// Gives a plot its pages and sends it. False when there is no room.
+fn Forest.take(mut o: Forest, key: u64, p: Plot) -> bool needs { rhi.Host } {
+    let n = p.pages.len()
+    if n.to_u32() > o.held.room - o.chunks + o.held.free.len().to_u32() { return false }
+    let counts = p.counts(o.kinds)
+    for i in 0..counts.len() { if o.counts[i] + counts[i] > o.held.most[i] { return false } }
+    for i in 0..counts.len() { o.counts[i] += counts[i] }
+    let pages: Vec<u32> = []
+    for _i in 0..n { pages.push(o.page()) }
+    o.send(p, pages, [i for i in 0..n])
+    o.held.of.insert(key, Lent { pages, counts })
+    true
+}
+fn Forest.page(mut o: Forest) -> u32 {
+    let last = o.held.free.pop() ?? 0xffffffff
+    if last != 0xffffffff { return last }
+    o.chunks += 1
+    o.used = o.chunks * 64
+    if o.by_hand { for v in NOBODY { o.hand.chunks.push(v) } }
+    o.chunks - 1
+}
+/// Sends pages `which` of a plot to where they belong, those that lie side by side in one go.
+fn Forest.send(mut o: Forest, p: Plot, pages: [u32], which: [u64]) needs { rhi.Host } {
+    let a: u64 = 0
+    while a < which.len() {
+        let b = a + 1
+        while b < which.len() && which[b] == which[b - 1] + 1 && pages[which[b]] == pages[which[b - 1]] + 1 { b += 1 }
+        let to = pages[which[a]].to_u64()
+        let words = p.words[which[a] * PAGE * 4..std.num.min((which[b - 1] + 1) * PAGE * 4, p.words.len())]
+        let chunks: Vec<u32> = []
+        for k in a..b {
+            let from = which[k] * PAGE
+            chunk_bounds(mut chunks, p.words, o.plants, from, std.num.min(PAGE, p.stems.len() - from))
+            chunks[(k - a) * 8 + 4] = pages[which[k]] * 64
+        }
+        rhi.write_u32(o.plant_buf, to * PAGE * 16, words)
+        rhi.write_u32(o.chunk_buf, to * 32, chunks)
+        if o.by_hand {
+            for i in 0..words.len() { o.hand.words[to * PAGE * 4 + i] = words[i] }
+            for i in 0..chunks.len() { o.hand.chunks[to * 8 + i] = chunks[i] }
+        }
+        a = b
+    }
+}
+fn Forest.let_go(mut o: Forest, key: u64) needs { rhi.Host } {
+    let .Some(l) = o.held.of.remove(key) else { return }
+    for i in 0..l.counts.len() { o.counts[i] -= l.counts[i] }
+    let a: u64 = 0
+    while a < l.pages.len() {
+        let b = a + 1
+        while b < l.pages.len() && l.pages[b] == l.pages[b - 1] + 1 { b += 1 }
+        let none: Vec<u32> = []
+        for _k in a..b { for v in NOBODY { none.push(v) } }
+        rhi.write_u32(o.chunk_buf, l.pages[a].to_u64() * 32, none)
+        if o.by_hand { for i in 0..none.len() { o.hand.chunks[l.pages[a].to_u64() * 8 + i] = none[i] } }
+        a = b
+    }
+    o.held.free.append_cloned(l.pages)
+    // The lowest is taken first: so plots come to lie in one piece, and the card has less to look through.
+    o.held.free.sort_by { x, y => y.cmp(x) }
+}
+/// Sends the pages of a plot that changed; it may have got more. False when there is no room.
+fn Forest.mend(mut o: Forest, key: u64, p: Plot, stale: [u32]) -> bool needs { rhi.Host } {
+    let .Some(l) = o.held.of.remove(key) else { return true }
+    let now = l
+    let more = p.pages.len() - now.pages.len()
+    let counts = p.counts(o.kinds)
+    let fits = more.to_u32() <= o.held.room - o.chunks + o.held.free.len().to_u32()
+    for i in 0..counts.len() {
+        o.counts[i] = o.counts[i] - now.counts[i] + counts[i]
+        if o.counts[i] > o.held.most[i] { fits = false }
+    }
+    if !fits { return false }
+    for _i in 0..more { now.pages.push(o.page()) }
+    o.send(p, now.pages, [i.to_u64() for i in stale])
+    o.held.of.insert(key, Lent { pages: now.pages, counts })
+    true
+}
+/// What the card holds of `Woods`: pages in use, pages there is room for.
+pub fn Forest.pages(o: Forest) -> (u32, u32) { (o.chunks - o.held.free.len().to_u32(), o.held.room) }

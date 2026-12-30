@@ -1,0 +1,467 @@
+namespace shivworks
+
+// Practice view follows the same feet and yaw as the first-person camera.
+// Prefer a tight unobstructed side frame with left/right wall clearance so garage walls
+// never eat the left edge of the viewport; fall back cleanly in narrow alleys.
+fn Game.place_side_camera(mut g: Game) -> bool {
+    let yaw = g.hero.yaw
+    let right = math.Vec3.new(yaw.cos(), 0.0, -yaw.sin())
+    let forward = math.Vec3.new(-yaw.sin(), 0.0, -yaw.cos())
+    let target = g.hero.body.pos.add(math.Vec3.new(0.0, 0.95, 0.0)).add(forward.scale(0.73))
+    let candidates: [f32; 4] = [3.15f32, -3.15f32, 2.55f32, -2.55f32]
+    // Pass 1: require clean frustum-edge clearance on both sides + behind camera.
+    for d in candidates {
+        let eye = target.add(right.scale(d)).add(math.Vec3.new(0.0, 0.42, 0.0)).sub(forward.scale(0.24))
+        let view_dir = target.sub(eye).normalize_or_zero()
+        let cam_right = view_dir.cross(math.Vec3.Y).normalize_or_zero()
+        let edge_l = eye.sub(cam_right.scale(0.70)).add(view_dir.scale(0.55))
+        let edge_r = eye.add(cam_right.scale(0.70)).add(view_dir.scale(0.55))
+        let back_pt = eye.sub(view_dir.scale(0.42))
+        let clear = !g.level.hides("sight", target, eye)
+            && !g.level.hides("sight", eye, edge_l)
+            && !g.level.hides("sight", eye, edge_r)
+            && !g.level.hides("sight", eye, back_pt)
+            && !g.level.hides("sight", target, edge_l)
+            && !g.level.hides("sight", target, edge_r)
+        if clear {
+            g.k.view = seq.View.look(eye, target, 0.68)
+            return true
+        }
+    }
+    // Pass 2: narrow-alley fallback requiring unobstructed line-of-sight to target.
+    for d in candidates {
+        let eye = target.add(right.scale(d)).add(math.Vec3.new(0.0, 0.42, 0.0)).sub(forward.scale(0.24))
+        if !g.level.hides("sight", target, eye) {
+            g.k.view = seq.View.look(eye, target, 0.68)
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the player's anatomical standing combat stance controls before active-ragdoll
+/// PD simulation in the shared `CombatWorld` (clavicle shrug in Default Position, athletic
+/// staggered torso in Fence/Retention2, and bilateral regional impairment feedback).
+pub fn standing_combat_pose(posture: Posture, body: Body) -> anim.Controls {
+    let c = anim.Controls.stand()
+    c.c[anim.HIP_Y] = -0.03 - 0.04 * body.trunk
+    c.c[anim.SPINE_LEAN] = 4.0 + 10.0 * body.trunk
+    match posture {
+        .Neutral => {
+            // Upright, athletic balanced human stance (clean ear -> shoulder -> hip -> ankle plumb-line,
+            // zero slouched Z-curve, subtle knee unlock, and relaxed inward-rotated forearms so palms
+            // face naturally toward the thighs rather than catching forward glare).
+            c.c[anim.HIP_X] = 0.012
+            c.c[anim.HIP_Y] = -0.010 - 0.015 * body.trunk
+            c.c[anim.HIP_LEAN] = 0.5
+            c.c[anim.HIP_TILT] = 1.2
+            c.c[anim.HIP_TURN] = 5.0
+            c.c[anim.SPINE_LEAN] = 0.8 + 4.0 * body.trunk
+            c.c[anim.SPINE_TILT] = -1.0
+            c.c[anim.SPINE_TURN] = -3.0
+            c.c[anim.HEAD_NOD] = -0.5
+            c.c[anim.HEAD_TILT] = -0.4
+            c.c[anim.HEAD_TURN] = -2.0
+
+            // Relaxed arms with natural inward forearm pronation (palms toward thighs) & soft elbow bend.
+            c.c[anim.arm(0, anim.ARM_FWD)] = -1.5
+            c.c[anim.arm(0, anim.ARM_OUT)] = 4.0
+            c.c[anim.arm(0, anim.ARM_ROLL)] = 8.0
+            c.c[anim.arm(0, anim.ELBOW)] = 14.0
+            c.c[anim.arm(0, anim.FORE_ROLL)] = 30.0
+            c.c[anim.arm(0, anim.WRIST)] = 2.0
+
+            c.c[anim.arm(1, anim.ARM_FWD)] = -2.5
+            c.c[anim.arm(1, anim.ARM_OUT)] = 5.0
+            c.c[anim.arm(1, anim.ARM_ROLL)] = 10.0
+            c.c[anim.arm(1, anim.ELBOW)] = 18.0
+            c.c[anim.arm(1, anim.FORE_ROLL)] = 32.0
+            c.c[anim.arm(1, anim.WRIST)] = 3.0
+
+            // Wide staggered athletic MUC pre-contact base (verified from ShivWorks SR8cQu-nE7w @ 0:24)
+            // with both soles planted flat on the ground (`FOOT_Y = 0`) and natural outward rear toe.
+            c.c[anim.leg(0, anim.FOOT_X)] = 0.068
+            c.c[anim.leg(0, anim.FOOT_Z)] = 0.095
+            c.c[anim.leg(0, anim.FOOT_YAW)] = 6.0
+            c.c[anim.leg(0, anim.KNEE_OUT)] = 6.0
+
+            c.c[anim.leg(1, anim.FOOT_X)] = 0.075
+            c.c[anim.leg(1, anim.FOOT_Z)] = -0.095
+            c.c[anim.leg(1, anim.FOOT_YAW)] = 16.0
+            c.c[anim.leg(1, anim.KNEE_OUT)] = 7.5
+        }
+        .Fence => {
+            let (sh, pr) = scapulothoracic_rhythm(55.0, 0.35)
+            c.c[anim.HIP_Y] = -0.04
+            c.c[anim.HIP_TURN] = -10.0
+            c.c[anim.SPINE_TURN] = 8.0
+            c.c[anim.arm(0, anim.SHRUG)] = sh
+            c.c[anim.arm(1, anim.SHRUG)] = sh
+            c.c[anim.arm(0, anim.REACH)] = pr
+            c.c[anim.arm(1, anim.REACH)] = pr * 0.8
+        }
+        .DefaultGuard => {
+            // Seth et al. (2016) scapulothoracic rhythm coupled to high temple-framing elevation (~115 deg)
+            let (sh, pr) = scapulothoracic_rhythm(115.0, 0.65)
+            c.c[anim.HIP_Y] = -0.06
+            c.c[anim.SPINE_LEAN] = 10.0
+            c.c[anim.HEAD_NOD] = 10.0
+            c.c[anim.arm(0, anim.SHRUG)] = sh
+            c.c[anim.arm(1, anim.SHRUG)] = sh
+            c.c[anim.arm(0, anim.REACH)] = pr
+            c.c[anim.arm(1, anim.REACH)] = pr
+        }
+        .Frame2on1 | .GroundedGuard => {
+            // Authentic ShivWorks Vertical Fight OS clinch (verified from yo6hKEBfFms @ 0:20):
+            // 10 cm athletic level drop, off-center hip/torso angle, tight chin-tucked head pressure
+            // offset cleanly into the attacker's shoulder/temple pocket, and 100% flat-planted soles.
+            let (sh, pr) = scapulothoracic_rhythm(78.0, 0.78)
+            c.c[anim.HIP_Y] = -0.10
+            c.c[anim.HIP_Z] = -0.02
+            c.c[anim.HIP_LEAN] = 4.0
+            c.c[anim.HIP_TURN] = -14.0
+            c.c[anim.SPINE_LEAN] = 10.0
+            c.c[anim.SPINE_TURN] = 8.0
+            c.c[anim.HEAD_NOD] = 14.0
+            c.c[anim.HEAD_TILT] = -8.0
+            c.c[anim.HEAD_TURN] = 10.0
+            c.c[anim.arm(0, anim.SHRUG)] = sh
+            c.c[anim.arm(1, anim.SHRUG)] = sh
+            c.c[anim.arm(0, anim.REACH)] = pr
+            c.c[anim.arm(1, anim.REACH)] = pr * 0.92
+            c.c[anim.arm(0, anim.ARM_OUT)] = 4.0
+            c.c[anim.arm(1, anim.ARM_OUT)] = 4.0
+            c.c[anim.arm(0, anim.ELBOW)] = 62.0
+            c.c[anim.arm(1, anim.ELBOW)] = 62.0
+            c.c[anim.leg(0, anim.FOOT_X)] = 0.060
+            c.c[anim.leg(0, anim.FOOT_Y)] = 0.0
+            c.c[anim.leg(0, anim.FOOT_Z)] = 0.10
+            c.c[anim.leg(0, anim.FOOT_ROLL)] = 0.0
+            c.c[anim.leg(0, anim.KNEE_OUT)] = 9.0
+            c.c[anim.leg(1, anim.FOOT_X)] = 0.070
+            c.c[anim.leg(1, anim.FOOT_Y)] = 0.0
+            c.c[anim.leg(1, anim.FOOT_Z)] = -0.12
+            c.c[anim.leg(1, anim.FOOT_ROLL)] = 0.0
+            c.c[anim.leg(1, anim.KNEE_OUT)] = 9.0
+        }
+        .OcReady => {
+            let (sh, pr) = scapulothoracic_rhythm(72.0, 0.60)
+            c.c[anim.HIP_Y] = -0.04
+            c.c[anim.HIP_TURN] = -12.0
+            c.c[anim.arm(0, anim.SHRUG)] = sh * 0.7
+            c.c[anim.arm(1, anim.SHRUG)] = sh
+            c.c[anim.arm(1, anim.REACH)] = pr
+        }
+        .Retention2 => {
+            let (sh_l, pr_l) = scapulothoracic_rhythm(75.0, 0.75)
+            let (sh_r, pr_r) = scapulothoracic_rhythm(95.0, 0.15)
+            c.c[anim.HIP_Y] = -0.06
+            c.c[anim.HIP_TURN] = -16.0
+            c.c[anim.SPINE_LEAN] = 9.0
+            c.c[anim.arm(0, anim.SHRUG)] = sh_l
+            c.c[anim.arm(0, anim.REACH)] = pr_l
+            c.c[anim.arm(1, anim.SHRUG)] = sh_r
+            c.c[anim.arm(1, anim.REACH)] = pr_r
+        }
+    }
+    for side in 0..2u64 {
+        c.c[anim.leg(side, anim.LEG_IK)] = 1.0
+    }
+    c
+}
+
+/// Extracts the attacker's live world-space RIGHT bicep/tricep point and LEFT neck/clavicle
+/// collar-tie pocket so the defender's `.Frame2on1` IK locks directly onto physical anatomy
+/// with zero heap allocations.
+pub fn extract_clinch_targets(opp_rig: anim.Rig, opp_world: [anim.Xf], opp_at: anim.Xf) -> (bool, math.Vec3, bool, math.Vec3) {
+    let has_bicep = false
+    let bicep_w = math.Vec3.ZERO
+    let r_arm_i = opp_rig.of(anim.ARM + anim.RIGHT)
+    let r_fore_i = opp_rig.of(anim.FORE + anim.RIGHT)
+    if r_arm_i >= 0 && r_arm_i.to_u64() < opp_world.len() && r_fore_i >= 0 && r_fore_i.to_u64() < opp_world.len() {
+        bicep_w = opp_at.point(opp_world[r_arm_i.to_u64()].p).lerp(opp_at.point(opp_world[r_fore_i.to_u64()].p), 0.52)
+        has_bicep = true
+    }
+
+    let has_collar = false
+    let collar_w = math.Vec3.ZERO
+    let l_clav_i = opp_rig.of(anim.CLAVICLE)
+    let neck_i = opp_rig.of(anim.NECK)
+    let l_arm_i = opp_rig.of(anim.ARM)
+    if l_clav_i >= 0 && l_clav_i.to_u64() < opp_world.len() && l_arm_i >= 0 && l_arm_i.to_u64() < opp_world.len() {
+        // Target attacker's outer trapezius / collar-shoulder seam (strictly outside sternum/neck centerline)
+        collar_w = opp_at.point(opp_world[l_clav_i.to_u64()].p).lerp(opp_at.point(opp_world[l_arm_i.to_u64()].p), 0.52)
+        has_collar = true
+    } else if l_clav_i >= 0 && l_clav_i.to_u64() < opp_world.len() && neck_i >= 0 && neck_i.to_u64() < opp_world.len() {
+        collar_w = opp_at.point(opp_world[l_clav_i.to_u64()].p).lerp(opp_at.point(opp_world[neck_i.to_u64()].p), 0.35)
+        has_collar = true
+    } else if neck_i >= 0 && neck_i.to_u64() < opp_world.len() {
+        collar_w = opp_at.point(opp_world[neck_i.to_u64()].p)
+        has_collar = true
+    }
+    (has_bicep, bicep_w, has_collar, collar_w)
+}
+
+/// Solves the defender's ShivWorks Vertical Fight OS `.Frame2on1` clinch grips with locked
+/// neutral wrists, rib-tucked elbows, and closed gripping fists:
+/// - LEFT hand clamps onto the attacker's RIGHT bicep/tricep (`y ~ 1.24 m`)
+/// - RIGHT hand drives high into an inside-control collar-tie / shoulder trap (`y ~ 1.38 m`)
+/// Called both prior to `CombatWorld` and post-physics so ragdoll drag never pulls grips off-body.
+pub fn apply_player_clinch_frame(
+    r: anim.Rig,
+    mut pose: [anim.Xf],
+    mut world: [anim.Xf],
+    p_xf: anim.Xf,
+    has_bicep: bool,
+    bicep_w: math.Vec3,
+    has_collar: bool,
+    collar_w: math.Vec3,
+) {
+    let p_inv = p_xf.inverse()
+    let p_fwd = anim.rot(p_xf.q, math.Vec3.NEG_Z)
+    let l_sh_i = r.of(anim.ARM)
+    let l_el_i = r.of(anim.FORE)
+    let l_ha_i = r.of(anim.HAND)
+    let r_sh_i = r.of(anim.ARM + anim.RIGHT)
+    let r_el_i = r.of(anim.FORE + anim.RIGHT)
+    let r_ha_i = r.of(anim.HAND + anim.RIGHT)
+    let l_sh_local = if l_sh_i >= 0 { world[l_sh_i.to_u64()].p } else { math.Vec3.new(-0.20, 1.32, 0.0) }
+    let r_sh_local = if r_sh_i >= 0 { world[r_sh_i.to_u64()].p } else { math.Vec3.new(0.20, 1.32, 0.0) }
+    let l_arm_len = if l_sh_i >= 0 && l_el_i >= 0 && l_ha_i >= 0 {
+        world[l_sh_i.to_u64()].p.distance(world[l_el_i.to_u64()].p) + world[l_el_i.to_u64()].p.distance(world[l_ha_i.to_u64()].p)
+    } else { 0.56f32 }
+    let r_arm_len = if r_sh_i >= 0 && r_el_i >= 0 && r_ha_i >= 0 {
+        world[r_sh_i.to_u64()].p.distance(world[r_el_i.to_u64()].p) + world[r_el_i.to_u64()].p.distance(world[r_ha_i.to_u64()].p)
+    } else { 0.56f32 }
+
+    // Default close-quarters ShivWorks 2-on-1 bicep + outer shoulder/collar-tie contact coordinates
+    let l_goal = math.Vec3.new(-0.18, 1.24, -0.46)
+    let r_goal = math.Vec3.new(0.195, 1.355, -0.46)
+
+    let l_sh_w = p_xf.point(l_sh_local)
+    let r_sh_w = p_xf.point(r_sh_local)
+
+    // Defender LEFT hand: clamp solidly onto attacker's RIGHT bicep/tricep.
+    if has_bicep {
+        let to_def = l_sh_w.sub(bicep_w)
+        let surf_n = if to_def.length_sq() > 1.0e-6 { to_def.normalize_or_zero() } else { p_fwd.neg() }
+        let l_contact_w = bicep_w.add(surf_n.scale(0.032))
+        let l_loc = p_inv.point(l_contact_w)
+        let l_reach_d = l_loc.distance(l_sh_local)
+        if l_loc.z < -0.10 && l_reach_d < 1.30 {
+            let w_l = anim.smooth(1.30, 1.02, l_reach_d)
+            let l_clamped = math.Vec3.new(l_loc.x, l_loc.y.clamp(1.16, 1.32), l_loc.z)
+            l_goal = l_goal.lerp(l_clamped, w_l)
+        }
+    }
+
+    // Defender RIGHT hand: outer collar-tie seated cleanly OUTSIDE on top of attacker's LEFT
+    // trapezius/shoulder seam (+3.5 cm laterally outward, -2.5 cm lower, 8.8 cm surface clearance)
+    // so fist & forearm never clip into the attacker's chest, sternum, or neck (`M03`).
+    if has_collar {
+        let to_def_r = r_sh_w.sub(collar_w)
+        let surf_nr = if to_def_r.length_sq() > 1.0e-6 { to_def_r.normalize_or_zero() } else { p_fwd.neg() }
+        let r_contact_w = collar_w.add(surf_nr.scale(0.088))
+        let r_loc = p_inv.point(r_contact_w)
+        let r_reach_d = r_loc.distance(r_sh_local)
+        if r_loc.z < -0.10 && r_reach_d < 1.30 {
+            let w_r = anim.smooth(1.30, 1.02, r_reach_d)
+            let r_clamped = math.Vec3.new(
+                (r_loc.x + 0.035).clamp(0.165, 0.30),
+                (r_loc.y - 0.025).clamp(1.30, 1.43),
+                r_loc.z.max(-0.56),
+            )
+            r_goal = r_goal.lerp(r_clamped, w_r)
+        }
+    }
+
+    // Guarantee clean separation between left bicep grip and right collar-tie
+    if l_goal.distance(r_goal) < 0.22 {
+        l_goal = l_goal.add(math.Vec3.new(-0.04, -0.04, 0.0))
+        r_goal = r_goal.add(math.Vec3.new(0.04, 0.05, 0.0))
+    }
+
+    // Clamp reach <= 0.94 * arm_len so elbows stay naturally bent & tucked tight to ribs
+    let l_vec = l_goal.sub(l_sh_local)
+    let l_max = l_arm_len * 0.94
+    if l_arm_len > 0.10 && l_vec.length() > l_max {
+        l_goal = l_sh_local.add(l_vec.normalize_or_zero().scale(l_max))
+    }
+    let r_vec = r_goal.sub(r_sh_local)
+    let r_max = r_arm_len * 0.94
+    if r_arm_len > 0.10 && r_vec.length() > r_max {
+        r_goal = r_sh_local.add(r_vec.normalize_or_zero().scale(r_max))
+    }
+
+    // Drive neutral locked wrists with rib-tucked elbow poles and close BOTH hands into tight grips
+    reach_arm_neutral_wrist(r, mut pose, mut world, 0, l_goal, math.Vec3.new(-0.28, -0.84, 0.48), 24.0, 4.0, 0.98)
+    reach_arm_neutral_wrist(r, mut pose, mut world, 1, r_goal, math.Vec3.new(0.22, -0.88, 0.42), 24.0, 4.0, 0.98)
+    shape_mma_hands(r, mut pose, mut world, .Fist, .Fist)
+}
+
+/// Finds the nearest active front-sector clinch opponent within 1.65 m of the defender.
+fn Game.nearest_clinch_opponent(g: Game) -> i32 {
+    let p_fwd = math.Vec3.new(-g.hero.yaw.sin(), 0.0, -g.hero.yaw.cos())
+    let n_act = if g.actors.len() < g.rules.contacts.len() { g.actors.len() } else { g.rules.contacts.len() }
+    let best_i: i32 = -1
+    let best_d: f32 = 1.66
+    for i in 0..n_act {
+        let c = g.rules.contacts[i]
+        if c.phase is .Incapacitated | .Complying | .Retreating { continue }
+        let to_c = c.pos.sub(g.hero.body.pos)
+        let dist = math.Vec3.new(to_c.x, 0.0, to_c.z).length()
+        if dist <= 1.65 && to_c.dot(p_fwd) > 0.05 {
+            let score_d = if c.weapon_controlled || c.blade_visible { dist - 0.25 } else { dist }
+            if score_d < best_d {
+                best_d = score_d
+                best_i = i.to_i32()
+            }
+        }
+    }
+    best_i
+}
+
+/// Re-applies the defender's `.Frame2on1` clinch arm grips + closed gripping fists directly onto
+/// the attacker's finalized post-physics body so `CombatWorld` never drags hands down into empty air.
+fn Game.refine_player_clinch_pose(mut g: Game) {
+    if g.rules.grounded || !(g.rules.posture is .Frame2on1) { return }
+    let p_xf = anim.Xf { p: g.hero.body.pos, q: math.Quat.from_rotation_y(g.hero.yaw) }
+    let best_i = g.nearest_clinch_opponent()
+    let (hb, bw, hc, cw) = if best_i >= 0 {
+        let opp = g.actors[best_i.to_u64()].actor
+        extract_clinch_targets(opp.cast.rig, opp.world, opp.at())
+    } else {
+        (false, math.Vec3.ZERO, false, math.Vec3.ZERO)
+    }
+    let a = g.hero.look
+    apply_player_clinch_frame(a.rig, mut a.pose, mut a.world, p_xf, hb, bw, hc, cw)
+    g.hero.look = a
+}
+
+/// Builds the player's target 84-joint pose every 60 Hz tick prior to `CombatWorld.step()`
+/// so the player's full 19-segment physical skeleton runs continuously in both First-Person
+/// and Side-View cameras.
+fn Game.prepare_player_pose(mut g: Game) {
+    let low = g.rules.motion.low
+    let best_clinch_i = if !g.rules.grounded && (g.rules.posture is .Frame2on1) {
+        g.nearest_clinch_opponent()
+    } else {
+        -1
+    }
+    let (clinch_hb, clinch_bw, clinch_hc, clinch_cw) = if best_clinch_i >= 0 {
+        let opp = g.actors[best_clinch_i.to_u64()].actor
+        extract_clinch_targets(opp.cast.rig, opp.world, opp.at())
+    } else {
+        (false, math.Vec3.ZERO, false, math.Vec3.ZERO)
+    }
+    let a = g.hero.look
+    let controls = if g.rules.grounded {
+        recovery_pose(g.rules.motion)
+    } else {
+        standing_combat_pose(g.rules.posture, g.rules.body)
+    }
+    anim.solve(a.rig, controls, mut a.pose, mut a.world)
+
+    let (_, _, la, ra, _, _) = hand_pose(g.rules.posture)
+    let anchor = math.Vec3.new(0.0, g.rules.motion.eye_height(), 0.0)
+    let rot = math.Quat.from_rotation_x(0.46 * low)
+    // Disable Bones' built-in world-Z `anim.shape_hand` override inside `Actor.settle`/`finish`
+    // so our geometry-derived anatomical `shape_mma_hands` poses are preserved verbatim.
+    // For `.Retention2`, pass `-2.0` to engage the zero-drift weapon grip lock (`loose = 0.0`).
+    if g.rules.posture is .Retention2 {
+        a.hold(-2.0, -2.0)
+    } else {
+        a.hold(-1.0, -1.0)
+    }
+    let clinch_shaped = false
+    if g.rules.motion.rising {
+        // 3-phase authentic ShivWorks Modified Turkish Get-Up:
+        //   Phase 1 (low > 0.55): right palm planted flat on asphalt behind hip; left arm frames high
+        //   Phase 2 (0.22..0.55): hips elevate over planted foot + posted right base hand
+        //   Phase 3 (low < 0.22): right base hand lifts smoothly into standing Fence guard
+        let fold = 4.0 * low * (1.0 - low)
+        let l_frame = math.Vec3.new(-0.18, (0.78 + (1.0 - low) * 0.66).max(0.68), -0.54 - 0.14 * fold)
+        let r_post = if low > 0.55 {
+            math.Vec3.new(0.30, 0.05, 0.34)
+        } else if low > 0.22 {
+            let u = (0.55 - low) / 0.33
+            math.Vec3.new(0.30 - 0.08 * u, 0.05 + 0.68 * u, 0.34 - 0.52 * u)
+        } else {
+            let u = (0.22 - low) / 0.22
+            math.Vec3.new(0.22 - 0.05 * u, 0.73 + 0.64 * u, -0.18 - 0.18 * u)
+        }
+        a.reach(0, l_frame, math.Vec3.new(0.22, 0.35, -1.0))
+        a.reach(1, r_post, math.Vec3.new(0.10, -0.88 * low + 0.25 * (1.0 - low), 0.35 * low - 0.90 * (1.0 - low)))
+    } else if g.rules.grounded && low > 0.25 {
+        // Active supine Grounded Guard / Head & Hand Frame matching first-person raised forearms!
+        let l_up = math.Vec3.new(-0.18, 0.74, -0.50)
+        let r_up = math.Vec3.new(0.20, 0.66, -0.42)
+        a.reach(0, l_up, math.Vec3.new(0.25, 0.55, -0.85))
+        a.reach(1, r_up, math.Vec3.new(-0.25, 0.55, -0.85))
+    } else if g.rules.posture is .Neutral {
+        // Standing `.Neutral`: keep arms naturally relaxed at the defender's sides from
+        // `standing_combat_pose(.Neutral)` rather than sticking forward to FP hand anchors.
+    } else if g.rules.posture is .Frame2on1 {
+        let p_xf = anim.Xf { p: g.hero.body.pos, q: math.Quat.from_rotation_y(g.hero.yaw) }
+        apply_player_clinch_frame(a.rig, mut a.pose, mut a.world, p_xf, clinch_hb, clinch_bw, clinch_hc, clinch_cw)
+        clinch_shaped = true
+    } else {
+        let l_pt = anchor.add(rot.mul_vec3(g.l_hand_cur))
+        let r_pt = anchor.add(rot.mul_vec3(g.r_hand_cur))
+        let l_goal = math.Vec3.new(l_pt.x, l_pt.y.max(0.22), l_pt.z)
+        let r_goal = math.Vec3.new(r_pt.x, r_pt.y.max(0.22), r_pt.z)
+        let l_dir = rot.mul_vec3(la)
+        let r_dir = rot.mul_vec3(ra)
+        a.reach(0, l_goal, l_dir)
+        a.reach(1, r_goal, r_dir)
+    }
+
+    // Apply exact geometry-derived MMA / wrestling hand shapes after arm IK so FK `world` stays exact.
+    if !clinch_shaped {
+        let (l_shape, r_shape) = posture_hand_shapes(g.rules.posture, g.rules.grounded, g.rules.motion.rising, low)
+        shape_mma_hands(a.rig, mut a.pose, mut a.world, l_shape, r_shape)
+    }
+    g.hero.look = a
+}
+
+fn Game.draw_player(mut g: Game) needs { rhi.Host } {
+    let a = g.hero.look
+    a.settle(g.hero.body.pos, g.hero.yaw)
+    let at = math.Mat4.from_translation(g.hero.body.pos).mul(math.Mat4.from_rotation_y(g.hero.yaw))
+    a.show(mut g.k, at)
+    // Attach OC canister or Retention #2 tool to player's right hand in side/external views too
+    let hand_idx = a.rig.of(anim.HAND + anim.RIGHT)
+    if hand_idx >= 0 {
+        if g.rules.posture is .Retention2 {
+            if g.level.model("tool_r2.txt") is .Some(tm) {
+                let gun_m = solve_pistol_grip_xform(a.rig, a.world, at)
+                g.k.batch.push(tm, gun_m)
+            }
+        } else if g.rules.posture is .OcReady {
+            let hand_world = at.mul(a.world[hand_idx.to_u64()].to_mat4())
+            if g.level.model("oc_can.txt") is .Some(om) {
+                g.k.batch.push(om, hand_world.mul(math.Mat4.from_translation(math.Vec3.new(0.0, -0.06, -0.03))))
+            }
+        }
+    }
+    g.hero.look = a
+}
+
+// Plant both feet and keep the trunk guarded and upright during the technical
+// stand-up transition (no forward frog-squat nose-dive): hip turn + posted base hand
+// bring center of mass smoothly over planted feet while keeping eyes & lead frame on threat.
+pub fn recovery_pose(m: PlayerMotion) -> anim.Controls {
+    let low = m.low
+    let controls = anim.Controls.stand()
+    let fold = 4.0 * low * (1.0 - low)
+    controls.c[anim.HIP_Y] = -0.81 * low
+    controls.c[anim.HIP_Z] = -0.32 * low * low - 0.14 * low
+    controls.c[anim.HIP_LEAN] = -74.0 * low * low * low * low + 8.0 * fold
+    controls.c[anim.HIP_TILT] = 16.0 * fold
+    controls.c[anim.HIP_TURN] = 26.0 * fold
+    controls.c[anim.SPINE_LEAN] = 5.0 * fold + 4.0 * low
+    for side in 0..2 {
+        controls.c[anim.leg(side, anim.LEG_IK)] = 1.0
+    }
+    controls
+}

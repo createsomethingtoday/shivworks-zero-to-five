@@ -1,0 +1,120 @@
+namespace phys
+
+const KINDS: u64 = 15
+/// Joint number `k` of every sort there is: each with limits, a motor or a spring where it can have one.
+fn kind_of(k: u64, a: u32, b: u32) -> JointDesc {
+    let (at, z) = (v3(0.5, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+    let (none, spring, motor) = (Drive {}, Drive { mode: .Spring, target: 0.2, hertz: 3.0, damping: 0.4, most: 80.0 }, Drive { mode: .Speed, target: 2.0, most: 6.0 })
+    let ball = JointDesc { a, b, at }
+    match k {
+        0 => ball
+        1 => JointDesc { ang_lo: v3(-0.3, 0.0, 0.0), ang_hi: v3(0.5, 0.0, 0.0), axis: z, ..ball }
+        2 => JointDesc { ang_lo: v3(1.0, 0.0, 0.0), ang_hi: v3(-1.0, 0.0, 0.0), axis: z, drives: [none, none, none, motor, none, none], ..ball }
+        3 => JointDesc { ang_lo: v3(-0.3, 0.0, 0.0), ang_hi: v3(0.5, 0.0, 0.0), axis: z, drives: [none, none, none, spring, none, none], ..ball }
+        4 => JointDesc { lin_lo: v3(-0.2, 0.0, 0.0), lin_hi: v3(0.3, 0.0, 0.0), ang_lo: V0, ang_hi: V0, axis: UP, ..ball }
+        5 => JointDesc { lin_lo: v3(-0.2, 0.0, 0.0), lin_hi: v3(0.3, 0.0, 0.0), ang_lo: V0, ang_hi: V0, axis: UP, drives: [spring, none, none, none, none, none], ..ball }
+        6 => JointDesc { ang_lo: V0, ang_hi: V0, ..ball }
+        7 => JointDesc { at_b: .Some(v3(0.9, 0.3, 0.0)), distance: true, lin_hi: v3(0.6, 0.0, 0.0), ..ball }
+        8 => JointDesc { at_b: .Some(v3(0.9, 0.3, 0.0)), distance: true, lin_lo: v3(0.5, 0.0, 0.0), lin_hi: v3(0.5, 0.0, 0.0), ..ball }
+        9 => JointDesc { at_b: .Some(v3(0.9, 0.3, 0.0)), distance: true, lin_lo: v3(1.0, 0.0, 0.0), lin_hi: V0, drives: [spring, none, none, none, none, none], ..ball }
+        10 => JointDesc { cone: 0.4, ang_lo: v3(-0.2, 1.0, 1.0), ang_hi: v3(0.2, -1.0, -1.0), ..ball }
+        11 => JointDesc { cone: 0.4, ang_lo: v3(-0.2, 1.0, 1.0), ang_hi: v3(0.2, -1.0, -1.0), drives: [none, none, none, spring, spring, spring], ..ball }
+        12 => JointDesc { lin_lo: v3(-0.1, 1.0, 0.0), lin_hi: v3(0.1, -1.0, 0.0), ang_lo: v3(0.0, -0.3, -0.2), ang_hi: v3(0.0, 0.3, 0.1), ..ball }
+        13 => JointDesc { lin_lo: v3(1.0, -0.1, -0.1), lin_hi: v3(-1.0, 0.1, 0.1), drives: [motor, spring, spring, none, none, spring], ..ball }
+        // Holds at angles that are not 0.
+        _ => JointDesc { ang_lo: v3(0.2, 0.1, -0.1), ang_hi: v3(0.2, 0.1, -0.1), ..ball }
+    }
+}
+/// Two bars at odds with each other, joined in way `k`. They meet nothing, so any number can be in one place. With `held` the first is the world.
+fn pair_up(mut w: World, k: u64, held: bool) -> (u32, u32) {
+    let s = w.box(v3(1.0, 0.2, 0.3))
+    let a = if held { WORLD } else { w.add(BodyDesc { shape: s, mass: 3.0, spin: v3(1.0, 2.0, -1.5), damping: 0.0, mask: 0, can_sleep: false }) }
+    let b = w.add(BodyDesc { shape: s, pos: v3(1.0, 0.0, 0.0), mass: 2.0, vel: v3(0.4, -1.0, 0.6), spin: v3(-3.0, 1.0, 2.5), damping: 0.0, mask: 0, can_sleep: false })
+    let _ = w.join(kind_of(k, a, b))
+    (a, b)
+}
+fn same_pose(a: World, i: u32, b: World, j: u32) -> bool {
+    let (p, q, r, s) = (a.position(i), b.position(j), a.rotation(i), b.rotation(j))
+    same3(p, q) && r.x == s.x && r.y == s.y && r.z == s.z && r.w == s.w && same3(a.velocity(i), b.velocity(j)) && same3(a.spin_of(i), b.spin_of(j))
+}
+
+test "every kind of joint does the same alone, beside its like and beside all others" {
+    for held in [false, true] {
+        let all = World.new()
+        let ids = [pair_up(mut all, k, held) for k in 0..KINDS]
+        provide { std.tasks.PoolTasks } { run(mut all, 90) }
+        for k in 0..KINDS {
+            let (one, four) = (World.new(), World.new())
+            let alone = pair_up(mut one, k, held)
+            let like = [pair_up(mut four, k, held) for _i in 0..4u32]
+            provide { std.tasks.PoolTasks } {
+                run(mut one, 90)
+                run(mut four, 90)
+            }
+            assert finite(one.position(alone.1)) && one.position(alone.1).length() < 60.0
+            for p in like { assert same_pose(one, alone.0, four, p.0) && same_pose(one, alone.1, four, p.1) }
+            assert same_pose(one, alone.0, all, ids[k].0) && same_pose(one, alone.1, all, ids[k].1)
+        }
+    }
+}
+test "every kind of joint keeps to its limits" {
+    for held in [false, true] {
+        for k in 0..KINDS {
+            let w = World.new()
+            w.gravity = V0
+            let (a, b) = pair_up(mut w, k, held)
+            let d = kind_of(k, a, b)
+            provide { std.tasks.PoolTasks } { run(mut w, 90) }
+            let (p, r) = w.joint_state(0)
+            assert finite(p) && finite(r)
+            let (lo, hi) = ([d.lin_lo.x, d.lin_lo.y, d.lin_lo.z, d.ang_lo.x, d.ang_lo.y, d.ang_lo.z], [d.lin_hi.x, d.lin_hi.y, d.lin_hi.z, d.ang_hi.x, d.ang_hi.y, d.ang_hi.z])
+            let now = [p.x, p.y, p.z, r.x, r.y, r.z]
+            for i in 0..(if d.distance { 1u64 } else { 6 }) { if lo[i] <= hi[i] { assert now[i] > lo[i] - 0.02 && now[i] < hi[i] + 0.02 } }
+            if d.cone >= 0.0 { assert (r.y * r.y + r.z * r.z).sqrt() < d.cone + 0.02 }
+        }
+    }
+}
+test "a joint gives what it takes: two joined bodies keep their speed together" {
+    for k in 0..KINDS {
+        let w = World.new()
+        w.gravity = V0
+        let (a, b) = pair_up(mut w, k, false)
+        let before = w.velocity(a).scale(3.0).add(w.velocity(b).scale(2.0))
+        provide { std.tasks.PoolTasks } { run(mut w, 60) }
+        assert w.velocity(a).scale(3.0).add(w.velocity(b).scale(2.0)).sub(before).length() < 0.001
+    }
+}
+test "a motor that is switched off pushes no more" {
+    let w = World.new()
+    w.gravity = V0
+    let (_, b) = pair_up(mut w, 2, true)
+    provide { std.tasks.PoolTasks } { run(mut w, 20) }
+    assert w.joint_load(0).1 > 0.0
+    w.set_velocity(b, V0)
+    w.set_spin(b, V0)
+    w.drive(0, 3, Drive {})
+    provide { std.tasks.PoolTasks } { run(mut w, 5) }
+    assert w.joint_load(0).1 < 1.0e-3 && w.spin_of(b).length() < 1.0e-3
+}
+test "more joints on one body than there are colours all hold" {
+    let w = World.new()
+    let s = w.sphere(0.2)
+    let hub = w.add(BodyDesc { shape: w.sphere(1.0), mass: 2000.0, mask: 0 })
+    let _ = w.ball_joint(WORLD, hub, v3(0.0, 0.2, 0.0))
+    let arms: Vec<u32> = []
+    for i in 0..70u32 {
+        let t = i.to_f32() * 0.0897
+        let b = w.add(BodyDesc { shape: s, pos: v3(t.cos(), 0.0, t.sin()), mass: 1.0, mask: 0 })
+        arms.push(w.ball_joint(hub, b, v3(t.cos() * 0.5, 0.0, t.sin() * 0.5)))
+    }
+    provide { std.tasks.PoolTasks } { run(mut w, 60) }
+    for j in arms { assert w.joint_state(j).0.length() < 0.03 }
+}
+test "the angle in lanes is the angle" {
+    for i in 0..400u32 {
+        let t = (i.to_f32() - 199.5) * 0.00785
+        let (y, x) = (t.sin(), t.cos())
+        for l in std.simd.f32x4.to_array(w_atan2(std.simd.f32x4.from_array([y, y * 3.0, y * 1.0e-3, -y]), std.simd.f32x4.from_array([x, x * 3.0, x * 1.0e-3, x]))) { assert (l.abs() - std.f32.atan2(y, x).abs()).abs() < 4.0e-7 }
+        assert std.simd.f32x4.lane(w_atan2(splat(y), splat(x)), 0) * t >= 0.0
+    }
+}

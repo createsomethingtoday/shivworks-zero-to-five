@@ -1,0 +1,489 @@
+namespace model
+
+/// Repeating surface detail drawn into textures.
+@derive(Copy, Eq, kept.Data) pub enum Pattern { Plain, Wood, Brushed, Brick, Weave, Leather, Stone, Speckle, Scales, Planks, Marble, Tiles,
+    /// The second edition: metal with hairlines, then plaster, concrete and stone, which are laid in patches.
+    Hairline, Render, Cast, Hewn,
+    /// The third edition, of things that were used: see `aged.blood`. The last three are laid in patches, too.
+    Timber, Forged, Rusted, Coated, Tarnished, Clay, Cloth, Straw, Bark, Bricks, Mottled, Hide, Daub, Poured, Weathered }
+
+/// How a part looks: the engine material plus what the modeller adds on top.
+pub struct Finish {
+    pub name: str
+    /// The name in the list of materials that it began as.
+    pub stock: str = ""
+    pub mat: geo.Material
+    pub pattern: Pattern = Pattern.Plain
+    /// Metres one repeat of the pattern covers. For `Render`, `Cast` and `Hewn` the side of one of their patches, or 0: as suits each part.
+    pub metres: f32 = 0.5
+    /// How many of the patches that may have a crack do have one, 0 to 1. Only those three patterns have patches.
+    pub cracks: f32 = 0.0
+    /// Another number lays the patches anew.
+    pub seed: u32 = 0
+    /// Worn, lighter edges: 0 none, 1 strong.
+    pub wear: f32 = 0.3
+    /// Uneven colour from place to place: 0 none, 1 strong.
+    pub uneven: f32 = 0.15
+    /// Index into `Kit.prints`: a picture on top; -1 for none.
+    pub print: i32 = -1
+    /// How long it has been in use: 0 new, 1 for years, 2 at the most. It lays dirt into corners and at the foot, and colours worn edges.
+    pub age: f32 = 0.0
+    /// The colours of that dirt and of what is under the surface, in linear light.
+    pub grime: math.Vec3 = math.Vec3 { x: 0.04, y: 0.03, z: 0.02 }
+    pub bare: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// True when two finishes differ in nothing but colour.
+fn Finish.alike(a: Finish, b: Finish) -> bool {
+    let (m, n) = (a.mat, b.mat)
+    a.pattern == b.pattern && a.metres == b.metres && m.rough == n.rough && m.metal == n.metal && m.emissive == n.emissive && m.opacity == n.opacity && m.clearcoat == n.clearcoat && m.sheen == n.sheen && m.translucency == n.translucency && m.casts == n.casts && m.transmission == n.transmission
+}
+
+/// One line each: name, colour, roughness, metalness, pattern, metres per repeat, edge wear, unevenness, extras.
+const FINISHES: str = """
+steel #b9bec6 0.32 1 brushed 0.6 0.5 0.1
+iron #4a4d52 0.55 1 speckle 0.4 0.7 0.25
+chrome #d8dce0 0.08 1 plain 1 0 0
+aluminium #ccd0d4 0.4 1 brushed 0.6 0.3 0.05
+gunmetal #2c3036 0.38 1 brushed 0.5 0.7 0.1
+silver #e6e4de 0.18 1 plain 1 0.3 0.05
+gold #f2b53c 0.22 1 plain 1 0.3 0.05
+brass #d9a441 0.3 1 brushed 0.5 0.4 0.12
+copper #cf7a4c 0.3 1 brushed 0.5 0.4 0.15
+bronze #8f6433 0.38 1 speckle 0.4 0.6 0.2
+rust #7a4024 0.9 0.2 speckle 0.3 0.4 0.6
+paint #c8ccd0 0.42 0 speckle 0.6 0.55 0.08
+carpaint #b3161b 0.32 0 plain 1 0.05 0 clearcoat=1
+enamel #f0ede4 0.18 0 plain 1 0.1 0.03 clearcoat=0.7
+plastic #3a78c8 0.38 0 plain 1 0.12 0.02
+rubber #1b1c1e 0.86 0 speckle 0.2 0.2 0.05
+glass #cfe6ea 0.04 0 plain 1 0 0 opacity=0.28 transmission=1
+darkglass #10161c 0.06 0 plain 1 0 0 clearcoat=1
+ceramic #f2efe8 0.2 0 plain 1 0.05 0.03 clearcoat=0.6
+glow #ffd28a 0.5 0 plain 1 0 0 emissive=6 casts=0
+oak #a8733c 0.62 0 wood 0.8 0.35 0.2
+pine #cf9a5b 0.66 0 wood 0.8 0.3 0.2
+birch #dcc19a 0.6 0 wood 0.8 0.25 0.12
+walnut #5b3820 0.5 0 wood 0.8 0.35 0.2
+ebony #241a16 0.4 0 wood 0.8 0.3 0.1
+mahogany #6e2a1a 0.38 0 wood 0.8 0.3 0.15 clearcoat=0.5
+driftwood #8d8375 0.85 0 wood 0.8 0.4 0.3
+bark #5a4433 0.95 0 wood 0.4 0.3 0.45
+planks #8f6238 0.7 0 planks 1.2 0.35 0.25
+brick #a04b34 0.88 0 brick 0.9 0.2 0.25
+stone #8b8a84 0.88 0 stone 1.2 0.4 0.3
+darkstone #55565a 0.85 0 stone 1.2 0.45 0.3
+sandstone #c9a878 0.9 0 stone 1.4 0.35 0.25
+granite #7d7b7a 0.5 0 speckle 0.4 0.2 0.15
+marble #e9e6df 0.22 0 marble 1.5 0.1 0.08 clearcoat=0.4
+concrete #a3a19b 0.92 0 stone 1.6 0.3 0.2
+slate #4b5563 0.7 0 tiles 0.8 0.35 0.25
+terracotta #b85f3a 0.82 0 speckle 0.5 0.3 0.2
+rooftile #a8452e 0.75 0 tiles 0.8 0.35 0.3
+plaster #ece2cc 0.93 0 stone 2 0.15 0.15
+thatch #b8934a 0.98 0 wood 0.3 0.2 0.4
+fabric #7a2f3a 0.95 0 weave 0.12 0.15 0.08 sheen=0.6
+canvas #e6dcc3 0.92 0 weave 0.1 0.1 0.12 sheen=0.2 translucency=0.35
+velvet #5a1030 0.95 0 plain 1 0 0.1 sheen=1
+wool #d8cfc0 1 0 speckle 0.1 0 0.15 sheen=0.6
+leather #6b4024 0.58 0 leather 0.25 0.45 0.15
+rope #b59a68 0.95 0 weave 0.08 0.1 0.15
+paper #efe6d0 0.95 0 speckle 0.5 0.1 0.1
+skin #d99a78 0.55 0 speckle 0.2 0 0.08 translucency=0.3
+scales #3f7a4a 0.45 0 scales 0.25 0.3 0.2
+fur #7a5a3c 1 0 speckle 0.08 0.1 0.25 sheen=0.6
+bone #e8dcc0 0.55 0 speckle 0.3 0.1 0.2
+horn #3b3029 0.4 0 wood 0.3 0.4 0.2
+leaf #4d8a2f 0.6 0 plain 1 0.1 0.25 translucency=0.6
+moss #5f7a34 1 0 speckle 0.1 0 0.35
+dirt #6b4f37 1 0 stone 1 0 0.3
+sand #d9c08c 1 0 speckle 0.4 0 0.12
+snow #f2f6fa 0.8 0 speckle 0.4 0 0.05 translucency=0.3
+ice #bfe2f0 0.08 0 plain 1 0.2 0.05 translucency=0.6 clearcoat=0.6
+coal #1c1b1d 0.75 0 stone 0.4 0.3 0.2
+wax #f0e2b8 0.45 0 plain 1 0.1 0.06 translucency=0.6
+gem #c01830 0.05 0 plain 1 0.1 0 clearcoat=1 translucency=0.5
+"""
+/// What `materials=2` puts in the place of the lines above: walls at the size of a room, metal that is no wood. The number behind `cracks=` is their share.
+const SECOND: str = """
+steel #b9bec6 0.38 1 hairline 0.24 0.4 0.03
+aluminium #ccd0d4 0.44 1 hairline 0.24 0.25 0.02
+gunmetal #2c3036 0.42 1 hairline 0.2 0.6 0.04
+brass #d9a441 0.38 1 hairline 0.24 0.35 0.04
+copper #cf7a4c 0.38 1 hairline 0.24 0.35 0.05
+stone #8b8a84 0.88 0 hewn 0 0.4 0.2 cracks=0.6
+darkstone #55565a 0.85 0 hewn 0 0.45 0.2 cracks=0.6
+sandstone #c9a878 0.9 0 hewn 0 0.35 0.2 cracks=0.4
+concrete #a3a19b 0.92 0 cast 0 0.25 0.1 cracks=0.4
+plaster #ece2cc 0.93 0 render 0 0.12 0.06 cracks=0.35
+"""
+/// The third edition, the default: colours as age leaves them. `grime` is what gathers in corners, `bare` what shows at edges.
+const THIRD: str = """
+steel #a3a4a4 0.42 1 tarnished 0.5 0.3 0.05 grime=#4a3524
+iron #55504b 0.62 0.6 forged 0.5 0.35 0.12 grime=#4b2c1a bare=#9a948c
+aluminium #bfc1c2 0.46 1 tarnished 0.5 0.2 0.04 grime=#4c4a46
+gunmetal #474a4e 0.46 0.85 tarnished 0.4 0.4 0.06 grime=#3a2a1e bare=#8c8c8a
+silver #cfccc2 0.26 1 tarnished 0.6 0.2 0.04 grime=#2c2620
+gold #d9a441 0.28 1 tarnished 0.8 0.2 0.04 grime=#4a2f12
+brass #b8924e 0.4 1 tarnished 0.5 0.3 0.06 grime=#3d3a24
+copper #a8694a 0.4 1 tarnished 0.5 0.3 0.08 grime=#3f5a4c
+bronze #7d6240 0.46 0.9 tarnished 0.5 0.3 0.1 grime=#3a4a3c
+rust #573c2d 0.92 0 rusted 0.7 0.1 0.25 grime=#23150f bare=#7b5d4a
+paint #b9b8b2 0.5 0 coated 0.8 0.45 0.07 grime=#40362a bare=#7a6e62
+plastic #4d7296 0.46 0 coated 1.2 0.05 0.03 grime=#3a352e
+oak #80603d 0.7 0 timber 0 0.1 0.22 grime=#2f2013
+pine #a28258 0.72 0 timber 0 0.1 0.2 grime=#3d2b1a
+birch #b7a283 0.68 0 timber 0 0.1 0.14 grime=#43321f
+walnut #543c2a 0.6 0 timber 0 0.1 0.2 grime=#1d130c
+ebony #2d2520 0.5 0 timber 0 0.1 0.12 grime=#120d0a
+mahogany #6b3a28 0.52 0 timber 0 0.1 0.16 clearcoat=0.2 grime=#24110b
+driftwood #8c857b 0.88 0 timber 0 0.1 0.25 grime=#4a443a
+bark #6a5746 0.96 0 bark 0.6 0.1 0.25 grime=#2b2a1c
+planks #78604a 0.8 0 timber -1 0.1 0.24 grime=#2b2014
+brick #8a4d3c 0.92 0 bricks 0.9 0.15 0.16 grime=#3a3528
+stone #96928a 0.9 0 weathered 0 0.25 0.2 cracks=0.5 grime=#454a2f bare=#a9a59b
+darkstone #5f5e5f 0.88 0 weathered 0 0.3 0.2 cracks=0.5 grime=#2e3322 bare=#807e7c
+sandstone #bda27c 0.92 0 weathered 0 0.25 0.2 cracks=0.35 grime=#5a4c34 bare=#cbb594
+granite #858280 0.6 0 weathered 0 0.15 0.12 cracks=0.1 grime=#3c3a34
+marble #dcd8cf 0.3 0 marble 1.5 0.08 0.06 clearcoat=0.2 grime=#6b6252
+concrete #9d9a92 0.94 0 poured 0 0.2 0.1 cracks=0.35 grime=#4a463a
+terracotta #a5694b 0.86 0 clay 0.6 0.12 0.12 grime=#4a2f20
+plaster #d3cab6 0.95 0 daub 0 0.1 0.06 cracks=0.35 grime=#6a5c46
+thatch #8d7a56 1 0 straw 0.7 0.1 0.16 grime=#33301c
+fabric #743640 0.97 0 cloth 0.45 0.1 0.08 sheen=0.35 grime=#2f2622
+canvas #c6bba3 0.95 0 cloth 0.45 0.1 0.1 sheen=0.1 translucency=0.3 grime=#5e5240
+wool #cbc0ae 1 0 cloth 0.35 0 0.12 sheen=0.5 grime=#5e5343
+leather #6b4a32 0.62 0 hide 0.35 0.35 0.12 grime=#21160e bare=#a08058
+paper #e4d9bd 0.96 0 mottled 0.4 0.1 0.08 grime=#7a6646
+bone #d9ccac 0.6 0 mottled 0.3 0.1 0.12 grime=#6a5638
+wax #e6d7ab 0.5 0 mottled 0.4 0.1 0.05 translucency=0.6 grime=#8a7444
+"""
+/// Plain colour words for `color=`.
+const COLOURS: str = "white f2f2ee black 17171a grey 808488 gray 808488 lightgrey b8bcc0 darkgrey 3c4046 red c4242b darkred 7d1620 orange e6761f yellow f0c02e gold e8b030 green 3f9a45 darkgreen 1f5a34 lime 8cc63f teal 1f8f8a cyan 38b6d8 blue 2a62c0 navy 1a2c5a sky 7db8e8 purple 6b3fa0 violet 8a5ad0 pink e88aa8 magenta c0307a brown 6e4526 tan c8a270 beige e2d4b4 cream f4ead0 ivory f2ead6 olive 6f7a34"
+
+fn hex_digit(b: u8) -> Option<u32> { if b >= '0' && b <= '9' { .Some((b - '0').to_u32()) } else if (b | 32) >= 'a' && (b | 32) <= 'f' { .Some(((b | 32) - 'a').to_u32() + 10) } else { .None } }
+/// Reads `#rrggbb`, `#rgb` or a colour word into linear light.
+pub fn colour(text: str) -> Option<math.Vec3> {
+    let hex = text.replace("#", "")
+    if !text.starts_with("#") {
+        let w = COLOURS.split(" ")
+        for i in 0..w.len() / 2 { if w[i * 2] == text { hex = w[i * 2 + 1].clone() } }
+        if hex == text { return .None }
+    }
+    let v: Vec<u32> = []
+    for i in 0..hex.len() { if hex_digit(hex.byte(i)) is .Some(d) { v.push(d) } else { return .None } }
+    if v.len() == 3 { v = [v[0], v[0], v[1], v[1], v[2], v[2]] }
+    if v.len() != 6 { return .None }
+    .Some(v3(geo.from_srgb((v[0] * 16 + v[1]).to_f32() / 255.0), geo.from_srgb((v[2] * 16 + v[3]).to_f32() / 255.0), geo.from_srgb((v[4] * 16 + v[5]).to_f32() / 255.0)))
+}
+fn num(s: str) -> f32 { (std.num.parse_f64(s) ?? 0.0).to_f32() }
+pub fn finish_names() -> Vec<str> { [l.split(" ")[0].clone() for l in FINISHES.lines() if l.len() > 0] }
+/// A preset by name: steel, oak, brick, fabric, glass, gold and some sixty more; see `guide("materials")`.
+pub fn finish(name: str) -> Option<Finish> { finish_in(FINISHES, name) }
+/// The same in an edition of the materials: 1 and 2 as `model NAME materials=2` asks for them, or 3, those that recipes take: things in use.
+pub fn finish_of(name: str, edition: u32) -> Option<Finish> {
+    if edition > 2 { if finish_in(THIRD, name) is .Some(f) { return .Some(Finish { age: 1.0, ..f.clone() }) } }
+    if edition > 1 { if finish_in(SECOND, name) is .Some(f) { return .Some(f.clone()) } }
+    finish(name)
+}
+fn finish_in(list: str, name: str) -> Option<Finish> {
+    for line in list.lines() {
+        let w = line.split(" ")
+        if w.len() < 8 || w[0] != name { continue }
+        let cracks: f32 = 0.0
+        let (grime, bare) = (math.Vec3.new(0.04, 0.03, 0.02), math.Vec3.ZERO)
+        let m = geo.Material { albedo: colour(w[1]) ?? math.Vec3.ONE, rough: num(w[2]), metal: num(w[3]) }
+        for x in w[8..w.len()] {
+            let k = x.split("=")
+            if k[0] == "grime" || k[0] == "bare" {
+                let c = colour(k[1]) ?? math.Vec3.ZERO
+                if k[0] == "bare" { bare = c } else { grime = c }
+                continue
+            }
+            let v = num(k[1])
+            if k[0] == "clearcoat" { m.clearcoat = v } else if k[0] == "sheen" { m.sheen = v } else if k[0] == "translucency" { m.translucency = v } else if k[0] == "transmission" { m.transmission = v } else if k[0] == "emissive" { m.emissive = m.albedo.scale(v) } else if k[0] == "casts" { m.casts = v > 0.0 } else if k[0] == "cracks" { cracks = v } else {
+                m.opacity = v
+                m.alpha = .Blend
+            }
+        }
+        let p: Pattern = if w[4] == "wood" { .Wood } else if w[4] == "brushed" { .Brushed } else if w[4] == "brick" { .Brick } else if w[4] == "weave" { .Weave } else if w[4] == "leather" { .Leather } else if w[4] == "stone" { .Stone } else if w[4] == "speckle" { .Speckle } else if w[4] == "scales" { .Scales } else if w[4] == "planks" { .Planks } else if w[4] == "marble" { .Marble } else if w[4] == "tiles" { .Tiles } else if w[4] == "hairline" { .Hairline } else if w[4] == "render" { .Render } else if w[4] == "cast" { .Cast } else if w[4] == "hewn" { .Hewn } else if w[4] == "timber" { .Timber } else if w[4] == "forged" { .Forged } else if w[4] == "rusted" { .Rusted } else if w[4] == "coated" { .Coated } else if w[4] == "tarnished" { .Tarnished } else if w[4] == "clay" { .Clay } else if w[4] == "cloth" { .Cloth } else if w[4] == "straw" { .Straw } else if w[4] == "bark" { .Bark } else if w[4] == "bricks" { .Bricks } else if w[4] == "mottled" { .Mottled } else if w[4] == "hide" { .Hide } else if w[4] == "daub" { .Daub } else if w[4] == "poured" { .Poured } else if w[4] == "weathered" { .Weathered } else { .Plain }
+        return .Some(Finish { name: name.clone(), stock: name.clone(), mat: m, pattern: p, metres: num(w[5]), wear: num(w[6]), uneven: num(w[7]), cracks, grime, bare })
+    }
+    .None
+}
+
+fn wrap(a: i32, n: i32) -> i32 {
+    let r = a % n
+    if r < 0 { r + n } else { r }
+}
+/// Smooth noise over the unit square that repeats, with `px` by `py` bumps, in 0..1.
+@overflow(wrap) fn tile_noise(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let (x, y) = (u * px.to_f32(), v * py.to_f32())
+    let (i, j) = (x.floor().to_i32(), y.floor().to_i32())
+    let (s, t) = (step(0.0, 1.0, x - i.to_f32()), step(0.0, 1.0, y - j.to_f32()))
+    let (i0, i1, j0, j1) = (wrap(i, px), wrap(i + 1, px), wrap(j, py), wrap(j + 1, py))
+    let h = std.simd.f32x4.to_array(hash_mixed((std.simd.u32x4.from_array([ubits(i0), ubits(i1), ubits(i0), ubits(i1)]) * std.simd.u32x4.splat(0x8da6b343)) ^ rows_of(std.simd.u32x4.from_array([ubits(j0), ubits(j0), ubits(j1), ubits(j1)]), std.simd.u32x4.splat(7), seed)))
+    mix(mix(h[0], h[1], s), mix(h[2], h[3], s), t) * 0.5 + 0.5
+}
+/// `tile_noise` along one row, `v` and all but `u` being the same: what is dear is done once for each bump and not for each pixel.
+struct Lane { px: i32, at: Vec<f32> }
+fn Lane.of(v: f32, px: i32, py: i32, seed: u32) -> Lane {
+    let y = v * py.to_f32()
+    let j = y.floor().to_i32()
+    let t = step(0.0, 1.0, y - j.to_f32())
+    let (j0, j1) = (wrap(j, py), wrap(j + 1, py))
+    Lane { px, at: [mix(hash3(wrap(i, px), j0, 7, seed), hash3(wrap(i, px), j1, 7, seed), t) * 0.5 + 0.5 for i in 0..px + 1] }
+}
+/// `u` from 0 to 1.
+fn Lane.of_u(l: Lane, u: f32) -> f32 {
+    let x = u * l.px.to_f32()
+    let i = std.num.clamp(x.floor().to_i32(), 0, l.px - 1)
+    mix(l.at[i.to_u64()], l.at[i.to_u64() + 1], step(0.0, 1.0, x - i.to_f32()))
+}
+/// The lanes of one row of a pattern, each made when it is first asked for. A pattern asks for the same ones in the same order at every pixel, so the next is mostly at hand.
+struct Row { of: Vec<u64> = [], lanes: Vec<Lane> = [], next: u64 = 0 }
+/// `tile_noise` where `v` is the same along the whole row for this `seed`, `px` and `py`.
+fn Row.noise(mut w: Row, u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    let key = (px.to_u64() << 48) | (py.to_u64() << 32) | seed.to_u64()
+    if w.next >= w.lanes.len() || w.of[w.next] != key {
+        w.next = 0
+        while w.next < w.lanes.len() && w.of[w.next] != key { w.next += 1 }
+        if w.next == w.lanes.len() {
+            if w.next == 0 { w.of.clear() }
+            w.of.push(key)
+            w.lanes.push(Lane.of(v, px, py, seed))
+        }
+    }
+    let at = w.next
+    w.next += 1
+    w.lanes[at].of_u(u)
+}
+fn Row.fractal(mut w: Row, u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    (w.noise(u, v, px, py, seed) * 8.0 + w.noise(u, v, px * 2, py * 2, seed + 1) * 4.0 + w.noise(u, v, px * 4, py * 4, seed + 2) * 2.0 + w.noise(u, v, px * 8, py * 8, seed + 3)) / 15.0
+}
+fn tile_fractal(u: f32, v: f32, px: i32, py: i32, seed: u32) -> f32 {
+    (tile_noise(u, v, px, py, seed) * 8.0 + tile_noise(u, v, px * 2, py * 2, seed + 1) * 4.0 + tile_noise(u, v, px * 4, py * 4, seed + 2) * 2.0 + tile_noise(u, v, px * 8, py * 8, seed + 3)) / 15.0
+}
+/// Distances to the nearest and second nearest of n by n scattered points, repeating.
+@overflow(wrap) fn tile_cells(u: f32, v: f32, n: i32, seed: u32) -> (f32, f32) {
+    let (x, y) = (u * n.to_f32(), v * n.to_f32())
+    let (i, j) = (x.floor().to_i32(), y.floor().to_i32())
+    let (a, b) = (9.0f32, 9.0f32)
+    let across = std.simd.u32x4.from_array([ubits(wrap(i - 1, n)), ubits(wrap(i, n)), ubits(wrap(i + 1, n)), 0]) * std.simd.u32x4.splat(0x8da6b343)
+    for dj in -1i32..=1 {
+        let row = std.simd.u32x4.splat(ubits(wrap(j + dj, n)))
+        let (hx, hy) = (std.simd.f32x4.to_array(hash_mixed(across ^ rows_of(row, std.simd.u32x4.splat(1), seed))), std.simd.f32x4.to_array(hash_mixed(across ^ rows_of(row, std.simd.u32x4.splat(2), seed))))
+        for di in -1i32..=1 {
+        let e = (di + 1).to_u64()
+        let px = (i + di).to_f32() + 0.5 + hx[e] * 0.42
+        let py = (j + dj).to_f32() + 0.5 + hy[e] * 0.42
+        let d = v2(px - x, py - y).length()
+        if d < a {
+            b = a
+            a = d
+        } else if d < b { b = d }
+    } }
+    (a, b)
+}
+/// Brightness 0..1, height in texture widths and extra roughness of a pattern at a point of its tile.
+fn Pattern.at(p: Pattern, u: f32, v: f32) -> (f32, f32, f32) {
+    if p.patched() { return p.patch(u, v) }
+    if p is .Hairline {
+        // Lines as fine as a pixel along the metal. They show in the shine, hardly in the colour, and not in the shape: bent light would look like grain of wood.
+        let f = tile_noise(u, v, 3, 128, 3) * 0.6 + tile_noise(u, v, 7, 101, 4) * 0.4
+        let smear = tile_fractal(u, v, 2, 4, 5) - 0.5
+        return (0.965 + (f - 0.5) * 0.05, 0.0, (f - 0.5) * 0.10 + smear * 0.06)
+    }
+    if p is .Wood || p is .Planks {
+        let (row, across, gap) = if p is .Planks { ((v * 6.0).floor(), v * 6.0 - (v * 6.0).floor(), 1.0f32) } else { (0.0f32, 0.5f32, 0.0f32) }
+        let k = row.to_i32()
+        let shift = if gap > 0.0 { hash3(k, 3, 0, 5) * 0.5 + 0.5 } else { 0.0 }
+        let bend = (tile_noise(u + shift, v, 3, 5, 11) - 0.5) * 0.12
+        let ring = tile_noise(u + shift, v + bend, 2, 22, 21)
+        let fibre = tile_noise(u, v, 12, 128, 31)
+        let line = step(0.55, 0.9, ring)
+        let edge = if gap > 0.0 { 1.0 - step(0.0, 0.05, fmin(across, 1.0 - across)) } else { 0.0 }
+        let tone = if gap > 0.0 { hash3(k, 9, 0, 5) * 0.08 } else { 0.0 }
+        (unit(0.93 - line * 0.2 - fibre * 0.14 + tone) * (1.0 - edge * 0.6), fibre * 0.0012 - line * 0.0012 - edge * 0.012, line * 0.12)
+    } else if p is .Brushed {
+        let f = tile_noise(u, v, 4, 160, 3) * 0.6 + tile_noise(u, v, 9, 256, 4) * 0.4
+        (0.88 + f * 0.1, f * 0.0004, (f - 0.5) * 0.25)
+    } else if p is .Brick {
+        let r = (v * 12.0).floor()
+        let x = u * 4.0 + if r.to_i32() % 2 == 0 { 0.0 } else { 0.5 }
+        let (fx, fy) = (x - x.floor(), v * 12.0 - r)
+        let rim = fmin(fmin(fx, 1.0 - fx) * 3.0, fmin(fy, 1.0 - fy))
+        let face = step(0.07, 0.16, rim + (tile_noise(u, v, 48, 48, 2) - 0.5) * 0.05)
+        let tone = hash3(wrap(x.floor().to_i32(), 4), r.to_i32(), 4, 8) * 0.13
+        (mix(1.0, 0.72 + tone + tile_fractal(u, v, 16, 16, 9) * 0.2, face), face * 0.012 + tile_fractal(u, v, 24, 24, 6) * 0.006, 0.0)
+    } else if p is .Weave {
+        let (x, y) = (u * 16.0, v * 16.0)
+        let over = (x.floor().to_i32() + y.floor().to_i32()) % 2 == 0
+        let (a, b) = ((x - x.floor() - 0.5).abs(), (y - y.floor() - 0.5).abs())
+        let h = if over { 1.0 - b * b * 3.0 - a * 0.4 } else { 1.0 - a * a * 3.0 - b * 0.4 }
+        (0.7 + unit(h) * 0.26 + (tile_noise(u, v, 32, 32, 4) - 0.5) * 0.08, h * 0.012, 0.0)
+    } else if p is .Leather {
+        let c = tile_cells(u, v, 22, 3)
+        let e = step(0.0, 0.25, c.1 - c.0)
+        (0.72 + e * 0.2 + tile_fractal(u, v, 5, 5, 3) * 0.08, e * 0.006, (1.0 - e) * 0.2)
+    } else if p is .Stone {
+        let f = tile_fractal(u, v, 6, 6, 12)
+        let crack = step(0.0, 0.035, (tile_fractal(u, v, 4, 4, 40) - 0.5).abs())
+        (0.66 + f * 0.36 - (1.0 - crack) * 0.14, f * 0.03 - (1.0 - crack) * 0.006, 0.0)
+    } else if p is .Speckle {
+        let f = tile_noise(u, v, 64, 64, 14)
+        (0.84 + f * 0.12 + (tile_fractal(u, v, 4, 4, 6) - 0.5) * 0.12, f * 0.0025, (f - 0.5) * 0.12)
+    } else if p is .Scales {
+        let r = (v * 10.0).floor()
+        let x = u * 8.0 + if r.to_i32() % 2 == 0 { 0.0 } else { 0.5 }
+        let (fx, fy) = (x - x.floor() - 0.5, v * 10.0 - r)
+        let d = v2(fx, (fy - 0.15) * 0.62).length()
+        let e = step(0.36, 0.56, d)
+        (0.95 - e * 0.35 - fy * 0.1, (1.0 - e) * 0.014 * (1.0 - fy * 0.5), e * 0.2)
+    } else if p is .Marble {
+        let w = tile_fractal(u, v, 4, 4, 8)
+        let vein = step(0.0, 0.06, (tile_noise(u + w * 0.3, v + w * 0.2, 3, 3, 5) - 0.5).abs())
+        (0.98 - (1.0 - vein) * 0.3 - w * 0.08, 0.0, 0.0)
+    } else if p is .Tiles {
+        let r = (v * 6.0).floor()
+        let x = u * 6.0 + if r.to_i32() % 2 == 0 { 0.0 } else { 0.5 }
+        let (fx, fy) = (x - x.floor(), v * 6.0 - r)
+        let gap = step(0.0, 0.05, fmin(fx, 1.0 - fx)) * step(0.0, 0.06, fy)
+        let tone = hash3(wrap(x.floor().to_i32(), 6), r.to_i32(), 1, 77) * 0.12
+        ((0.82 + tone - fy * 0.12) * mix(0.5, 1.0, gap), gap * (0.02 - fy * 0.015), 0.0)
+    } else { (1.0, 0.0, 0.0) }
+}
+/// The three textures of a pattern, `n` pixels a side and repeating: colour multiplier, normals, and
+/// occlusion/roughness/metalness. `m` is changed so that factor times texture gives the material's own mean.
+pub fn textures(p: Pattern, mut m: geo.Material, n: u32) -> (geo.Image, geo.Image, geo.Image) {
+    let w = p.wide(n).to_u64()
+    let v: Vec<Dab> = Vec.filled(w * n.to_u64(), Dab {})
+    par.spread(mut v, w * ROWS) { j, mut out => p.rows(j * ROWS, n, w, mut out) }
+    Woven.of(p, n, v, srgb_steps()).dye(mut m)
+}
+/// Rows of pixels, from row `from` on.
+fn Pattern.rows(p: Pattern, from: u64, n: u32, wide: u64, mut out: [Dab]) {
+    if p is .Daub || p is .Poured || p is .Weathered { return p.stained_rows(from, n, wide, mut out) }
+    let w = Row {}
+    for e in 0..out.len() / wide {
+        w.lanes.clear()
+        for i in 0..wide { out[e * wide + i] = p.dab(mut w, (i.to_f32() + 0.5) / wide.to_f32(), ((from + e).to_f32() + 0.5) / n.to_f32()) }
+    }
+}
+/// A pattern as pixels: what is the same for every material that has it. `rough` is added to the material's own, `metal` is what is left of its metal;
+/// both are as large as the normals.
+@derive(kept.Data) pub struct Woven { p: Pattern, n: u32, albedo: geo.Image, normal: geo.Image, rough: Vec<f32>, metal: Vec<f32>, mean: math.Vec3 }
+/// Patterns that were drawn already, for models that are finished one after another: each is drawn once. `half` is one on its way, row by row.
+pub struct Weaves { all: Vec<Woven> = [], half: Vec<Pattern> = [], n: u32 = 0, rows: Vec<Dab> = [], at: u64 = 0, srgb: Vec<geo.Steps> = [] }
+/// Rows of a pattern that one thread draws in a step: as many as `STAIN_STEP`, whose lines they share.
+const ROWS: u64 = 4
+/// Goes on with a pattern that is not there yet, to its end when `whole`. False when it is there.
+fn Weaves.draw(mut w: Weaves, p: Pattern, n: u32, whole: bool) -> bool needs { std.tasks.Tasks } {
+    if w.all.any({ q => q.p == p && q.n == n }) { return false }
+    let (k, wide) = (n.to_u64(), p.wide(n).to_u64())
+    if w.half.is_empty() || w.half[0] != p || w.n != n {
+        w.half = [p]
+        w.n = n
+        w.at = 0
+        w.rows = Vec.filled(wide * k, Dab {})
+    }
+    if w.at == k {
+        if w.srgb.is_empty() { w.srgb.push(srgb_steps()) }
+        w.all.push(Woven.of(p, n, w.rows, w.srgb[0]))
+        w.half = []
+        w.rows = []
+        return false
+    }
+    let from = w.at
+    w.at = if whole { k } else { std.num.min(from + ROWS * std.tasks.Tasks.width(), k) }
+    par.chunks(mut w.rows[from * wide..w.at * wide], wide * ROWS) { j, mut rows => p.rows(from + j * ROWS, n, wide, mut rows) }
+    true
+}
+/// The three textures of `p` for `m`, as `textures` gives them.
+fn Weaves.dye(mut w: Weaves, p: Pattern, n: u32, mut m: geo.Material) -> (geo.Image, geo.Image, geo.Image) needs { std.tasks.Tasks } {
+    while w.draw(p, n, true) {}
+    let i: u64 = 0
+    while w.all[i].p != p || w.all[i].n != n { i += 1 }
+    w.all[i].dye(mut m)
+}
+/// Three textures of a model, from `at` on, that are a pattern in the colours of a material as rough as `rough`. Models share few patterns, and their pixels are most of a
+/// small model: one that is kept for the next visit goes without them (`undyed`), beside each pattern once (`Weaves.patterns`), and gets them back to the bit (`Weaves.dye_again`).
+@derive(Copy, kept.Data) pub struct Dyed { at: u32, p: Pattern, n: u32, rough: f32 }
+/// The textures of a model without the pixels that `Weaves.dye_again` brings back.
+pub fn undyed(textures: [geo.Image], dyed: [Dyed]) -> Vec<geo.Image> {
+    let of_pattern: Vec<bool> = Vec.filled(textures.len(), false)
+    for d in dyed { for i in 0..3u64 { of_pattern[d.at.to_u64() + i] = true } }
+    [if of_pattern[i] { geo.Image { w: 0, h: 0, pixels: [] } } else { textures[i].clone() } for i in 0..textures.len()]
+}
+/// What a pattern is kept under, for all models that have it.
+fn pattern_key(p: Pattern, n: u32) -> kept.Key { kept.key("pattern").bytes(kept.write(p)).number(n.to_u64()) }
+pub fn Dyed.key(d: Dyed) -> kept.Key { pattern_key(d.p, d.n) }
+pub fn Woven.key(w: Woven) -> kept.Key { pattern_key(w.p, w.n) }
+/// The patterns that are here, in the order in which they came.
+pub fn Weaves.patterns(move w: Weaves) -> Vec<Woven> { w.all }
+pub fn Weaves.has(w: Weaves, d: Dyed) -> bool { w.all.any({ q => q.p == d.p && q.n == d.n }) }
+/// Adds a pattern from an earlier visit.
+pub fn Weaves.put(mut w: Weaves, move q: Woven) { w.all.push(move q) }
+/// Gives a model from `undyed` its patterns back. One that is not here is drawn.
+pub fn Weaves.dye_again(mut w: Weaves, mut m: geo.Model, dyed: [Dyed]) needs { std.tasks.Tasks } {
+    for d in dyed {
+        let (c, n, r) = w.dye(d.p, d.n, mut geo.Material { rough: d.rough })
+        let at = d.at.to_u64()
+        m.textures[at] = move c
+        m.textures[at + 1] = move n
+        m.textures[at + 2] = move r
+    }
+}
+fn Woven.dye(w: Woven, mut m: geo.Material) -> (geo.Image, geo.Image, geo.Image) {
+    m.albedo = v3(m.albedo.x * (1.0 / fmax(w.mean.x, 0.1)), m.albedo.y * (1.0 / fmax(w.mean.y, 0.1)), m.albedo.z * (1.0 / fmax(w.mean.z, 0.1)))
+    let top = m.rough + 0.1
+    let orm = geo.Image { w: w.normal.w, h: w.normal.h, srgb: false, pixels: Vec.with_capacity(w.rough.len() * 4) }
+    for i in 0..w.rough.len() { for b in [255u8, byte(unit((m.rough + w.rough[i]) / top)), byte(w.metal[i]), 255u8] { orm.pixels.push(b) } }
+    m.rough = fmin(top, 1.0)
+    (w.albedo.clone(), w.normal.clone(), move orm)
+}
+/// The byte of a colour, as a table: dear to make, so one does for all patterns.
+fn srgb_steps() -> geo.Steps { geo.Steps.new { x => byte(geo.to_srgb(x)) } }
+/// Which way one pixel looks, with its roughness and its metal.
+@derive(Copy) struct Bump { d: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, r: f32 = 0.0, m: f32 = 0.0 }
+fn Woven.of(p: Pattern, n: u32, v: [Dab], srgb: geo.Steps) -> Woven {
+    let (wide, k) = (p.wide(n).to_u64(), n.to_u64())
+    let mean = math.Vec3.ZERO
+    for q in v { mean = v3(mean.x + unit(q.c.x) / v.len().to_f32(), mean.y + unit(q.c.y) / v.len().to_f32(), mean.z + unit(q.c.z) / v.len().to_f32()) }
+    let albedo = geo.Image { w: p.wide(n), h: n, pixels: Vec.with_capacity(wide * k * 4) }
+    // Colours in steps of four: nobody sees them between all those spots, and a picture of boards becomes a file of nearly half the size.
+    let coarse = p.aged()
+    for q in v {
+        for x in [q.c.x, q.c.y, q.c.z] {
+            let b = srgb.of(x)
+            albedo.pixels.push(if coarse { std.num.min((b.to_u32() + 2) / 4 * 4, 255).to_u8() } else { b })
+        }
+        albedo.pixels.push(255)
+    }
+    let s: u64 = if p.halved() && wide > 32 { 2 } else { 1 }
+    let (w, h) = (wide / s, k / s)
+    let normal = geo.Image { w: w.to_u32(), h: h.to_u32(), srgb: false, pixels: Vec.with_capacity(w * h * 4) }
+    let (rough, metal): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(w * h), Vec.with_capacity(w * h))
+    let share = 1.0 / (s * s).to_f32()
+    let bumps: Vec<Bump> = Vec.filled(w * h, Bump {})
+    par.spread(mut bumps, w) { y, mut row => for x in 0..w {
+        let q = Bump {}
+        for b in 0..s { for a in 0..s {
+            let (i, j) = (x * s + a, y * s + b)
+            let dx = (v[j * wide + (i + 1) % wide].h - v[j * wide + (i + wide - 1) % wide].h) * wide.to_f32() * 0.5
+            let dy = (v[(j + 1) % k * wide + i].h - v[(j + k - 1) % k * wide + i].h) * n.to_f32() * 0.5
+            q.d = q.d.add(v3(-dx, -dy, 1.0))
+            q.r += v[j * wide + i].r
+            q.m += v[j * wide + i].m
+        } }
+        q.d = q.d.normalize_or_zero()
+        row[x] = q
+    } }
+    for q in bumps {
+        for b in [byte(q.d.x * 0.5 + 0.5), byte(q.d.y * 0.5 + 0.5), byte(q.d.z * 0.5 + 0.5), 255u8] { normal.pixels.push(b) }
+        rough.push(q.r * share)
+        metal.push(q.m * share)
+    }
+    Woven { p, n, albedo: move albedo, normal: move normal, rough: move rough, metal: move metal, mean }
+}
+fn byte(x: f32) -> u8 { (unit(x) * 255.0 + 0.5).to_u8() }

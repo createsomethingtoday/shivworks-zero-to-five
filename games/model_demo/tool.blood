@@ -1,0 +1,423 @@
+namespace model_demo
+
+const USAGE: str = """
+model_demo look FILE [OUT.png] [name=value …]   turntable picture and report
+model_demo view FILE OUT.png "35 20" [zoom]     one picture
+                                                --transparent with look or view: the model alone, on nothing
+                                                --choice=FILE with all but time and print: art styles, as bones hands them over; for
+                                                sheet and check it holds for the files behind it
+                                                --ink "steps=2 line=2 …" with view: ink on flat colour; "" takes what is usual
+                                                --draft with look or view: a rougher picture in a quarter of the time
+                                                --clip="NAME SECONDS" with look or view: that moment of a clip; without seconds
+                                                look shows twelve moments of it
+                                                --cut=x with look or view: the model cut open across the middle of x, y or z,
+                                                or at a place in metres, --cut=y=0.4
+                                                --large with look: 1680 pixels wide instead of 1120
+                                                --size=N with view: the picture's side in pixels, 1000 if not said
+model_demo sheet OUT.png FILE FILE … [name=value …]   one row of five views for each recipe
+model_demo check FILE FILE … [name=value …]    the reports alone
+model_demo time FILE FILE …                    build and bake times, triangles
+model_demo compare FILE REFERENCE.png [view]    differences with a picture, in words
+model_demo obj FILE OUT.obj [name=value …]      Wavefront export
+model_demo export FILE OUT.glb "name=value …" "1,0.4,0.15" ATLAS OUT.png [--light] [--joined] [--parts=A,B] [--shade=corners] [--unturned] [--most=N] [--list]   a model file, read back and compared
+model_demo nodes FILE.glb [all]                 what a file holds
+model_demo thumb FILE OUT.png SIDE              a small picture and its size, for the library
+model_demo atlas FILE OUT.png [side]            unwraps the model into one texture; writes it and OUT_model.png
+model_demo lods FILE OUT.png [name=value …]     the model whole, then at 40, 15 and 5 percent of its triangles, and the cost of every part
+look, lods and check also take the shares of the levels: --lods=0.32,0.1; only then do look and check tell what every part costs
+look, check and sheet also take --long: every place of every fault. Without it, sound recipes among several are only counted
+model_demo print FILE                           the recipe, tidied
+model_demo params FILE                          what can be set, as name=value, with those of the files it uses
+A recipe may `use` others: files of the workspace and of its library. check --in=FOLDER takes them from below that folder alone, as a game does
+model_demo guide [topic]                        how to write recipes
+"""
+/// The light bake of `time`: quick enough for one thread in a browser.
+const LIGHT: model.Bake = model.Bake { ao_rays: 12, refine: false, texture: 128 }
+fn triangles(m: geo.Model) -> u64 {
+    let n: u64 = 0
+    for g in m.meshes { n += g.triangle_count() }
+    n
+}
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) ?? [] }
+/// The folder of the project, when tools/bones says it.
+fn home() -> str needs { std.sys.Env } { std.sys.Env.var("BONES_PROJECT") ?? "" }
+/// A recipe from a file, with those that it uses and the pictures it prints. They lie in the project, or inside of the folder `inside`.
+fn built(path: str, set: str, inside: str, choice: style.Choice) -> model.Kit needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { model.Bad } {
+    let (name, files) = model.read_recipe(path, if inside.is_empty() { home() } else { inside.clone() }, model.Words {}, [set.clone()])
+    let kept = files.clone()
+    model.build_files(name, move files, set, choice) catch { model.Bad { text } => fail model.Bad { text: model.mended(name, kept, set, choice, text) } }
+}
+fn say(t: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("${t}\n")) ?? () }
+/// Takes `--choice=FILE` out of the words. Nothing when the file is no good, after saying why.
+fn chosen(mut a: Vec<str>) -> Option<style.Choice> needs { std.sys.Fs, std.sys.Stdio } {
+    let c = style.Choice {}
+    for w in a { if w.starts_with("--choice=") { c = style.gather(std.text.from_utf8(read(w[9..w.len()])) ?? "") catch { style.Bad { text } => {
+        say(text)
+        return .None
+    } } } }
+    a.retain({ w => !w.starts_with("--choice=") })
+    .Some(c)
+}
+/// A recipe and the styles that hold for it.
+struct Asked { file: str, choice: style.Choice }
+/// The files of `sheet` and `check`, each with the last `--choice=FILE` before it.
+fn each(words: [str]) -> Option<Vec<Asked>> needs { std.sys.Fs, std.sys.Stdio } {
+    let v: Vec<Asked> = []
+    let c = style.Choice {}
+    for w in words {
+        if w.starts_with("--choice=") {
+            let one: Vec<str> = [w.clone()]
+            c = chosen(mut one)?
+        } else { v.push(Asked { file: w.clone(), choice: c.clone() }) }
+    }
+    .Some(v)
+}
+/// The lines and steps of light of the model's style.
+fn inked(k: model.Kit, side: u32) -> Option<model.Ink> { if k.art is .Some(a) { model.ink_of(a, side) } else { .None } }
+/// Steps of light want plain colours below them.
+fn baked(ink: Option<model.Ink>) -> model.Bake { if ink is .Some(i) && i.steps > 0 { model.Bake { flat: true, texture: 0 } } else { model.Bake {} } }
+/// The style of a model and what this result holds of it, on a line of its own.
+fn styled(k: model.Kit, u: style.Use) -> str {
+    let .Some(a) = k.art else { return "" }
+    let t = "\n${a.says(u)}"
+    for w in a.worries() { t.push("\nnote: $w") }
+    t
+}
+fn save(path: str, b: Vec<u8>) needs { std.sys.Fs, std.sys.Stdio } { std.sys.Fs.write(path, b) catch { std.sys.IoError { .. } => say("cannot write ${path}") } }
+
+/// The words of a command without `--lods=0.32,0.1`, and the shares of triangles that it asks for, or the usual ones. None when it holds no list of shares.
+fn shares(a: [str]) -> Option<(Vec<str>, Vec<f32>)> {
+    let rest: Vec<str> = []
+    let v: Vec<f32> = [0.4, 0.15, 0.05]
+    for w in a {
+        if !w.starts_with("--lods=") {
+            rest.push(w.clone())
+            continue
+        }
+        v = []
+        let list = w.replace("--lods=", "")
+        for q in list.split(",") {
+            let x = (std.num.parse_f64(q.trim()) ?? -1.0).to_f32()
+            if !(x > 0.0 && x <= 1.0) || v.len() == 7 { return .None }
+            // The whole model comes first anyway.
+            if x < 1.0 { v.push(x) }
+        }
+    }
+    .Some((move rest, move v))
+}
+/// The model whole and at each share, and what its parts cost there.
+fn levels_of(m: geo.Model, at: [f32]) -> (Vec<geo.Model>, str) {
+    let all: Vec<geo.Model> = [m.clone()]
+    for l in model.lods(m, at) { all.push(l.clone()) }
+    let t = model.cost(all, at)
+    (move all, t)
+}
+/// `name=value` and no path: what stands before the sign is a name.
+fn sets(w: str) -> bool {
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if c == '=' { return i > 0 }
+        if !((c | 32) >= 'a' && (c | 32) <= 'z' || c >= '0' && c <= '9' || c == '_') { return false }
+    }
+    false
+}
+/// The files among the words of a command, and the settings: `name=value`, which hold for every file.
+fn parted(words: [str]) -> (Vec<str>, str) {
+    let files: Vec<str> = []
+    let set = ""
+    for w in words { if sets(w) { set.push(" ${w}") } else { files.push(w.clone()) } }
+    (move files, move set)
+}
+/// What was found in several recipes: those with faults, then how many are sound. `--long` tells about each.
+struct Found { files: u64, long: bool, set: str, sound: u64 = 0, noted: u64 = 0 }
+fn Found.broken(f: Found, file: str, why: str) needs { std.sys.Stdio } { say("== $file${f.set}\n! cannot be built\n$why") }
+fn Found.tell(mut f: Found, file: str, r: model.Report, art: str) needs { std.sys.Stdio } {
+    if r.sound() {
+        f.sound += 1
+        if r.notes.len() > 0 || art.contains("\nnote:") { f.noted += 1 }
+    }
+    if f.files == 1 || f.long || !r.sound() { say("== $file${f.set}\n${r.text(f.long)}$art") }
+}
+fn Found.end(f: Found) needs { std.sys.Stdio } {
+    if f.files < 2 { return }
+    say("${f.sound} of ${f.files} sound${if f.sound > 0 { ": ${model.SOUND}" } else { "" }}${if f.noted > 0 && !f.long { "; notes on ${f.noted}, see --long" } else { "" }}")
+}
+/// Many models in one picture, a row each.
+fn sheet(out: str, words: [str], long: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let (named, set) = parted(words)
+    let .Some(files) = each(named) else { return 1 }
+    let bad: u8 = 0
+    let found = Found { files: files.len(), long, set: set.clone() }
+    let c: u64 = 360
+    let img = geo.Image { w: (c * 5).to_u32(), h: (c * files.len()).to_u32(), pixels: Vec.filled(c * 5 * c * files.len() * 4, 40u8) }
+    let views = [model.View { yaw: 35.0, pitch: 18.0 }, model.View { yaw: 90.0, pitch: 4.0 }, model.View { yaw: 215.0, pitch: 22.0 }, model.View { yaw: -8.0, pitch: 8.0 }, model.View { yaw: 28.0, pitch: 25.0, zoom: 2.6, focus: math.Vec3.new(0.3, 0.45, -0.3) }]
+    for i in 0..files.len() {
+        let k = built(files[i].file, set, "", files[i].choice) catch { model.Bad { text: t } => {
+            found.broken(files[i].file, t)
+            bad = 1
+            continue
+        } }
+        let m = k.finish(baked(inked(k, 360)))
+        found.tell(files[i].file, model.report(k), styled(k, .Picture))
+        let s = model.Scene.new(m, "", 0.0)
+        for j in 0..5u64 {
+            let r = s.render(model.View { ink: inked(k, 360), ..views[j] }, c.to_u32(), c.to_u32())
+            for y in 0..c { for x in 0..c * 4 { img.pixels[((i * c + y) * 5 + j) * c * 4 + x] = r.pixels[y * c * 4 + x] } }
+        }
+    }
+    found.end()
+    save(out, model.png(img))
+    bad
+}
+/// Reads ink from words such as `steps=3 line=2.5 color=#201820`; what is not said stays as usual.
+fn ink_of(text: str) -> model.Ink fails { model.Bad } {
+    let k = model.Ink {}
+    for w in text.split(" ") {
+        if w.is_empty() { continue }
+        if w == "paper" {
+            k = model.PAPER
+            continue
+        }
+        let at = w.find("=") catch { NotFound => fail model.Bad { text: "--ink wants name=value, not `${w}`" } }
+        let (name, value) = (w[0..at].clone(), w[at + 1..w.len()].clone())
+        if name == "color" {
+            let .Some(c) = model.colour(value) else { fail model.Bad { text: "--ink: `${value}` is no colour; use a word such as navy or a code such as #201820" } }
+            k.color = c
+            continue
+        }
+        let v = (std.num.parse_f64(value) catch { std.Malformed { .. } => fail model.Bad { text: "--ink: ${name} needs a number, not `${value}`" } }).to_f32()
+        if !(v >= 0.0 && v <= 1000.0) { fail model.Bad { text: "--ink: ${name} goes from 0 to 1000" } }
+        if name == "steps" { k.steps = v.to_u32() } else if name == "shade" { k.shade = v } else if name == "line" { k.line = v } else if name == "inner" { k.inner = v } else if name == "crease" { k.crease = v } else if name == "hatch" { k.hatch = v } else if name == "soft" { k.soft = v } else { fail model.Bad { text: "--ink has no setting `${name}`; it has steps, shade, line, inner, crease, color, hatch, soft, or start with the word paper" } }
+    }
+    k
+}
+/// Runs one command; the exit status says whether it worked.
+fn tool(given: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let .Some((a, at)) = shares(given) else {
+        say("--lods wants up to seven shares of the triangles between 0 and 1, such as --lods=0.4,0.15,0.05")
+        return 1
+    }
+    let long = a.contains("--long")
+    let inside = ""
+    for w in a { if w.starts_with("--in=") { inside = w[5..w.len()].clone() } }
+    // What every part costs takes as long as a small picture, so it is told only to those who ask.
+    let costs = given.any({ w => w.starts_with("--lods=") })
+    let draft = a.contains("--draft")
+    let shown = ""
+    for w in a { if w.starts_with("--clip=") { shown = w[7..w.len()].clone() } }
+    let large = a.contains("--large")
+    let open = ""
+    for w in a { if w.starts_with("--cut=") { open = w[6..w.len()].clone() } }
+    a = [w.clone() for w in a if !w.starts_with("--cut=") && w != "--long" && w != "--draft" && w != "--large" && !w.starts_with("--in=") && !w.starts_with("--clip=")]
+    if a.len() == 0 { a.push("") }
+    let choice = style.Choice {}
+    if a[0] != "sheet" && a[0] != "check" {
+        let .Some(c) = chosen(mut a) else { return 1 }
+        choice = c
+    }
+    if a[0] == "guide" {
+        say(model.guide(if a.len() > 1 { a[1] } else { "" }))
+        return 0
+    }
+    if a.len() < 2 {
+        say(USAGE)
+        return 1
+    }
+    if a[0] == "export" { return export_model(a, choice) }
+    if a[0] == "nodes" { return model_nodes(a[1], a.len() > 2) }
+    if a[0] == "thumb" {
+        while a.len() < 4 { a.push("") }
+        return model_thumb(a)
+    }
+    if a[0] == "sheet" { return sheet(a[1], a[2..a.len()], long) }
+    if a[0] == "time" {
+        for f in a[1..a.len()] {
+            let t0 = std.perf.now_ns()
+            let k = built(f, "", "", style.Choice {}) catch { model.Bad { text } => {
+                say("${f}: ${text}")
+                return 1
+            } }
+            let t1 = std.perf.now_ns()
+            let m = k.finish(model.Bake {})
+            let t2 = std.perf.now_ns()
+            let _ = k.finish(LIGHT)
+            let t3 = std.perf.now_ns()
+            say("${f}: build ${(t1 - t0) / 1000} us, bake ${(t2 - t1) / 1000} us, light bake ${(t3 - t2) / 1000} us, ${triangles(m)} triangles")
+        }
+        return 0
+    }
+    if a[0] == "check" {
+        let bad: u8 = 0
+        let (named, set) = parted(a[1..a.len()])
+        let .Some(files) = each(named) else { return 1 }
+        let found = Found { files: files.len(), long, set: set.clone() }
+        for q in files {
+            let f = q.file.clone()
+            let k = built(f, set, inside, q.choice) catch { model.Bad { text } => {
+                found.broken(f, text)
+                bad = 1
+                continue
+            } }
+            let r = model.report(k)
+            if !r.sound() { bad = 1 }
+            found.tell(f, r, styled(k, .File))
+            if costs { say("${if files.len() > 1 { "== $f, what its parts cost\n" } else { "" }}${levels_of(k.finish(model.Bake {}), at).1}") }
+        }
+        found.end()
+        return bad
+    }
+    let text = std.text.from_utf8(read(a[1])) ?? ""
+    if text.is_empty() {
+        say("cannot read ${a[1]}")
+        return 1
+    }
+    let set = ""
+    let names: Vec<str> = []
+    let clear = false
+    let side: u32 = 1000
+    let ink: Option<model.Ink> = .None
+    for i in 2..a.len() { if a[i - 1] == "--ink" { ink = .Some(ink_of(a[i]) catch { model.Bad { text: t } => {
+        say(t)
+        return 1
+    } }) } else if a[i] == "--ink" { ink = .Some(model.Ink {}) } else if a[i].starts_with("--size=") { side = std.num.clamp(std.num.parse_u64(a[i][7..a[i].len()]) ?? 0, 16, 4096).to_u32() } else if a[i] == "--transparent" { clear = true } else if sets(a[i]) { set.push(" ${a[i]}") } else { names.push(a[i].clone()) } }
+    if a[0] == "params" {
+        let (name, files) = model.read_recipe(a[1], home(), model.Words {}, [set.clone()])
+        let r = model.gather(name, files, model.Words {}) catch { model.Bad { text: t } => {
+            say(t)
+            return 1
+        } }
+        if !set.is_empty() { r.set(set) catch { model.Bad { text: t } => {
+            say(t)
+            return 1
+        } } }
+        for p in r.params() { say("${p.0}=${p.1}") }
+        return 0
+    }
+    if a[0] == "print" {
+        let r = model.parse_recipe(text) catch { model.Bad { text: t } => {
+            say(t)
+            return 1
+        } }
+        say(r.print())
+        return 0
+    }
+    if (clear || draft) && a[0] != "look" && a[0] != "view" {
+        say("${if clear { "--transparent" } else { "--draft" }} goes with look and view")
+        return 1
+    }
+    if large && a[0] != "look" {
+        say("--large goes with look; view takes --size=N")
+        return 1
+    }
+    if ink.is_some() && a[0] != "view" {
+        say("--ink goes with view")
+        return 1
+    }
+    // Who reads pictures by their size pays 1,300 tokens for this one and 2,900 for a large one, and saw the same faults in both.
+    let cell: u32 = if large { 420 } else { 280 }
+    let t0 = std.perf.now_ns()
+    let k = built(a[1], set, "", choice) catch { model.Bad { text: t } => {
+        say(t)
+        return 1
+    } }
+    let t1 = std.perf.now_ns()
+    if ink is .None && (a[0] == "look" || a[0] == "view") { ink = inked(k, if a[0] == "view" { side } else { cell }) }
+    let m = k.finish(if a[0] == "obj" { model.Bake { apart: true } } else { baked(ink) })
+    let t2 = std.perf.now_ns()
+    if !shown.is_empty() && a[0] != "look" && a[0] != "view" {
+        say("--clip goes with look and view")
+        return 1
+    }
+    let sight = model.sight_of(m, shown) catch { model.Bad { text: t } => {
+        say(t)
+        return 1
+    } }
+    if !open.is_empty() {
+        if a[0] != "look" && a[0] != "view" {
+            say("--cut goes with look and view")
+            return 1
+        }
+        sight.cut = .Some(model.cut_of(m, open) catch { model.Bad { text: t } => {
+            say(t)
+            return 1
+        } })
+        if ink is .Some(_) { say("a model cut open is drawn in the light of the studio, not in ink") }
+    }
+    if a[0] == "look" {
+        let t3 = std.perf.now_ns()
+        // The report takes one core while the others draw.
+        let (told, pic) = scope {
+            let r = fork { model.report(k).text(long) }
+            let p = model.turntable_seen(m, cell, clear, ink, if draft { 1 } else { 2 }, sight)
+            (std.tasks.Task.join_ok(move r), move p)
+        }
+        let t4 = std.perf.now_ns()
+        say("$told${styled(k, .Picture)}")
+        let heavy = model.heaviest(m)
+        if costs { say(levels_of(m, at).1) } else if !heavy.is_empty() { say("most triangles: $heavy; every part with --lods=0.4,0.15") }
+        let curve = model.finer(m)
+        if !curve.is_empty() { say("small round parts take many of them: `style curve=$curve` gives every round shape the sides that its size needs") }
+        let t5 = std.perf.now_ns()
+        let out = if names.len() > 0 { names[0].clone() } else { "build/look.png" }
+        save(out, if clear { model.png_clear(pic) } else { model.png(pic) })
+        say("${triangles(m)} triangles baked; build ${(t1 - t0) / 1000000} ms, bake ${(t2 - t1) / 1000000} ms, picture ${(t4 - t3 + std.perf.now_ns() - t5) / 1000000} ms; ${out}")
+        return 0
+    }
+    if a[0] == "view" && names.len() > 0 {
+        let v = model.view_named(if names.len() > 1 { names[1] } else { "35 18" }) ?? model.View {}
+        if names.len() > 2 { v.zoom = (std.num.parse_f64(names[2]) ?? 1.0).to_f32() }
+        v.fine = if draft { 1 } else { 3 }
+        if clear { v.back = .Clear }
+        v.ink = ink
+        if k.art is .Some(_) { say(styled(k, .Picture).trim()) }
+        if sight.cut is .Some(c) { if !c.shows(v) { say("this view looks along the cut, so the model is whole in it; look from ${if c.axis == 0 { "right or left" } else if c.axis == 1 { "top" } else { "front or back" }}, or slantwise") } }
+        let pic = sight.scene(m).render(sight.view(v), side, side)
+        save(names[0], if clear { model.png_clear(pic) } else { model.png(pic) })
+        return 0
+    }
+    if a[0] == "obj" && names.len() > 0 {
+        if k.art is .Some(_) { say(styled(k, .File).trim()) }
+        let stem = names[0].replace(".obj", "")
+        let (o, l) = model.obj(m, stem.split("/")[stem.split("/").len() - 1])
+        save("${stem}.obj", std.bytes.of_str(o))
+        if k.prints.len() > 0 { say("an .obj file has no pictures, so the prints are missing; write a .glb file") }
+        save("${stem}.mtl", std.bytes.of_str(l))
+        return 0
+    }
+    if a[0] == "atlas" && names.len() > 0 {
+        let side = if names.len() > 1 { (std.num.parse_u64(names[1]) ?? 1024).to_u32() } else { 1024 }
+        let t3 = std.perf.now_ns()
+        let one = model.atlas(m, std.num.clamp(side, 64, 4096))
+        say("unwrapped in ${(std.perf.now_ns() - t3) / 1000000} ms: ${m.materials.len()} materials before")
+        let sheet = one.materials[one.materials.len() - 1].albedo_tex
+        if sheet >= 0 { save(names[0], model.png(one.textures[sheet.to_u64()])) }
+        save(names[0].replace(".png", "_model.png"), model.png(model.turntable(one, 420)))
+        return 0
+    }
+    if a[0] == "lods" && names.len() > 0 {
+        let t3 = std.perf.now_ns()
+        let (few, cost) = levels_of(m, at)
+        say("reduced in ${(std.perf.now_ns() - t3) / 1000000} ms\n${cost}")
+        let c: u64 = 500
+        let wide = c * few.len()
+        let row = geo.Image { w: wide.to_u32(), h: c.to_u32(), pixels: Vec.filled(wide * c * 4, 0u8) }
+        for j in 0..few.len() {
+            let r = model.Scene.new(few[j], "", 0.0).render(model.View { yaw: 35.0, pitch: 18.0 }, c.to_u32(), c.to_u32())
+            for y in 0..c { for x in 0..c * 4 { row.pixels[(y * wide + j * c) * 4 + x] = r.pixels[y * c * 4 + x] } }
+        }
+        save(names[0], model.png(row))
+        return 0
+    }
+    if a[0] == "compare" && names.len() > 0 {
+        let q = image.decode(read(names[0]), image.Caps {}) ?? image.Image { w: 0, h: 0, pixels: [] }
+        if q.w == 0 {
+            say("cannot read the picture ${names[0]}")
+            return 1
+        }
+        let r = geo.Image { w: q.w, h: q.h, pixels: q.pixels.clone() }
+        say(model.compare(m, r, if names.len() > 1 { names[1] } else { "auto" }))
+        return 0
+    }
+    say(USAGE)
+    1
+}

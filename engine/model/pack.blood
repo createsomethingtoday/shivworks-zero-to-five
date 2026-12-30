@@ -1,0 +1,178 @@
+namespace model
+
+// Eight rays through a tree at once. The rays of neighbouring pixels run side by side and meet the same boxes, so that one walk does for all of them. Each lane does
+// the same sums as a ray alone (`Bvh.ray_with`), and gives the same answer to the bit; where that hangs on the order of the walk, `nearest_of` says so.
+
+/// Eight rays, each number by lane.
+@derive(Copy) struct Rays { o: [simd<f32, 8>; 3], d: [simd<f32, 8>; 3], inv: [simd<f32, 8>; 3] }
+fn Rays.of(o: [math.Vec3; 8], d: [math.Vec3; 8]) -> Rays {
+    Rays { o: lanes(o), d: lanes(d), inv: lanes([safe_inv(d[0]), safe_inv(d[1]), safe_inv(d[2]), safe_inv(d[3]), safe_inv(d[4]), safe_inv(d[5]), safe_inv(d[6]), safe_inv(d[7])]) }
+}
+@inline(always) fn lanes(v: [math.Vec3; 8]) -> [simd<f32, 8>; 3] {
+    [std.simd.f32x8.from_array([v[0].x, v[1].x, v[2].x, v[3].x, v[4].x, v[5].x, v[6].x, v[7].x]), std.simd.f32x8.from_array([v[0].y, v[1].y, v[2].y, v[3].y, v[4].y, v[5].y, v[6].y, v[7].y]), std.simd.f32x8.from_array([v[0].z, v[1].z, v[2].z, v[3].z, v[4].z, v[5].z, v[6].z, v[7].z])]
+}
+/// Lane `i` as a bit, and whether it is among these.
+@inline(always) fn bit(i: u64) -> u32 { 1u32 << i.to_u32() }
+@inline(always) fn has(bits: u32, i: u64) -> bool { bits & bit(i) != 0 }
+/// Boxes that eight rays have still to open, and where each ray enters them.
+struct Waits { node: [u32; 64] = [0; 64], enter: [[f32; 8]; 64] = [[0.0; 8]; 64] }
+
+// As in `std.simd`, which the compiler does not always put in place.
+@inline(always) fn larger(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a > b, a, b) }
+@inline(always) fn smaller(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(a < b, a, b) }
+/// Where the rays enter a box, and which of them do so before they leave it.
+@inline(always) fn Rays.box(r: Rays, lo: math.Vec3, hi: math.Vec3, far: simd<f32, 8>) -> (simd<f32, 8>, u32) {
+    let (x0, x1) = ((std.simd.f32x8.splat(lo.x) - r.o[0]) * r.inv[0], (std.simd.f32x8.splat(hi.x) - r.o[0]) * r.inv[0])
+    let (y0, y1) = ((std.simd.f32x8.splat(lo.y) - r.o[1]) * r.inv[1], (std.simd.f32x8.splat(hi.y) - r.o[1]) * r.inv[1])
+    let (z0, z1) = ((std.simd.f32x8.splat(lo.z) - r.o[2]) * r.inv[2], (std.simd.f32x8.splat(hi.z) - r.o[2]) * r.inv[2])
+    let from = larger(larger(larger(smaller(x0, x1), smaller(y0, y1)), smaller(z0, z1)), std.simd.f32x8.splat(0.0))
+    let to = smaller(smaller(smaller(larger(x0, x1), larger(y0, y1)), larger(z0, z1)), far)
+    (from, (from <= to).bitmask())
+}
+/// How far along each ray it meets triangle `i`, and which rays do.
+@inline(always) fn Rays.triangle(r: Rays, t: Bvh, i: u64) -> (simd<f32, 8>, u32) {
+    let (a, e1, e2) = (t.a[i], t.e1[i], t.e2[i])
+    let (e1x, e1y, e1z) = (std.simd.f32x8.splat(e1.x), std.simd.f32x8.splat(e1.y), std.simd.f32x8.splat(e1.z))
+    let (e2x, e2y, e2z) = (std.simd.f32x8.splat(e2.x), std.simd.f32x8.splat(e2.y), std.simd.f32x8.splat(e2.z))
+    let (dx, dy, dz) = (r.d[0], r.d[1], r.d[2])
+    let (hx, hy, hz) = (dy * e2z - dz * e2y, dz * e2x - dx * e2z, dx * e2y - dy * e2x)
+    let det = e1x * hx + e1y * hy + e1z * hz
+    let (zero, one) = (std.simd.f32x8.splat(0.0), std.simd.f32x8.splat(1.0))
+    let f = one / det
+    let (qx, qy, qz) = (r.o[0] - std.simd.f32x8.splat(a.x), r.o[1] - std.simd.f32x8.splat(a.y), r.o[2] - std.simd.f32x8.splat(a.z))
+    let u = f * (qx * hx + qy * hy + qz * hz)
+    let (gx, gy, gz) = (qy * e1z - qz * e1y, qz * e1x - qx * e1z, qx * e1y - qy * e1x)
+    let v = f * (dx * gx + dy * gy + dz * gz)
+    let w = f * (e2x * gx + e2y * gy + e2z * gz)
+    let misses = ((u < zero) | (u > one) | (v < zero) | (u + v > one)).bitmask()
+    (w, ~misses & ((det.abs() >= std.simd.f32x8.splat(0.00000000000001)) & (w > zero)).bitmask())
+}
+/// Which of the rays named by the bits of `on` meet anything within `max`.
+fn Bvh.blocked(t: Bvh, mut open: Waits, r: Rays, max: [f32; 8], on: u32) -> u32 {
+    if t.lo.len() == 0 || on == 0 { return 0 }
+    let far = std.simd.f32x8.from_array(max)
+    let left = on
+    open.node[0] = 0
+    let sp: u64 = 1
+    while sp > 0 {
+        sp -= 1
+        let k = open.node[sp].to_u64()
+        let (_, meets) = r.box(t.lo[k], t.hi[k], far)
+        if meets & left == 0 { continue }
+        if t.count[k] == 0 {
+            open.node[sp] = t.first[k] + 1
+            open.node[sp + 1] = t.first[k]
+            sp += 2
+            continue
+        }
+        for i in t.first[k].to_u64()..(t.first[k] + t.count[k]).to_u64() {
+            let (w, hits) = r.triangle(t, i)
+            // Only rays that enter this box themselves: a neighbour may have brought the others along.
+            left &= ~(hits & meets & (w < far).bitmask())
+        }
+        if left == 0 { break }
+    }
+    on & ~left
+}
+/// The nearest hit of each ray as (distance, triangle), -1 for none, and the rays that met two triangles at about the same distance: only the
+/// walk of one ray alone says which of these counts.
+fn Bvh.nearest_of(t: Bvh, mut open: Waits, r: Rays, max: [f32; 8], given: u32) -> ([f32; 8], [u32; 8], u32) {
+    let (best, who, ties) = ([-1.0f32; 8], [0u32; 8], 0u32)
+    if t.lo.len() == 0 { return (best, who, 0) }
+    let far = std.simd.f32x8.from_array(max)
+    // `entry`: where each ray enters the box that is open now.
+    let (entry, meets) = r.box(t.lo[0], t.hi[0], far)
+    meets &= given
+    if meets == 0 { return (best, who, 0) }
+    let slack = t.hi[0].distance(t.lo[0]) * 0.00001
+    // How far boxes count: a little further than the best hit, so that a second triangle at the same place is not passed by.
+    let wide = far
+    let k: u64 = 0
+    let sp: u64 = 0
+    let on = meets
+    while true {
+        if t.count[k] == 0 {
+            let c = t.first[k].to_u64()
+            let (l, left) = r.box(t.lo[c], t.hi[c], wide)
+            let (q, right) = r.box(t.lo[c + 1], t.hi[c + 1], wide)
+            if left & on != 0 && right & on != 0 {
+                // The one that is nearer for the first ray that meets both, or meets any.
+                let both = if left & right & on != 0 { left & right & on } else { on }
+                let lane = both.trailing_zeros().to_u64()
+                let near = std.simd.f32x8.lane(l, lane) <= std.simd.f32x8.lane(q, lane)
+                let (other, at, mask) = if near { (c + 1, q, right & on) } else { (c, l, left & on) }
+                open.node[sp] = other.to_u32() | (mask << 24)
+                open.enter[sp] = at.to_array()
+                sp += 1
+                on = if near { left & on } else { right & on }
+                entry = if near { l } else { q }
+                k = if near { c } else { c + 1 }
+                continue
+            }
+            if left & on != 0 || right & on != 0 {
+                k = if left & on != 0 { c } else { c + 1 }
+                entry = if left & on != 0 { l } else { q }
+                on &= left | right
+                continue
+            }
+        } else {
+            for i in t.first[k].to_u64()..(t.first[k] + t.count[k]).to_u64() {
+                let (w, hits) = r.triangle(t, i)
+                hits &= on
+                if hits == 0 { continue }
+                let (at, end) = (w.to_array(), far.to_array())
+                // A sliver of a triangle can be told of far before its own box. Whether it counts then hangs on what was met first.
+                ties |= hits & (w * std.simd.f32x8.splat(1.00001) + std.simd.f32x8.splat(slack) < entry).bitmask()
+                for n in 0..8u64 { if has(hits, n) {
+                    if best[n] >= 0.0 && (at[n] - best[n]).abs() <= slack + best[n] * 0.00001 { ties |= bit(n) }
+                    if at[n] < end[n] {
+                        end[n] = at[n]
+                        best[n] = at[n]
+                        who[n] = t.id[i]
+                    }
+                } }
+                far = std.simd.f32x8.from_array(end)
+                wide = far * std.simd.f32x8.splat(1.0001) + std.simd.f32x8.splat(slack * 10.0)
+            }
+        }
+        on = 0
+        while sp > 0 && on == 0 {
+            sp -= 1
+            entry = std.simd.f32x8.from_array(open.enter[sp])
+            on = (entry <= wide).bitmask() & (open.node[sp] >> 24)
+        }
+        if on == 0 { break }
+        k = (open.node[sp] & 0x00ffffff).to_u64()
+    }
+    (best, who, ties)
+}
+/// The nearest hit of each ray, as each would have it alone, to the bit.
+fn Bvh.nearest_each(t: Bvh, mut open: Waits, o: [math.Vec3; 8], d: [math.Vec3; 8], max: [f32; 8], on: u32) -> ([f32; 8], [u32; 8]) {
+    if on == 0 || t.lo.len() == 0 { return ([-1.0f32; 8], [0u32; 8]) }
+    // A box number of 24 bits holds eight million triangles.
+    let one = on & (on - 1) == 0 || t.lo.len() > 0x00ffffff
+    let (best, who, again) = if one { ([-1.0f32; 8], [0u32; 8], on) } else { t.nearest_of(mut open, Rays.of(o, d), max, on) }
+    if again == 0 { return (best, who) }
+    for n in 0..8u64 { if has(again, n) {
+        let h = t.ray(o[n], d[n], max[n], false)
+        best[n] = h.0
+        who[n] = h.1
+    } }
+    (best, who)
+}
+
+/// The sums of `math.Vec3` with the same results, put in place. The compiler only calls those in long functions, and a picture takes a fifth longer.
+priv trait Sums {
+    fn plus(a: Self, b: Self) -> Self
+    fn minus(a: Self, b: Self) -> Self
+    fn by(a: Self, s: f32) -> Self
+    fn on(a: Self, b: Self) -> f32
+    fn over(a: Self, b: Self) -> Self
+}
+impl Sums for math.Vec3 {
+    @inline(always) fn plus(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+    @inline(always) fn minus(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+    @inline(always) fn by(a: math.Vec3, s: f32) -> math.Vec3 { math.Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+    @inline(always) fn on(a: math.Vec3, b: math.Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+    @inline(always) fn over(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+}

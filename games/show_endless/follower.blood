@@ -1,0 +1,22 @@
+/// Whoever comes after the hero, and how near. This game is seen through the hero's eyes, so nobody may stand in them.
+namespace show_endless
+
+/// Metres from the hero: so near it comes, from so far it comes after again, and nearer than the last it makes room.
+const NEAR: f32 = 2.6
+const AFAR: f32 = 3.5
+const ROOM: f32 = 2.4
+/// One tick of `who`, who comes after somebody at `hero`; with `stay` it only makes room.
+fn heel(mut c: nav.Crowd, who: u32, hero: math.Vec3, stay: bool, tick: u32) {
+    let off = c.pos(who).sub(hero)
+    off.y = 0.0
+    let far = off.length()
+    let u = if far > 0.05 { off.scale(1.0 / far) } else { math.Vec3.X }
+    let idle = c.doing(who) != .Walking
+    if far < ROOM {
+        // Back and a little aside, so that who walks backwards gets past.
+        if idle || tick % 10 == 0 { c.go(who, hero.add(u.add(math.Vec3.new(u.z, 0.0, -u.x).scale(0.6)).normalize_or_zero().scale(NEAR + 0.4))) }
+    } else if !stay && (far > AFAR && tick % 30 == 0 || !idle && far < 12.0 && tick % 6 == 0) {
+        // Close by it looks more often where the hero is: they may be coming towards it.
+        c.go(who, hero.add(u.scale(NEAR)))
+    }
+}

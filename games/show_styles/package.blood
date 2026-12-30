@@ -1,0 +1,11 @@
+/// `show_styles`: one game in every drawn look: a yard, a valley and a hall, Q and E change the look, 1 to 3 the place.
+Package {
+    name: "show_styles"
+    entry: "show_styles.main"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "kit", caps: [.Scheduler] }, Dep { name: "organ", caps: [.Scheduler] }, Dep { name: "logic", caps: [.Scheduler] }, Dep { name: "phys", caps: [.Scheduler] }, Dep { name: "cast", caps: [.Scheduler] }, Dep { name: "par", caps: [.Scheduler] }
+        Dep { name: "agent" }, Dep { name: "app" }, Dep { name: "geo" }, Dep { name: "gfx" }, Dep { name: "mixer" }, Dep { name: "model", caps: [.Scheduler] }, Dep { name: "scene" }, Dep { name: "seq" }, Dep { name: "sky" }, Dep { name: "ui" }, Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bones_start", "bones_frame"] }
+}

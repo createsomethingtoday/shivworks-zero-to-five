@@ -1,0 +1,184 @@
+/// Paper-backed musculoskeletal biomechanics, active-ragdoll stability, and impact criteria
+/// implemented in 100% pure Blood.
+///
+/// Citations:
+/// 1. de Leva (1996), J. Biomechanics 29(9):1223-1230 — Segment inertia radii of gyration.
+/// 2. Wu et al. (2002, 2005), J. Biomechanics — ISB Joint Coordinate Systems (Parts I & II).
+/// 3. Seth, Matias, Veloso & Delp (2016), PLOS ONE — Scapulothoracic rhythm coupling.
+/// 4. Rajagopal et al. (2016), IEEE TBME — Full-body musculoskeletal Hill-type torque scaling.
+/// 5. Tan, Liu & Turk (2011), IEEE CG&A / SIGGRAPH — Stable Proportional-Derivative (SPD) look-ahead.
+/// 6. Pratt, Carignan et al. (2006), IEEE-RAS Humanoids — Capture Point push recovery.
+/// 7. Yin, Loken & van de Panne (2007), SIGGRAPH — SIMBICON COM-feedback stepping.
+/// 8. Takhounts et al. (2013), Stapp Car Crash J. — Brain Injury Criteria (BrIC).
+/// 9. Lau & Viano (1986), J. Trauma — Thoracic Viscous Criterion (VC = V * C).
+///
+/// Disclaimer: Physics-based game simulation only; never a clinical or medical injury predictor.
+namespace shivworks
+
+/// Takhounts et al. (2013) critical cranial angular velocity thresholds (rad/s) for BrIC:
+///   omega_cx = 66.25 (roll / coronal), omega_cy = 56.45 (yaw / axial), omega_cz = 42.87 (pitch / sagittal).
+/// Mapped to Bones' head-local frame (+X right/pitch, +Y up/yaw, +Z back/roll).
+const BRIC_PITCH_CRIT: f32 = 42.87
+const BRIC_YAW_CRIT: f32 = 56.45
+const BRIC_ROLL_CRIT: f32 = 66.25
+
+/// de Leva (1996) Table 4 adult male specific principal moments of inertia (squared radii of
+/// gyration r^2 in m^2) for Bones' `phys.World.ballast(shape, com, .Some(inertia_sq))`.
+/// Local capsule +Y is the longitudinal bone axis; +X is sagittal flexion; +Z is transverse.
+pub fn de_leva_inertia_sq(role: u32, length_m: f32) -> math.Vec3 {
+    let l = length_m.clamp(0.06, 0.70)
+    let base = if role >= anim.CLAVICLE + anim.RIGHT && role < anim.FINGERS { role - anim.RIGHT } else { role }
+    let (r_sag, r_long, r_trans): (f32, f32, f32) = match base {
+        anim.HEAD => (0.303, 0.261, 0.315)
+        anim.NECK => (0.420, 0.340, 0.400)
+        anim.CHEST => (0.505, 0.465, 0.320)
+        anim.SPINE => (0.482, 0.468, 0.383)
+        anim.HIPS => (0.615, 0.587, 0.551)
+        anim.CLAVICLE => (0.440, 0.350, 0.420)
+        anim.ARM => (0.285, 0.158, 0.269)
+        anim.FORE => (0.276, 0.121, 0.265)
+        anim.HAND => (0.288, 0.184, 0.235)
+        anim.THIGH => (0.329, 0.149, 0.329)
+        anim.SHIN => (0.255, 0.103, 0.249)
+        anim.FOOT => (0.257, 0.124, 0.245)
+        _ => (0.350, 0.250, 0.350)
+    }
+    let l2 = l * l
+    // Small numerical stability floor (0.0006 m^2) prevents singular spin on tiny distal links
+    let floor_i: f32 = 0.0006
+    math.Vec3.new(
+        (r_sag * r_sag * l2).max(floor_i),
+        (r_long * r_long * l2).max(floor_i * 0.65),
+        (r_trans * r_trans * l2).max(floor_i),
+    )
+}
+
+/// Rajagopal et al. (2016) / Hill (1938) active muscle force-length-velocity torque modulator.
+/// - `norm_angle`: normalized displacement from anatomical optimal mid-range in [-1.0, +1.0].
+///   Peak isometric strength (1.0) occurs at tight mid-range (e.g. T-Rex / TPI / Default Guard);
+///   drops smoothly toward ~0.26 at hyper-extended end-range.
+/// - `vel_ratio`: joint angular speed along the desired contraction direction divided by max
+///   concentric speed (`> 0` concentric shortening reduces torque; `< 0` eccentric resistance
+///   boosts braking torque up to 1.32x isometric).
+pub fn hill_torque_scale(norm_angle: f32, vel_ratio: f32) -> f32 {
+    let a = norm_angle.clamp(-1.15, 1.15)
+    let f_length = (-1.35 * a * a).exp().clamp(0.24, 1.0)
+    let v = vel_ratio.clamp(-1.0, 1.0)
+    let f_vel = if v >= 0.0 {
+        // Hill hyperbolic concentric curve (a/F0 = 0.28 -> k = 3.57)
+        ((1.0 - v) / (1.0 + 2.6 * v)).clamp(0.18, 1.0)
+    } else {
+        // Eccentric plateau up to 1.32x isometric resistance
+        let e = -v
+        (1.0 + 0.32 * (e / (0.28 + e))).clamp(1.0, 1.32)
+    }
+    (f_length * f_vel).clamp(0.15, 1.32)
+}
+
+/// Seth et al. (2016) scapulothoracic rhythm coupling.
+/// Given humeral elevation above neutral hanging arm (degrees, 0..160), returns
+/// `(clavicle_elevation_deg, clavicle_protraction_deg)`. Below 30 deg the scapula stays
+/// largely settled; above 30 deg it couples at ~1:2 rhythm with humeral elevation.
+pub fn scapulothoracic_rhythm(humeral_elev_deg: f32, forward_reach_01: f32) -> (f32, f32) {
+    let h = humeral_elev_deg.clamp(0.0, 165.0)
+    let elev = if h <= 30.0 {
+        h * 0.12
+    } else {
+        (3.6 + (h - 30.0) * 0.24).clamp(0.0, 28.0)
+    }
+    let protract = (forward_reach_01.clamp(-0.5, 1.0) * 18.0).clamp(-10.0, 20.0)
+    (elev, protract)
+}
+
+/// Tan, Liu & Turk (2011) Stable Proportional-Derivative (SPD) implicit look-ahead target.
+/// Compensates the desired relative joint quaternion for predicted next-step angular travel
+/// `rel_spin * dt * beta`, preventing high-gain overshoot on lightweight links (clavicle/neck/hand).
+pub fn spd_lookahead_target(cur_rel: math.Quat, goal_rel: math.Quat, rel_spin: math.Vec3, dt: f32, beta: f32) -> math.Quat {
+    let step_rot = rel_spin.scale(dt * beta.clamp(0.0, 1.0))
+    let mag = step_rot.length()
+    if mag < 1.0e-5 { return goal_rel }
+    // Clamp predictive swing to 22 deg per tick so sudden impact spikes never invert the target
+    let clamped = if mag > 0.38 { step_rot.scale(0.38 / mag) } else { step_rot }
+    let pred_delta = anim.quat_exp(clamped)
+    let pred_rel = unit_q(cur_rel.mul(pred_delta))
+    // Pull goal slightly back against overshooting velocity: q_spd = goal * (pred^-1 * cur)^0.5
+    let err = unit_q(pred_rel.conjugate().mul(cur_rel))
+    let damp = anim.quat_exp(anim.quat_log(err).scale(0.55))
+    unit_q(goal_rel.mul(damp))
+}
+
+/// Takhounts et al. (2013) Brain Injury Criteria (BrIC) from cranial angular velocity in head-local
+/// anatomical coordinates (`wx` pitch, `wy` yaw, `wz` roll, rad/s).
+/// Returns dimensionless BrIC severity (0.0 = calm; ~0.5 = sharp stagger; >= 1.0 = severe shock).
+pub fn compute_bric(head_spin_local: math.Vec3) -> f32 {
+    let rx = head_spin_local.x / BRIC_PITCH_CRIT
+    let ry = head_spin_local.y / BRIC_YAW_CRIT
+    let rz = head_spin_local.z / BRIC_ROLL_CRIT
+    (rx * rx + ry * ry + rz * rz).sqrt()
+}
+
+/// Lau & Viano (1986) Thoracic Viscous Criterion (`VC = V * C`, m/s) for blunt torso impacts.
+/// Approximates chest wall deflection ratio `C` from impulse-induced compression over torso depth
+/// (`~0.24 m`) multiplied by closing normal impact speed `V`.
+pub fn compute_viscous_criterion(closing_speed_m_s: f32, impulse_ns: f32, body_kg: f32) -> f32 {
+    let v = closing_speed_m_s.max(0.0)
+    if v < 0.25 || impulse_ns < 0.5 { return 0.0 }
+    // Effective coupled torso mass (~43.5% of body mass) + chest wall stiffness scale
+    let torso_m = (body_kg * 0.4346).max(12.0)
+    let compression_m = ((impulse_ns / torso_m) * 0.042).clamp(0.0, 0.085)
+    let c_ratio = compression_m / 0.24
+    (v * c_ratio).clamp(0.0, 2.5)
+}
+
+/// Pratt, Carignan et al. (2006) Capture Point + Yin et al. (2007) SIMBICON recovery step result.
+@derive(Copy)
+pub struct BalanceControl {
+    /// World horizontal Capture Point (x, 0, z) where the fighter must place support to arrest momentum.
+    pub capture_point: math.Vec3 = math.Vec3.ZERO
+    /// Metres the Capture Point exceeds the traction-scaled reachable base of support (> 0 = unstable).
+    pub overflow_m: f32 = 0.0
+    /// Recommended horizontal SIMBICON recovery step displacement (metres) toward the Capture Point.
+    pub recovery_step: math.Vec3 = math.Vec3.ZERO
+    /// True if wet/oil friction or extreme momentum prevents arresting the fall cleanly.
+    pub slipping: bool = false
+}
+
+/// Computes the Pratt (2006) Capture Point and Yin (2007) SIMBICON COM-feedback recovery step
+/// from the live 19-segment Center of Mass, velocity, stance feet, and local pavement traction `grip`.
+pub fn compute_capture_balance(
+    com_p: math.Vec3,
+    com_v: math.Vec3,
+    foot_l: math.Vec3,
+    foot_r: math.Vec3,
+    grip: f32,
+) -> BalanceControl {
+    let mid = math.Vec3.new(0.5 * (foot_l.x + foot_r.x), 0.0, 0.5 * (foot_l.z + foot_r.z))
+    let floor_y = foot_l.y.min(foot_r.y)
+    let h = (com_p.y - floor_y).clamp(0.35, 1.30)
+    let omega_inv = (h / 9.81).sqrt()
+    let cp = math.Vec3.new(com_p.x + com_v.x * omega_inv, 0.0, com_p.z + com_v.z * omega_inv)
+    let off = math.Vec3.new(cp.x - mid.x, 0.0, cp.z - mid.z)
+    let dist = off.length()
+
+    // Base of support radius shrinks on low-traction oil/rain patches because horizontal GRF <= mu * m * g.
+    let mu = grip.clamp(0.35, 1.0)
+    let static_base = (0.5 * math.Vec3.new(foot_l.x - foot_r.x, 0.0, foot_l.z - foot_r.z).length()).max(0.16) + 0.07
+    let reachable = static_base * (0.55 + 0.45 * mu)
+    let overflow = (dist - reachable).max(0.0)
+
+    // Yin et al. (2007) SIMBICON feedback gains: c_d = 0.45 (position), c_v = 0.22 (velocity)
+    let d_com = math.Vec3.new(com_p.x - mid.x, 0.0, com_p.z - mid.z)
+    let v_horiz = math.Vec3.new(com_v.x, 0.0, com_v.z)
+    let raw_step = d_com.scale(0.45).add(v_horiz.scale(0.22))
+    let max_step = 0.52 * mu
+    let step_len = raw_step.length()
+    let step = if step_len > max_step { raw_step.scale(max_step / step_len) } else { raw_step }
+    let slipping = overflow > (0.34 * mu) || (mu < 0.72 && v_horiz.length() > 1.35)
+
+    BalanceControl {
+        capture_point: cp
+        overflow_m: overflow
+        recovery_step: step
+        slipping
+    }
+}

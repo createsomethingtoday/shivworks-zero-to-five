@@ -1,0 +1,16 @@
+about Weathered architectural poured concrete with subtle trowel variation, formwork panel seams, fine aggregate grain, and damp vertical runoff
+size = 3.2
+depth = 0.0052
+panel = blocks(2, y=2, octaves=1)
+trowel = fbm(8.5, octaves=3)
+damp = fbm(3.2, octaves=3)
+grain = fbm(44, octaves=4)
+micro = fbm(128, octaves=2)
+speck = smooth(grain * 0.55 + micro * 0.45, 0.58, 0.86)
+pores = 1 - smooth(grain * 0.60 + micro * 0.40, 0.16, 0.38)
+streaks = fbm(5, y=1.4, octaves=4)
+height = clamp(0.48 + trowel * 0.12 + grain * 0.20 + micro * 0.12 - pores * 0.09 - panel * 0.08)
+base_col = ramp(streaks * 0.38 + trowel * 0.24 + grain * 0.26 + micro * 0.12, #262b34, #3a424e, #515a68)
+agg_col = mix(mix(base_col, #5e6776, speck * 0.30), #1e232b, pores * 0.28 + panel * 0.24)
+color = mix(agg_col, #21262f, smooth(damp, 0.48, 0.82) * 0.22)
+rough = clamp(0.72 + (1 - trowel) * 0.06 + (1 - streaks) * 0.05 + (1 - damp) * 0.03 + grain * 0.04)

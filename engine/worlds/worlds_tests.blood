@@ -1,0 +1,131 @@
+namespace worlds
+
+/// Hills in the west, a plain, a river from north to south through it, the sea in the east.
+fn shore_land() -> geo.Heights { geo.Heights.from_fn(201, 2.0) { x, z =>
+    let hills = std.f32.smoothstep(-20.0, -190.0, x) * (34.0 + 12.0 * (x * 0.05).sin() * (z * 0.043).cos())
+    let bed = 1.0 - std.f32.smoothstep(4.0, 12.0, (x - 40.0 - 8.0 * (z * 0.02).sin()).abs())
+    6.0 + hills - 3.0 * bed - 14.0 * std.f32.smoothstep(120.0, 175.0, x)
+} }
+fn shore_chart(g: geo.Heights) -> Chart {
+    let c = Chart.over(g, 0.0, 4.0)
+    let line: Vec<math.Vec3> = [v3(40.0 + 8.0 * ((k.to_f32() * 10.0 - 200.0) * 0.02).sin(), 4.4, k.to_f32() * 10.0 - 200.0) for k in 0..41u32]
+    c.add_river(line, [9.0])
+    c
+}
+
+test "a chart knows how far water is, and which" {
+    let c = shore_chart(shore_land())
+    let q = c.at(0.0, 0.0)
+    assert c.river[q] > 28.0 && c.river[q] < 42.0 && c.sea[q] > 120.0 && c.sea[q] < 170.0 && c.lake[q] == FAR
+    assert c.river[c.at(40.0, 0.0)] == 0.0 && c.level[q] == 4.4 && c.sea[c.at(190.0, 0.0)] == 0.0
+    assert c.slope[c.at(0.0, 60.0)] < 0.02 && c.slope[c.at(-110.0, 60.0)] > 0.15
+    assert c.water(40.0, 20.0) == 0.0
+}
+test "a claim keeps others out and says who is there and how far to stay off" {
+    let c = shore_chart(shore_land())
+    c.claim("village", -40.0, 0.0, 40.0)?
+    c.claim("village", -40.0, 60.0, 30.0)?
+    let why = (try { c.claim("crypt", -10.0, 0.0, 20.0)?; "" } catch { Refused { why } => why })
+    assert why.contains("'village' has") && why.contains("stay 64 m from -40, 0")
+    assert c.owner(-40.0, 0.0) == "village" && c.owner(-100.0, -100.0) == ""
+    assert (try { c.claim("tower", 900.0, 0.0, 5.0)?; "" } catch { Refused { why } => why }).contains("not on the map")
+    c.claim("crypt", 90.0, -90.0, 0.0)?
+    assert c.owner(90.0, -90.0) == "crypt"
+    c.let_go("village")
+    assert c.owner(-40.0, 0.0) == "" && c.owner(90.0, -90.0) == "crypt" && c.claims.len() == 1
+    c.claim("mill", -10.0, 0.0, 20.0)?
+}
+test "a place is found for a wish, and a wish too many is named" {
+    let c = shore_chart(shore_land())
+    c.claim("village", -40.0, 0.0, 40.0)?
+    // Flat, 20 m round, near water, far from the village.
+    let w = Wish { radius: 20.0, relief: 3.0, water: Span { hi: 30.0 }, far: [("village", 60.0)] }
+    let p = c.find(w)?
+    assert p.relief <= 3.0 && c.water(p.pos.x, p.pos.z) >= 20.0 && c.water(p.pos.x, p.pos.z) <= 50.0 && c.from(p.pos.x, p.pos.z, "village") >= 80.0
+    let near = c.find(Wish { toward: .Some((90.0, 150.0)), ..w.clone() })?
+    assert flat(near.pos, v3(90.0, 0.0, 150.0)) < 60.0
+    let high = (try { let _ = c.find(Wish { height: Span { lo: 30.0 }, water: Span { hi: 30.0 } })?; "" } catch { Refused { why } => why })
+    assert high.contains("no place of 20 m") && high.contains("height above the sea") && high.contains("loosen height above the sea first")
+    let lone = (try { let _ = c.find(Wish { relief: 0.5, height: Span { lo: 20.0 } })?; "" } catch { Refused { why } => why })
+    assert lone.contains("loosen relief first")
+    assert (try { let _ = c.find(Wish { near: [("mill", 10.0)] })?; "" } catch { Refused { why } => why }).contains("nobody called 'mill'")
+}
+test "a road climbs no more than it may and crosses the river on a bridge" {
+    let g = shore_land()
+    let c = shore_chart(g)
+    let d = RoadDesc { grade: 0.2 }
+    let (from, to) = (v3(-170.0, g.height(-170.0, 20.0), 20.0), v3(100.0, g.height(100.0, -60.0), -60.0))
+    let r = c.road_to("track", from, to, d)?
+    assert r.bridges.len() == 1 && flat(r.points[0], from) < 0.01 && flat(r.points[r.points.len() - 1], to) < 0.01
+    for k in 1..r.points.len() { assert (r.points[k].y - r.points[k - 1].y).abs() <= 0.2001 * flat(r.points[k], r.points[k - 1]) + 0.001 }
+    assert r.bridges[0].a.y >= 5.6 && r.length() > 280.0
+    c.bed(mut g, 6.0)
+    for k in 0..r.points.len() { if !r.over[k] { assert (g.height(r.points[k].x, r.points[k].z) - r.points[k].y).abs() < 0.35 } }
+    // The river runs on below the bridge.
+    let mid = r.bridges[0].a.mix(r.bridges[0].b, 0.5)
+    assert g.height(mid.x, mid.z) < 4.0
+}
+test "a road that cannot be says what stands in its way" {
+    let g = shore_land()
+    let c = shore_chart(g)
+    let (from, to) = (v3(-60.0, 6.0, 20.0), v3(100.0, 6.0, -60.0))
+    assert (try { let _ = c.road_to("track", from, to, RoadDesc { bridge: 0.0 })?; "" } catch { Refused { why } => why }).contains("allow a `bridge`")
+    assert (try { let _ = c.road_to("track", from, to, RoadDesc { bridge: 5.0, grade: 0.4 })?; "" } catch { Refused { why } => why }).contains("and 5 are allowed (`bridge`)")
+    assert (try { let _ = c.road("track", from, "mill", RoadDesc {})?; "" } catch { Refused { why } => why }).contains("neither a road nor a claim called 'mill'")
+    assert c.roads.len() == 0
+    // A claim across the whole land shuts it, until the road may lead through.
+    for k in 0..11u32 { c.claim("wall", 0.0, k.to_f32() * 40.0 - 200.0, 26.0)? }
+    assert (try { let _ = c.road_to("track", from, to, RoadDesc {})?; "" } catch { Refused { why } => why }).contains("other people's ground")
+    assert c.road_to("track", from, to, RoadDesc { through: ["wall"] })?.bridges.len() == 1
+}
+test "a village on a chart keeps out of the water, off steep ground and off what is taken" {
+    let g = shore_land()
+    let c = shore_chart(g)
+    c.claim("shrine", -20.0, 50.0, 22.0)?
+    let r = town.Recipe { name: "Ford", houses: 16, x: 0.0, z: 0.0, trees: 30, fields: 2, seed: 5 }
+    let t = c.town(r, g)?
+    t.terrace(mut g)
+    assert t.plots.len() + t.left_out.len() == 16 && t.plots.len() > 10
+    let bridges: u32 = 0
+    for p in t.roads {
+        if p.kind == .Bridge { bridges += 1 }
+        for q in p.points { if p.kind != .Bridge { assert c.sea[c.at(q.x, q.z)] > 4.0 && (q.x + 20.0).hypot(q.z - 50.0) > 18.0 } }
+    }
+    assert bridges > 0
+    for p in t.plots {
+        assert c.owner(p.x, p.z) == "Ford" && c.shut[c.at(p.x, p.z)] && c.river[c.at(p.x, p.z)] > 3.0
+        assert (p.x + 20.0).hypot(p.z - 50.0) > 20.0
+    }
+    // The river still runs.
+    let k: u32 = 0
+    for p in c.rivers[0].points { if g.height(p.x, p.z) < p.y { k += 1 } }
+    assert k == c.rivers[0].points.len().to_u32()
+    // A road from the hills ends on one of its streets.
+    let up = c.road("track", v3(-150.0, g.height(-150.0, -80.0), -80.0), "Ford", RoadDesc {})?
+    let end = up.points[up.points.len() - 1]
+    let best = FAR
+    for s in c.roads { if s.name == "Ford" { best = best.min(s.near(end.x, end.z).0) } }
+    assert best < 0.01
+    assert (try { let _ = c.town(town.Recipe { name: "Drown", x: 180.0, houses: 6 }, g)?; "" } catch { Refused { why } => why }).contains("no room for a single house")
+}
+test "a lid is the land again, open at its hole" {
+    let g = geo.Heights.from_fn(65, 2.0) { x, z => 3.0 * (x * 0.06).sin() + 2.0 * (z * 0.05).cos() }
+    let b = town.Plot { x: 6.0, z: -4.0, hx: 20.0, hz: 14.0, yaw: 0.4 }
+    let hole = town.Plot { x: 8.0, z: -2.0, hx: 1.5, hz: 4.0, yaw: 0.4 }
+    let m = lid(g, b, [hole], 0.5)
+    assert m.problem() == ""
+    for t in 0..m.triangle_count() {
+        let (i, j, k) = (m.idx[t * 3].to_u64(), m.idx[t * 3 + 1].to_u64(), m.idx[t * 3 + 2].to_u64())
+        let n = m.at(j).sub(m.at(i)).cross(m.at(k).sub(m.at(i)))
+        assert n.dot(m.normal_at(i)) > 0.0
+        let mid = m.at(i).add(m.at(j)).add(m.at(k)).scale(1.0 / 3.0)
+        if m.normal_at(i).y > 0.5 {
+            assert !hole.holds(mid.x, mid.z)
+            if b.hx - 1.5 > 0.0 && (town.Plot { hx: b.hx - 1.6, hz: b.hz - 1.6, ..b }).holds(mid.x, mid.z) { assert (mid.y - g.height(mid.x, mid.z)).abs() < 0.12 }
+        }
+    }
+    // Every edge has a triangle on each side of it, or is a corner where walls meet.
+    let area: f32 = 0.0
+    for t in 0..m.triangle_count() { let (i, j, k) = (m.idx[t * 3].to_u64(), m.idx[t * 3 + 1].to_u64(), m.idx[t * 3 + 2].to_u64()); if m.normal_at(i).y > 0.5 { let (p, q) = (m.at(j).sub(m.at(i)), m.at(k).sub(m.at(i))); area += (p.x * q.z - p.z * q.x).abs() * 0.5 } }
+    assert (area - (40.0 * 28.0 - 3.0 * 8.0)).abs() < 0.5
+}

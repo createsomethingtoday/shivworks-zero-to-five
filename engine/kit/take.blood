@@ -1,0 +1,97 @@
+namespace kit
+
+/// Which part of a recorded move is taken, and how it is played, for `Hero.learn_file` and `Kit.recorded`.
+pub struct Take {
+    /// Seconds of the recording: where to begin and where to end, 0 for its end.
+    pub from: f32 = 0.0
+    pub to: f32 = 0.0
+    /// Goes round until something else is done. Where it joins best is looked for between `from` and `to`.
+    pub looped: bool = false
+    /// Stays in the last pose until `place`.
+    pub hold: bool = false
+    /// Which clip of a file that holds several; none for the first.
+    pub clip: str = ""
+    /// Which joint is which, where Bones does not find out: the table that `tools/bones character` prints.
+    pub map: str = ""
+}
+/// A recorded move on its way: the file is asked for, then put on the body of `rig`.
+struct Wanted { file: str, rig: anim.Rig, how: Take, ticket: u32, done: bool = false, clip: Option<anim.Anim> = Option.None }
+
+//# People
+/// Asks for a move out of a file of the game, for anybody with the joints of a person: motion capture as .bvh, or a clip of a .glb or .fbx.
+/// `rig` is whose body it is put on: `actor.rig`. The number is for `take`. What is wrong with a file stands in the log.
+pub fn Kit.recorded(mut k: Kit, file: str, rig: anim.Rig, how: Take) -> u32 needs { plat.Plat } {
+    k.wanted.push(Wanted { file: file.clone(), rig: rig.clone(), how: how.clone(), ticket: plat.Plat.file_open(k.path(file)) })
+    (k.wanted.len() - 1).to_u32()
+}
+/// A move that `recorded` asked for; none while it is on its way, and for ever if its file is faulty.
+pub fn Kit.take(k: Kit, n: u32) -> Option<anim.Anim> { if n.to_u64() < k.wanted.len() { k.wanted[n.to_u64()].clip.clone() } else { .None } }
+/// Looks which files have come. Players see no frame before all have.
+fn Kit.fetch_takes(mut k: Kit) needs { plat.Plat } {
+    let waits = false
+    for w in mut k.wanted {
+        if w.done { continue }
+        let n = plat.Plat.file_size(w.ticket)
+        if n == -1 {
+            waits = true
+            continue
+        }
+        w.done = true
+        // Reading gives the ticket back, of a file that is not there as well: there are 255 of them.
+        let bytes = Vec.filled(std.num.max(n, 0).to_u64(), 0u8)
+        let _ = plat.Plat.file_read(w.ticket, mut bytes)
+        if n < 0 {
+            app.mistake("move ${w.file}: the file is missing")
+            continue
+        }
+        match fit(w.file, bytes, w.rig, w.how) {
+            .Ok(r) => {
+                w.clip = .Some(r.0)
+                for s in r.1 { app.log("move ${w.file}: $s") }
+            }
+            .Err(why) => app.mistake("move ${w.file}: $why")
+        }
+    }
+    if waits { k.loading() }
+}
+/// The move on this body, and what was guessed on the way.
+fn fit(file: str, bytes: [u8], rig: anim.Rig, how: Take) -> Result<(anim.Anim, Vec<str>), str> {
+    let bvh = std.text.ascii_lower_str(file).ends_with(".bvh")
+    if !bvh && !held.models() { return .Err(held.missing("models of other programs")) }
+    try {
+        let r = if bvh { gltf.read_bvh(bytes, gltf.Options {})? } else { gltf.read_any(file, bytes, gltf.Options {})? }
+        let l = cast.learn_on(rig, r.model, how.map)?
+        let names = [c.name.clone() for c in l.moves]
+        let i: u64 = if how.clip.is_empty() { 0 } else { names.find_index { n => n == how.clip } ?? { fail anim.Bad { why: "there is no clip \"${how.clip}\", only ${std.text.join(names, ", ")}" } } }
+        let a = l.moves[i].clone()
+        let end = if how.to > 0.0 { how.to } else { a.duration }
+        if end <= how.from { fail anim.Bad { why: "it ends at ${anim.fixed(a.duration, 1)} s and the part begins at ${anim.fixed(how.from, 1)} s and ends at ${anim.fixed(end, 1)} s" } }
+        if how.from > 0.0 || end < a.duration { a = a.part(rig, how.from, end) }
+        if how.looped && !a.looped { a = a.looping(rig)? }
+        r.warnings.append_cloned(l.notes)
+        .Ok((a, r.warnings.clone()))
+    } catch {
+        anim.Bad { why } => .Err(why)
+        cast.Bad { why } => .Err(why)
+        gltf.Error { message } => .Err(message)
+    }
+}
+/// Teaches the hero a recorded move of the whole body, legs too: a file of motion capture (.bvh), or a clip of a .glb or .fbx. Afterwards
+/// `act(name)` plays it. Call it where the game begins; it is there when the first picture is.
+///
+///     g.hero.learn_file(mut k, "dance", "dance.bvh", kit.Take { looped: true })
+pub fn Hero.learn_file(mut h: Hero, mut k: Kit, name: str, file: str, how: Take) needs { plat.Plat } {
+    h.awaits.push((name.clone(), k.recorded(file, h.look.rig, how), how.hold))
+}
+fn Hero.knows(mut h: Hero, name: str, move clip: anim.Anim, hold: bool) {
+    let round = clip.looped && !hold
+    h.acts.push(Act { name: name.clone(), clip, mask: Vec.filled(h.look.rig.len(), 1.0f32), whole: true, hold, round, soft: true })
+}
+/// Takes over the moves that have come.
+fn Hero.take_up(mut h: Hero, k: Kit) {
+    let left: Vec<(str, u32, bool)> = []
+    for w in h.awaits {
+        if k.take(w.1) is .Some(clip) { h.knows(w.0, move clip, w.2) } else { left.push(w.clone()) }
+    }
+    h.awaits = left
+}

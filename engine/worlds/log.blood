@@ -1,0 +1,130 @@
+/// What players changed in a land without an end, and nothing else: it is the whole save file, in text.
+namespace worlds
+
+/// Goes up whenever the same seed and rules give another land than before. `endless_tests.blood` has a number that says so.
+pub const MAKER: u32 = 1
+/// Most changes that a text may hold. More is taken as an attack.
+const MOST: u64 = 400000
+/// Metres of the squares in which changes are looked up.
+const SQUARE: f32 = 64.0
+
+/// A hole or a heap: middle and radius in half metres, `up` in centimetres.
+@derive(Copy, Eq) pub struct Dig { pub x: i32, pub z: i32, pub r: i32, pub up: i32 }
+/// The changes. Read `felled()` and `digs`; to change something use `Endless.fell` and `Endless.dig`.
+pub struct Log {
+    pub seed: u64 = 0
+    pub rules: u64 = 0
+    /// Plants that were felled, by the cell of their grid, with where they stood in tenths of a metre.
+    cut: Map<i64, (i32, i32)>
+    /// The same from a save of another version, where the plants stood elsewhere: there simply nothing tall grows.
+    bare: Vec<(i32, i32)> = []
+    pub digs: Vec<Dig> = []
+    /// Where to look for the digs and the bare spots of a square.
+    dug: Map<i64, Vec<u32>>
+    bald: Map<i64, Vec<u32>>
+}
+fn Log.new(s: u64, rules: u64) -> Log { Log { seed: s, rules, cut: Map.new(), dug: Map.new(), bald: Map.new() } }
+fn key(i: i32, j: i32) -> i64 { i.to_i64() * 4294967296 + j.to_i64() }
+fn unkey(k: i64) -> (i32, i32) {
+    let j = (k << 32 >> 32).to_i32()
+    (((k - j.to_i64()) >> 32).to_i32(), j)
+}
+fn square(x: f32, z: f32) -> i64 { key((x / SQUARE).floor().to_i32(), (z / SQUARE).floor().to_i32()) }
+fn note(mut m: Map<i64, Vec<u32>>, k: i64, i: u32) {
+    let list = m.remove(k) ?? []
+    list.push(i)
+    m.insert(k, list)
+}
+/// How many plants were felled.
+pub fn Log.felled(l: Log) -> u64 { l.cut.len() + l.bare.len() }
+/// Remembers a hole or a heap. Two in the same half metre with the same radius become one, so that digging for hours at one spot adds nothing.
+fn Log.dig(mut l: Log, d: Dig) {
+    let k = square(d.x.to_f32() * 0.5, d.z.to_f32() * 0.5)
+    for i in l.dug.lookup(k) ?? [] {
+        let o = l.digs[i.to_u64()]
+        if o.x == d.x && o.z == d.z && o.r == d.r {
+            l.digs[i.to_u64()].up = std.num.clamp(o.up + d.up, -4000, 4000)
+            return
+        }
+    }
+    l.digs.push(d)
+    note(mut l.dug, k, l.digs.len().to_u32() - 1)
+}
+fn Log.clear(mut l: Log, x: i32, z: i32) {
+    l.bare.push((x, z))
+    note(mut l.bald, square(x.to_f32() * 0.1, z.to_f32() * 0.1), l.bare.len().to_u32() - 1)
+}
+/// The numbers of what `m` holds for a rectangle, in the order in which it happened.
+fn within(m: Map<i64, Vec<u32>>, x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if m.len() == 0 { return out }
+    for j in (z0 / SQUARE).floor().to_i32()..=(z1 / SQUARE).floor().to_i32() { for i in (x0 / SQUARE).floor().to_i32()..=(x1 / SQUARE).floor().to_i32() { for n in m.lookup(key(i, j)) ?? [] { out.push(n) } } }
+    out.sort()
+    out
+}
+/// Digs that reach into a rectangle: middle, radius in `y`, metres up.
+fn Log.dug_in(l: Log, x0: f32, z0: f32, x1: f32, z1: f32) -> Vec<(math.Vec3, f32)> {
+    let out: Vec<(math.Vec3, f32)> = []
+    for n in within(l.dug, x0 - 32.0, z0 - 32.0, x1 + 32.0, z1 + 32.0) {
+        let d = l.digs[n.to_u64()]
+        let (x, z, r) = (d.x.to_f32() * 0.5, d.z.to_f32() * 0.5, d.r.to_f32() * 0.5)
+        if x + r > x0 && x - r < x1 && z + r > z0 && z - r < z1 { out.push((v3(x, r, z), d.up.to_f32() * 0.01)) }
+    }
+    out
+}
+/// Whether an older save forbids tall plants here.
+fn Log.bald_at(l: Log, x: f32, z: f32) -> bool {
+    for n in within(l.bald, x - 2.5, z - 2.5, x + 2.5, z + 2.5) {
+        let (a, b) = l.bare[n.to_u64()]
+        let (dx, dz) = (a.to_f32() * 0.1 - x, b.to_f32() * 0.1 - z)
+        if dx * dx + dz * dz < 6.25 { return true }
+    }
+    false
+}
+/// The text to save. Short lines of whole numbers, in the order in which things happened.
+pub fn Log.text(l: Log) -> str {
+    let out = "land ${l.seed} maker $MAKER rules ${l.rules}\n"
+    for k in l.cut.keys_view() {
+        let (i, j) = unkey(k)
+        let (x, z) = l.cut.lookup(k) ?? (0, 0)
+        out.push("cut $i $j $x $z\n")
+    }
+    for b in l.bare { out.push("bare ${b.0} ${b.1}\n") }
+    for d in l.digs { out.push("dig ${d.x} ${d.z} ${d.r} ${d.up}\n") }
+    out
+}
+fn whole(t: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(t)
+    n
+}
+/// Reads a saved text for a land with this seed and these rules. A save of an older version keeps every change: holes and heaps stay where they are, and
+/// where a tree was felled nothing tall grows. A text that is broken, or belongs to another land, is refused with a sentence.
+fn Log.read(text: str, s: u64, rules: u64) -> Log fails { Refused } {
+    let l = Log.new(s, rules)
+    let (line, same, first) = (0u64, true, true)
+    for t in text.lines() {
+        line += 1
+        if t.trim().is_empty() { continue }
+        if t.len() > 100 { fail Refused { why: "line $line of the saved land is too long" } }
+        if line > MOST { fail Refused { why: "the saved land has more than $MOST changes" } }
+        let w = [x.clone() for x in t.trim().split(" ") if !x.is_empty()]
+        if first {
+            first = false
+            let made: Option<u64> = if w.len() == 6 && w[0] == "land" && w[2] == "maker" && w[4] == "rules" { whole(w[1]) } else { .None }
+            let .Some(n) = made else { fail Refused { why: "this is no saved land: it should begin with 'land SEED maker 1 rules 1'" } }
+            if n != s { fail Refused { why: "this save belongs to the land with the seed $n, not to $s" } }
+            same = w[3] == "$MAKER" && w[5] == "$rules"
+            continue
+        }
+        let n: Vec<i32> = []
+        for k in 1..w.len() {
+            let v: Option<i64> = try std.num.parse_i64(w[k])
+            let x = v ?? 4000000000
+            if x.abs() > 2000000000 { fail Refused { why: "line $line of the saved land: '${w[k]}' is no number that can stand there" } }
+            n.push(x.to_i32())
+        }
+        if w[0] == "cut" && n.len() == 4 { if same { l.cut.insert(key(n[0], n[1]), (n[2], n[3])) } else { l.clear(n[2], n[3]) } } else if w[0] == "bare" && n.len() == 2 { l.clear(n[0], n[1]) } else if w[0] == "dig" && n.len() == 4 && n[2] >= 1 && n[2] <= 48 && n[3].abs() <= 4000 { l.dig(Dig { x: n[0], z: n[1], r: n[2], up: n[3] }) } else { fail Refused { why: "line $line of the saved land: '$t' is no change that I know" } }
+    }
+    if first && !text.trim().is_empty() { fail Refused { why: "this is no saved land" } }
+    l
+}

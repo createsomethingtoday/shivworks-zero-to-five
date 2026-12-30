@@ -1,0 +1,287 @@
+/// What a game says about its land without an end. Everything else follows from these rules, a seed and the place asked for.
+namespace worlds
+
+/// A model with what a body bumps into. `model` is its handle in the `Batch`; without a card any number will do.
+pub struct Thing {
+    pub name: str
+    pub model: u32 = 0
+    pub solids: Vec<Block> = []
+    /// Metres that must lie between its middle and the edge of a road. Things that want more than 3 also keep off each other.
+    pub room: f32 = 2.2
+}
+/// An upright box or post of a thing, in its own axes. `radius` above 0 makes it a post, and of `half` only `y` counts.
+@derive(Copy) pub struct Block { pub at: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, pub half: math.Vec3 = math.Vec3 { x: 0.5, y: 0.5, z: 0.5 }, pub yaw: f32 = 0.0, pub radius: f32 = 0.0 }
+/// A post in the middle of a thing: the trunk of a tree.
+pub fn trunk(radius: f32, high: f32) -> Block { Block { at: v3(0.0, high * 0.5, 0.0), half: v3(radius, high * 0.5, radius), radius } }
+
+/// A kind of plant, or of stones: it stands wherever its conditions hold, one at most in each cell of a grid that has no end.
+pub struct Plant {
+    pub thing: str
+    /// Tall ones stand 5.4 m apart and are seen from afar, the others 2 m apart and only near the eye.
+    pub tall: bool = false
+    /// How often, against the others that would like the same spot.
+    pub share: f32 = 1.0
+    /// 1: only in woods. -1: only in the open. 0: both.
+    pub woods: f32 = 0.0
+    /// Metres above the water, and the steepest ground, in metres up for each metre ahead.
+    pub low: f32 = 1.6
+    pub high: f32 = 120.0
+    pub steep: f32 = 0.6
+    /// 0: evenly mixed. 1: in groups of its own kind.
+    pub flock: f32 = 0.5
+    pub small: f32 = 0.7
+    pub large: f32 = 1.3
+}
+/// Things on a ring round the middle of a place, or on a piece of one. Directions are in radians and turn with the place, so that its roads come in between the houses.
+pub struct Part {
+    pub thing: str
+    /// How many there are: from `least` to `most`, and each of them only with this chance.
+    pub least: u32 = 1
+    pub most: u32 = 1
+    pub chance: f32 = 1.0
+    /// Metres from the middle.
+    pub near: f32 = 0.0
+    pub far: f32 = 0.0
+    /// Where the first one stands, and over how much of the ring they are spread.
+    pub way: f32 = 0.0
+    pub arc: f32 = 6.2831855
+    /// 0: evenly. 1: anywhere between its neighbours.
+    pub loose: f32 = 0.0
+    /// How it is turned: at 0 its back (-z) is to the middle, at half a turn its front. `sway` is by how much it may be off.
+    pub yaw: f32 = 0.0
+    pub sway: f32 = 0.0
+    pub small: f32 = 1.0
+    pub large: f32 = 1.0
+}
+/// A kind of place: a village, a ruin, a ring of stones. Leave its middle free, for roads end there; what stands in the way of a road is left out.
+pub struct PlaceRule {
+    pub name: str
+    pub parts: Vec<Part> = []
+    pub share: f32 = 1.0
+    /// Metres of level ground from its middle. At most 40.
+    pub radius: f32 = 16.0
+    /// Metres above the water where it may lie.
+    pub low: f32 = 1.5
+    pub high: f32 = 1000.0
+    /// Metres that the ground may rise and fall within 22 m of its middle, before it is levelled.
+    pub rough: f32 = 13.0
+    /// The great roads lead from one such place to the next. A region has one of them, in its middle, if there is ground for it.
+    pub seat: bool = false
+}
+/// What a wave does to the ground that the waves before it have made.
+@derive(Copy, std.Show) pub enum Form {
+    /// Adds `high` metres everywhere.
+    Level
+    /// Soft hills and hollows, up to `high` metres up and down.
+    Soft
+    /// Ridges up to `high` metres above the rest, sharp when `sharp` is above 1.
+    Ridge
+    /// A high plain: `high` metres up where a slow wave is above `at`, with a steep edge.
+    Plain
+    /// Steps of `high` metres, flat above and steep between.
+    Steps
+    /// What lies below `high` metres becomes so many times flatter as `sharp` says: banks and shallow pools.
+    Flat
+}
+/// One step in making the ground. A land is a list of them, from the largest to the smallest.
+@derive(Copy) pub struct Wave {
+    pub form: Form = .Soft
+    pub high: f32
+    /// Metres from one crest to the next, about.
+    pub across: f32 = 1000.0
+    /// How many times finer waves are laid on top, each of them `rough` times as high as the one before.
+    pub parts: u32 = 3
+    pub rough: f32 = 0.45
+    pub sharp: f32 = 1.0
+    pub at: f32 = 0.0
+    /// Above 0: only in some parts of the land, which are so many metres across.
+    pub patch: f32 = 0.0
+}
+/// The colours of the ground. Linear, as everywhere.
+pub struct Look {
+    pub grass: math.Vec3 = math.Vec3 { x: 0.115, y: 0.19, z: 0.045 }
+    pub dry: math.Vec3 = math.Vec3 { x: 0.27, y: 0.25, z: 0.1 }
+    /// Below trees, and their crowns from afar.
+    pub floor: math.Vec3 = math.Vec3 { x: 0.085, y: 0.1, z: 0.04 }
+    pub crown: math.Vec3 = math.Vec3 { x: 0.035, y: 0.065, z: 0.022 }
+    pub rock: math.Vec3 = math.Vec3 { x: 0.27, y: 0.255, z: 0.235 }
+    pub shore: math.Vec3 = math.Vec3 { x: 0.5, y: 0.43, z: 0.29 }
+    pub snow: math.Vec3 = math.Vec3 { x: 0.75, y: 0.78, z: 0.82 }
+    pub earth: math.Vec3 = math.Vec3 { x: 0.34, y: 0.27, z: 0.18 }
+    /// Metres above the water where snow begins to lie.
+    pub snowline: f32 = 128.0
+    /// How thick grass grows near the eye, 0..1: see `Endless.meadow`.
+    pub blades: f32 = 1.0
+}
+/// A kind of country, one or two kilometres across, with a border that nobody could draw. What it leaves empty it takes from the rules.
+pub struct Region {
+    pub name: str
+    pub share: f32 = 1.0
+    /// The shape of its ground, as in `Rules`.
+    pub height: Vec<Wave> = []
+    pub look: Option<Look> = .None
+    /// How much of it is wood: 0 none, 1 as in the rules, 3 nearly all.
+    pub woods: f32 = 1.0
+    /// Names of the places that may lie here.
+    pub places: Vec<str> = []
+    pub plants: Vec<Plant> = []
+}
+/// A land. `Rules {}` is hills and rivers with nothing on them.
+pub struct Rules {
+    /// The shape of the ground in metres above the water: `hills()`, `peaks()`, `fens()`, `moors()`, `mesas()`, or waves of your own. Empty: hills. Rivers are cut into it afterwards; they and all lakes lie at 0.
+    pub height: Vec<Wave> = []
+    pub places: Vec<PlaceRule> = []
+    pub plants: Vec<Plant> = []
+    pub things: Vec<Thing> = []
+    pub regions: Vec<Region> = []
+    pub look: Look = Look {}
+    /// 0: no rivers. 1: one about every 1.5 km.
+    pub rivers: f32 = 1.0
+    /// How many of the neighbouring places have a road between them, 0..1. The great roads are always there.
+    pub roads: f32 = 0.7
+    /// The thing that is laid for each metre of a bridge, along its own x: planks, 1 m long and at least 3.6 m wide. Without it no road crosses water.
+    pub deck: str = ""
+    /// Metres that one sees of the land, of tall plants and places, and of small plants. These change nothing in the land itself.
+    pub sight: f32 = 3000.0
+    pub tall_sight: f32 = 900.0
+    pub small_sight: f32 = 120.0
+}
+/// Why these rules cannot work, in a sentence; "" when they can.
+pub fn Rules.problem(r: Rules) -> str {
+    let names: Vec<str> = []
+    for t in r.things {
+        if names.contains(t.name) { return "two things are called '${t.name}'" }
+        names.push(t.name.clone())
+    }
+    if r.things.len() > 250 { return "at most 250 things" }
+    if r.regions.len() > 30 { return "at most 30 regions" }
+    if !r.deck.is_empty() && !names.contains(r.deck) { return "the bridges want '${r.deck}' (`deck`), which is not among the `things`" }
+    let known: Vec<str> = []
+    for p in r.places {
+        if known.contains(p.name) { return "two places are called '${p.name}'" }
+        if !(p.radius > 0.0 && p.radius <= 40.0) { return "the place '${p.name}' has a `radius` of ${p.radius} m: 1 to 40" }
+        known.push(p.name.clone())
+        for q in p.parts {
+            if !names.contains(q.thing) { return "the place '${p.name}' wants '${q.thing}', which is not among the `things`" }
+            if q.least > q.most || q.most > 200 { return "the place '${p.name}' wants ${q.least} to ${q.most} of '${q.thing}': at most 200, and `least` before `most`" }
+            if !(q.near >= 0.0 && q.near <= 60.0 && q.far <= 60.0 && q.small > 0.0 && q.large >= q.small && q.large <= 20.0) { return "the place '${p.name}' puts '${q.thing}' where or as large as it cannot be: within 60 m of the middle" }
+        }
+    }
+    let bad = wrong_waves(r.height)
+    if !bad.is_empty() { return "the `height`: $bad" }
+    for p in r.plants { if !names.contains(p.thing) { return "a plant is '${p.thing}', which is not among the `things`" } }
+    for g in r.regions {
+        bad = wrong_waves(g.height)
+        if !bad.is_empty() { return "the `height` of the region '${g.name}': $bad" }
+        for p in g.places { if !known.contains(p) { return "the region '${g.name}' names the place '$p', which is not among the `places`" } }
+        for p in g.plants { if !names.contains(p.thing) { return "a plant of the region '${g.name}' is '${p.thing}', which is not among the `things`" } }
+    }
+    if !(r.sight >= 200.0 && r.sight <= 8000.0) { return "`sight` is ${r.sight} m: 200 to 8000" }
+    if !(r.tall_sight >= 0.0 && r.tall_sight <= 3000.0 && r.small_sight >= 0.0 && r.small_sight <= 400.0) { return "`tall_sight` goes up to 3000 m and `small_sight` to 400" }
+    ""
+}
+
+/// Rolling hills with mountains here and there: up to about 250 m.
+pub fn hills() -> Vec<Wave> {
+    [Wave { form: .Level, high: 17.0 }, Wave { high: 24.0, across: 2600.0, rough: 0.5 }, Wave { form: .Ridge, high: 210.0, across: 830.0, parts: 5, rough: 0.48, patch: 2000.0 }, Wave { high: 9.0, across: 260.0, parts: 4, rough: 0.42 }]
+}
+/// Rock and snow: long ridges of 150 to 350 m, with valleys between them wide enough for a road.
+pub fn peaks() -> Vec<Wave> { [Wave { form: .Level, high: 24.0 }, Wave { form: .Ridge, high: 280.0, across: 1430.0, parts: 5, rough: 0.36, sharp: 2.0 }, Wave { high: 11.0, across: 250.0, parts: 4, rough: 0.42 }] }
+/// Low ground full of pools, hardly above the water.
+pub fn fens() -> Vec<Wave> { [Wave { form: .Level, high: 2.6 }, Wave { high: 2.4, across: 625.0, parts: 2 }, Wave { high: 2.6, across: 90.0, parts: 3, rough: 0.5 }, Wave { form: .Flat, high: 0.8, sharp: 1.3 }] }
+/// Wide bare heights, cut off by steep edges.
+pub fn moors() -> Vec<Wave> { [Wave { form: .Level, high: 20.0 }, Wave { form: .Plain, high: 34.0, across: 1100.0, at: -0.04 }, Wave { form: .Plain, high: 26.0, across: 1100.0, at: 0.27 }, Wave { high: 6.0, across: 200.0, parts: 4 }] }
+/// Table mountains and terraces, for deserts of red rock.
+pub fn mesas() -> Vec<Wave> { [Wave { form: .Level, high: 34.0 }, Wave { high: 62.0, across: 1300.0, parts: 4, rough: 0.4 }, Wave { form: .Steps, high: 19.0, sharp: 11.0 }, Wave { high: 2.5, across: 120.0, parts: 3 }] }
+/// The ground that a list of waves makes at a place, for a seed.
+pub fn height_of(waves: [Wave], s: u32, x: f32, z: f32) -> f32 {
+    let (h, patch, here): (f32, f32, f32) = (0.0, 0.0, 1.0)
+    for k in 0..waves.len() {
+        let w = waves[k]
+        if w.patch != patch {
+            patch = w.patch
+            here = if patch > 0.0 { ease(0.0, 0.5, terrain.fbm(x / patch, z / patch, s + 20, 2, 0.5)) } else { 1.0 }
+        }
+        // Where it is not, it costs nothing.
+        if here <= 0.0 { continue }
+        let own = s + 31 + k.to_u32() * 17
+        match w.form {
+            .Level => { h += w.high * here }
+            .Soft => { h += terrain.fbm(x / w.across, z / w.across, own, w.parts, w.rough) * w.high * here }
+            .Ridge => {
+                let t = terrain.ridged(x / w.across, z / w.across, own, w.parts, w.rough)
+                h += (if w.sharp == 1.0 { t } else if w.sharp == 2.0 { t * t } else { t.max(0.0).pow(w.sharp) }) * w.high * here
+            }
+            // All plains with the same `across` have the same edge, one above the other.
+            .Plain => { h += w.high * ease(w.at - 0.08, w.at + 0.08, terrain.fbm(x / w.across, z / w.across, s + 33, w.parts, w.rough)) * here }
+            .Steps => {
+                let (n, t) = ((h / w.high).floor(), h / w.high - (h / w.high).floor())
+                let edge = 0.5 / w.sharp.max(1.0)
+                h = blend(h, (n + ease(0.5 - edge, 0.5 + edge, t)) * w.high, here)
+            }
+            .Flat => { if h < w.high { h = blend(h, w.high + (h - w.high) / w.sharp.max(1.0), here) } }
+        }
+    }
+    h
+}
+/// Why a list of waves makes no ground; "" when it does.
+fn wrong_waves(waves: [Wave]) -> str {
+    if waves.len() > 12 { return "at most 12 waves" }
+    for w in waves {
+        // Written so that a number that is none is refused as well.
+        if !(w.high.abs() <= 2000.0 && w.across >= 20.0 && w.across <= 100000.0 && w.rough.abs() <= 1.0 && w.sharp >= 0.1 && w.sharp <= 20.0 && w.at.abs() <= 10.0) { return "a wave has a number that makes no ground" }
+        if w.parts < 1 || w.parts > 8 { return "a wave has ${w.parts} `parts`: 1 to 8" }
+        if !(w.patch == 0.0 || w.patch >= 100.0 && w.patch <= 100000.0) { return "a wave has a `patch` of ${w.patch} m: 0, or 100 and more" }
+        if w.form is .Steps && !(w.high >= 0.5) { return "steps are at least half a metre high" }
+    }
+    ""
+}
+fn ease(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+fn blend(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// 0..1 from a cell and a seed.
+fn chance(i: i32, j: i32, s: u32) -> f32 { (terrain.hash(i, j, s) >> 8).to_f32() * (1.0 / 16777216.0) }
+
+/// Something that stands somewhere. `thing` is its number in `Rules.things`, `cell` its own for ever.
+@derive(Copy) pub struct Stand { pub thing: u32, pub cell: i64, pub at: math.Vec3, pub yaw: f32 = 0.0, pub scale: f32 = 1.0, pub long: f32 = 1.0 }
+/// `long` stretches it along its x alone.
+pub fn Stand.matrix(s: Stand) -> math.Mat4 { math.Mat4.from_translation(s.at).mul(math.Mat4.from_rotation_y(s.yaw)).mul(math.Mat4.from_scale(v3(s.scale * s.long, s.scale, s.scale))) }
+
+/// A place while it is furnished.
+struct Yard { at: math.Vec3, turn: f32, dice: seed.Dice, cell: i64, out: Vec<Stand> = [] }
+fn Yard.put(mut y: Yard, r: Rules, p: Part) {
+    let (thing, n) = (r.number(p.thing), y.dice.between(p.least.to_i32(), p.most.to_i32()))
+    // A whole ring closes; a piece of one has something at both ends.
+    let step = p.arc / (if p.arc.abs() > 6.28 { std.num.max(n, 1) } else { std.num.max(n - 1, 1) }).to_f32()
+    for k in 0i32..n {
+        // As many throws for one that is not there, so that the others do not move.
+        let (a, d, e, f, g) = (y.dice.unit(), y.dice.unit(), y.dice.unit(), y.dice.unit(), y.dice.unit())
+        if g >= p.chance || y.out.len() >= 500 { continue }
+        let way = y.turn + p.way + (k.to_f32() + (a - 0.5) * p.loose) * step
+        let metres = blend(p.near, p.far.max(p.near), d)
+        y.out.push(Stand { thing, cell: y.cell * 1024 + y.out.len().to_i64(), at: v3(y.at.x + way.sin() * metres, y.at.y, y.at.z + way.cos() * metres), yaw: way + p.yaw + (e - 0.5) * p.sway, scale: blend(p.small, p.large, f) })
+    }
+}
+
+/// These rules as one number: everything that says where something is, and nothing that only says how it looks. A log is read with care when it is another one than before.
+pub fn Rules.mark(r: Rules) -> u64 {
+    let t: Vec<str> = ["${r.rivers} ${r.roads} ${r.deck.is_empty()}", waves_text(r.height)]
+    for p in r.places {
+        t.push("place ${p.name} ${p.share} ${p.radius} ${p.low} ${p.high} ${p.rough} ${p.seat}")
+        for q in p.parts { t.push("${q.thing} ${q.least} ${q.most} ${q.chance} ${q.near} ${q.far} ${q.way} ${q.arc} ${q.loose} ${q.yaw} ${q.sway} ${q.small} ${q.large}") }
+    }
+    for p in r.plants { t.push(p.text()) }
+    for g in r.regions {
+        t.push("region ${g.name} ${g.share} ${g.woods} ${std.text.join(g.places, ",")} ${waves_text(g.height)}")
+        for p in g.plants { t.push(p.text()) }
+    }
+    for q in r.things { t.push("${q.name} ${q.room}") }
+    let h: u64 = 0xcbf29ce484222325
+    for b in std.bytes.of_str(std.text.join(t, "\n")) { h = mixed_in(h, b) }
+    h
+}
+@overflow(wrap) fn mixed_in(h: u64, b: u8) -> u64 { (h ^ b.to_u64()) * 0x100000001b3 }
+fn Plant.text(p: Plant) -> str { "${p.thing} ${p.tall} ${p.share} ${p.woods} ${p.low} ${p.high} ${p.steep} ${p.flock} ${p.small} ${p.large}" }
+fn waves_text(waves: [Wave]) -> str { std.text.join(["${w.form} ${w.high} ${w.across} ${w.parts} ${w.rough} ${w.sharp} ${w.at} ${w.patch}" for w in waves], ";") }

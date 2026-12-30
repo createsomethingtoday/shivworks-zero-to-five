@@ -1,0 +1,88 @@
+namespace rhi
+
+// Parts of a shader that only some shaders need, told from the text. What stands between a line `//#if WORDS` and a line `//#end if` stays only where the shader
+// says one of the words, parted by blanks, outside of such parts or in one that stays. `gfx.PRELUDE` keeps the light of clear coats, hair or leaves so: a driver
+// compiles every copy of what a shader can reach, also where a material never asks for it.
+
+const IF: str = "//#if "
+const FI: str = "//#end if"
+
+/// The text without the parts it has no word for. An empty line stands for each of theirs, so that messages name the right line.
+fn wanted(wgsl: str) -> str {
+    if !wgsl.contains(IF) { return wgsl.clone() }
+    let rest = std.bytes.Bytes.with_capacity(wgsl.len())
+    // Where the words of each part begin, where they end, and where the part ends.
+    let parts: Vec<(u64, u64, u64)> = []
+    let from: u64 = 0
+    loop {
+        let open = wgsl.find_from(IF, from) ?? NOWHERE
+        if open == NOWHERE { break }
+        let line = wgsl.find_from("\n", open) ?? NOWHERE
+        if line == NOWHERE { break }
+        let shut = wgsl.find_from(FI, line) ?? NOWHERE
+        if shut == NOWHERE { break }
+        rest.push_str(wgsl[from..open])
+        parts.push((open + IF.len(), line, shut))
+        from = shut + FI.len()
+    }
+    rest.push_str(wgsl[from..wgsl.len()])
+    let said = rest.to_str() catch { std.Malformed => return wgsl.clone() }
+    // Each word once, with whether it was said, and for each part the places of its words in that list.
+    let known: Vec<(str, bool)> = []
+    let asks: Vec<Vec<u64>> = []
+    for (words, line, _) in parts {
+        let list = wgsl[words..line].clone()
+        let mine: Vec<u64> = []
+        for w in list.split(" ") {
+            if w == "" { continue }
+            let at = NOWHERE
+            for i in 0..known.len() { if known[i].0 == w { at = i } }
+            if at == NOWHERE {
+                at = known.len()
+                known.push((w.clone(), said.contains(w)))
+            }
+            mine.push(at)
+        }
+        asks.push(mine)
+    }
+    // A part that stays may say words of other parts.
+    let keep = Vec.filled(parts.len(), false)
+    loop {
+        let more = false
+        for p in 0..parts.len() {
+            if keep[p] { continue }
+            let is = false
+            for k in asks[p] { is = is || known[k].1 }
+            if !is { continue }
+            keep[p] = true
+            more = true
+            let (_, line, shut) = parts[p]
+            let text = wgsl[line..shut].clone()
+            for k in 0..known.len() { if !known[k].1 && text.contains(known[k].0) { known[k].1 = true } }
+        }
+        if !more { break }
+    }
+    let out = std.bytes.Bytes.with_capacity(wgsl.len())
+    from = 0
+    for p in 0..parts.len() {
+        let (words, line, shut) = parts[p]
+        out.push_str(wgsl[from..words - IF.len()])
+        if keep[p] { out.push_str(wgsl[line..shut]) } else { for i in line..shut { if wgsl.byte(i) == '\n' { out.push_byte('\n') } } }
+        from = shut + FI.len()
+    }
+    out.push_str(wgsl[from..wgsl.len()])
+    out.to_str() catch { std.Malformed => wgsl.clone() }
+}
+
+test "a part stays where the shader says one of its words" {
+    let t = "a\n//#if .coat Whole(\nb.coat\n//#end if\nc\n//#if .coat\nd\n//#end if\n//#if hair\ne.coat\n//#end if\n"
+    assert wanted("${t}s.coat = 1.0;") == "a\n\nb.coat\n\nc\n\nd\n\n\n\n\ns.coat = 1.0;"
+    assert wanted("${t}s = Whole(1.0);") == "a\n\nb.coat\n\nc\n\nd\n\n\n\n\ns = Whole(1.0);"
+    // A part that stays asks for others: hair for coats.
+    assert wanted("hair\n$t") == "hair\na\n\nb.coat\n\nc\n\nd\n\n\ne.coat\n\n"
+    // One that does not stay asks for nothing, not even for itself, and lines keep their numbers.
+    assert wanted(t) == "a\n\n\n\nc\n\n\n\n\n\n\n" && wanted(t).lines().len() == t.lines().len()
+}
+test "a text without such parts, or with one that does not end, stays as it is" {
+    for t in ["", "fn a() {}", "//#if a", "//#if a\nb", "//#more\nx\n//#end\n", "//#iffy\n//#end if\n"] { assert wanted(t) == t }
+}

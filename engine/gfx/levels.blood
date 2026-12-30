@@ -1,0 +1,342 @@
+namespace gfx
+
+// Levels of detail that nobody asked for. A mesh of which many triangles are drawn, because it is fine or because there are many copies of it, is read back from the
+// card, thinned out a little in each frame, and shown coarser wherever the difference is smaller than a pixel. A game notices nothing of it, but for the time it saves.
+
+/// Triangles that all copies of a mesh have together before it gets levels: about what ten more draw calls cost. Less is not worth the work.
+const LEVELS_WORTH: u64 = 30000
+/// Meshes with fewer have little to give. More than `LEVELS_MOST` are grounds and whole levels, which stand around the eye and are drawn in heaps; and thinning them out
+/// takes much memory for a while.
+const LEVELS_LEAST: u64 = 128
+const LEVELS_MOST: u64 = 60000
+/// Uploads before the first mesh is looked for: the start of a game has enough to do. While there is nothing to do, one in so many looks again.
+const LEVELS_WAIT: u64 = 60
+const LEVELS_LOOK: u64 = 16
+/// Uploads between asking for a mesh and looking at it.
+const LEVELS_READ: u32 = 5
+/// What is done in one upload, in triangles read: half a millisecond.
+const LEVELS_WORK: u64 = 16000
+/// A level is shown where what looks different on it is under a pixel, and its outline off by less than this share of one: that is where the eye looks first.
+const LEVELS_OUTLINE: f32 = 0.5
+
+/// So many different surfaces share the levels of a mesh at most. Others wait for the next round.
+const LEVELS_SHINES: u64 = 16
+
+/// Who gets the levels of a mesh: a part, with its stamp, which tells whether it is still the same, and which of the surfaces it has.
+struct Heir { part: u32, stamp: u32, shine: u64 }
+/// A mesh on its way to its levels, for all parts that have it: models that differ in their material alone. `base`: what its indices count from as they were read.
+struct Thinning { alike: u64, heirs: Vec<Heir> = [], shines: Vec<f32> = [], base: u32, count: u32, radius: f32, pictured: bool, corners: Vec<u8> = [], order: Vec<u8> = [], skin: Vec<u8> = [], read: (u32, u32, u32), waited: u32 = 0, chain: Vec<fewer.Chain> = [], made: Vec<fewer.Level> = [], laid: Vec<Coarse> = [] }
+/// A level as the card keeps it: corners, what they hang on, triangles, and those once more for shadows.
+struct Coarse { corners: Vec<u32>, skin: Vec<u32>, tri: Vec<u32>, seen: Vec<u32>, pos: Vec<f32> = [], first: Vec<u32> = [] }
+
+/// Whether a mesh may ever get levels: solid things. Holes and what grows hair keep every triangle, and so does paint, whose contour would show it.
+fn levels_suit(triangles: u64, vertices: u64, k: geo.Material, look: u32) -> bool { look == 0 && triangles >= LEVELS_LEAST && triangles <= LEVELS_MOST && vertices < 65536 && k.paint is .Off && k.skin == 0.0 && k.strands == 0.0 }
+
+/// What two meshes must have in common to get the same levels: their corners as the card keeps them, what those hang on, their triangles in order, and whether a texture lies on it.
+fn alike_of(v: [u32], idx: [u32], joints: [u32], pictured: bool) -> u64 { mixed(mixed(geo.sum_of([], v), geo.sum_of([], idx)), geo.sum_of([], joints)) ^ (if pictured { 1 } else { 0 }) }
+
+/// How many coarser meshes a model has got by itself so far, all its parts together; see `Batch.thins`.
+pub fn Batch.coarser(b: Batch, model: u32) -> u64 {
+    let n: u64 = 0
+    if model.to_u64() < b.models.len() { for p in b.models[model.to_u64()] { n += b.parts[p.to_u64()].thin.len() } }
+    n
+}
+
+/// Goes on with the mesh in work, or looks for the next.
+fn Batch.make_levels(mut b: Batch) needs { rhi.Host } {
+    b.turns += 1
+    if !b.thins || b.turns < LEVELS_WAIT { return }
+    // The first is worked on, and the next is on its way from the card meanwhile.
+    let all: Vec<Thinning> = []
+    while b.thinning.len() > 0 { all.push(b.thinning.pop() ?? { break }) }
+    let first = true
+    while all.len() > 0 {
+        let t = all.pop() ?? { break }
+        if b.further(mut t, first) { b.thinning.push(t) }
+        first = false
+    }
+    let busy = b.thinning.len() > 0
+    if b.thinning.len() < 2 && (busy || b.turns % LEVELS_LOOK == 0) && b.neediest() is .Some(p) {
+        let q = b.parts[p.to_u64()]
+        let size = if q.short { (q.count + 1) / 2 * 4 } else { q.count * 4 }
+        b.thinning.push(Thinning { alike: q.alike, base: q.base, count: q.count, radius: q.radius, pictured: q.shelf != 0, read: (rhi.read_start(q.vb, q.base.to_u64() * 32, q.words * 4), rhi.read_start(q.ib, q.from.to_u64() * 2, size.to_u64()), if q.skin.id != 0 { rhi.read_start(q.skin, 0, q.held()) } else { 0 }), corners: Vec.filled(q.words * 4, 0u8), skin: Vec.filled(q.held(), 0u8), order: Vec.filled(size.to_u64(), 0u8) })
+        let last = b.thinning.len() - 1
+        b.find_heirs(last)
+    }
+}
+/// Finds all that have the mesh in work and no levels yet, however few copies of them there are: what is made for one costs the others next to nothing.
+fn Batch.find_heirs(mut b: Batch, at: u64) {
+    for p in 0..b.parts.len() {
+        let q = b.parts[p]
+        if q.alike != b.thinning[at].alike || q.asked || q.hidden || q.stamp == 0 { continue }
+        let (stamp, shine, k) = (q.stamp, b.shine_of(q.material), 0u64)
+        while k < b.thinning[at].shines.len() && b.thinning[at].shines[k] != shine { k += 1 }
+        if k == LEVELS_SHINES { continue }
+        if k == b.thinning[at].shines.len() { b.thinning[at].shines.push(shine) }
+        b.thinning[at].heirs.push(Heir { part: p.to_u32(), stamp, shine: k })
+        b.parts[p].asked = true
+    }
+}
+/// Whether anybody still wants the levels of a mesh.
+fn Batch.has_heirs(b: Batch, t: Thinning) -> bool { t.heirs.any({ h => b.parts[h.part.to_u64()].stamp == h.stamp }) }
+/// The part with the most triangles in all its copies, among those that could have levels and have none.
+fn Batch.neediest(b: Batch) -> Option<u32> {
+    let load: Vec<u64> = Vec.filled(b.parts.len(), 0u64)
+    for l in b.lots { if l.live { for r in l.runs { load[r.part.to_u64()] += r.count.to_u64() } } }
+    let (best, most): (Option<u32>, u64) = (.None, LEVELS_WORTH - 1)
+    for p in 0..b.parts.len() {
+        let q = b.parts[p]
+        let all = load[p] * q.count.to_u64() / 3
+        // With `BONES_DRAW=0` there is no buffer to read a mesh back from.
+        if all > most && !q.asked && !q.hidden && q.stamp != 0 && q.vb.id != 0 {
+            best = .Some(p.to_u32())
+            most = all
+        }
+    }
+    best
+}
+/// One step for a mesh; without `work` it only waits for the card. False when it has all its levels, or will never have any.
+fn Batch.further(mut b: Batch, mut t: Thinning, work: bool) -> bool needs { rhi.Host } {
+    if t.chain.len() == 0 {
+        t.waited += 1
+        // After so many pictures the card is done with it, and natively always in the same one: a game played again looks the same.
+        if t.waited < LEVELS_READ { return true }
+        if t.read.0 != 0 && rhi.Host.read_poll(t.read.0, 1, mut t.corners) == 1 { t.read.0 = 0 }
+        if t.read.1 != 0 && rhi.Host.read_poll(t.read.1, 1, mut t.order) == 1 { t.read.1 = 0 }
+        if t.read.2 != 0 && rhi.Host.read_poll(t.read.2, 1, mut t.skin) == 1 { t.read.2 = 0 }
+        if t.read.0 != 0 || t.read.1 != 0 || t.read.2 != 0 { return t.waited < 600 }
+        if !b.has_heirs(t) { return false }
+        if !work { return true }
+        t.chain.push(fewer.Chain.of_all(soup_of(t.corners, t.skin, t.order, t.base, t.count, t.pictured), t.radius, t.shines))
+        // What lies in a page has to leave it for its levels.
+        if !t.heirs.any({ h => b.parts[h.part.to_u64()].page != NONE }) {
+            t.corners = []
+            t.order = []
+        }
+        t.skin = []
+        return true
+    }
+    if !b.has_heirs(t) { return false }
+    if t.chain[0].over {
+        if t.laid.len() == 0 { t.laid = [laid_out(l.soup) for l in t.made] }
+        // One in each picture. The last comes first, and the order is always the same.
+        while t.heirs.len() > 0 {
+            let h = t.heirs.pop() ?? { break }
+            if b.parts[h.part.to_u64()].stamp != h.stamp { continue }
+            b.join_levels(mut t, h)
+            break
+        }
+        return t.heirs.len() > 0
+    }
+    // A step goes at most once over the mesh, so a small one has room for several.
+    let (room, once) = (LEVELS_WORK, std.num.min(t.count.to_u64() * 3, LEVELS_WORK))
+    while room >= once && !t.chain[0].over {
+        room -= once
+        if t.chain[0].step(LEVELS_WORK) is .Some(l) { t.made.push(l) }
+    }
+    !t.chain[0].over || t.made.len() > 0
+}
+fn laid_out(s: fewer.Soup) -> Coarse { Coarse { corners: packed_soup(s), skin: s.skin.clone(), tri: s.tri.clone(), seen: by_place(s) } }
+/// Lays the levels of a mesh behind it, into the same buffers: its corners behind those it has, its triangles behind its own, once as they are and once for shadows.
+fn Batch.join_levels(mut b: Batch, mut t: Thinning, h: Heir) needs { rhi.Host } {
+    let p = h.part.to_u64()
+    if b.parts[p].page != NONE { b.move_out(p, t.corners, t.order, t.base) }
+    let q = b.parts[p]
+    let (corners, held, order, seen): (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [], [])
+    // Indices are copied four bytes at a time, two of them.
+    let behind = (q.count + 1) / 2 * 2
+    let thin: Vec<Thin> = []
+    for i in 0..t.made.len() {
+        // A shiny surface may be through with fewer.
+        let (error, shape) = (t.made[i].errors[h.shine], t.made[i].shape)
+        if error == fewer.NEVER { break }
+        // A closed thing is drawn without its far sides. The coarser mesh is only if it is closed as well.
+        let shut = false
+        if q.seamless && !q.front {
+            if t.laid[i].pos.len() == 0 {
+                t.laid[i].pos = places_in(t.laid[i].corners)
+                t.laid[i].first = geo.places_of(t.laid[i].pos, [])
+            }
+            shut = b.learn(h.part, thin.len() + 1, t.laid[i].tri, t.laid[i].pos, t.laid[i].first)
+        }
+        let l = t.laid[i]
+        thin.push(Thin { first: behind + order.len().to_u32(), base: ((q.words + corners.len()) / 8).to_u32(), count: l.tri.len().to_u32(), pixel: std.f32.max(error, shape / LEVELS_OUTLINE), texel: shape, shut })
+        for x in l.corners { corners.push(x) }
+        for x in l.skin { held.push(x) }
+        for x in l.tri { order.push(x) }
+        for x in l.seen { seen.push(x) }
+    }
+    let c = rhi.Cmd.new()
+    let vb = longer(mut c, q.vb, q.words * 4, corners, rhi.BUF_VERTEX)
+    // What a corner hangs on lies as far behind as the corner itself: one base serves both.
+    let skin = if q.skin.id != 0 { longer(mut c, q.skin, q.held(), held, rhi.BUF_VERTEX) } else { rhi.Buffer {} }
+    let ib = longer(mut c, q.ib, behind.to_u64() * 2, pack_short(order), rhi.BUF_INDEX)
+    // What had no outline of its own casts its shadow with the triangles as they are, or as the heaps sort them.
+    let outline = if q.casts { longer(mut c, if q.outline.id != 0 { q.outline } else if q.heaped { q.heap_ib } else { q.ib }, behind.to_u64() * 2, pack_short(seen), rhi.BUF_INDEX) } else { rhi.Buffer {} }
+    let _ = c.submit()
+    for x in [q.vb, q.skin, q.ib, q.outline] { if x.id != 0 { rhi.destroy_buffer(x) } }
+    b.parts[p].vb = vb
+    b.parts[p].skin = skin
+    b.parts[p].ib = ib
+    b.parts[p].outline = outline
+    b.parts[p].thin = thin
+}
+/// How many bytes say what its corners hang on: three words for each.
+fn Part.held(p: Part) -> u64 { if p.skin.id != 0 { p.words / 8 * 12 } else { 0 } }
+/// A buffer with the first `size` bytes of another, and `more` behind them.
+fn longer(mut c: rhi.Cmd, from: rhi.Buffer, size: u64, more: [u32], usage: u32) -> rhi.Buffer needs { rhi.Host } {
+    let to = rhi.buffer(size + more.len() * 4, usage | rhi.BUF_COPY_DST)
+    rhi.write_u32(to, size, more)
+    c.copy_buffer(from, 0, to, 0, size)
+    to
+}
+/// How much brighter or darker a surface gets where its normal turns: a highlight is as wide as the square of the roughness, and as bright as what is thrown back.
+fn Batch.shine_of(b: Batch, material: u32) -> f32 {
+    let o = material.to_u64() * 20
+    let (rough, metal, coat) = (std.f32.max(b.materials[o + 4], 0.1), b.materials[o + 5], b.materials[o + 6])
+    1.0 + 2.0 * (0.04 + 0.96 * metal) / (rough * rough) + coat * 4.0
+}
+fn word(b: [u8], i: u64) -> u32 { b[i * 4].to_u32() | b[i * 4 + 1].to_u32() << 8 | b[i * 4 + 2].to_u32() << 16 | b[i * 4 + 3].to_u32() << 24 }
+fn unpacked(w: u32) -> (f32, f32) { (std.f16.from_bits((w & 0xffff).to_u16()).to_f32(), std.f16.from_bits((w >> 16).to_u16()).to_f32()) }
+fn unsnorm(x: u32) -> f32 { (if x >= 0x8000 { 0.0 - (0x10000 - x).to_f32() } else { x.to_f32() }) / 32767.0 }
+/// The normal that `fold` packed.
+fn unfolded(w: u32) -> math.Vec3 {
+    let (x, y) = (unsnorm(w & 0xffff), unsnorm(w >> 16))
+    let z = 1.0 - x.abs() - y.abs()
+    if z >= 0.0 { math.Vec3.new(x, y, z).normalize_or_zero() } else { math.Vec3.new((1.0 - y.abs()) * std.f32.copysign(1.0, x), (1.0 - x.abs()) * std.f32.copysign(1.0, y), z).normalize_or_zero() }
+}
+/// A mesh as the card keeps it, ready to be thinned out. Where on a texture its corners lie matters only if there is one: without, a round thing has no seam. The indices count from `base`.
+fn soup_of(corners: [u8], skin: [u8], order: [u8], base: u32, count: u32, pictured: bool) -> fewer.Soup {
+    let n = corners.len() / 32
+    let held = [word(skin, i) for i in 0..skin.len() / 4]
+    let stands = geo.places_of([std.f32.from_bits(word(corners, i / 3 * 8 + i % 3)) for i in 0..n * 3], held)
+    let place: Vec<u32> = Vec.filled(n, 0u32)
+    let first: Vec<u32> = []
+    for i in 0..n {
+        if stands[i] == i.to_u32() {
+            place[i] = first.len().to_u32()
+            first.push(i.to_u32())
+        } else { place[i] = place[stands[i].to_u64()] }
+    }
+    let keys: Vec<u32> = Vec.filled(n * 6, 0u32)
+    for i in 0..n {
+        keys[i * 6] = place[i]
+        for k in 0..5u64 { keys[i * 6 + 1 + k] = if !pictured && (k == 1 || k == 2) { 0 } else { word(corners, i * 8 + 3 + k) } }
+    }
+    let (wedge, from) = fewer.weld(n, 6, keys)
+    let s = fewer.Soup { locked: Vec.filled(first.len(), false), pos: Vec.with_capacity(first.len() * 3), attr: Vec.with_capacity(from.len() * fewer.ATTRS) }
+    for i in first { for k in 0..3u64 { s.pos.push(std.f32.from_bits(word(corners, i.to_u64() * 8 + k))) } }
+    for i in from {
+        let o = i.to_u64() * 8
+        s.wpos.push(place[i.to_u64()])
+        s.src.push(i)
+        if held.len() > 0 { for k in 0..3u64 { s.skin.push(held[i.to_u64() * 3 + k]) } }
+        let d = unfolded(word(corners, o + 3))
+        let (c, e) = (unpacked(word(corners, o + 6)), unpacked(word(corners, o + 7)))
+        for x in [d.x, d.y, d.z, c.0, c.1, e.0, e.1, if pictured { std.f32.from_bits(word(corners, o + 4)) } else { 0.0 }, if pictured { std.f32.from_bits(word(corners, o + 5)) } else { 0.0 }] { s.attr.push(x) }
+    }
+    for i in 0..count.to_u64() { s.tri.push(wedge[(order[i * 2].to_u32() | order[i * 2 + 1].to_u32() << 8).to_u64() - base.to_u64()]) }
+    s
+}
+/// The triangles of a soup with one corner for each place, whatever it looks like there: a shadow needs no more.
+fn by_place(s: fewer.Soup) -> Vec<u32> {
+    let first: Vec<u32> = Vec.filled(s.locked.len(), NONE)
+    for w in 0..s.wpos.len() { let p = s.wpos[w].to_u64(); if first[p] == NONE { first[p] = w.to_u32() } }
+    [first[s.wpos[w.to_u64()].to_u64()] for w in s.tri]
+}
+/// The places alone of corners as the card keeps them.
+fn places_in(v: [u32]) -> Vec<f32> { [std.f32.from_bits(v[i / 3 * 8 + i % 3]) for i in 0..v.len() / 8 * 3] }
+/// The corners of a soup as the card keeps them.
+fn packed_soup(s: fewer.Soup) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(s.wpos.len() * 8)
+    for w in 0..s.wpos.len() {
+        let (p, a) = (s.wpos[w].to_u64() * 3, w * fewer.ATTRS)
+        for k in 0..3u64 { v.push(s.pos[p + k].to_bits()) }
+        v.push(fold(math.Vec3.new(s.attr[a], s.attr[a + 1], s.attr[a + 2])))
+        v.push(s.attr[a + 7].to_bits())
+        v.push(s.attr[a + 8].to_bits())
+        v.push(half2(s.attr[a + 3], s.attr[a + 4]))
+        v.push(half2(s.attr[a + 5], s.attr[a + 6]))
+    }
+    v
+}
+
+/// The levels that a mesh of a plain material gets by itself, first for a dull one and then for one that shines, places and triangles alone. For tools that judge them.
+pub fn levels_of(m: geo.Mesh) -> Vec<geo.Mesh> {
+    let out: Vec<geo.Mesh> = []
+    if m.idx.len() == 0 || !levels_suit(m.triangle_count(), m.vertex_count(), geo.Material {}, 0) { return out }
+    let v = vertex_words(m)
+    if !geo.seamless(m.idx, geo.places_of(m.pos, [])) { return out }
+    let box = m.bounds()
+    let centre = box.min.add(box.max).scale(0.5)
+    let radius: f32 = 0.0
+    for i in 0..m.vertex_count() { radius = std.f32.max(radius, m.at(i).distance(centre)) }
+    let (corners, order): (Vec<u8>, Vec<u8>) = ([], [])
+    for w in v { for k in 0..4u32 { corners.push(((w >> (k * 8)) & 255).to_u8()) } }
+    for i in m.idx { for k in 0..2u32 { order.push(((i >> (k * 8)) & 255).to_u8()) } }
+    for shine in [0.0f32, 1.0f32] {
+        let c = fewer.Chain.of(soup_of(corners, [], order, 0, m.idx.len().to_u32(), false), radius, shine)
+        while !c.over { if c.step(LEVELS_WORK) is .Some(l) {
+            let w = packed_soup(l.soup)
+            let g = geo.Mesh { name: "a level of ${m.name}" }
+            for i in 0..w.len() / 8 { let _ = g.add(math.Vec3.new(std.f32.from_bits(w[i * 8]), std.f32.from_bits(w[i * 8 + 1]), std.f32.from_bits(w[i * 8 + 2])), math.Vec3.Y, 0.0, 0.0) }
+            g.idx = l.soup.tri.clone()
+            out.push(g)
+        } }
+    }
+    out
+}
+test "a mesh comes back from the card's own form as it was" {
+    let m = geo.sphere(2.0, 16)
+    for i in 0..m.vertex_count() { for x in [m.at(i).x.abs() * 0.4, 0.5, 0.25, 1.0] { m.color.push(x) } }
+    let words = vertex_words(m)
+    let corners: Vec<u8> = []
+    for w in words { for k in 0..4u32 { corners.push(((w >> (k * 8)) & 255).to_u8()) } }
+    let order: Vec<u8> = []
+    for i in m.idx { for k in 0..2u32 { order.push(((i >> (k * 8)) & 255).to_u8()) } }
+    let s = soup_of(corners, [], order, 0, m.idx.len().to_u32(), true)
+    let back = packed_soup(s)
+    let seen = by_place(s)
+    for i in 0..s.tri.len() { assert s.wpos[seen[i].to_u64()] == s.wpos[s.tri[i].to_u64()] && seen[i] <= s.tri[i] }
+    // Without a texture there is no seam, and every place has one corner.
+    let bare = soup_of(corners, [], order, 0, m.idx.len().to_u32(), false)
+    assert bare.wpos.len() < s.wpos.len() && bare.tri.len() == s.tri.len()
+    // The seam is one line of places, each with two corners of its own.
+    assert s.locked.len() < m.vertex_count() && s.tri.len() == m.idx.len()
+    for i in 0..m.idx.len() {
+        let (a, b) = (m.idx[i].to_u64() * 8, s.tri[i].to_u64() * 8)
+        for k in 0..3u64 { assert (std.f32.from_bits(words[a + k]) - std.f32.from_bits(back[b + k])).abs() < 0.00001 }
+        assert unfolded(words[a + 3]).distance(unfolded(back[b + 3])) < 0.0002
+        for k in 4..8u64 { assert words[a + k] == back[b + k] }
+    }
+}
+test "a closed thing stays closed in every level" {
+    // A ball, whose seam closes a hair beside itself, and a ring.
+    let ring = geo.Mesh {}
+    for i in 0..48u32 { for k in 0..24u32 {
+        let (a, c) = (i.to_f32() * 0.1308997, k.to_f32() * 0.2617994)
+        let n = math.Vec3.new(a.cos() * c.cos(), c.sin(), a.sin() * c.cos())
+        let _ = ring.add(math.Vec3.new(a.cos(), 0.0, a.sin()).add(n.scale(0.4)), n, 0.0, 0.0)
+        let (x, z) = ((i + 1) % 48 * 24, (k + 1) % 24)
+        ring.tri(i * 24 + k, i * 24 + z, x + z)
+        ring.tri(i * 24 + k, x + z, x + k)
+    } }
+    for m in [geo.sphere(1.0, 48), ring] {
+        assert leaves_out(m)
+        let (corners, order): (Vec<u8>, Vec<u8>) = ([], [])
+        for w in vertex_words(m) { for k in 0..4u32 { corners.push(((w >> (k * 8)) & 255).to_u8()) } }
+        for i in m.idx { for k in 0..2u32 { order.push(((i >> (k * 8)) & 255).to_u8()) } }
+        let c = fewer.Chain.of(soup_of(corners, [], order, 0, m.idx.len().to_u32(), false), 1.4, 1.0)
+        let n: u32 = 0
+        while !c.over { if c.step(LEVELS_WORK) is .Some(l) {
+            assert leaves_out(geo.Mesh { pos: places_in(packed_soup(l.soup)), idx: l.soup.tri.clone() })
+            n += 1
+        } }
+        assert n >= 3
+    }
+}
+test "small, open and painted things keep every triangle" {
+    let k = geo.Material {}
+    assert levels_suit(500, 300, k, 0) && !levels_suit(12, 24, k, 0) && !levels_suit(500, 300, k, 1) && !levels_suit(200000, 60000, k, 0)
+    assert !levels_suit(500, 300, geo.Material { skin: 1.0 }, 0)
+}

@@ -1,0 +1,15 @@
+style two-tints version=1
+about Little but tone: near things in one tint, far things in another, and the air between them.
+for 3d
+needs shader
+
+ground=#e9b48a paper=#fbeedd ink=#1d2440 main=#e2693f second=#2c4a6e accent=#ffd08a light=#ffe3bd dark=#1d2440
+normals=smooth pattern=0 steps=0 line=0
+
+# in a running game
+own near=#1a2342 what near things are tinted with
+own far=#f0a878 what far things turn into
+own high=#4f7fa8 the sky above
+own depth=90 5 5000 metres after which half of the near tint is gone
+own tint=0.72 0 1 how much of a thing's own colour gives way
+game shader=two-tints calm=200 soft=0.9 warm=#ffd2a4 cool=#5a6796 rim=0.5 air=0.5

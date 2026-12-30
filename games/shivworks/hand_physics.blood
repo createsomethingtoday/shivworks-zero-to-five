@@ -1,0 +1,770 @@
+/// Pure-Blood geometry-derived anatomical 15-bone phalangeal MMA / wrestling hand solver
+/// and non-penetrating paired grapple socket solver for SHIVWORKS // ZERO-TO-FIVE.
+///
+/// Unlike hardcoded world-axis finger curls (which invert or splay adopted MPFB2/Mixamo
+/// T-pose hands whose bind palms face -Y instead of inward), `shape_mma_hand` derives each
+/// rig's exact intrinsic hand coordinate basis `(along, across, palm_in)` from its own rest
+/// knuckle geometry and mathematically verifies the flexion sign per joint. Every finger on
+/// every rig (procedural Bones, MPFB2 `game_engine`, Mixamo, `rock_sparring.glb`) is
+/// guaranteed to curl inward toward the palmar surface.
+namespace shivworks
+
+/// Authentic close-quarters MMA, wrestling, and ShivWorks hand conformations.
+@derive(Copy, Eq)
+pub enum HandShape {
+    /// Natural physiological resting cascade (index -> pinky progressively more flexed).
+    Relaxed
+    /// ShivWorks open-palm Fence: fingers gently together, thumb tucked beside index.
+    Fence
+    /// Tight UFC/boxing fist: deep MCP/PIP/DIP flexion with thumb opposed across index/middle.
+    Fist
+    /// Wrestling / ShivWorks thumb-less C-clamp monkey-grip for 2-on-1 wrist/tricep control.
+    CClamp
+    /// High thumbs-forward pistol grip (Retention #2): index extended along frame, 3 fingers locked.
+    WeaponGrip
+    /// Tight hammer-fist blade grip with thumb clamped over index knuckle.
+    BladeGrip
+    /// Flat posted palm for Modified Turkish Get-Up asphalt base.
+    OpenPost
+}
+
+/// Intrinsic anatomical basis of one hand in rest-pose model space.
+@derive(Copy)
+struct HandBasis {
+    along: math.Vec3
+    radial: math.Vec3
+    palm_in: math.Vec3
+    flex_axis: math.Vec3
+    adduct_axis: math.Vec3
+}
+
+/// Safe minimal-arc rotation between two directions; returns identity on degenerate inputs.
+priv fn safe_arc(from: math.Vec3, to: math.Vec3) -> math.Quat {
+    let a = from.normalize_or_zero()
+    let b = to.normalize_or_zero()
+    if a.length_sq() < 0.5 || b.length_sq() < 0.5 {
+        return math.Quat.IDENTITY
+    }
+    anim.unit(math.Quat.from_rotation_arc(a, b))
+}
+
+/// Derives the exact intrinsic anatomical basis `(along, radial, palm_in)` of `side`
+/// (0 = left, 1 = right) directly from `r.rest` joint geometry in rest-pose model space.
+priv fn derive_hand_basis(r: anim.Rig, side: u64, hand_i: u64, dw: [anim.Xf; 15], has: [bool; 15]) -> HandBasis {
+    let p_hand = r.at(r.rest, hand_i).p
+    let fore_idx = r.of(anim.FORE + (side * 8).to_u32())
+
+    // 1. `along`: finger extension axis (middle MCP -> middle PIP, with clean fallbacks).
+    let raw_along = if has[6] && has[7] {
+        dw[7].p.sub(dw[6].p)
+    } else if has[3] && has[4] {
+        dw[4].p.sub(dw[3].p)
+    } else if has[6] {
+        dw[6].p.sub(p_hand)
+    } else if fore_idx >= 0 {
+        p_hand.sub(r.at(r.rest, fore_idx.to_u64()).p)
+    } else {
+        math.Vec3.NEG_Y
+    }
+    let along = if raw_along.length_sq() > 1.0e-8 {
+        raw_along.normalize_or_zero()
+    } else {
+        math.Vec3.NEG_Y
+    }
+
+    // 2. `across`: radial-to-ulnar knuckle axis (index MCP -> pinky MCP), orthogonalized against `along`.
+    let raw_across = if has[3] && has[12] {
+        dw[12].p.sub(dw[3].p)
+    } else if has[3] && has[9] {
+        dw[9].p.sub(dw[3].p)
+    } else if has[3] && has[6] {
+        dw[6].p.sub(dw[3].p)
+    } else if has[0] && has[6] {
+        dw[6].p.sub(dw[0].p)
+    } else {
+        math.Vec3.Z
+    }
+    let orth_across = raw_across.sub(along.scale(raw_across.dot(along)))
+    let across = if orth_across.length_sq() > 1.0e-8 {
+        orth_across.normalize_or_zero()
+    } else {
+        let ref_v = if along.z.abs() < 0.85 { math.Vec3.Z } else { math.Vec3.X }
+        ref_v.sub(along.scale(ref_v.dot(along))).normalize_or_zero()
+    }
+
+    // 3. `palm_in`: SO(3)-invariant chirality law for right-handed 3D human hands:
+    //    Left hand  (side 0): across x along points strictly into the palmar surface.
+    //    Right hand (side 1): along x across points strictly into the palmar surface.
+    let palm_in = if side == 0 {
+        across.cross(along).normalize_or_zero()
+    } else {
+        along.cross(across).normalize_or_zero()
+    }
+    let radial = across.neg()
+    // Positive flexion axis satisfies (flex_axis x along) == +palm_in for both hands.
+    let flex_axis = along.cross(palm_in).normalize_or_zero()
+    // Positive adduction axis satisfies (adduct_axis x along) == +radial for both hands.
+    let adduct_axis = along.cross(radial).normalize_or_zero()
+
+    HandBasis { along, radial, palm_in, flex_axis, adduct_axis }
+}
+
+/// Applies an anatomical 15-bone MMA / wrestling hand conformation to `side` (0 = left, 1 = right)
+/// on ANY humanoid rig, updating `pose` and refreshing forward kinematics in `world`.
+pub fn shape_mma_hand(r: anim.Rig, mut pose: [anim.Xf], mut world: [anim.Xf], side: u64, shape: HandShape) {
+    if side >= 2 { return }
+    let hand_raw = r.of(anim.HAND + (side * 8).to_u32())
+    if hand_raw < 0 { return }
+    let hand_i = hand_raw.to_u64()
+    if hand_i >= pose.len() || hand_i >= world.len() { return }
+
+    // Cache rest-pose model-space transforms of all present digits (zero heap allocations).
+    let dw: [anim.Xf; 15] = [anim.Xf {}; 15]
+    let has: [bool; 15] = [false; 15]
+    let any_digit = false
+    for k in 0..15u64 {
+        let j = r.digits[side][k]
+        if j >= 0 && j.to_u64() < r.len() {
+            dw[k] = r.at(r.rest, j.to_u64())
+            has[k] = true
+            any_digit = true
+        }
+    }
+    if !any_digit { return }
+
+    // Guard against mocap translation/scale channels (e.g. Mixamo `fight_idle.glb`,
+    // `muay_thai_combo.glb`) inflating hands or stretching phalanges into 30 cm "salad fingers":
+    // restore hand uniform scale and every hand-subtree / digit joint's rest `p` and `s` BEFORE FK.
+    if hand_i < r.rest.len() {
+        pose[hand_i].s = r.rest[hand_i].s
+    }
+    for u in (hand_i + 1)..pose.len() {
+        if u >= r.rest.len() || u >= r.parent.len() { break }
+        let p = r.parent[u]
+        let steps: u64 = 0
+        while p >= 0 && steps < 16 {
+            if p.to_u64() == hand_i {
+                pose[u].p = r.rest[u].p
+                pose[u].s = r.rest[u].s
+                break
+            }
+            p = r.parent[p.to_u64()]
+            steps += 1
+        }
+    }
+    for k in 0..15u64 {
+        if !has[k] { continue }
+        let ju = r.digits[side][k].to_u64()
+        if ju < pose.len() && ju < r.rest.len() {
+            pose[ju].p = r.rest[ju].p
+            pose[ju].s = r.rest[ju].s
+        }
+    }
+
+    let basis = derive_hand_basis(r, side, hand_i, dw, has)
+    let hand_rest_q = r.at(r.rest, hand_i).q
+
+    // Author authentic per-finger [index, middle, ring, pinky] flexion angles (degrees)
+    // and knuckle adduction/splay (+ = toward radial/index, - = toward ulnar/pinky).
+    let (mcp_deg, pip_deg, dip_deg, add_deg): ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) = match shape {
+        .Relaxed => (
+            [26.0, 32.0, 40.0, 48.0],
+            [32.0, 38.0, 44.0, 50.0],
+            [20.0, 24.0, 28.0, 32.0],
+            [-4.0, 0.0, 3.2, 6.2],
+        )
+        .Fence => (
+            [14.0, 17.0, 20.0, 24.0],
+            [18.0, 21.0, 24.0, 28.0],
+            [10.0, 12.0, 14.0, 16.0],
+            [-4.0, 0.0, 3.5, 6.5],
+        )
+        .Fist => (
+            [94.0, 98.0, 100.0, 102.0],
+            [110.0, 114.0, 114.0, 110.0],
+            [78.0, 82.0, 80.0, 76.0],
+            [-5.0, 0.0, 4.5, 8.5],
+        )
+        .CClamp => (
+            [54.0, 58.0, 62.0, 66.0],
+            [64.0, 68.0, 70.0, 72.0],
+            [40.0, 44.0, 46.0, 48.0],
+            [-3.0, 0.0, 3.0, 6.0],
+        )
+        .WeaponGrip => (
+            // Authentic high thumbs-forward combat pistol grip for a 28 mm x 44 mm double-stack
+            // 9mm grip (`tool_r2.txt`): index extended straight forward along the right (+X) outer
+            // frame wall above the trigger guard (zero dust-cover clipping), middle/ring/pinky
+            // wrapped snugly around the -18 deg raked frontstrap & left stipple panel.
+            [-7.5, 64.0, 68.0, 72.0],
+            [-3.0, 86.0, 90.0, 92.0],
+            [0.0, 58.0, 62.0, 64.0],
+            [2.0, 0.0, 2.5, 5.5],
+        )
+        .BladeGrip => (
+            // Tight 4-finger cylindrical wrap calibrated for `knife.txt`'s 15.6 mm x 24 mm G10
+            // handle: proximal phalanges frame the outer flat, middle phalanges cross the +Z
+            // finger-groove front, and distal phalanges curl firmly into the palm against the
+            // inner flat so EVERY finger (index, middle, ring, pinky) tightly grips the handle.
+            [76.0, 80.0, 84.0, 88.0],
+            [94.0, 98.0, 100.0, 102.0],
+            [74.0, 78.0, 80.0, 82.0],
+            [-3.0, 0.0, 2.5, 5.5],
+        )
+        .OpenPost => (
+            [-10.0, -10.0, -10.0, -10.0],
+            [8.0, 8.0, 8.0, 8.0],
+            [6.0, 6.0, 6.0, 6.0],
+            [4.0, 0.0, -3.5, -7.0],
+        )
+    }
+
+    // Simplified single-finger crowd rig fallback (only middle finger joints present).
+    if !has[3] {
+        if has[6] {
+            let j0 = r.digits[side][6].to_u64()
+            let p0 = r.parent[j0]
+            let p0_rest_q = if p0 >= 0 { r.at(r.rest, p0.to_u64()).q } else { hand_rest_q }
+            let v0 = if has[7] { dw[7].p.sub(dw[6].p) } else { basis.along }
+            let ax0 = if basis.flex_axis.cross(v0).dot(basis.palm_in) >= 0.0 { basis.flex_axis } else { basis.flex_axis.neg() }
+            let r0 = math.Quat.from_axis_angle(ax0, anim.deg(mcp_deg[1]))
+            pose[j0].q = anim.unit(p0_rest_q.conjugate().mul(r0).mul(dw[6].q))
+        }
+        if has[7] {
+            let j1 = r.digits[side][7].to_u64()
+            let p1 = r.parent[j1]
+            let p1_rest_q = if p1 >= 0 { r.at(r.rest, p1.to_u64()).q } else { hand_rest_q }
+            let v1 = if has[8] { dw[8].p.sub(dw[7].p) } else { basis.along }
+            let ax1 = if basis.flex_axis.cross(v1).dot(basis.palm_in) >= 0.0 { basis.flex_axis } else { basis.flex_axis.neg() }
+            let r1 = math.Quat.from_axis_angle(ax1, anim.deg(pip_deg[1]))
+            pose[j1].q = anim.unit(p1_rest_q.conjugate().mul(r1).mul(dw[7].q))
+        }
+    } else {
+        // Full 4-finger phalangeal solver (index=0, middle=1, ring=2, pinky=3).
+        for f in 0..4u64 {
+            let k0 = 3u64 + f * 3u64
+            let k1 = k0 + 1u64
+            let k2 = k0 + 2u64
+            let angles: [f32; 3] = [mcp_deg[f], pip_deg[f], dip_deg[f]]
+            let ks: [u64; 3] = [k0, k1, k2]
+
+            for seg in 0..3u64 {
+                let k = ks[seg]
+                if !has[k] { continue }
+                let j = r.digits[side][k].to_u64()
+                let p = r.parent[j]
+                let p_rest_q = if p >= 0 { r.at(r.rest, p.to_u64()).q } else { hand_rest_q }
+
+                // Determine this phalanx's rest bone direction to mathematically verify inward curl.
+                let v_child = if seg == 0 && has[k1] {
+                    dw[k1].p.sub(dw[k0].p)
+                } else if seg == 1 && has[k2] {
+                    dw[k2].p.sub(dw[k1].p)
+                } else if seg == 2 && has[k1] {
+                    dw[k2].p.sub(dw[k1].p)
+                } else {
+                    basis.along
+                }
+                let v_dir = if v_child.length_sq() > 1.0e-8 { v_child.normalize_or_zero() } else { basis.along }
+                let ax = if basis.flex_axis.cross(v_dir).dot(basis.palm_in) >= 0.0 {
+                    basis.flex_axis
+                } else {
+                    basis.flex_axis.neg()
+                }
+                let r_flex = math.Quat.from_axis_angle(ax, anim.deg(angles[seg]))
+                let r_tot = if seg == 0 {
+                    let r_add = math.Quat.from_axis_angle(basis.adduct_axis, anim.deg(add_deg[f]))
+                    anim.unit(r_flex.mul(r_add))
+                } else {
+                    r_flex
+                }
+                // Express rotation relative to parent's rest frame so live hand orientation carries it cleanly.
+                pose[j].q = anim.unit(p_rest_q.conjugate().mul(r_tot).mul(dw[k].q))
+            }
+        }
+    }
+
+    // Anatomical 3-joint thumb opposition solver in this rig's intrinsic `(along, radial, palm_in)` frame.
+    let (t0_dir, t1_dir, t2_dir): (math.Vec3, math.Vec3, math.Vec3) = match shape {
+        .Relaxed => (
+            math.Vec3.new(0.82, 0.18, 0.54),
+            math.Vec3.new(0.84, 0.06, 0.54),
+            math.Vec3.new(0.80, -0.08, 0.59),
+        )
+        .Fence => (
+            math.Vec3.new(0.88, 0.32, 0.35),
+            math.Vec3.new(0.95, 0.16, 0.26),
+            math.Vec3.new(0.97, 0.06, 0.22),
+        )
+        .Fist => (
+            // Opposed palmar abduction (CMC clears radial index side) -> wraps across front of
+            // curled index/middle phalanges -> distal pad locks squarely onto middle finger.
+            math.Vec3.new(0.62, 0.12, 0.77),
+            math.Vec3.new(0.32, -0.76, 0.56),
+            math.Vec3.new(-0.28, -0.92, 0.26),
+        )
+        .CClamp => (
+            math.Vec3.new(0.88, 0.12, 0.46),
+            math.Vec3.new(0.86, -0.10, 0.50),
+            math.Vec3.new(0.74, -0.36, 0.56),
+        )
+        .WeaponGrip => (
+            // High thumbs-forward combat pistol grip: CMC abducts palmarly onto the left (-X) side
+            // of the pistol backstrap/beavertail, MCP drives forward flush along the left frame
+            // thumb ledge, and IP hugs straight forward parallel to the slide (zero outward flare).
+            math.Vec3.new(0.80, 0.16, 0.56),
+            math.Vec3.new(0.99, 0.08, 0.06),
+            math.Vec3.new(0.995, 0.04, -0.02),
+        )
+        .BladeGrip => (
+            // Fallback forward Saber Grip thumb brace (overridden by live geometric spine-contact
+            // solver below so the thumb always seats flush along the top handle spine / bolster
+            // right above the curled index finger with zero outward splay).
+            math.Vec3.new(0.82, 0.42, 0.38),
+            math.Vec3.new(0.88, 0.20, 0.42),
+            math.Vec3.new(0.82, -0.05, 0.56),
+        )
+        .OpenPost => (
+            math.Vec3.new(0.52, 0.84, 0.14),
+            math.Vec3.new(0.46, 0.88, 0.04),
+            math.Vec3.new(0.42, 0.90, -0.04),
+        )
+    }
+
+    let thumb_targets: [math.Vec3; 3] = [
+        basis.along.scale(t0_dir.x).add(basis.radial.scale(t0_dir.y)).add(basis.palm_in.scale(t0_dir.z)).normalize_or_zero(),
+        basis.along.scale(t1_dir.x).add(basis.radial.scale(t1_dir.y)).add(basis.palm_in.scale(t1_dir.z)).normalize_or_zero(),
+        basis.along.scale(t2_dir.x).add(basis.radial.scale(t2_dir.y)).add(basis.palm_in.scale(t2_dir.z)).normalize_or_zero(),
+    ]
+
+    // Refresh 4-finger FK first so BOTH `.Fist` and `.BladeGrip` solve exact live geometric
+    // thumb contact directly against the posed `index_mcp` / `index_pip` / `middle_pip` phalanges
+    // in rest-hand space (eliminating any hitchhiker outward splay on every humanoid rig).
+    if (shape is .BladeGrip | .Fist) && has[0] && has[1] && has[3] && has[4] && has[7] {
+        anim.refresh(r, pose, mut world, hand_i)
+        for _pass in 0..3u64 {
+            for k in 3..15u64 {
+                let j = r.digits[side][k]
+                if j < 0 { continue }
+                let ju = j.to_u64()
+                if ju >= pose.len() || ju >= world.len() { continue }
+                let p = r.parent[ju]
+                if p >= 0 && p.to_u64() < world.len() {
+                    world[ju] = world[p.to_u64()].mul(pose[ju])
+                }
+            }
+        }
+        let hand_rest_xf = r.at(r.rest, hand_i)
+        let hand_live_xf = world[hand_i]
+        let q_to_rest = anim.unit(hand_rest_xf.q.mul(hand_live_xf.q.conjugate()))
+        let p_cmc = dw[0].p
+        let p_idx_mcp = hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][3].to_u64()].p.sub(hand_live_xf.p)))
+        let p_idx_pip = hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][4].to_u64()].p.sub(hand_live_xf.p)))
+        let p_mid_pip = hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][7].to_u64()].p.sub(hand_live_xf.p)))
+        let p_ring_pip = if has[10] {
+            hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][10].to_u64()].p.sub(hand_live_xf.p)))
+        } else {
+            p_mid_pip.sub(basis.radial.scale(0.018))
+        }
+        // For `.BladeGrip` (4-finger enclosed Saber Grip, `ref.webp`): compute the exact 4-finger
+        // handle axis (`c_pnk -> c_idx`) in rest-hand space so the thumb presses FLUSH onto the
+        // upper handle spine / bolster ramp (`c_idx + radial - bz`) with zero gap or blade clipping.
+        let (goal0, goal1, goal2) = if shape is .BladeGrip {
+            let p_hand_r = hand_rest_xf.p
+            let p_idx_dip = if has[5] {
+                hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][5].to_u64()].p.sub(hand_live_xf.p)))
+            } else { p_idx_pip }
+            let p_pnk_mcp = if has[12] {
+                hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][12].to_u64()].p.sub(hand_live_xf.p)))
+            } else { p_idx_mcp.sub(basis.radial.scale(0.062)) }
+            let p_pnk_pip = if has[13] {
+                hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][13].to_u64()].p.sub(hand_live_xf.p)))
+            } else { p_mid_pip.sub(basis.radial.scale(0.045)) }
+            let p_pnk_dip = if has[14] {
+                hand_rest_xf.p.add(q_to_rest.mul_vec3(world[r.digits[side][14].to_u64()].p.sub(hand_live_xf.p)))
+            } else { p_pnk_pip }
+            let palm_i = p_hand_r.lerp(p_idx_mcp, 0.68)
+            let palm_p = p_hand_r.lerp(p_pnk_mcp, 0.62)
+            let c_idx = palm_i.add(p_idx_mcp).add(p_idx_pip).add(p_idx_dip).scale(0.25)
+            let c_pnk = palm_p.add(p_pnk_mcp).add(p_pnk_pip).add(p_pnk_dip).scale(0.25)
+            let by_r = c_idx.sub(c_pnk).normalize_or_zero()
+            let fwd_r = p_idx_pip.sub(palm_i)
+            let bz_r = fwd_r.sub(by_r.scale(fwd_r.dot(by_r))).normalize_or_zero()
+            // Thumb clamps FLUSH onto the upper handle / index-knuckle shoulder right below the
+            // bolster (`g1`/`g2` hug the handle & index pad tightly with zero upward-pointing tip).
+            let g0 = c_idx.sub(by_r.scale(0.008)).sub(bz_r.scale(0.012)).add(basis.palm_in.scale(0.012))
+            let g1 = c_idx.add(by_r.scale(0.010)).sub(bz_r.scale(0.006)).add(basis.palm_in.scale(0.008))
+            let g2 = c_idx.add(by_r.scale(0.016)).add(bz_r.scale(0.008)).add(basis.palm_in.scale(0.006))
+            (g0, g1, g2)
+        } else {
+            (
+                p_idx_pip.add(basis.radial.scale(0.006)).add(basis.along.scale(0.012)),
+                p_idx_pip.lerp(p_mid_pip, 0.55).add(basis.along.scale(0.015)).add(basis.palm_in.scale(0.008)),
+                p_mid_pip.lerp(p_ring_pip, 0.45).add(basis.along.scale(0.010)).add(basis.palm_in.scale(0.006)),
+            )
+        }
+        let d0 = goal0.sub(p_cmc).normalize_or_zero()
+        if d0.length_sq() > 0.5 {
+            let len0 = dw[1].p.distance(dw[0].p).max(0.028)
+            let p_mcp = p_cmc.add(d0.scale(len0))
+            let d1 = goal1.sub(p_mcp).normalize_or_zero()
+            if d1.length_sq() > 0.5 {
+                let len1 = if has[2] { dw[2].p.distance(dw[1].p).max(0.022) } else { 0.028 }
+                let p_ip = p_mcp.add(d1.scale(len1))
+                let d2 = goal2.sub(p_ip).normalize_or_zero()
+                thumb_targets[0] = d0
+                thumb_targets[1] = d1
+                if d2.length_sq() > 0.5 {
+                    thumb_targets[2] = d2
+                }
+            }
+        }
+    }
+
+    if has[0] {
+        let v0_rest = if has[1] {
+            dw[1].p.sub(dw[0].p).normalize_or_zero()
+        } else {
+            basis.along.scale(0.68).add(basis.radial.scale(0.66)).add(basis.palm_in.scale(0.32)).normalize_or_zero()
+        }
+        let v1_rest = if has[1] && has[2] {
+            dw[2].p.sub(dw[1].p).normalize_or_zero()
+        } else {
+            v0_rest
+        }
+        let v2_rest = v1_rest
+
+        let j0 = r.digits[side][0].to_u64()
+        let p0 = r.parent[j0]
+        let p0_rest_q = if p0 >= 0 { r.at(r.rest, p0.to_u64()).q } else { hand_rest_q }
+        let r0 = safe_arc(v0_rest, thumb_targets[0])
+        let q0_new = anim.unit(r0.mul(dw[0].q))
+        pose[j0].q = anim.unit(p0_rest_q.conjugate().mul(q0_new))
+
+        if has[1] {
+            let j1 = r.digits[side][1].to_u64()
+            let v1_after0 = anim.rot(r0, v1_rest)
+            let r1_delta = safe_arc(v1_after0, thumb_targets[1])
+            let r1 = anim.unit(r1_delta.mul(r0))
+            let q1_new = anim.unit(r1.mul(dw[1].q))
+            let p1 = r.parent[j1]
+            let p1_new_q = if p1 == j0.to_i32() { q0_new } else if p1 >= 0 { r.at(r.rest, p1.to_u64()).q } else { hand_rest_q }
+            pose[j1].q = anim.unit(p1_new_q.conjugate().mul(q1_new))
+
+            if has[2] {
+                let j2 = r.digits[side][2].to_u64()
+                let v2_after1 = anim.rot(r1, v2_rest)
+                let r2_delta = safe_arc(v2_after1, thumb_targets[2])
+                let r2 = anim.unit(r2_delta.mul(r1))
+                let q2_new = anim.unit(r2.mul(dw[2].q))
+                let p2 = r.parent[j2]
+                let p2_new_q = if p2 == j1.to_i32() { q1_new } else if p2 >= 0 { r.at(r.rest, p2.to_u64()).q } else { hand_rest_q }
+                pose[j2].q = anim.unit(p2_new_q.conjugate().mul(q2_new))
+            }
+        }
+    }
+
+    // Recompute forward kinematics for the hand and entire finger subtree so `world` stays exact
+    // regardless of whether `digits` indices appear in parent-first order.
+    anim.refresh(r, pose, mut world, hand_i)
+    for _pass in 0..3u64 {
+        for k in 0..15u64 {
+            let j = r.digits[side][k]
+            if j < 0 { continue }
+            let ju = j.to_u64()
+            if ju >= pose.len() || ju >= world.len() { continue }
+            let p = r.parent[ju]
+            if p >= 0 && p.to_u64() < world.len() {
+                world[ju] = world[p.to_u64()].mul(pose[ju])
+            }
+        }
+    }
+}
+
+/// Convenience helper shaping both left and right hands in a single call.
+pub fn shape_mma_hands(r: anim.Rig, mut pose: [anim.Xf], mut world: [anim.Xf], left: HandShape, right: HandShape) {
+    shape_mma_hand(r, mut pose, mut world, 0, left)
+    shape_mma_hand(r, mut pose, mut world, 1, right)
+}
+
+/// Pure-Blood helper: transforms joint `idx` from rig-local `world` into world space via `actor_mat`,
+/// returning `fallback` when the joint index is absent or out of range.
+priv fn joint_world_pos(world: [anim.Xf], actor_mat: math.Mat4, idx: i32, fallback: math.Vec3) -> math.Vec3 {
+    if idx >= 0 && idx.to_u64() < world.len() {
+        return actor_mat.transform_point3(world[idx.to_u64()].p)
+    }
+    fallback
+}
+
+/// Pure-geometry right-hand tactical blade seating solver for `knife.txt`
+/// (origin at 4-finger grip center, `+Y` blade tip, `+Z` cutting edge & finger grooves, `-Z` spine,
+/// `bolster_core` centered at `y = +0.0480` with bottom face at `y = +0.0438`).
+/// Derives the blade's orientation strictly from the live hand anatomy (independent of camera)
+/// and mathematically enforces crossguard clearance above index MCP/PIP and thumb MCP.
+pub fn solve_blade_grip_xform(rig: anim.Rig, world: [anim.Xf], actor_mat: math.Mat4, ground_mount: bool) -> math.Mat4 {
+    let hand_i = rig.of(anim.HAND + anim.RIGHT)
+    let fore_i = rig.of(anim.FORE + anim.RIGHT)
+    let i_mcp_i = rig.digits[1][3]
+    let i_pip_i = rig.digits[1][4]
+    let i_dip_i = rig.digits[1][5]
+    let m_mcp_i = rig.digits[1][6]
+    let m_pip_i = rig.digits[1][7]
+    let m_dip_i = rig.digits[1][8]
+    let r_mcp_i = rig.digits[1][9]
+    let r_pip_i = rig.digits[1][10]
+    let r_dip_i = rig.digits[1][11]
+    let p_mcp_i = rig.digits[1][12]
+    let p_pip_i = rig.digits[1][13]
+    let p_dip_i = rig.digits[1][14]
+
+    let origin_w = actor_mat.transform_point3(math.Vec3.ZERO)
+    let hand_w = joint_world_pos(world, actor_mat, hand_i, origin_w)
+    let fore_w = joint_world_pos(world, actor_mat, fore_i, hand_w.add(actor_mat.transform_vector3(math.Vec3.Z)))
+    let m_mcp_w = joint_world_pos(world, actor_mat, m_mcp_i, hand_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, 0.0, -0.08))))
+    let m_pip_w = joint_world_pos(world, actor_mat, m_pip_i, m_mcp_w)
+    let m_dip_w = joint_world_pos(world, actor_mat, m_dip_i, m_pip_w)
+    let i_mcp_w = joint_world_pos(world, actor_mat, i_mcp_i, m_mcp_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, 0.022, 0.0))))
+    let i_pip_w = joint_world_pos(world, actor_mat, i_pip_i, i_mcp_w)
+    let i_dip_w = joint_world_pos(world, actor_mat, i_dip_i, i_pip_w)
+    let r_mcp_w = joint_world_pos(world, actor_mat, r_mcp_i, m_mcp_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, -0.022, 0.0))))
+    let r_pip_w = joint_world_pos(world, actor_mat, r_pip_i, r_mcp_w)
+    let r_dip_w = joint_world_pos(world, actor_mat, r_dip_i, r_pip_w)
+    let p_mcp_w = joint_world_pos(world, actor_mat, p_mcp_i, m_mcp_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, -0.044, 0.0))))
+    let p_pip_w = joint_world_pos(world, actor_mat, p_pip_i, p_mcp_w)
+    let p_dip_w = joint_world_pos(world, actor_mat, p_dip_i, p_pip_w)
+
+    // Compute the exact 3D geometric loop center of ALL 4 curled fingers (`index`, `middle`,
+    // `ring`, `pinky`). Each finger forms a closed ring `(palm, MCP, PIP, DIP)` around the
+    // handle, so the line `c_pnk -> c_idx` is GUARANTEED to pass dead-center through ALL 4
+    // curled fingers with zero pinky/ring escape from any viewing angle!
+    let palm_i = hand_w.lerp(i_mcp_w, 0.68)
+    let palm_m = hand_w.lerp(m_mcp_w, 0.66)
+    let palm_r = hand_w.lerp(r_mcp_w, 0.64)
+    let palm_p = hand_w.lerp(p_mcp_w, 0.62)
+
+    let c_idx = palm_i.add(i_mcp_w).add(i_pip_w).add(i_dip_w).scale(0.25)
+    let c_mid = palm_m.add(m_mcp_w).add(m_pip_w).add(m_dip_w).scale(0.25)
+    let c_rng = palm_r.add(r_mcp_w).add(r_pip_w).add(r_dip_w).scale(0.25)
+    let c_pnk = palm_p.add(p_mcp_w).add(p_pip_w).add(p_dip_w).scale(0.25)
+
+    // 1. Handle & blade axis (`+Y`): coaxial with the 4-finger grip cylinder (`c_pnk -> c_idx`),
+    //    so all 4 fingers wrap concentrically around the 9.8 cm G10 handle.
+    let cyl_raw = c_idx.sub(c_pnk)
+    let cyl_up = if cyl_raw.length_sq() > 1.0e-8 {
+        cyl_raw.normalize_or_zero()
+    } else {
+        actor_mat.transform_vector3(math.Vec3.Y).normalize_or_zero()
+    }
+    let fore_raw = hand_w.sub(fore_w)
+    let fore_dir = if fore_raw.length_sq() > 1.0e-8 {
+        fore_raw.normalize_or_zero()
+    } else {
+        actor_mat.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero()
+    }
+    let by = if ground_mount {
+        cyl_up.scale(0.70).add(fore_dir.scale(0.50)).add(math.Vec3.new(0.0, -0.35, 0.0)).normalize_or_zero()
+    } else {
+        cyl_up
+    }
+
+    // 2. Cutting edge & finger-groove belly (`+Z`): points strictly out the front of the 4
+    //    curled fingers (`palm_avg -> pip_avg`), so the spine (`-Z`) seats back into the palm
+    //    directly under the braced saber thumb.
+    let palm_avg = palm_i.add(palm_m).add(palm_r).add(palm_p).scale(0.25)
+    let pip_avg = i_pip_w.add(m_pip_w).add(r_pip_w).add(p_pip_w).scale(0.25)
+    let front_raw = pip_avg.sub(palm_avg)
+    let front_orth = front_raw.sub(by.scale(front_raw.dot(by)))
+    let bz_init = if front_orth.length_sq() > 1.0e-8 {
+        front_orth.normalize_or_zero()
+    } else {
+        let fb = fore_dir.sub(by.scale(fore_dir.dot(by)))
+        if fb.length_sq() > 1.0e-8 {
+            fb.normalize_or_zero()
+        } else {
+            let ref_v = if by.z.abs() < 0.85 { math.Vec3.NEG_Z } else { math.Vec3.X }
+            ref_v.sub(by.scale(ref_v.dot(by))).normalize_or_zero()
+        }
+    }
+    let bx = by.cross(bz_init).normalize_or_zero()
+    let bz = bx.cross(by).normalize_or_zero()
+
+    // 3. Handle origin `(0, 0, 0)`: centroid of all 4 finger loop centers, shifted slightly
+    //    along `by` only if needed so the crossguard bolster (`y = +0.0438`) clears index MCP/PIP
+    //    while keeping the pinky squarely inside the lower G10 grip (`y >= -0.052`).
+    let seat_p = c_idx.add(c_mid).add(c_rng).add(c_pnk).scale(0.25)
+    let r_idx_mcp = i_mcp_w.sub(seat_p).dot(by)
+    let r_idx_pip = i_pip_w.sub(seat_p).dot(by)
+    let max_idx = r_idx_mcp.max(r_idx_pip)
+    let need = (max_idx + 0.0085) - 0.0438
+    if need > 0.0 {
+        seat_p = seat_p.add(by.scale(need))
+    }
+
+    let q_blade = anim.unit(anim.quat_of(bx, by, bz))
+    math.Mat4.from_scale_rotation_translation(math.Vec3.splat(1.0), q_blade, seat_p)
+}
+
+/// Pure-geometry right-hand combat pistol seating solver for `tool_r2.txt`
+/// (pistol local: `+X` right/index-finger side, `+Y` up toward slide/sights, `-Z` forward toward
+/// muzzle, beavertail web at `(0.0, +0.025, +0.030)`, backstrap at `(0.0, -0.0155, +0.0406)`,
+/// frontstrap at `(0.0, -0.024, -0.001)`).
+/// Seats the beavertail web squarely in the live thumb-index web, cradles the backstrap inside
+/// the palmar heel forward of the wrist joint, and aligns the slide along the firing hand.
+pub fn solve_pistol_grip_xform(rig: anim.Rig, world: [anim.Xf], actor_mat: math.Mat4) -> math.Mat4 {
+    let hand_i = rig.of(anim.HAND + anim.RIGHT)
+    let t_cmc_i = rig.digits[1][0]
+    let t_mcp_i = rig.digits[1][1]
+    let i_mcp_i = rig.digits[1][3]
+    let i_pip_i = rig.digits[1][4]
+    let m_mcp_i = rig.digits[1][6]
+    let m_pip_i = rig.digits[1][7]
+    let m_dip_i = rig.digits[1][8]
+    let r_mcp_i = rig.digits[1][9]
+    let p_mcp_i = rig.digits[1][12]
+
+    let origin_w = actor_mat.transform_point3(math.Vec3.ZERO)
+    let hand_w = joint_world_pos(world, actor_mat, hand_i, origin_w)
+    let m_mcp_w = joint_world_pos(world, actor_mat, m_mcp_i, hand_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, 0.0, -0.08))))
+    let m_pip_w = joint_world_pos(world, actor_mat, m_pip_i, m_mcp_w)
+    let m_dip_w = joint_world_pos(world, actor_mat, m_dip_i, m_pip_w)
+    let i_mcp_w = joint_world_pos(world, actor_mat, i_mcp_i, m_mcp_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, 0.024, 0.0))))
+    let _i_pip_w = joint_world_pos(world, actor_mat, i_pip_i, i_mcp_w)
+    let _r_mcp_w = joint_world_pos(world, actor_mat, r_mcp_i, m_mcp_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, -0.022, 0.0))))
+    let p_mcp_w = joint_world_pos(world, actor_mat, p_mcp_i, m_mcp_w.add(actor_mat.transform_vector3(math.Vec3.new(0.0, -0.044, 0.0))))
+    let _t_cmc_w = joint_world_pos(world, actor_mat, t_cmc_i, hand_w.lerp(i_mcp_w, 0.40))
+    let _t_mcp_w = joint_world_pos(world, actor_mat, t_mcp_i, _t_cmc_w)
+
+    // 1. Live right-hand anatomical frame in world space:
+    //    `hand_fwd` = wrist -> middle knuckle (muzzle direction `-Z`)
+    //    `hand_up_raw` = pinky -> index (radial up direction `+Y`)
+    //    `palm_in_w` = `hand_fwd x (p_mcp - i_mcp)` (points LEFT = pistol `-X` on a right hand)
+    //    `dorsal_right_w` = `-palm_in_w` (points RIGHT = pistol `+X` on a right hand)
+    let fwd_raw = m_mcp_w.sub(hand_w)
+    let hand_fwd = if fwd_raw.length_sq() > 1.0e-8 {
+        fwd_raw.normalize_or_zero()
+    } else {
+        actor_mat.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero()
+    }
+    let up_raw = i_mcp_w.sub(p_mcp_w)
+    let hand_up_raw = if up_raw.length_sq() > 1.0e-8 {
+        up_raw.normalize_or_zero()
+    } else {
+        actor_mat.transform_vector3(math.Vec3.Y).normalize_or_zero()
+    }
+    let across_w = hand_up_raw.neg()
+    let palm_raw = hand_fwd.cross(across_w)
+    let palm_in_w = if palm_raw.length_sq() > 1.0e-8 {
+        palm_raw.normalize_or_zero()
+    } else {
+        actor_mat.transform_vector3(math.Vec3.NEG_X).normalize_or_zero()
+    }
+    let dorsal_right_w = palm_in_w.neg()
+
+    // Orthonormal pistol basis `(px, py, pz)` with `-pz == muzzle == hand_fwd`, `+px == right/dorsal`,
+    // `+py == up` toward slide/sights.
+    let pz = hand_fwd.neg()
+    let py_orth_raw = hand_up_raw.sub(pz.scale(hand_up_raw.dot(pz)))
+    let py_orth = if py_orth_raw.length_sq() > 1.0e-8 {
+        py_orth_raw.normalize_or_zero()
+    } else {
+        let ref_v = if pz.y.abs() < 0.85 { math.Vec3.Y } else { math.Vec3.X }
+        ref_v.sub(pz.scale(ref_v.dot(pz))).normalize_or_zero()
+    }
+    let px = py_orth.cross(pz).normalize_or_zero()
+    if px.dot(dorsal_right_w) < 0.0 {
+        px = px.neg()
+    }
+    let py = pz.cross(px).normalize_or_zero()
+    let q_pistol = anim.unit(anim.quat_of(px, py, pz))
+
+    // 2. Exact anatomical seating: lock `tool_r2`'s local beavertail web `(0.0, +0.025, +0.030)`
+    //    onto the live thumb-index web `web_w` so the backstrap nests dead-center inside the
+    //    gloved palm heel (zero exposed vertical backstrap behind the hand!) while the frontstrap
+    //    seats squarely against the curled middle/ring/pinky phalanges.
+    let web_w = hand_w.lerp(i_mcp_w, 0.52).add(palm_in_w.scale(0.0125)).add(py.scale(0.002))
+    let seat_web = web_w.sub(q_pistol.mul_vec3(math.Vec3.new(0.0, 0.025, 0.030)))
+    let mid_pocket_w = if m_dip_i >= 0 && m_dip_i.to_u64() < world.len() {
+        m_mcp_w.lerp(m_pip_w, 0.50).lerp(m_dip_w, 0.25).add(palm_in_w.scale(0.002))
+    } else {
+        m_mcp_w.lerp(m_pip_w, 0.55).add(palm_in_w.scale(0.002))
+    }
+    let seat_front = mid_pocket_w.sub(q_pistol.mul_vec3(math.Vec3.new(0.0, -0.024, -0.001)))
+    let seat_p = seat_web.lerp(seat_front, 0.20)
+
+    math.Mat4.from_scale_rotation_translation(math.Vec3.splat(1.0), q_pistol, seat_p)
+}
+
+/// Non-penetrating paired grapple socket solver.
+/// Places a grappling palm cleanly on the outer cylindrical surface of the opponent's wrist/forearm
+/// (`target_wrist + radial_normal * (wrist_radius + palm_offset)`), returning `(palm_pos, aim_dir)`
+/// where `aim_dir` points inward toward the wrist axis — guaranteeing zero finger-through-wrist clipping.
+pub fn paired_wrist_socket(
+    target_wrist: math.Vec3,
+    target_elbow: math.Vec3,
+    holder_shoulder: math.Vec3,
+    wrist_radius: f32,
+    palm_offset: f32,
+) -> (math.Vec3, math.Vec3) {
+    let raw_axis = target_wrist.sub(target_elbow)
+    let fore_axis = if raw_axis.length_sq() > 1.0e-8 {
+        raw_axis.normalize_or_zero()
+    } else {
+        math.Vec3.NEG_Z
+    }
+
+    let to_holder = holder_shoulder.sub(target_wrist)
+    let radial_raw = to_holder.sub(fore_axis.scale(to_holder.dot(fore_axis)))
+    let radial_normal = if radial_raw.length_sq() > 1.0e-6 {
+        radial_raw.normalize_or_zero()
+    } else {
+        let ref_up = if fore_axis.y.abs() < 0.85 { math.Vec3.Y } else { math.Vec3.X }
+        fore_axis.cross(ref_up).normalize_or_zero()
+    }
+
+    let clearance = wrist_radius.max(0.0) + palm_offset.max(0.0)
+    let palm_pos = target_wrist.add(radial_normal.scale(clearance))
+    let aim_dir = radial_normal.neg()
+    (palm_pos, aim_dir)
+}
+
+/// Maps the player's current ShivWorks defensive posture and ground-recovery phase to
+/// authentic left/right MMA hand conformations.
+pub fn posture_hand_shapes(posture: Posture, grounded: bool, rising: bool, low: f32) -> (HandShape, HandShape) {
+    if rising {
+        if low > 0.32 {
+            return (.Fence, .OpenPost)
+        }
+        return (.Fence, .Fence)
+    }
+    if grounded && low > 0.25 {
+        return match posture {
+            .Frame2on1 => (.CClamp, .CClamp)
+            .Retention2 => (.Fence, .WeaponGrip)
+            .OcReady => (.Fence, .CClamp)
+            .DefaultGuard | .GroundedGuard => (.Fist, .Fist)
+            _ => (.Fence, .Fence)
+        }
+    }
+    match posture {
+        .Neutral => (.Relaxed, .Relaxed)
+        .Fence => (.Fence, .Fence)
+        .DefaultGuard => (.Fist, .Fist)
+        .Frame2on1 | .GroundedGuard => (.CClamp, .CClamp)
+        .OcReady => (.Fence, .CClamp)
+        .Retention2 => (.Fence, .WeaponGrip)
+    }
+}
+
+/// Maps an NPC contact's tactical phase and weapon visibility to authentic left/right MMA hand shapes.
+pub fn contact_hand_shapes(phase: ContactPhase, blade_visible: bool) -> (HandShape, HandShape) {
+    match phase {
+        .Approaching | .Interviewing | .TargetGlance | .Complying | .Retreating | .Incapacitated => (.Relaxed, .Relaxed)
+        .WaistCheck => (.Relaxed, .CClamp)
+        .BladingLoad | .TelegraphStrike => (.Fist, if blade_visible { .BladeGrip } else { .Fist })
+        .LungeClinch | .ClinchGrapple => (.CClamp, if blade_visible { .BladeGrip } else { .CClamp })
+        .BladeDrawn => (.Fence, .BladeGrip)
+        .BladeThrust => (.CClamp, .BladeGrip)
+        .GroundMount => (.OpenPost, if blade_visible { .BladeGrip } else { .Fist })
+        .Disrupted => (.Fence, if blade_visible { .BladeGrip } else { .Fence })
+    }
+}

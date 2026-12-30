@@ -1,0 +1,236 @@
+namespace cast
+
+fn slope(x: f32, z: f32) -> f32 { 0.05 * x - 0.08 * z }
+/// Ticks for some seconds; gives the lowest and highest the hips came, as shares of their standing height.
+fn go_on(mut a: Actor, seconds: f32, go: anim.Move) -> (f32, f32) {
+    let hips = a.cast.rig.of(anim.HIPS).to_u64()
+    let (low, high): (f32, f32) = (9.0, 0.0)
+    for _i in 0..(seconds * 60.0).to_u32() {
+        a.tick(Act { go }, 1.0 / 60.0) { x, z => slope(x, z) }
+        let h = a.world[hips].p.y / a.cast.rig.hip_height
+        low = std.f32.min(low, h)
+        high = std.f32.max(high, h)
+    }
+    (low, high)
+}
+/// How far a joint is above the ground.
+fn over_ground(a: Actor, job: u32) -> f32 {
+    let p = a.at().point(a.world[a.cast.rig.of(job).to_u64()].p)
+    p.y - slope(p.x, p.z)
+}
+/// Fails and says why; a test shows only that it failed.
+fn wrong(why: str) fails { Bad } {
+    dbg("$why")
+    fail Bad { why: why.clone() }
+}
+fn falls(name: str, down: str, up: str) fails { Bad } {
+    let a = Actor.on(make(name, Options { whole: true })?, [])
+    let k = a.cast.rig.hip_height
+    let _ = go_on(mut a, 0.5, anim.Move { forward: 0.0 })
+    a.play(down, false)?
+    let _ = go_on(mut a, 2.5, anim.Move { forward: 0.0 })
+    let (_, high) = go_on(mut a, 4.0, anim.Move { forward: 0.0 })
+    if high > 0.4 || a.doing() != down { wrong("$name: after $down the hips are at $high, doing \"${a.doing()}\"")? }
+    for j in [anim.HIPS, anim.HAND, anim.HAND + anim.RIGHT, anim.FOOT, anim.FOOT + anim.RIGHT, anim.HEAD] {
+        let h = over_ground(a, j) / k
+        if h < 0.0 || h > (if j == anim.HEAD || j == anim.HIPS { 0.45 } else if j == anim.HAND || j == anim.HAND + anim.RIGHT { 0.20 } else { 0.25 }) { wrong("$name: after $down joint $j lies $h hip heights over the ground")? }
+    }
+    // It starts to rise from the ground, not from standing.
+    a.play(up, false)?
+    let (_, soon) = go_on(mut a, 0.5, anim.Move { forward: 0.0 })
+    let _ = go_on(mut a, 3.5, anim.Move { forward: 0.0 })
+    let (low, _) = go_on(mut a, 0.5, anim.Move { forward: 0.0 })
+    if soon > 0.5 || low < 0.85 || a.doing() != "" { wrong("$name: $up is at $soon after half a second and ends at $low, doing \"${a.doing()}\"")? }
+}
+test "a ranger stays down and gets up again" {
+    falls("ranger", "death", "get_up_back")?
+    falls("ranger", "death_front", "get_up_front")?
+}
+test "a giant stays down and gets up again" {
+    falls("giant", "death", "get_up_back")?
+    falls("giant", "death_front", "get_up_front")?
+}
+test "stop lets the fallen stand" {
+    let a = Actor.on(plain_cast("adult")?, [])
+    a.play("death", false)?
+    let _ = go_on(mut a, 3.0, anim.Move { forward: 0.0 })
+    a.stop()
+    let _ = go_on(mut a, 1.0, anim.Move { forward: 0.0 })
+    let (low, _) = go_on(mut a, 0.2, anim.Move { forward: 0.0 })
+    assert(low > 0.85)
+}
+test "who stands shifts weight, and a foot moves only when it is lifted" {
+    let a = Actor.on(plain_cast("adult")?, [])
+    let _ = go_on(mut a, 1.0, anim.Move { forward: 0.0 })
+    let hips = a.cast.rig.of(anim.HIPS).to_u64()
+    let was: [math.Vec3; 2] = [math.Vec3.ZERO; 2]
+    let (left, right): (f32, f32) = (9.0, -9.0)
+    let (slid, steps): ([f32; 2], u32) = ([0.0; 2], 0)
+    for t in 0..3600u32 {
+        a.tick(Act {}, 1.0 / 60.0) { x, z => slope(x, z) }
+        left = std.f32.min(left, a.world[hips].p.x)
+        right = std.f32.max(right, a.world[hips].p.x)
+        for i in 0..2u64 {
+            let ball = a.at().point(a.world[a.cast.rig.of(anim.TOE + i.to_u32() * anim.RIGHT).to_u64()].p)
+            let stands = a.walker.contacts & (if i == 0 { anim.CONTACT_L } else { anim.CONTACT_R }) != 0
+            if t > 0 && stands { slid[i] += std.f32.hypot(ball.x - was[i].x, ball.z - was[i].z) } else { slid[i] = 0.0 }
+            if slid[i] > 0.008 { wrong("standing foot $i slid ${slid[i] * 1000.0} mm at tick $t")? }
+            if !stands { steps += 1 }
+            was[i] = ball
+        }
+    }
+    assert(right - left > 0.03)
+    assert(steps > 0)
+}
+fn walked(seed: u32) -> math.Vec3 fails { Bad } {
+    let a = Actor.on(from_seed(seed)?, [])
+    let _ = go_on(mut a, 3.0, anim.Move { forward: 1.4 })
+    let sum = math.Vec3.ZERO
+    for x in a.world { sum = sum.add(x.p) }
+    sum
+}
+fn from_seed(seed: u32) -> Cast fails { Bad } {
+    let j = from_text("adult", plain("adult") ?? "", Options { seed })?
+    while !j.step()? {}
+    j.finish()?
+}
+test "one person walks the same way every time, and nobody like another" {
+    let (a, b, c) = (walked(3)?, walked(3)?, walked(4)?)
+    assert(a == b)
+    assert(a.distance(c) > 0.05)
+}
+test "hands hang beside a quiver and a coat, not out in the air" { provide { std.sys.Host } {
+    let l = Ledger {}
+    for who in ["archer", "keeper"] {
+        let a = Actor.on(make(who, Options { whole: true })?, [])
+        let k = a.cast.rig.hip_height
+        let most: f32 = 0.0
+        for i in 0..3600u32 {
+            a.tick(Act {}, 1.0 / 60.0) { x, z => slope(x, z) }
+            if i < 60 { continue }
+            for j in [anim.HAND, anim.HAND + anim.RIGHT] {
+                let (h, s) = (a.world[a.cast.rig.of(j).to_u64()].p, a.world[a.cast.rig.of(anim.ARM + j - anim.HAND).to_u64()].p)
+                most = std.f32.max(most, (h.x.abs() - s.x.abs()) / k)
+            }
+        }
+        l.note("$who hands", "idle", most * 100.0)
+    }
+    l.close(HANDS_OUT, HANDS_OUT_WANTED, "% of the hip height")?
+} }
+/// How far a hand hangs outside its shoulder, in hundredths of the height of the hips.
+const HANDS_OUT_WANTED: f32 = 23.0
+const HANDS_OUT: [(str, str); 1] = [
+    ("nobody", "")
+]
+/// Paths climb and dip: the ground of a walk along a coast.
+fn coast(x: f32, z: f32) -> f32 { -z * 0.17 + 0.10 * (z * 0.9).sin() + 0.02 * (z * 2.7 + x).sin() }
+/// How far a joint of three is bent, degrees.
+fn joint_bend(a: Actor, one: u32, two: u32, three: u32) -> f32 {
+    let r = a.cast.rig
+    let (p, q, s) = (a.world[r.of(one).to_u64()].p, a.world[r.of(two).to_u64()].p, a.world[r.of(three).to_u64()].p)
+    std.f32.acos(q.sub(p).normalize_or_zero().dot(s.sub(q).normalize_or_zero()).clamp(-1.0, 1.0)) * 57.29578
+}
+test "a knee begins to fold gently as the foot lifts, on the flat and uphill" {
+    for who in ["keeper", "ranger", "giant", "courier"] { for flat in [true, false] {
+        let a = Actor.on(make(who, Options {})?, [])
+        let (old, was): ([f32; 2], [f32; 2]) = ([0.0; 2], [0.0; 2])
+        // Uphill with long strides, where the leg behind is shortest of its foothold.
+        let go = if flat { anim.Move {} } else { anim.Move { forward: 1.48, style: anim.Style { stride: 1.12 } } }
+        for i in 0..900u32 {
+            a.tick(Act { go }, 1.0 / 60.0) { x, z => if flat { 0.0 } else { coast(x, z) } }
+            for s in 0..2u64 {
+                let o = s.to_u32() * anim.RIGHT
+                let k = joint_bend(a, anim.THIGH + o, anim.SHIN + o, anim.FOOT + o)
+                let (jump, p) = (k - 2.0 * was[s] + old[s], (a.walker.phase + s.to_f32() * 0.5) % 1.0)
+                // From the heel's rise until the foot swings.
+                if i > 150 && p > 0.45 && p < 0.75 && jump.abs() > 6.0 { wrong("$who, flat $flat: the speed of a knee changes by $jump degrees in tick $i, at $p of its stride")? }
+                old[s] = was[s]
+                was[s] = k
+            }
+        }
+    } }
+}
+test "no joint of a leg jumps while somebody walks in tight turns" {
+    for who in ["giant", "keeper"] { for turn in [2.6f32, -2.6] {
+        let a = Actor.on(make(who, Options {})?, [])
+        let r = a.cast.rig
+        let was: [math.Quat; 6] = [math.Quat.IDENTITY; 6]
+        for i in 0..200u32 {
+            a.tick(Act { go: anim.Move { turn: if i < 110 { turn } else { -turn } } }, 1.0 / 60.0) { _x, _z => 0.0 }
+            for n in 0..6u64 {
+                let j = r.of([anim.THIGH, anim.SHIN, anim.FOOT][n % 3] + (n / 3).to_u32() * anim.RIGHT).to_u64()
+                let q = a.world[r.parent[j].to_u64()].q.conjugate().mul(a.world[j].q)
+                let by = was[n].conjugate().mul(q)
+                let deg = 2.0 * std.f32.acos(std.f32.min(by.w.abs(), 1.0)) * 57.29578
+                if i > 1 && deg > 25.0 { wrong("$who, turn $turn: joint $n of the legs turns by $deg degrees in tick $i")? }
+                was[n] = q
+            }
+        }
+    } }
+}
+test "who appears in the middle of a step does not jump onto the toes" {
+    for start in 0..20u32 {
+        let a = Actor.on(make("keeper", Options {})?, [])
+        a.walker.phase = start.to_f32() / 20.0
+        a.walker.steps = true
+        a.walker.go = anim.Move {}
+        for i in 0..12u32 {
+            a.tick(Act { go: anim.Move {} }, 1.0 / 60.0) { x, z => coast(x, z) }
+            for g in a.walker.feet.grip { if g.tipping.abs() > 6.0 { wrong("begun at $start of 20: in tick $i a heel turns at ${g.tipping} radians a second")? } }
+        }
+    }
+}
+test "arms come down with the body when a sprint stops" {
+    for who in ["courier", "giant", "ranger"] {
+        let a = Actor.on(make(who, Options {})?, [])
+        let r = a.cast.rig
+        let still: u32 = 0
+        for i in 0..420u32 {
+            a.tick(Act { go: anim.Move { forward: if i < 240 { 6.5 } else { 0.0 } } }, 1.0 / 60.0) { _x, _z => 0.0 }
+            if i < 240 || a.walker.go.forward > 1.2 { continue }
+            still += 1
+            for o in [0u32, anim.RIGHT] {
+                let d = a.world[r.of(anim.FORE + o).to_u64()].p.sub(a.world[r.of(anim.ARM + o).to_u64()].p)
+                let ahead = std.f32.atan2(-d.z, -d.y) * 57.29578
+                if ahead > (if still < 18 { 35.0 } else { 20.0 }) { wrong("$who: an upper arm points $ahead degrees ahead, $still ticks after the sprint ended")? }
+            }
+        }
+    }
+}
+/// Lowest height of the hips from a quarter of a second after a move, when it has faded, as a share of the standing height.
+fn after(name: str, mv: str) -> f32 fails { Bad } {
+    let a = Actor.on(make(name, Options { whole: true })?, [])
+    let _ = go_on(mut a, 0.5, anim.Move { forward: 0.0 })
+    a.play(mv, false)?
+    while a.doing() != "" { let _ = go_on(mut a, 0.02, anim.Move { forward: 0.0 }) }
+    let _ = go_on(mut a, 0.25, anim.Move { forward: 0.0 })
+    let (low, _) = go_on(mut a, 0.33, anim.Move { forward: 0.0 })
+    low
+}
+test "who has rolled or jumped aside stands on both feet at once" {
+    for name in ["ranger", "giant", "rambler"] { for mv in ["roll", "dodge", "hit"] {
+        let low = after(name, mv)?
+        if low < 0.92 { wrong("$name: after $mv the hips sink to $low")? }
+    } }
+}
+
+/// How far the hands of somebody who walks come away from the hips at most, metres, and how far the first finger is bent, degrees.
+fn arms_of(text: str, extra: str) -> (f32, f32) fails { Bad } {
+    let c = build("a", text, Options { extra: extra.clone(), seed: 5 })?
+    let (r, a) = (c.rig.clone(), Actor.on(c, []))
+    let (far, bent) = (0.0f32, 0.0f32)
+    for i in 0..150u32 {
+        a.tick(Act { go: anim.Move { forward: 1.3 } }, 1.0 / 60.0) { _x, _z => 0.0 }
+        if i < 60 { continue }
+        for s in 0..2u32 { far = std.f32.max(far, (a.world[r.of(anim.HAND + s * anim.RIGHT).to_u64()].p.x - a.world[r.of(anim.HIPS).to_u64()].p.x).abs()) }
+        bent = anim.quat_log(a.pose[r.digits[0][6].to_u64()].q).length() * 57.29578
+    }
+    (far, bent)
+}
+test "arms hang beside the clothes that are seen, with hands half closed" {
+    let text = "look facet\nbody height=1.8 chest=0.84 waist=0.9 limbs=0.9\nhair crop\nwear undershirt\nwear hose\nwear long_boots\nwear jerkin\nwear bracers\nwear sword_belt\nwear cape"
+    let ((far, bent), (was, open)) = (arms_of(text, "")?, arms_of(text, "drawn as=0.7")?)
+    assert far < 0.36
+    assert far < was - 0.04
+    assert bent > open + 8.0
+}

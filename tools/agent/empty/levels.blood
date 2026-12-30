@@ -1,0 +1,211 @@
+//? rogue
+/// NAME: an empty game, wired and running. A hero walks down through floors that are made anew from a seed. Make it yours, from the top down.
+//? platform
+/// NAME: an empty game, wired and running. A hero runs and jumps through levels that are made for its own jump, from a seed. Make it yours, from the top down.
+//?
+/// - Its name, its music: `init`. Title, pause and settings are there already.
+/// - The levels: the text `assets/world.level`, also while the game runs; `bones level guide` says what it can, `bones level check` finds faults.
+/// - The rules: `Round.tick`. They draw nothing, so a test can play them. What they call won or lost ends the game.
+/// - A thing in the levels: a line `place` in the text, its picture in `init` and `frame`, what it does in `Game.step`, 60 times a second.
+/// - A button: `k.bind` in `init`, then `k.actions.pressed("name")`. A sound: `k.sound` from words, then `k.hear`.
+/// - What stands on the picture: `Game.hud`. The last screen: `k.over(title, stars, rows)`, or `k.ended(title, sentence, won, rows)`.
+/// - Try it: `bones test NAME` plays the rules, `bones playtest NAME` the game, `bones screenshot NAME` shows it.
+namespace NAME
+
+const LEVELS: u32 = 3
+/// Pixels of a cell.
+const CELL: f32 = 16.0
+//? rogue
+/// Pixels a second.
+const WALK: f32 = 90.0
+//? platform
+/// How the hero moves. Levels are made for these numbers; the line `// hero:` in world.level says them too.
+const FEEL: sprite.Feel = sprite.Feel { speed: 110.0, jump: 56.0 }
+const BODY: sprite.Walker = sprite.Walker { x: 0.0, y: 0.0, w: 10.0, h: 14.0 }
+//?
+
+@derive(Copy, Eq) pub enum End { Open, Won, Lost }
+/// The rules: get through `need` levels within `left` seconds.
+@derive(Copy) pub struct Round { pub need: u32, pub left: f32 = 120.0, pub done: u32 = 0, pub coins: u32 = 0 }
+/// One tick of 1/60 second. `through`: the goal of a level was reached in it.
+pub fn Round.tick(mut r: Round, through: bool) -> End {
+    if through { r.done += 1 }
+    r.left = (r.left - kit.TICK).max(0.0)
+    if r.done >= r.need { .Won } else if r.left == 0.0 { .Lost } else { .Open }
+}
+/// Level `n` of a game. The same seed makes the same levels everywhere.
+pub fn made(rules: gen.Rules, game: u64, n: u32) -> gen.Level {
+//? rogue
+    rules.make(seed.Seed.new(game).of("level", n.to_u64()))
+//? platform
+    rules.make_for(seed.Seed.new(game).of("level", n.to_u64()), sprite.Jumper.new(CELL, CELL, FEEL, BODY))
+//?
+}
+
+pub struct Game {
+    pub k: kit.Kit
+    text: scene.Watch
+    rules: gen.Rules = gen.Rules {}
+    seed: u64
+    level: gen.Level
+    /// The level as tiles: where one can stand and where not.
+    map: sprite.Tiles
+    /// The feet of the hero, and where they were a tick ago, in pixels.
+//? rogue
+    me: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+//? platform
+    me: sprite.Walker = BODY
+//?
+    was: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    round: Round = Round { need: LEVELS }
+    /// `autopilot` for tools, or CALM=1: the hero goes to the goal by itself.
+    pilot: f32
+//? platform
+    tick: u64 = 0
+//?
+    camera: sprite.Camera = sprite.Camera { min_w: 320.0, min_h: 180.0, glide: true, slack_x: 8.0, slack_y: 12.0 }
+    batch: sprite.Batch
+    paint: sprite.Painter
+    hero: u32
+}
+
+pub fn init() -> Game needs { rhi.Host, plat.Plat } {
+//? rogue
+    let k = kit.Kit.open(kit.KitDesc { title: "TITLE", tagline: "Find the stairs, floor by floor", assets: "games/NAME/assets", sky: false, mouse_look: false })
+//? platform
+    let k = kit.Kit.open(kit.KitDesc { title: "TITLE", tagline: "Run and jump to the flag", assets: "games/NAME/assets", sky: false, mouse_look: false })
+    k.bind("jump", "Jump", app.KEY_SPACE, kit.PAD_A)
+//?
+    k.quality.flat()
+    k.ready()
+    k.sound("coin", "coin")
+    k.sound("goal", "fanfare")
+    let b = sprite.Batch.new()
+    // A picture from text: a letter is a colour, a dot is nothing.
+    let hero = b.sheet.add(sprite.Art.from_text(["....hhhh....", "...hhhhhh...", "...hsssss...", "...sksskss..", "...ssssss...", "....ssss....", "..rrrrrrrr..", ".srrrrrrrrs.", ".s.rrrrrr.s.", "...bbbbbb...", "...bb..bb...", "...kk..kk..."], [("h", 0x4a2f22), ("s", 0xe9b48c), ("k", 0x2a2430), ("r", 0xd9542f), ("b", 0x34507a)]))
+    let empty = gen.Level.blank([gen.Kind { letter: '.', name: "air" }], 1, 1)
+    Game {
+        text: scene.Watch.new(k.path("world.level")), seed: if k.agent.on { 1 } else { plat.Plat.now_ms().to_u64() % 99999 }, map: sprite.Tiles.solids_of(empty, CELL, CELL), level: empty, batch: b, paint: sprite.Painter.new(), hero, k, pilot: if app.env("CALM") is .Some(_) { 1.0 } else { 0.0 }
+    }
+}
+/// The middle of the ground of a cell, in pixels.
+fn foot(x: i32, y: i32) -> math.Vec2 { math.Vec2.new((x.to_f32() + 0.5) * CELL, (y.to_f32() + 1.0) * CELL) }
+/// Walks into the level that comes after those that are done.
+fn Game.enter(mut g: Game) {
+    g.level = made(g.rules, g.seed, g.round.done + 1)
+    g.map = sprite.Tiles.solids_of(g.level, CELL, CELL)
+    g.camera.bounds = ui.rect(0.0, 0.0, g.level.w.to_f32() * CELL, g.level.h.to_f32() * CELL)
+    g.start()
+    g.camera.x = g.was.x
+    g.camera.y = g.was.y
+}
+/// Puts the hero where the level begins.
+fn Game.start(mut g: Game) {
+    g.was = foot(g.level.start.0, g.level.start.1)
+//? rogue
+    g.me = math.Vec2.new(g.was.x, g.was.y - 3.0)
+//? platform
+    g.me = sprite.Walker { x: g.was.x, y: g.was.y, ..BODY }
+    // The presses of the proof count from the ground on.
+    for _ in 0..60u32 { if !g.me.ground { g.me.step(g.map, [], FEEL, sprite.Wish {}, kit.TICK) } }
+    g.tick = 0
+//?
+}
+//? rogue
+/// Is there room for the feet?
+fn Game.free(g: Game, x: f32, y: f32) -> bool {
+    for q in [(-5.0f32, -5.0f32), (5.0, -5.0), (-5.0, 0.0), (5.0, 0.0)] { if !g.level.open(((x + q.0) / CELL).floor().to_i32(), ((y + q.1) / CELL).floor().to_i32()) { return false } }
+    true
+}
+/// One tick of walking.
+fn Game.walk(mut g: Game) {
+    // Up on the stick is up on the map, where y grows downwards.
+    let m = g.k.move_stick()
+    let to = math.Vec2.new(m.x, -m.y)
+    if g.pilot > 0.5 && to.length() == 0.0 {
+        let way = g.level.way_back(g.level.steps([g.level.goal]), (g.me.x / CELL).to_i32(), ((g.me.y - 2.0) / CELL).to_i32())
+        if way.len() > 1 { let next = foot(way[1].0, way[1].1); to = math.Vec2.new(next.x - g.me.x, next.y - 3.0 - g.me.y).normalize_or_zero() }
+    }
+    let (x, y) = (g.me.x + to.x * WALK * kit.TICK, g.me.y + to.y * WALK * kit.TICK)
+    if g.free(x, g.me.y) { g.me.x = x }
+    if g.free(g.me.x, y) { g.me.y = y }
+}
+//? platform
+/// One tick of running and jumping.
+fn Game.walk(mut g: Game) needs { rhi.Host, plat.Plat } {
+    let m = g.k.move_stick()
+    let wish = sprite.Wish { move_x: m.x, jump: g.k.actions.pressed("jump"), hold: g.k.actions.held("jump"), down: m.y < -0.6 }
+    // It plays what proved the level, tick by tick.
+    if g.pilot > 0.5 && m.x == 0.0 && !wish.hold && g.tick < g.level.proof.presses.len() { wish = sprite.Wish.of_press(g.level.proof.presses[g.tick]) }
+    g.tick += 1
+    g.me.step(g.map, [], FEEL, wish, kit.TICK)
+    // Thorns and the deep: back to the start.
+    if g.level.hurt(gen.Pose { x: g.me.x / CELL, y: g.me.y / CELL, w: g.me.w / CELL, h: g.me.h / CELL }) { g.start() }
+}
+//?
+fn Game.step(mut g: Game) needs { rhi.Host, plat.Plat } {
+    if g.rules.kinds.is_empty() { return }
+    if g.k.ticks == 1 { g.round = Round { need: LEVELS }; g.enter() }
+    g.was = math.Vec2.new(g.me.x, g.me.y)
+    g.k.agent.tune("autopilot", mut g.pilot, 0.0, 1.0)
+    g.walk()
+    let at = math.Vec2.new(g.me.x, g.me.y)
+    let before = g.level.spots.len()
+    g.level.spots.retain { s => s.name != "coin" || foot(s.x, s.y).distance(at) > 14.0 }
+    if g.level.spots.len() < before { g.round.coins += 1; g.k.hear("coin") }
+    g.camera.follow(at.x, at.y - 10.0, 5.0, kit.TICK)
+    let through = foot(g.level.goal.0, g.level.goal.1).distance(at) < 12.0
+    let end = g.round.tick(through)
+    g.tell()
+    let rows = [ui.Score { label: "Coins", value: "${g.round.coins}" }, ui.Score { label: "Time left", value: "${g.round.left.to_u32()} s" }]
+    match end {
+        .Won => g.k.over("You are through", if g.round.left > 60.0 { 3 } else { 2 }, rows)
+        .Lost => g.k.over("The time is up", 0, rows)
+        .Open => if through { g.k.hear("goal"); g.enter() }
+    }
+}
+/// What tools and the playtester see: where the hero is, and where it must go.
+fn Game.tell(mut g: Game) {
+    let goal = "level ${g.round.done + 1}"
+    for n in 1..=LEVELS { g.k.agent.goal("level $n", n <= g.round.done) }
+//? rogue
+    g.k.agent.player(math.Vec3.new(g.me.x / CELL, 0.0, g.me.y / CELL), 0.0)
+    g.k.agent.marker(goal, math.Vec3.new(g.level.goal.0.to_f32() + 0.5, 0.0, g.level.goal.1.to_f32() + 0.7))
+//? platform
+    let up = g.level.h.to_f32()
+    g.k.agent.player(math.Vec3.new(g.me.x / CELL, up - g.me.y / CELL, 0.0), 0.0)
+    g.k.agent.marker(goal, math.Vec3.new(g.level.goal.0.to_f32() + 0.5, up - g.level.goal.1.to_f32() - 1.0, 0.0))
+//?
+}
+/// What stands on the picture while one plays.
+fn Game.hud(mut g: Game) {
+    g.k.ui.open("count", ui.Area { anchor: .TopLeft, dx: 22.0, dy: g.k.corner(), gap: 4.0 })
+    g.k.ui.scene_text("Level ${g.round.done + 1} of $LEVELS", 24.0)
+    g.k.ui.scene_text("${g.round.coins} coins, ${g.round.left.ceil().to_u32()} s", 18.0)
+    g.k.ui.close()
+}
+
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat } {
+    if !g.k.begin() { return }
+    g.k.pads_page()
+    if g.text.poll() is .Some(t) { match try gen.parse(t) { .Ok(r) => { g.rules = r; g.enter() }, .Err(e) => app.log("world.level: ${e.text}") } }
+    if g.rules.kinds.is_empty() { g.k.loading() }
+    while g.k.tick() { g.step() }
+    if !g.k.drawing() { return }
+    let view = g.camera.view(g.k.app.w, g.k.app.h)
+    g.batch.begin(view)
+    // A colour for each letter, until there are pictures.
+    for y in (view.top / CELL).to_i32()..=((view.top + view.h) / CELL).to_i32() { for x in (view.left / CELL).to_i32()..=((view.left + view.w) / CELL).to_i32() {
+        let color = match g.level.at(x, y) { '#' => 0x6f8f58, '=' => 0xb98452, '^' => 0xc0506a, '~' => 0x4f8fc0, _ => 0x2c3a4c }
+        g.batch.rect(ui.rect(x.to_f32() * CELL, y.to_f32() * CELL, CELL, CELL), ui.rgb(color), 0, 1.0)
+    } }
+    let goal = foot(g.level.goal.0, g.level.goal.1)
+    g.batch.blob(goal.x, goal.y - 7.0, 14.0, ui.rgb(0xffe08a), 1, 1.0)
+    for s in g.level.spots { if s.name == "coin" { let p = foot(s.x, s.y); g.batch.rect(ui.rect(p.x - 3.0, p.y - 11.0, 6.0, 8.0), ui.rgb(0xffd257), 2, 1.2) } }
+    let me = g.was.lerp(math.Vec2.new(g.me.x, g.me.y), g.k.ease())
+    g.batch.put(sprite.Sprite { cell: g.hero, x: me.x, y: me.y, layer: 3 })
+    if g.k.playing() { g.hud() }
+    let cmd = rhi.Cmd.new()
+    g.paint.draw(mut g.batch, sprite.Sky {}, mut cmd)
+    g.k.show_flat(mut cmd)
+}

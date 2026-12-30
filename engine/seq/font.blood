@@ -1,0 +1,268 @@
+namespace seq
+
+// A stroke font drawn for this engine: labels on contact sheets and subtitles, on the CPU, at any size. One glyph per
+// line: the character, its width, then strokes of points. A point is two base-36 digits, x and y, with the baseline at 4,
+// small letters up to 12 (c), capitals up to 16 (g) and tails down to 0.
+const GLYPHS: str = """
+A 8 044g84 1878
+B 8 040g5g7e7c5a0a 5a88866404
+C 8 8d6g3g0d07346487
+D 8 040g4g8c884404
+E 7 7g0g0474 0a6a
+F 7 7g0g04 0a6a
+G 8 8d6g3g0d073464878959
+H 8 0g04 8g84 0a8a
+I 0 0g04
+J 6 6g67442407
+K 8 0g04 8g08 3b84
+L 7 0g0474
+M a 040g57aga4
+N 8 040g848g
+O 9 3g0d073464979d6g3g
+P 8 040g6g8e8b6909
+Q 9 3g0d073464979d6g3g 67a3
+R 8 040g6g8e8b6909 4984
+S 8 8e6g2g0e0c2a6a8886642406
+T 8 0g8g 4g44
+U 8 0g073454878g
+V 8 0g448g
+W c 0g346d94cg
+X 8 0g84 8g04
+Y 8 0g4a8g 4a44
+Z 8 0g8g0484
+a 7 7c74 7a5c2c0a06245476
+b 7 0g04 0a2c5c7a76542406
+c 7 7a5c2c0a06245476
+d 7 7g74 7a5c2c0a06245476
+e 7 08787a5c2c0a06245465
+f 5 5g3g2e24 0c5c
+g 7 7c72502001 7a5c2c0a06245476
+h 7 0g04 0a2c5c7a74
+i 0 0c04 0f0g
+j 2 2c221000 2f2g
+k 6 0g04 6c07 2964
+l 2 0g061424
+m a 0c04 0a2c3c5a54 5a7c8caaa4
+n 7 0c04 0a2c5c7a74
+o 7 2c0a062454767a5c2c
+p 7 0c00 0a2c5c7a76542406
+q 7 7c70 7a5c2c0a06245476
+r 4 0c04 092c4c
+s 6 6b4c1c0b0918586765541405
+t 5 2g263454 0c5c
+u 7 0c06245476 7c74
+v 6 0c346c
+w a 0c245b84ac
+x 6 0c64 6c04
+y 6 0c34 6c2000
+z 6 0c6c0464
+0 7 2g0e062454767e5g2g
+1 7 1d4g44
+2 7 0e2g5g7e7b0474
+3 7 0e2g5g7e7c5a2a 5a7876542406
+4 7 545g0777
+5 7 7g1g0a5a7876542405
+6 7 6g3e0a0624547678 785a2a08
+7 7 0g7g24
+8 7 2a0c0e2g5g7e7c5a2a080624547678 785a
+9 7 14467a7e5g2g0e0c2a5a7c
+. 0 0405
+, 1 1502
+: 0 0405 0b0c
+; 1 1502 1b1c
+! 0 0g08 0405
+? 6 0e2g4g6e6c3a38 3435
+' 0 0g0d
+" 3 0g0d 3g3d
+- 5 0959
+_ 7 0373
+/ 6 046g
+( 3 3g0c0834
+) 3 0g3c3804
++ 8 0989 4d45
+= 7 0777 0b7b
+% 8 048g 0g0e2e2g0g 6466868464
+# 8 2435 1444 0686 0c8c 2422 144g 646g
+& 8 841d1f3g5f5d06144488
+< 6 6d0965
+> 6 0d6905
+° 3 0g3g3d0d0g
+× 6 0666 066c
+Æ c 046gcg 6g64c4 6aba 2969
+æ c 1b2c4c6a66 682806244466 68c8caac8c6a6684a4c5
+Œ c 6g3g0d073464 cg6g64c4 6aba
+œ c 6a4c2c0a06244466 68c8caac8c6a6684a4c5
+Ø 9 3g0d073464979d6g3g 9g04
+ø 7 2c0a062454767a5c2c 7c04
+Ð 8 040g4g8c884404 0a4a
+Đ 8 040g4g8c884404 0a4a
+ð 7 2g5e7a76542406082a5a78 2d5g
+đ 7 7g74 7a5c2c0a06245476 3e9e
+Þ 8 0g04 0d6d8b896707
+þ 7 0g00 0a2c5c7a76542406
+ß 7 040e2g5g6e6c4a77755434
+Ł 8 1g1484 085c
+ł 4 2g263444 0b4d
+Ħ 8 0g04 8g84 0a8a 0d8d
+ħ 7 0g04 0a2c5c7a74 0e4e
+Ŧ 8 0g8g 4g44 2a6a
+ŧ 5 2g263454 0c5c 0848
+Ŋ 8 0g04 0d3g6g8d826040
+ŋ 7 0c04 0a2c5c7a725030
+Ŀ 7 0g0474 4a4b
+ŀ 4 0g061424 3a3b
+ĸ 6 0c04 6c07 2964
+ŉ 9 0g0d 2c24 2a4c7c9a94
+ſ 5 5g3g2e24
+ı 0 0c04
+Ĳ 9 0g04 9g97745437
+ĳ 3 0c04 0f0g 3c321000 3f3g
+ȷ 2 2c221000
+– 7 0979
+— c 09c9
+… 8 0405 4445 8485
+“ 4 0d1g 3d4g
+” 4 1g0d 4g3d
+‘ 1 0d1g
+’ 1 1g0d
+„ 4 1502 4532
+‚ 1 1502
+« 8 4a0744 8a4784
+» 8 0a4704 4a8744
+¿ 6 66442406083a3c 3g3f
+¡ 0 0c04 0g0f
+· 0 0a0b
+€ 8 8e6g4g1d17446486 0b6b 0959
+£ 8 7e5g4g2e250484 0a5a
+"""
+// Accented letters: a mark, then each letter followed by the one it is drawn on.
+const ACCENTS: str = """
+grave ÀAÈEÌIÒOÙUàaèeìıòoùu
+acute ÁAÉEÍIÓOÚUÝYáaéeíıóoúuýyĆCćcĹLĺlŃNńnŔRŕrŚSśsŹZźzģg
+hat ÂAÊEÎIÔOÛUâaêeîıôoûuĈCĉcĜGĝgĤHĥhĴJĵȷŜSŝsŴWŵwŶYŷy
+tilde ÃAÑNÕOãañnõoĨIĩıŨUũu
+dots ÄAËEÏIÖOÜUäaëeïıöoüuÿyŸY
+ring ÅAåaŮUůu
+line ĀAāaĒEēeĪIīıŌOōoŪUūu
+bowl ĂAăaĔEĕeĞGğgĬIĭıŎOŏoŬUŭu
+dot ĊCċcĖEėeĠGġgİIŻZżz
+hook ČCčcĎDĚEěeŇNňnŘRřrŠSšsŤTŽZžz
+two ŐOőoŰUűu
+near ďdľlťtĽL
+tail ÇCçcŞSşsŢTţt
+under ĢGĶKķkĻLļlŅNņnŖRŗrȘSșsȚTțt
+curl ĄAąaĘEęeĮIįiŲUųu
+"""
+/// The strokes of a mark: x from the middle of the letter and y from its top (from the baseline for marks below).
+fn mark(name: str) -> Vec<(f32, f32, f32, f32)> {
+    match name {
+        "grave" => [(-2.0, 4.2, 0.8, 1.8)]
+        "acute" => [(-0.8, 1.8, 2.0, 4.2)]
+        "hat" => [(-2.5, 1.8, 0.0, 4.2), (0.0, 4.2, 2.5, 1.8)]
+        "hook" => [(-2.5, 4.2, 0.0, 1.8), (0.0, 1.8, 2.5, 4.2)]
+        "tilde" => [(-3.0, 2.0, -1.4, 3.4), (-1.4, 3.4, 1.4, 2.2), (1.4, 2.2, 3.0, 3.6)]
+        "dots" => [(-2.0, 2.4, -2.0, 3.2), (2.0, 2.4, 2.0, 3.2)]
+        "dot" => [(0.0, 2.4, 0.0, 3.2)]
+        "ring" => [(0.0, 1.4, 1.5, 2.8), (1.5, 2.8, 0.0, 4.2), (0.0, 4.2, -1.5, 2.8), (-1.5, 2.8, 0.0, 1.4)]
+        "line" => [(-2.5, 2.8, 2.5, 2.8)]
+        "bowl" => [(-2.5, 4.0, -1.0, 2.2), (-1.0, 2.2, 1.0, 2.2), (1.0, 2.2, 2.5, 4.0)]
+        "two" => [(-2.0, 1.8, -0.4, 4.2), (1.0, 1.8, 2.6, 4.2)]
+        "tail" => [(0.0, 0.0, 0.8, -1.2), (0.8, -1.2, 0.0, -2.6), (0.0, -2.6, -1.4, -2.6)]
+        "under" => [(0.6, -1.4, -0.6, -3.4)]
+        _ => [(0.0, 0.0, -1.2, -1.6), (-1.2, -1.6, -0.4, -2.8), (-0.4, -2.8, 0.8, -2.6)]
+    }
+}
+/// The letter under an accented one, and the name of the mark; or the character itself.
+fn split_accent(c: str) -> (str, str) {
+    for l in ACCENTS.lines() {
+        let at = l.find(" ") ?? 0
+        if at == 0 { continue }
+        let all = [std.text.from_scalar(x) for x in l[at + 1..l.len()].chars()]
+        for i in 0..all.len() / 2 { if all[i * 2] == c { return (all[i * 2 + 1].clone(), l[0..at].clone()) } }
+    }
+    (c.clone(), "")
+}
+@derive(Copy) struct Stroke { x0: f32, y0: f32, x1: f32, y1: f32 }
+fn base36(b: u8) -> f32 { if b >= 97 { (b - 87).to_f32() } else { (b - 48).to_f32() } }
+/// The strokes of a text on one line, and its width, in glyph units (16 to the top of a capital).
+fn strokes(text: str) -> (Vec<Stroke>, f32) {
+    let glyphs = [l.clone() for l in GLYPHS.lines() if l.len() > 2]
+    let out: Vec<Stroke> = []
+    let x: f32 = 0.0
+    for c in text.chars() {
+        if c == 32 {
+            x += 6.0
+            continue
+        }
+        let (name, over) = if c < 128 { (std.text.from_scalar(c), "") } else { split_accent(std.text.from_scalar(c)) }
+        for g in glyphs {
+            if !g.starts_with(name) || g.byte(name.len()) != 32 { continue }
+            let p = g.split(" ")
+            for s in 2..p.len() {
+                let b = std.bytes.of_str(p[s])
+                for i in 1..b.len() / 2 {
+                    out.push(Stroke { x0: x + base36(b[i * 2 - 2]), y0: base36(b[i * 2 - 1]), x1: x + base36(b[i * 2]), y1: base36(b[i * 2 + 1]) })
+                }
+            }
+            let wide = base36(p[1].byte(0))
+            if over != "" {
+                let low = over == "tail" || over == "under" || over == "curl"
+                let tall = c < 128 || (name.byte(0) < 97 || "bdfhklt".contains(name))
+                let top = if low { 4.0 } else if tall { 16.0 } else { 12.0 }
+                let mid = if over == "curl" { wide - 0.5 } else { wide * 0.5 }
+                if over == "near" { out.push(Stroke { x0: x + wide + 1.8, y0: 16.0, x1: x + wide + 1.0, y1: 13.0 }) } else { for m in mark(over) { out.push(Stroke { x0: x + mid + m.0, y0: top + m.1, x1: x + mid + m.2, y1: top + m.3 }) } }
+                if over == "near" { wide += 1.8 }
+            }
+            x += wide
+            break
+        }
+        x += 4.0
+    }
+    (out, std.f32.max(x - 4.0, 0.0))
+}
+/// Width in pixels of a line whose capitals are `size` pixels tall.
+pub fn text_width(text: str, size: f32) -> f32 { strokes(text).1 * size / 12.0 }
+/// Adds coverage (0..1) of a line of text to `out`, a `w` by `h` grid. `x`, `y` is the left end of the baseline; `thick` is
+/// the stroke's half width in pixels and `soft` how many pixels its edge takes.
+fn ink(mut out: Vec<f32>, w: u32, h: u32, x: f32, y: f32, size: f32, text: str, thick: f32, soft: f32) {
+    let k = size / 12.0
+    for s in strokes(text).0 {
+        let (ax, ay, bx, by) = (x + s.x0 * k, y - (s.y0 - 4.0) * k, x + s.x1 * k, y - (s.y1 - 4.0) * k)
+        let r = thick + soft
+        let x0 = std.f32.max((std.f32.min(ax, bx) - r).floor(), 0.0).to_u32()
+        let y0 = std.f32.max((std.f32.min(ay, by) - r).floor(), 0.0).to_u32()
+        let x1 = std.f32.clamp(std.f32.max(ax, bx) + r + 1.0, 0.0, w.to_f32()).to_u32()
+        let y1 = std.f32.clamp(std.f32.max(ay, by) + r + 1.0, 0.0, h.to_f32()).to_u32()
+        let (dx, dy) = (bx - ax, by - ay)
+        let l = std.f32.max(dx * dx + dy * dy, 0.0001)
+        for j in y0..y1 {
+            for i in x0..x1 {
+                let (px, py) = (i.to_f32() + 0.5 - ax, j.to_f32() + 0.5 - ay)
+                let t = std.f32.clamp((px * dx + py * dy) / l, 0.0, 1.0)
+                let d = std.f32.hypot(px - dx * t, py - dy * t)
+                let c = std.f32.clamp((thick - d) / soft + 0.5, 0.0, 1.0)
+                let at = (j * w + i).to_u64()
+                if c > out[at] { out[at] = c }
+            }
+        }
+    }
+}
+/// Writes a line of text into a picture with a dark edge, so it reads on anything.
+pub fn draw_text(mut im: image.Image, x: f32, y: f32, size: f32, text: str, r: u8, g: u8, b: u8) {
+    let (w, h) = (im.w, im.h)
+    let top = std.f32.clamp(y - size * 1.5, 0.0, h.to_f32()).to_u32()
+    let tall = std.num.min((size * 2.2).to_u32() + 2, h - top)
+    let n = w.to_u64() * tall.to_u64()
+    let (edge, core) = (Vec.filled(n, 0.0f32), Vec.filled(n, 0.0f32))
+    ink(mut edge, w, tall, x, y - top.to_f32(), size, text, size * 0.18 + 0.6, 1.5)
+    ink(mut core, w, tall, x, y - top.to_f32(), size, text, std.f32.max(size * 0.075, 0.55), 1.0)
+    let color = [r, g, b]
+    for i in 0..n {
+        if edge[i] <= 0.0 { continue }
+        for c in 0..3u64 {
+            let at = (top.to_u64() * w.to_u64() + i) * 4 + c
+            let under = im.pixels[at].to_f32() * (1.0 - edge[i] * 0.75)
+            im.pixels[at] = std.f32.clamp(under.mix(color[c].to_f32(), core[i]) + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+}

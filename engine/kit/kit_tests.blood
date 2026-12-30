@@ -1,0 +1,821 @@
+namespace kit
+
+test "baked lighting stays in the game assets" {
+    assert lighting_file("rooms/one.bgi", ".bgi")
+    assert lighting_file("lamps/globe.IES", ".ies")
+    for bad in ["", "/tmp/a.bgi", "rooms/../other.bgi", "a.png", "rooms\\other.bgi", "https://somewhere/b.bgi", "%2e%2e/a.bgi"] {
+        assert !lighting_file(bad, ".bgi")
+    }
+}
+
+test "a matrix comes apart into place, turn and size" {
+    for a in [0.3f32, 1.9f32, 3.0f32, -2.4f32] {
+        let q = math.Quat.from_euler(.Yxz, a, a * 0.4, a * 1.7)
+        let (p, r, s) = split(math.Mat4.from_scale_rotation_translation(math.Vec3.new(2.0, 0.5, 3.0), q, math.Vec3.new(1.0, 2.0, 3.0)))
+        assert p.distance(math.Vec3.new(1.0, 2.0, 3.0)) < 0.001 && s.distance(math.Vec3.new(2.0, 0.5, 3.0)) < 0.001
+        assert q.mul_vec3(math.Vec3.X).distance(r.mul_vec3(math.Vec3.X)) < 0.001 && q.mul_vec3(math.Vec3.Y).distance(r.mul_vec3(math.Vec3.Y)) < 0.001
+    }
+}
+test "the blocks of the kit read a scene with everything" {
+    let s = schemas()
+    let d = scene.parse("scene all min=-9,-1,-9 max=9,9,9\nentity a\n  model file=barrel.txt with=\"h=1\"\n  effect name=fire say=\"small fire\"\n  sound say=\"crackling fire\" gain=0.5\nentity b at=3,0,0\n  building kind=cottage style=stone\nentity c at=5,0,0\n  vehicle name=truck\nentity d\n  npc who=witch color=#2c4a63 does=wander say=\"Hello there.\"\nentity e\n  pickup what=coin worth=5\n  mesh sphere\n  script name=lift to=0,2,0 period=4\n", s)
+    assert d.problems.is_empty()
+    let f = d.flatten(s)
+    assert f.problems.is_empty() && f.items.len() == 5
+}
+test "effects and sounds may come from files, and wait for the game" {
+    let s = schemas()
+    let d = scene.parse("scene all min=-9,-1,-9 max=9,9,9\nentity a\n  effect name=boom file=blast_small.vfx play=no\n  sound name=coin file=coin_pile.sfx loop=no\n", s)
+    assert d.problems.is_empty()
+    let f = d.flatten(s)
+    let (e, q) = (f.items[0].block("effect"), f.items[0].block("sound"))
+    if e is .Some(b) { assert b.raw("file") == "blast_small.vfx" && !s.yes(b, "play") } else { assert false }
+    if q is .Some(b) { assert b.raw("name") == "coin" && !s.yes(b, "loop") } else { assert false }
+}
+test "a lift rests at both ends and comes back" {
+    let m = Mover { how: .Lift, item: 0, parent: -1, at: math.Mat4.IDENTITY, back: math.Mat4.IDENTITY, period: 4.0, amount: 0.0, to: math.Vec3.new(0.0, 3.0, 0.0) }
+    assert m.now(0.0).w_axis.y.abs() < 0.001 && (m.now(2.0).w_axis.y - 3.0).abs() < 0.001 && m.now(4.0).w_axis.y.abs() < 0.001
+}
+test "the ground is level where the scene wants it flat" {
+    let l = Land { on: true, relief: 5.0, flat: 10.0, scale: 20.0 }
+    assert l.height(3.0, 4.0) == 0.0 && l.height(40.0, 11.0) > 0.0
+    let g = l.map()
+    assert (g.height(30.0, 11.0) - l.height(30.0, 11.0)).abs() < 0.2
+}
+test "cars answer to their names" { assert car_named("rally_car").is_some() && car_named("off road").is_some() && car_named("submarine").is_none() }
+test "water makes a hollow for itself and leaves the rest of the ground" {
+    let g = Land { on: true, relief: 0.0, flat: 100.0, scale: 20.0 }.map()
+    let before = g.height(14.0, 0.0)
+    dig(mut g, Basin { at: math.Vec3.ZERO, half: math.Vec2.new(5.0, 5.0), depth: 1.5 })
+    assert g.height(0.0, 0.0) < -1.3 && (g.height(14.0, 0.0) - before).abs() < 0.001
+}
+test "a material is found by name, by words and by file, and rain darkens it" {
+    let dry = Skin.make("brick", "", 32) catch { mat.Bad { .. } => { assert false; return } }
+    let wet = Skin.make("wet brick", "", 32) catch { mat.Bad { .. } => { assert false; return } }
+    assert dry.images.len() == 3 && dry.size > 0.0 && wet.images[2].pixels[1] < dry.images[2].pixels[1]
+    let (grey, scale) = dry.grain()
+    assert grey.images[0].pixels[0] == grey.images[0].pixels[1] && scale > 1.0
+    assert try { Skin.make("", "nonsense", 32)? }.is_err()
+}
+test "a rigged model stands whole at rest" {
+    let g = geo.box(math.Vec3.ONE)
+    g.joints = Vec.filled(g.vertex_count() * 4, 0)
+    g.weights = Vec.filled(g.vertex_count() * 4, 0.25f32)
+    let up = math.Transform.from_translation(math.Vec3.new(0.0, 2.0, 0.0))
+    let m = still(geo.Model { meshes: [g, geo.box(math.Vec3.ONE)], nodes: [geo.Node { name: "skin", local: math.Transform.IDENTITY, mesh: 0 }, geo.Node { name: "hat", local: up, mesh: 1 }] })
+    assert m.meshes.len() == 2 && m.meshes[0].joints.is_empty() && (m.meshes[1].bounds().center().y - 2.0).abs() < 0.001
+}
+test "the ray under the pointer goes back to where it landed" {
+    let v = seq.View.look(math.Vec3.new(9.0, 12.0, 7.0), math.Vec3.new(1.0, 0.0, -2.0), 0.7)
+    for p in [math.Vec3.new(1.0, 0.0, -2.0), math.Vec3.new(-1.0, 0.0, 0.5), math.Vec3.new(2.0, 1.5, 1.0)] {
+        let q = v.project(p, 1.7)
+        let d = ray_at(v, q.x * 0.5 + 0.5, 0.5 - q.y * 0.5, 1.7)
+        assert v.eye.add(d.scale(v.eye.distance(p))).distance(p) < 0.002
+    }
+}
+test "a fist goes where it is told and points along its aim" {
+    let a = Actor.on(cast.make("robot", cast.Options {})?, [0, 0, 0], 3)
+    let to = math.Vec3.new(0.25, 1.15, -0.35)
+    a.reach(1, to, math.Vec3.NEG_Z)
+    let i = a.rig.of(anim.HAND + anim.RIGHT).to_u64()
+    assert a.world[i].p.distance(to) < 0.02
+    let ahead = a.world[i].q.mul(a.rig.stand[i].conjugate()).mul_vec3(math.Vec3.NEG_Y)
+    assert ahead.dot(math.Vec3.NEG_Z) > 0.999
+}
+/// Motion capture of our own: somebody in centimetres who sways over standing feet and swings the arms, two rounds in four seconds.
+fn sway() -> Vec<u8> {
+    let joints: [(str, u32, f32, f32, f32); 17] = [
+        ("Hips", 0, 0.0, 92.0, 0.0), ("LeftUpLeg", 1, 9.0, -2.0, 0.0), ("LeftLeg", 2, 0.0, -41.0, 0.0), ("LeftFoot", 3, 0.0, -41.0, 0.0), ("LeftToeBase", 4, 0.0, -6.0, 13.0)
+        ("RightUpLeg", 1, -9.0, -2.0, 0.0), ("RightLeg", 2, 0.0, -41.0, 0.0), ("RightFoot", 3, 0.0, -41.0, 0.0), ("RightToeBase", 4, 0.0, -6.0, 13.0), ("Spine", 1, 0.0, 14.0, 0.0), ("Head", 2, 0.0, 42.0, 0.0)
+        ("LeftArm", 2, 18.0, 32.0, 0.0), ("LeftForeArm", 3, 28.0, 0.0, 0.0), ("LeftHand", 4, 25.0, 0.0, 0.0), ("RightArm", 2, -18.0, 32.0, 0.0), ("RightForeArm", 3, -28.0, 0.0, 0.0), ("RightHand", 4, -25.0, 0.0, 0.0)
+    ]
+    let out = "HIERARCHY\n"
+    for i in 0..joints.len() {
+        let (name, deep, x, y, z) = joints[i]
+        let next = if i + 1 < joints.len() { joints[i + 1].1 } else { 0u32 }
+        out = "$out${if i == 0 { "ROOT" } else { "JOINT" }} $name\n{\nOFFSET $x $y $z\nCHANNELS ${if i == 0 { "6 Xposition Yposition Zposition" } else { "3" }} Zrotation Xrotation Yrotation\n"
+        if next <= deep { out = "${out}End Site\n{\nOFFSET 0 0 5\n}\n" }
+        for _k in next..deep + 1 { out = "$out}\n" }
+    }
+    out = "${out}MOTION\nFrames: 121\nFrame Time: 0.0333333\n"
+    for f in 0..121u32 {
+        let s = (f.to_f32() / 60.0 * std.f32.TAU).sin()
+        // Hips to the side by as much as both legs lean, so the feet stay.
+        let lean = 5.0 * s
+        out = "$out${82.0 * (lean / 57.29578).sin()} ${10.0 + 82.0 * (lean / 57.29578).cos()} 0 0 0 0"
+        for i in 1..joints.len() {
+            let name = joints[i].0
+            out = "$out ${if name.ends_with("UpLeg") { -lean } else if name.ends_with("Foot") { lean } else if name == "LeftArm" { -60.0 + 20.0 * s } else if name == "RightArm" { 60.0 + 20.0 * s } else { 0.0 }} 0 0"
+        }
+        out = "$out\n"
+    }
+    std.bytes.of_str(out)
+}
+test "a recorded move goes round until it is stopped, begins and ends softly, and stands still" {
+    let w = phys.World.new()
+    let h = on_a_floor(mut w)?
+    let got = match fit("sway.bvh", sway(), h.look.rig, Take { looped: true }) { .Ok(r) => r.0.clone(), .Err(why) => { assert why == ""; return } }
+    assert got.looped && got.duration > 1.8
+    h.knows("sway", move got, false)
+    h.knows("once", match fit("sway.bvh", sway(), h.look.rig, Take { from: 1.0, to: 2.0 }) { .Ok(r) => r.0.clone(), .Err(why) => { assert why == ""; return } }, false)
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..60u32 { h.step(mut w, math.Vec3.ZERO, false, false, true); w.step() }
+        let (from, hands, was, quick) = (h.body.pos, [9.0f32, -9.0f32], h.look.world.clone(), 0.0f32)
+        let (foot, slid) = (math.Vec3.ZERO, 0.0f32)
+        for t in 0..500u32 {
+            if t == 0 { h.act("sway") }
+            if t == 400 { h.stop() }
+            if t == 420 { h.act("once") }
+            h.step(mut w, math.Vec3.ZERO, false, false, true)
+            w.step()
+            if t < 400 { assert h.doing() == "sway" } else if t < 420 { assert h.doing() == "" }
+            if t > 60 && t < 400 {
+                let y = h.sees(anim.HAND).y
+                hands = [hands[0].min(y), hands[1].max(y)]
+                if t == 61 { foot = h.sees(anim.FOOT) }
+                slid = slid.max(h.sees(anim.FOOT).distance(foot))
+            }
+            for j in 0..was.len() { quick = quick.max(h.look.world[j].p.distance(was[j].p)) }
+            was = h.look.world.clone()
+        }
+        // No joint jumps anywhere, not even a hand: 5 m a second at most.
+        assert hands[1] - hands[0] > 0.12 && quick < 0.083
+        // The body goes with the hips, and the feet stay where they are in the world for all rounds.
+        assert slid < 0.01 && h.body.pos.distance(from) < 0.1 && h.doing() == ""
+    }
+    for (file, bytes, how, want) in [("a.bvh", std.bytes.of_str("no capture"), Take {}, "HIERARCHY"), ("a.bvh", sway(), Take { from: 9.0 }, "begins at 9.0 s"), ("a.bvh", sway(), Take { clip: "run" }, "no clip \"run\"")] {
+        assert fit(file, bytes, h.look.rig, how) is .Err(why) && why.contains(want)
+    }
+}
+test "a move of the whole body ends by itself, and one that holds stays until the hero is placed" {
+    let w = phys.World.new()
+    let h = Hero.of(mut w, Actor.on(cast.make("robot", cast.Options {})?, [0, 0, 0], 3), 1.7, math.Vec3.ZERO, 0.0)
+    h.whole("blow", "punch", false)?
+    h.whole("dead", "death", true)?
+    let head = h.look.rig.of(anim.HEAD).to_u64()
+    h.act("blow")
+    assert h.doing() == "blow"
+    for _ in 0..180u32 { h.rest() }
+    assert h.doing() == ""
+    h.act("dead")
+    for _ in 0..240u32 { h.rest() }
+    assert h.doing() == "dead" && h.look.world[head].p.y < 0.8
+    h.place(mut w, math.Vec3.ZERO, 0.0)
+    assert h.doing() == "" && h.look.world[head].p.y > 1.2
+}
+/// A hero on a wide floor.
+fn on_a_floor(mut w: phys.World) -> Hero fails { cast.Bad } {
+    let s = w.box(math.Vec3.new(60.0, 1.0, 60.0))
+    let _ = w.add(phys.BodyDesc { shape: s, kind: .Static, pos: math.Vec3.new(0.0, -0.5, 0.0) })
+    Hero.of(mut w, Actor.on(cast.make("ranger", cast.Options {})?, [0, 0, 0], 3), 1.78, math.Vec3.ZERO, 0.0)
+}
+fn Hero.sees(h: Hero, role: u32) -> math.Vec3 { h.stand(1.0).mul(h.look.world[h.look.rig.of(role).to_u64()].to_mat4()).w_axis.truncate() }
+test "a jump leaves the ground at once, but the person crouches first, catches up, and gives as it lands" {
+    let w = phys.World.new()
+    let h = on_a_floor(mut w)?
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..60u32 { h.step(mut w, math.Vec3.ZERO, false, false, true)
+            w.step() }
+        let (hips, foot) = (h.sees(anim.HIPS).y, h.sees(anim.FOOT))
+        let (low, drift, top, dip) = (9.0f32, 0.0f32, 0.0f32, 9.0f32)
+        for t in 0..120u32 {
+            h.step(mut w, math.Vec3.ZERO, false, t == 0, true)
+            w.step()
+            if t == 0 { assert h.body.pos.y > 0.05 }
+            if t < 5 { drift = std.f32.max(drift, h.sees(anim.FOOT).distance(foot)) }
+            if t < 8 { low = std.f32.min(low, h.sees(anim.HIPS).y) }
+            top = std.f32.max(top, h.sees(anim.HIPS).y)
+            if t > 21 && !h.body.grounded { assert h.leap.lag == 0.0 }
+            if t > 40 { dip = std.f32.min(dip, h.sees(anim.HIPS).y) }
+        }
+        assert hips - low > 0.07 && drift < 0.02 && top - hips > 0.95
+        assert hips - dip > 0.09 && hips - dip < 0.25 && (h.sees(anim.HIPS).y - hips).abs() < 0.04
+    }
+}
+test "a hit throws the hero a step back, and the foot that stands does not slide" {
+    let w = phys.World.new()
+    let h = on_a_floor(mut w)?
+    h.whole("hurt", "hit", false)?
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..60u32 { h.step(mut w, math.Vec3.ZERO, false, false, true)
+            w.step() }
+        let from = h.body.pos
+        h.act("hurt")
+        let (slid, after) = (0.0f32, 0.0f32)
+        let foot = h.sees(anim.FOOT + anim.RIGHT)
+        for t in 0..90u32 {
+            h.step(mut w, math.Vec3.ZERO, false, false, true)
+            w.step()
+            let f = h.sees(anim.FOOT + anim.RIGHT)
+            if t > 5 && t < 24 { slid = std.f32.max(slid, (f.z - foot.z).abs()) }
+            if t >= 50 { after = std.f32.max(after, (f.z - foot.z - (h.body.pos.z - from.z)).abs()) }
+        }
+        let back = h.body.pos.z - from.z
+        assert back > 0.25 && back < 0.40
+        assert slid < 0.02 && after < 0.02
+    }
+}
+test "a quarter turn at a run obeys at once and is seen to take a fifth of a second, head first" {
+    let w = phys.World.new()
+    let h = on_a_floor(mut w)?
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..60u32 { h.step(mut w, math.Vec3.new(0.0, 0.0, -1.0), true, false, true)
+            w.step() }
+        let (seen, lean) = (0u32, 0.0f32)
+        for t in 0..60u32 {
+            h.step(mut w, math.Vec3.new(-1.0, 0.0, 0.0), true, false, true)
+            w.step()
+            if t == 7 { assert (h.yaw - std.f32.HALF_PI).abs() < 0.02 && h.face.yaw < 0.8 }
+            if seen == 0 && h.face.yaw > 1.4 { seen = t }
+            let head = h.look.world[h.look.rig.of(anim.HEAD).to_u64()].p
+            lean = std.f32.min(lean, head.x)
+        }
+        assert seen >= 9 && seen <= 16 && lean < -0.15 && (h.face.yaw - h.yaw).abs() < 0.02
+    }
+}
+test "a second round finds the people at home, and they walk the same ways again" {
+    let l = Level { world: phys.World.new(), schemas: schemas(), file: scene.Watch.new(""), path: "", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() }
+    let _ = l.places.add(geo.box(math.Vec3.new(24.0, 1.0, 24.0)), math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)))
+    let rig = anim.HumanDesc {}.make().rig
+    for seed in [12u32, 57u32] {
+        let at = math.Vec3.new(seed.to_f32() * 0.1 - 3.0, 0.0, 1.0)
+        let look = Actor { model: 0, pose: rig.rest.clone(), world: rig.rest.clone(), skin: [], rig: rig.clone() }
+        let body = l.world.add(phys.BodyDesc { shape: l.world.capsule(0.3, 1.75), kind: .Kinematic, pos: at })
+        l.things.push(Thing { folk: [Npc { name: "", say: "", pos: at, look, walker: anim.Walker { at, yaw: 0.4 }, body, home: at, faces: 0.4, born: seed, wander: true, reach: 8.0, rest: first_rest(seed), seed }] })
+    }
+    provide { std.tasks.PoolTasks } {
+        l.map_walks()
+        let rounds: Vec<Vec<math.Vec3>> = []
+        for _ in 0..2 {
+            let ways: Vec<math.Vec3> = []
+            for _ in 0..500 {
+                l.people(math.Vec3.new(50.0, 0.0, 0.0))
+                for t in l.things { ways.push(t.folk[0].pos) }
+            }
+            rounds.push(ways)
+            l.send_home()
+            assert l.things[0].folk[0].pos == l.things[0].folk[0].home
+        }
+        assert rounds[0][0].distance(rounds[0][998]) > 1.0
+        assert rounds[0] == rounds[1]
+    }
+}
+test "a solid of a level is as high as it looks" {
+    let l = Level { world: phys.World.new(), schemas: schemas(), file: scene.Watch.new(""), path: "", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() }
+    for q in [(scene.Shape.Box, 7.0f32), (scene.Shape.Cylinder, 3.0f32), (scene.Shape.Box, 0.4f32)] {
+        let at = math.Vec3.new(q.1 * 10.0, 2.0, 0.0)
+        let (_, pos, _) = l.solid_body(q.0, math.Mat4.from_scale_rotation_translation(math.Vec3.new(4.0, q.1, 4.0), math.Quat.IDENTITY, at))
+        assert pos.distance(at.add(math.Vec3.new(0.0, q.1 * 0.5, 0.0))) < 0.001
+    }
+}
+test "a terrain far too large in a scene's file does not stop the game" {
+    let g = Land { on: true, relief: 6.0, flat: 20.0, scale: 30.0, size: 1.0e20 }.map()
+    assert g.n == 385
+}
+test "a tap shorter than a frame points where it was, and a finger on a button does not" {
+    let i = app.Input.new()
+    i.apply(app.Event { kind: app.EV_MOUSE_MOVE, x: 5.0, y: 6.0 })
+    assert pointed(i, false, (1.0, 2.0), []) == (5.0, 6.0) && pointed(i, true, (1.0, 2.0), []) == (1.0, 2.0)
+    for kind in [app.EV_TOUCH_DOWN, app.EV_TOUCH_UP] { i.apply(app.Event { kind, code: 3, x: 40.0, y: 50.0 }) }
+    assert pointed(i, true, (1.0, 2.0), []) == (40.0, 50.0) && pointed(i, true, (1.0, 2.0), [3]) == (1.0, 2.0)
+}
+test "a wall hides what stands behind it, whoever walks about does not" {
+    let l = Level { world: phys.World.new(), schemas: schemas(), file: scene.Watch.new(""), path: "", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() }
+    provide { std.tasks.PoolTasks } {
+        let (here, there) = (math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.new(8.0, 1.0, 0.0))
+        // Another figure half way, as a game adds it.
+        let _ = l.world.add(phys.BodyDesc { shape: l.world.capsule(0.3, 1.75), kind: .Kinematic, pos: math.Vec3.new(4.0, 1.0, 0.0) })
+        l.world.step()
+        assert !l.hides("chest", here, there)
+        // A door is moved about too, but it belongs to a thing of the level.
+        let door = l.world.add(phys.BodyDesc { shape: l.world.box(math.Vec3.new(0.2, 3.0, 3.0)), kind: .Kinematic, pos: math.Vec3.new(6.0, 1.0, 0.0) })
+        l.things.push(Thing { fixed: [(door, math.Vec3.ZERO, math.Quat.IDENTITY)] })
+        l.world.step()
+        assert l.hides("chest", here, there) && !l.hides("chest", here, math.Vec3.new(5.0, 1.0, 0.0))
+        let _ = l.world.add(phys.BodyDesc { shape: l.world.box(math.Vec3.new(0.2, 3.0, 3.0)), kind: .Static, pos: math.Vec3.new(2.0, 1.0, 0.0) })
+        l.world.step()
+        assert l.hides("chest", here, math.Vec3.new(5.0, 1.0, 0.0))
+    }
+}
+test "a scene lays decals and names them, and a house may be worn" {
+    let s = schemas()
+    let d = scene.parse("scene all min=-9,-1,-9 max=9,9,9\nentity a\n  decal file=poster.mat with=\"worn=0.8\" lies=front size=0.9 turn=5\nentity b\n  decal name=hit file=bullet_hole.mat lay=no\nentity c\n  building kind=cottage worn=0.6 ruined=0.4\n", s)
+    assert d.problems.is_empty()
+    let f = d.flatten(s)
+    let (a, b, c) = (f.items[0].block("decal"), f.items[1].block("decal"), f.items[2].block("building"))
+    if a is .Some(x) { assert s.value(x, "lies") == "front" && s.yes(x, "lay") && s.num(x, "strength") == 1.0 && s.num(x, "size") == 0.9 } else { assert false }
+    if b is .Some(x) { assert !s.yes(x, "lay") } else { assert false }
+    if c is .Some(x) { assert (s.num(x, "worn") - 0.6).abs() < 0.001 && (s.num(x, "ruined") - 0.4).abs() < 0.001 } else { assert false }
+    assert scene.parse("scene all min=-9,-1,-9 max=9,9,9\nentity a\n  decal file=poster.mat lies=sideways\n", s).problems.len() == 1
+}
+test "hard and wet ground keep footprints badly" {
+    assert takes_print(geo.SNOW) == 1.0 && takes_print(geo.WOOD) < 0.5 && takes_print(geo.WATER) == 0.0
+}
+test "views: the parts of a window share it out without holes, however many play" {
+    for (w, h) in [(1280u32, 720u32), (412, 860), (3440, 1080), (301, 299)] { for kind in [SplitKind.Auto, .Columns, .Rows] { for n in 1..5u64 {
+        let s = Split { kind, across: 0.6, down: 0.4 }
+        let parts = s.parts(n, w.to_f32(), h.to_f32())
+        assert parts.len() == n
+        let all: f32 = 0.0
+        for p in parts {
+            assert p.r > p.l && p.b > p.t
+            all += (p.r - p.l) * (p.b - p.t)
+        }
+        assert (all - 1.0).abs() < 0.001
+        // In pixels only the lines are missing.
+        let taken: u32 = 0
+        for p in parts {
+            let (x, y, a, b) = p.pixels(w, h, 4.0)
+            assert x + a <= w && y + b <= h && a > 20 && b > 20
+            taken += a * b
+        }
+        assert taken <= w * h && w * h - taken <= (w + h) * 4 * 3
+    } } }
+    // Two lie side by side in a wide window and one above the other in one held upright.
+    assert Split {}.parts(2, 1280.0, 720.0)[1].l == 0.5 && Split {}.parts(2, 412.0, 860.0)[1].t == 0.5
+    // Three: two halves above and a wide one below.
+    let three = Split {}.parts(3, 1280.0, 720.0)
+    assert three[2].l == 0.0 && three[2].r == 1.0 && three[2].t == 0.5
+}
+test "views: a part shows its picture unstretched, from the middle" {
+    let (a, b) = cover(800.0, 600.0, 400.0, 600.0)
+    assert a == math.Vec2.new(0.25, 0.0) && b == math.Vec2.new(0.75, 1.0)
+    assert cover(640.0, 720.0, 640.0, 720.0) == (math.Vec2.ZERO, math.Vec2.new(1.0, 1.0))
+    assert cover(0.0, 0.0, 4.0, 4.0) == (math.Vec2.ZERO, math.Vec2.new(1.0, 1.0))
+}
+test "every footfall is heard once, a step after the other, and standing is silent" {
+    let w = phys.World.new()
+    let h = on_a_floor(mut w)?
+    provide { std.tasks.PoolTasks } {
+        let (still, heard) = (0u32, 0u32)
+        for _ in 0..60u32 { h.step(mut w, math.Vec3.ZERO, false, false, true)
+            w.step()
+            if h.steps() { still += 1 } }
+        for _ in 0..300u32 { h.step(mut w, math.Vec3.NEG_Z, false, false, true)
+            w.step()
+            if h.steps() { heard += 1 } }
+        // Two metres a second for five seconds, in steps of 0.5 to 1 metre.
+        assert still == 0 && heard >= 8 && heard <= 20
+    }
+}
+
+test "houses of the town become structures that stand" {
+    for h in [("cottage", "timber", 1u32), ("cottage", "stone", 2), ("shop", "nordic", 1), ("temple", "temple", 1)] {
+        let text = blueprint(town.House { kind: h.0.clone(), style: h.1.clone(), seed: h.2 })
+        let p = ruin.build(text) catch { ruin.Bad { line, what } => {
+            assert "$line $what" == ""
+            return
+        } }
+        assert p.pieces.len() > 300
+        assert text.contains("door at") && text.contains("glass") && text.contains("roof ")
+    }
+}
+/// Houses of these styles and kinds can be built. Returns how many have hips, chimneys, and flat roofs.
+fn built_in(styles: [str], kinds: [(str, u32)]) -> (u32, u32, u32) {
+    let (hips, chimneys, flat_): (u32, u32, u32) = (0, 0, 0)
+    for s in styles { for h in kinds {
+        let text = blueprint(town.House { kind: h.0.clone(), style: s.clone(), seed: h.1 })
+        let _ = ruin.build(text) catch { ruin.Bad { line, what } => {
+            assert "$s ${h.0} $line $what" == ""
+            return (0, 0, 0)
+        } }
+        if h.0 == "house" { assert text.contains(" shut") }
+        if text.contains("hips 1") { hips += 1 }
+        if text.contains("chimney ") { chimneys += 1 }
+        if !text.contains("roof ") { flat_ += 1 }
+    } }
+    (hips, chimneys, flat_)
+}
+const NORTH: [str; 5] = ["timber", "stone", "brick", "nordic", "alpine"]
+const SOUTH: [str; 5] = ["mediterranean", "colonial", "temple", "adobe", "sky"]
+test "houses and barns of the north have their own roofs, chimneys and doors" {
+    let n = built_in(NORTH, [("house", 1u32), ("barn", 3)])
+    assert n.0 == 0 && n.1 >= 3
+}
+test "houses and barns of the south have their own roofs, chimneys and doors" {
+    let n = built_in(SOUTH, [("house", 1u32), ("barn", 3)])
+    assert n.0 >= 2 && n.2 >= 1
+}
+test "chapels of the north stand" { let _ = built_in(NORTH, [("chapel", 2u32)]) }
+test "chapels of the south stand, some under hips" { assert built_in(SOUTH, [("chapel", 2u32)]).0 >= 2 }
+
+test "a castle is structures side by side, and one of its towers comes down without the others" {
+    provide { std.tasks.PoolTasks } {
+        let w = phys.World.new()
+        let _ = w.add(phys.BodyDesc { shape: w.box(math.Vec3.new(120.0, 2.0, 120.0)), kind: .Static, pos: math.Vec3.new(0.0, -1.0, 0.0) })
+        let r = ruin.Ruins.new(mut w, ruin.Options {})
+        let ids: Vec<u32> = []
+        for q in blueprints(town.House { kind: "castle", style: "brick", seed: 1 }) {
+            let p = try { ruin.build(q.text)? } catch { ruin.Bad { what, line } => {
+                assert what.is_empty() && line == 0
+                return
+            } }
+            ids.push((try { r.add(mut w, p, q.at, math.Quat.IDENTITY)? }).ok() ?? NONE)
+        }
+        assert ids.len() == 13
+        for _t in 0..30u32 { r.step(mut w) }
+        for i in ids { assert r.standing(i).0 == r.standing(i).1 }
+        // The tower at the front on the right.
+        assert r.blast(mut w, math.Vec3.new(11.9, 2.0, 18.5), 5.0, 9000000.0) > 20
+        for _t in 0..240u32 { r.step(mut w) }
+        let left = [r.standing(i).0.to_f32() / r.standing(i).1.to_f32() for i in ids]
+        assert left.any({ x => x < 0.4 }) && left[0] > 0.99 && [x for x in left if x > 0.97].len() >= 9
+    }
+}
+test "a building of a scene breaks when it says so, and stands again after a reset" {
+    provide { std.tasks.PoolTasks } {
+        let s = schemas()
+        let d = scene.parse("scene all min=-20,-1,-20 max=20,9,20\nentity a at=0,0,0\n  building kind=cottage style=stone seed=2 breaks=yes\nentity b at=12,0,0\n  building kind=cottage style=stone seed=2\n", s)
+        assert d.problems.is_empty()
+        let f = d.flatten(s)
+        assert f.problems.is_empty() && s.value(f.items[0].block("building") ?? { return }, "breaks") == "yes" && s.value(f.items[1].block("building") ?? { return }, "breaks") == "no"
+        let l = Level { world: phys.World.new(), schemas: s.clone(), file: scene.Watch.new(""), path: "", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() }
+        let _ = l.world.add(phys.BodyDesc { shape: l.world.box(math.Vec3.new(80.0, 2.0, 80.0)), kind: .Static, pos: math.Vec3.new(0.0, -1.0, 0.0) })
+        let at = math.Vec3.new(0.0, 1.0, 3.0)
+        assert l.blast(at, 4.0, 2000000.0) == 0 && l.ignite(at, 2.0) == 0
+        // Without a window: what `build_wreck` does but for the pictures.
+        l.wrecks.push(Wrecks { ruins: ruin.Ruins.new(mut l.world, ruin.Options {}) })
+        let h = town.House { kind: "cottage", style: "stone", seed: 2 }
+        let id = (try { l.wrecks[0].ruins.add(mut l.world, ruin.build(blueprint(h))?, math.Vec3.ZERO, math.Quat.IDENTITY)? }).ok() ?? NONE
+        let t = Thing { wreck: [id] }
+        for b in walls_of(h, false) { t.walls.push((l.places.add(geo.box(b.1.scale(2.0)), math.Mat4.from_translation(b.0)), b.0.sub(math.Vec3.new(0.0, b.1.y, 0.0)))) }
+        l.things.push(t)
+        let _ = l.places.add(geo.box(math.Vec3.new(40.0, 0.2, 40.0)), math.Mat4.from_translation(math.Vec3.new(0.0, -0.1, 0.0)))
+        l.map_walks()
+        // Nobody gets in while the door is shut.
+        let (inside, outside) = (math.Vec3.new(0.5, 0.0, 0.5), math.Vec3.new(0.0, 0.0, 9.0))
+        assert l.way(outside, inside).is_empty()
+        l.built = .Some(d.build(s, { _m => .None }, { _x, _z => 0.0 }))
+        l.wrecks[0].ruins.step(mut l.world)
+        let whole = l.wrecks[0].ruins.standing(id).0
+        assert l.blast(at, 4.0, 2000000.0) > 5
+        for _t in 0..60u32 {
+            l.wrecks[0].ruins.step(mut l.world)
+            l.reopen()
+        }
+        assert l.wrecks[0].ruins.standing(id).0 + 20 < whole
+        l.map_walks()
+        assert !l.way(outside, inside).is_empty()
+        l.things.push(Thing {})
+        l.reset()
+        assert l.wrecks[0].ruins.standing(id).0 == whole
+        l.wrecks[0].ruins.step(mut l.world)
+        l.reopen()
+        l.map_walks()
+        assert l.way(outside, inside).is_empty()
+        // Open doorways are no wall.
+        assert walls_of(h, true).len() < walls_of(h, false).len()
+    }
+}
+
+test "every material of a wreck cracks, breaks and lands with a sound of its own" {
+    let heard: Vec<(f32, f32, f32)> = []
+    for i in 0..8u64 {
+        let v = VOICES[i]
+        for t in [v.0, v.1, v.2] {
+            let .Ok(r) = mixer.Recipe.parse(t) else {
+                assert t == "not a recipe"
+                return
+            }
+            assert r.problem().is_empty()
+            let c = r.render()
+            let q = mixer.analyse(c)
+            // How long it is heard: until it stays 30 dB below its peak.
+            let (top, last) = (c.peak(), 0u64)
+            for k in 0..c.l.len() { if c.l[k].abs() > top * 0.0316 { last = k } }
+            assert q.clipped.is_empty() && q.peak_db < -1.0
+            heard.push((q.centroid.ln(), (last.to_f32() / 48000.0).ln(), q.noisiness))
+        }
+        // It cracks shorter than it breaks.
+        assert heard[i * 3].1 < heard[i * 3 + 1].1
+    }
+    for j in 0..3u64 { for a in 0..8u64 { for b in 0..a {
+        let (x, y) = (heard[a * 3 + j], heard[b * 3 + j])
+        assert (x.0 - y.0).abs() + (x.1 - y.1).abs() * 0.7 + (x.2 - y.2).abs() * 2.0 > 0.25
+    } } }
+    for t in [BOOM, FALLS[0], FALLS[1], GROANS[0], GROANS[1]] {
+        let .Ok(r) = mixer.Recipe.parse(t) else { return assert t.is_empty() }
+        assert r.problem().is_empty()
+        let q = mixer.analyse(r.render())
+        assert q.clipped.is_empty() && q.centroid > 40.0
+    }
+    // Ten times the blow is louder, never beyond full.
+    assert loudness(100.0) < loudness(1000.0) * 0.6 && loudness(1000000.0) == 1.0
+}
+
+test "a scene says before its files are there whether plants grow in it" {
+    let s = schemas()
+    for (says, grows) in [("  terrain size=16\n  cover meadow", true), ("  terrain size=16\n  cover none", false), ("  terrain size=16", true), ("  terrain size=16\n  material say=\"stone floor\"", false), ("  terrain size=16 facets=4", false), ("  cover meadow", false)] {
+        assert sown(scene.parse("scene a min=-9,-1,-9 max=9,9,9\nentity ground\n$says", s).flatten(s), s) == grows
+    }
+}
+
+/// Lets a scene ask for files until it wants no more, as `Level.fetch` does, and gives the level and the scene.
+fn arrived(text: str, all: [model.File]) -> (Level, scene.Flat) {
+    let l = Level { world: phys.World.new(), schemas: schemas(), file: scene.Watch.new(""), path: "", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() }
+    let d = scene.parse(text, l.schemas)
+    assert d.problems.is_empty()
+    let f = d.flatten(l.schemas)
+    for _ in 0..20 {
+        let more = l.recipe_wants(f)
+        if more.is_empty() { break }
+        for n in more {
+            assert !l.has(n)
+            let bytes: Vec<u8> = []
+            for q in all { if q.name == n { bytes = q.bytes.clone() } }
+            l.assets.push(Asset { name: n.clone(), ticket: 0, state: if bytes.is_empty() { 2 } else { 1 }, bytes })
+        }
+    }
+    assert l.recipe_wants(f).is_empty()
+    (l, f)
+}
+fn made_of(l: Level, f: scene.Flat, at: u64) -> str needs { std.tasks.Tasks } {
+    let .Some(b) = f.items[at].block("model") else { return "no model" }
+    let k = model.build_files(b.raw("file").to_owned(), l.recipe_files(b), b.raw("with").to_owned()) catch { model.Bad { text } => return text.clone() }
+    let v = k.bounds()
+    let side = k.finish(model.Bake { ao_rays: 0, texture: 0 })
+    "${((v.max.y - v.min.y) * 100.0).round().to_i32()} cm, ${side.textures.len()} pictures"
+}
+test "a scene loads recipes with the pictures that they print and the recipes that they use" {
+    provide { std.tasks.PoolTasks } {
+        let px = geo.Image { w: 4, h: 4, pixels: Vec.filled(64, 255u8) }
+        let all = [
+            model.File.of("cards/king.txt", "model king\nparam face=\"king.png\"\na: box (0.6,1,0.02) print=face face=front")
+            model.File { name: "cards/king.png", bytes: model.png(px) }
+            model.File { name: "cards/ace.png", bytes: model.png(px) }
+            model.File.of("shield.txt", "model shield\nuse parts/crest.txt\nuse barrel\nparam high=2\nc: crest")
+            model.File.of("parts/crest.txt", "param high=1\nshape crest\n  b: box (0.5,high,0.1) print=\"../cards/king.png\" face=front")
+            model.File.of("library/models/barrel.txt", "model barrel\na: cylinder 0.4 1")
+            model.File.of("plain.txt", "model plain\na: box 0.5")
+        ]
+        let (l, f) = arrived("scene all min=-9,-1,-9 max=9,9,9\nentity a\n  model file=cards/king.txt\nentity b\n  model file=cards/king.txt with=\"face=ace.png\"\nentity c\n  model file=shield.txt with=\"high=3\"\nentity d\n  model file=plain.txt\nentity e\n  model file=lost.txt\n", all)
+        assert made_of(l, f, 0) == "100 cm, 1 pictures"
+        assert made_of(l, f, 1) == "100 cm, 1 pictures"
+        assert made_of(l, f, 2) == "300 cm, 1 pictures"
+        assert made_of(l, f, 3) == "50 cm, 0 pictures"
+        for n in ["cards/king.png", "cards/ace.png", "parts/crest.txt", "library/models/barrel.txt"] { assert !l.bytes(n).is_empty() }
+        assert !l.has("king.png") && !l.has("../cards/king.png")
+        // What is not there is told when the recipe is built.
+        let (l, f) = arrived("scene all min=-9,-1,-9 max=9,9,9\nentity a\n  model file=shield.txt\n", all[3..4])
+        assert made_of(l, f, 0).contains("line 2") && made_of(l, f, 0).contains("parts/crest.txt")
+    }
+}
+test "what a scene's recipes worked out lies beside it, for every one with its settings, and changes nothing" {
+    provide { std.tasks.PoolTasks } {
+        let all = [
+            model.File.of("post.txt", "model post\nparam high=1\nuse foot.txt\na: cylinder 0.1 high at=(0,0.5,0) mat=oak\nb: foot at=(0,0.05,0)")
+            model.File.of("foot.txt", "model foot\na: box (0.4,0.1,0.4) mat=stone")
+            model.File.of("rock.txt", "model rock\nblob a cell=0.1 mat=stone\n  b: ball 0.5")
+            model.File.of("wrong.txt", "model wrong\na: bax 1")
+        ]
+        // The rock hangs on a prefab of another file.
+        let lib = "prefab boulder\n  entity top\n    model file=rock.txt\n"
+        let text = "scene all min=-9,-1,-9 max=9,9,9\ninclude rocks.scene\nentity a\n  model file=post.txt\nentity b\n  model file=post.txt with=\"high=2\"\nentity c at=2,0,0\n  model file=post.txt\nentity d of=boulder\nentity e\n  model file=wrong.txt\nentity f\n  model file=lost.txt\nentity g\n  model file=old.glb\n"
+        let (file, n) = bake(text, [lib.clone()], 0.0) { name => given(all, name) }
+        let shelf = kept.Shelf.read(file)
+        // What takes long of three recipes, and perhaps what is known of their far sides.
+        assert n == 3 && (shelf.len() == 3 || shelf.len() == 4 && !shelf.find(sides_key()).is_empty())
+        let s = schemas()
+        let d = scene.parse(text, s)
+        d.link(scene.parse(lib, s))
+        let (found, woven): (u32, model.Weaves) = (0, model.Weaves {})
+        for i in d.flatten(s).items { for b in i.blocks {
+            let files = recipe_files(b) { name => given(all, name) }
+            let (key, a) = make_prop(b, files, shelf, mut woven, std.f32.MAX) catch { model.Bad { .. } => continue }
+            let (_, c) = make_prop(b, files, kept.Shelf {}, mut woven, std.f32.MAX)?
+            assert !shelf.find(key).is_empty() && a.model.meshes.len() == c.model.meshes.len() && a.hulls.len() == c.hulls.len()
+            for g in 0..a.model.meshes.len() { assert a.model.meshes[g].pos == c.model.meshes[g].pos && a.model.meshes[g].color == c.model.meshes[g].color && a.model.meshes[g].idx == c.model.meshes[g].idx }
+            found += 1
+            // A file that it uses has changed since: nothing is taken from the shelf.
+            for f in mut files { if f.name == "foot.txt" || f.name == "rock.txt" { f.bytes.push('\n') } }
+            assert shelf.find(make_prop(b, files, shelf, mut woven, std.f32.MAX)?.0).is_empty()
+        } }
+        assert found == 4
+    }
+}
+test "a level knows from its baked file what a batch would have to find out about its houses and models" {
+    provide { std.tasks.PoolTasks } {
+        let text = "scene all min=-9,-1,-9 max=9,9,9\nentity a\n  building kind=house style=timber seed=3\nentity b at=5,0,0\n  mesh kind=arch size=1,2,0.4\nentity c\n  model file=ball.glb"
+        // A hollow in a ball: nothing that shows at once.
+        let ball = geo.sphere(1.0, 12)
+        let n = ball.vertex_count().to_u32()
+        let hollow = ball.clone()
+        for i in 0..ball.vertex_count() { let _ = hollow.add(ball.at(i).scale(0.5), math.Vec3.Y, 0.0, 0.0) }
+        for i in 0..ball.idx.len() / 3 { hollow.tri(n + ball.idx[i * 3], n + ball.idx[i * 3 + 2], n + ball.idx[i * 3 + 1]) }
+        let all = [model.File { name: "ball.glb", bytes: gltf.write(geo.Model { meshes: [hollow], materials: [geo.Material { sides: .Any }] })? }]
+        let (file, recipes) = bake(text, [], PRICE) { name => given(all, name) }
+        assert recipes == 0 && bake(text, [], PRICE) { name => given(all, name) }.0 == file
+        let known = kept.read<Vec<u64>>(kept.Shelf.read(file).find(sides_key())) ?? []
+        let s = Sides {}
+        let m = gltf.read(all[0].bytes, gltf.Options {})?.model
+        s.note(m)
+        assert s.known.len() == 1 && known.contains(s.known[0]) && s.known[0] & 1 == 1
+        let h = Sides {}
+        for q in built(town.House { kind: "house", style: "timber", seed: 3 }).models { h.note(q) }
+        for v in h.known { assert known.contains(v) }
+        // A scene of plain solids has no such file, and none is asked for.
+        assert bake("scene all\nentity b\n  mesh kind=arch size=1,2,0.4", [], PRICE) { _ => [] }.0.is_empty()
+    }
+}
+fn given(all: [model.File], name: str) -> Vec<u8> {
+    for f in all { if f.name == name { return f.bytes.clone() } }
+    []
+}
+test "what recipes name is asked for beside the baked file, and after everything that can name something" {
+    let l = Level { world: phys.World.new(), schemas: schemas(), file: scene.Watch.new(""), path: "town.scene", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() }
+    l.assets = [Asset { name: "town.scene.baked", ticket: 1 }, Asset { name: "house.txt", ticket: 2 }, Asset { name: "gone.txt", ticket: 3, state: 2 }]
+    assert !l.all_named()
+    l.assets[1].state = 1
+    assert l.all_named()
+}
+fn bare_level() -> Level { Level { world: phys.World.new(), schemas: schemas(), file: scene.Watch.new(""), path: "", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() } }
+test "nothing grows on a path, in water, on a cliff or where a house stands, and all round them it does" {
+    let g = geo.Heights.flat(81, 0.5)
+    g.origin_x = 0.0
+    g.origin_z = 0.0
+    for i in 0..g.h.len() { g.h[i] = ((i % 81).to_f32() - 60.0).max(0.0) }
+    let way = [Trail { a: math.Vec3.new(0.0, 0.0, 10.0), b: math.Vec3.new(28.0, 0.0, 10.0), width: 2.0 }]
+    let look = soil_of(g, ground_mesh(g, math.Vec3.ONE, math.Vec3.ONE, way), way, [Basin { at: math.Vec3.new(8.0, 0.0, 26.0), half: math.Vec2.new(4.0, 4.0), depth: 1.0 }])
+    let l = bare_level()
+    let house = l.world.add(phys.BodyDesc { shape: l.world.box(math.Vec3.new(6.0, 4.0, 6.0)), kind: .Static, pos: math.Vec3.new(20.0, 2.0, 20.0) })
+    let roof = l.world.add(phys.BodyDesc { shape: l.world.box(math.Vec3.new(4.0, 0.2, 4.0)), kind: .Static, pos: math.Vec3.new(8.0, 3.0, 16.0) })
+    l.world.refresh()
+    for b in [house, roof] { l.keep_off(g, l.world.bounds(b), mut look) }
+    for q in [(14.0f32, 10.0f32, false), (14.0, 14.0, true), (8.0, 26.0, false), (15.0, 26.0, true), (36.0, 20.0, false), (20.0, 20.0, false), (17.5, 17.5, false), (24.0, 20.0, true), (8.0, 16.0, true)] {
+        let k = ((q.1 * 2.0).to_u64() * 81 + (q.0 * 2.0).to_u64()) * 4 + 3
+        assert (look[k] > 0.5) == q.2
+    }
+}
+test "copies of a tree differ, a fence keeps its place, and without the word nothing changes" {
+    let h = Habit { size: 0.2, turn: true, tint: 0.1 }
+    let one = math.Mat4.IDENTITY
+    assert varied(Habit {}, true, 3, 0, one) == (one, math.Vec4.ONE, 1.0)
+    let (small, large, turns): (f32, f32, Vec<f32>) = (9.0, 0.0, [])
+    for n in 0..40u32 {
+        let (m, tint, big) = varied(h, true, n, 0, one)
+        assert varied(h, true, n, 0, one).0 == m
+        assert (split(m).2.y - big).abs() < 0.0001 && big >= 0.799 && big <= 1.201 && tint.y >= 0.9 && tint.y <= 1.1
+        small = small.min(big)
+        large = large.max(big)
+        turns.push(m.x_axis.x)
+        let f = varied(h, false, n, 0, one)
+        assert f.0 == one && f.2 == 1.0 && f.1 != math.Vec4.ONE
+        // One that somebody turned looks nearly where it did.
+        let set = math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(1.2), math.Vec3.ONE)
+        assert axis(set.mul(varied(h, true, n, 0, set).0).z_axis).normalize_or_zero().dot(axis(set.z_axis)) > 0.94
+    }
+    turns.sort_by { a, b => if a < b { Ordering.Less } else { Ordering.Greater } }
+    assert small < 0.86 && large > 1.14 && turns[0] < -0.7 && turns[39] > 0.7
+    assert grows("models/oak_3.txt") && grows("boulders.txt") && grows("tree.txt") && grows("pine_tree.txt") && !grows("treehouse.txt") && !grows("mushroom_house.txt") && !grows("hedge.txt") && !grows("fence.txt") && !grows("crate.txt")
+}
+test "ground that something grows on has a grain without a material" {
+    for kind in ["meadow", "lawn", "sand", "snow", "stones", "earth", "leaves"] {
+        let (s, lift) = sward(kind).grain()
+        assert s.images.len() == 3 && s.images[0].pixels.len() == 256 * 256 * 4 && !s.images[1].srgb
+        // As bright on average as the ground's own colour, and not one flat tone.
+        assert lift > 1.0 && lift < 12.0
+        let (lo, hi) = (255u8, 0u8)
+        for q in 0..256u64 * 256 { lo = std.num.min(lo, s.images[0].pixels[q * 4]); hi = std.num.max(hi, s.images[0].pixels[q * 4]) }
+        assert hi - lo > if kind == "snow" { 30u8 } else { 60u8 }
+    }
+    assert sward("meadow").images[0].pixels == sward("meadow").images[0].pixels
+}
+test "a path is cut out of the ground that grows over, without a gap" {
+    let g = Land { on: true, at: math.Vec3.ZERO, size: 40.0, relief: 2.0, scale: 12.0, flat: 0.0, seed: 3 }.map()
+    let trails = [Trail { a: math.Vec3.new(0.0, 0.0, 20.0), b: math.Vec3.new(3.0, 0.0, -20.0), width: 4.0 }]
+    let m = ground_mesh(g, math.Vec3.ONE, math.Vec3.ZERO, trails)
+    let (over, bare) = part_paths(m, trails)
+    let (whole, a, b) = (area_from_above(m), area_from_above(over), area_from_above(bare))
+    assert (whole - a - b).abs() < whole * 0.0001
+    // As wide as the path, give or take its soft edge.
+    assert b > 40.0 * 3.0 && b < 40.0 * 5.0
+    for i in 0..bare.vertex_count() { assert trails[0].off(bare.at(i)) < 2.6 }
+    let (none, all) = (part_paths(m, []).1, part_paths(m, []).0)
+    assert none.idx.is_empty() && all.idx.len() == m.idx.len()
+}
+/// How much ground a mesh covers seen from above; no triangle of it may face down.
+fn area_from_above(m: geo.Mesh) -> f32 {
+    let sum: f32 = 0.0
+    for t in 0..m.idx.len() / 3 {
+        let (a, b, c) = (m.at(m.idx[t * 3].to_u64()), m.at(m.idx[t * 3 + 1].to_u64()), m.at(m.idx[t * 3 + 2].to_u64()))
+        let up = b.sub(a).cross(c.sub(a))
+        assert up.y >= -0.0001
+        sum += up.y * 0.5
+    }
+    sum
+}
+test "a camera of the scene is a view, with and without perspective" {
+    let l = bare_level()
+    let d = scene.parse("scene views\n\nentity near at=0,2,6\n  camera target=0,1,0 fov=60\nentity plan at=10,9,10\n  camera target=0,1,0 wide=18\n", l.schemas)
+    l.built = .Some(d.build(l.schemas, { _m => .None }, { _x, _z => 0.0 }))
+    let .Some(near) = l.camera("near") else {
+        assert false
+        return
+    }
+    assert near.wide == 0.0 && near.eye == math.Vec3.new(0.0, 2.0, 6.0) && (near.fov - std.f32.PI / 3.0).abs() < 1e-5
+    let .Some(plan) = l.camera("plan") else {
+        assert false
+        return
+    }
+    let way = plan.eye.sub(plan.target)
+    assert plan.wide == 18.0 && plan.target == math.Vec3.Y && plan.snap && plan.near < 0.0
+    assert way.normalize_or_zero().distance(math.Vec3.new(10.0, 8.0, 10.0).normalize_or_zero()) < 1e-5 && (way.length() - plan.reach()).abs() < 1e-3
+    assert l.camera("nobody").is_none()
+}
+test "a recipe that cannot be built says why in one line" {
+    assert cannot_build("a.txt", "line 1: this\n  line 2: that") == "level: a.txt cannot be built: line 1: this; line 2: that"
+    assert cannot_build("a.txt", "1\n2\n3\n4\n5") == "level: a.txt cannot be built: 1; 2; 3; and 2 more"
+}
+test "a name that nobody taught the kit is told with those there are" {
+    assert no_such("sound", "jmup", ["jump", "land"]) == "no sound is called jmup; there are jump, land"
+    assert no_such("decal", "x", []).ends_with("there are none yet: k.add_decal(name, words) makes one") && no_such("sound", "x", []).contains(" k.sound(name")
+    assert no_such("effect", "x", ["$i" for i in 0..14u32]).ends_with("10, 11 and 2 more")
+}
+test "a block says which materials of its file are skin, hair and eyes, and the same file without the words stays as it was" {
+    let d = scene.parse("scene all\nentity a\n  model file=man.glb\nentity b\n  model file=man.glb skin=Body hair=none\nentity c\n  model file=man.glb eyes=auto\nentity d\n  model file=man.glb skin=Fell\n", schemas())
+    assert d.problems.len() == 0
+    let (got, keys): (Vec<str>, Vec<str>) = ([], [])
+    provide { plat.Plat } {
+        for i in d.flatten(schemas()).items { for b in i.blocks {
+            if !b.has("file") { continue }
+            let m = alive(geo.Model { materials: [geo.Material {}, geo.Material {}, geo.Material { albedo_tex: 0 }], material_names: ["Body", "Hair", "Eye"], textures: [geo.Image { w: 1, h: 1, pixels: [9, 9, 9, 255] }] }, b, true)
+            got.push(std.text.join([if k.skin > 0.0 { "s" } else if k.skin < 0.0 { "e" } else if k.strands > 0.0 { "h" } else { "-" } for k in m.materials], ""))
+            assert !keys.contains(prop_key(b))
+            keys.push(prop_key(b))
+        } }
+    }
+    assert got == ["---", "s-e", "-he", "---"] && keys[0] == "man.glb"
+}
+test "looks can change for ever: files that a game has not, and empty ones, give their place back" {
+    provide { plat.Plat } {
+        plat.Plat.file_put("lib/there.style", std.bytes.of_str("style there"))
+        plat.Plat.file_put("lib/empty.style", [])
+        for i in 0..300u32 {
+            let there = Paper { ticket: plat.Plat.file_open("styles/there.style"), other: "lib/there.style" }
+            assert there.read() == .Some("style there")
+            let empty = Paper { ticket: plat.Plat.file_open("lib/empty.style"), other: "" }
+            assert empty.read() == .Some("")
+            let nowhere = Paper { ticket: plat.Plat.file_open("styles/nowhere.style"), other: "lib/nowhere.style" }
+            assert nowhere.read() == .Some("")
+        }
+    }
+}
+test "a game gets the seed that was asked for, 1 under a tool, else another at every start" {
+    assert seed_of(.Some("42"), true, 5.0) == 42 && seed_of(.Some("42"), false, 5.0) == 42
+    assert seed_of(.None, true, 5.0) == 1 && seed_of(.Some("x"), true, 5.0) == 1
+    let (a, b) = (seed_of(.None, false, 812.4), seed_of(.None, false, 812.5))
+    assert a != b && a > 0 && a < 0x8000_0000u64 && b > 0 && b < 0x8000_0000u64
+}
+test "a game that names no theme gets one that suits it, always the same" {
+    assert theme_of(KitDesc { title: "Night Race", camera: "chase distance 8" }) == "Redline"
+    assert theme_of(KitDesc { title: "Crypt of the Last King" }) == "Parchment" && theme_of(KitDesc { title: "Star Station", tagline: "Fix the reactor before the aliens come" }) == "Relay"
+    assert theme_of(KitDesc { title: "Sheep on the Hill", tagline: "Bring them home to the farm" }) == "Meadow"
+    assert theme_of(KitDesc { title: "Something", letters: "comic" }) == "Comic" && theme_of(KitDesc { title: "Something", style: "one-bit" }) == "Arcade"
+    // Without a hint chance decides, but not for one theme only.
+    let seen: Vec<str> = []
+    for t in ["Ovo", "Kell", "Marn", "Tussock", "Ibbs", "Quorn", "Salt", "Under", "Vesper", "Wend", "Yarrow", "Zill", "Ember", "Fold", "Hollow"] {
+        let a = theme_of(KitDesc { title: t.clone() })
+        assert a == theme_of(KitDesc { title: t.clone() }) && ui.Theme.named(a).is_some()
+        if !seen.contains(a) { seen.push(a) }
+    }
+    assert seen.len() >= 4
+    for l in WEARS.lines() { if !l.is_empty() { assert ui.Theme.named(l.split(" ")[0]).is_some() } }
+    for l in FITS.lines() { if !l.is_empty() { for w in l.split(" ").slice(1, l.split(" ").len()) { assert ui.Theme.named(w).is_some() } } }
+}
+
+/// A person on a plain, and the camera of the round behind them.
+fn on_a_plain() -> (seq.Subject, seq.View) { (seq.Subject { pos: math.Vec3.new(0.0, 0.0, 17.0) }, seq.View.look(math.Vec3.new(0.0, 2.0, 21.0), math.Vec3.new(0.0, 1.0, 17.0), 0.7)) }
+fn chosen(turns: bool, first: bool, all: [gfx.Stands]) -> Stage {
+    let (who, v) = on_a_plain()
+    choose(who, turns, first, all, .None, v, 3.0, 1.78, 0.36, 0.0, { _f, _d, _m => .None })
+}
+test "the title looks at what stands in the place, and at the hero's face where nothing does" {
+    let mill = gfx.Stands { at: math.Vec3.new(-4.0, 4.0, -10.0), radius: 5.0 }
+    // Alone it stands before the face of the hero, and a hero that cannot turn as well.
+    assert chosen(true, false, []).turn.abs() < 0.6 && chosen(false, false, []).turn.abs() < 0.6
+    // A mill ahead of the hero: the camera goes behind them, and the mill is wholly in the picture and beside them.
+    let s = chosen(true, false, [mill])
+    let (who, _) = on_a_plain()
+    let see = s.view(who, 3.0 / s.near, 0.7, 1.78, 0.36, 0.0)
+    let (p, h) = (see.project(mill.at, 1.78), see.project(who.at(0.5), 1.78))
+    assert s.turn.abs() > 1.5 && p.z > 0.0 && p.x.abs() < 0.9 && p.y.abs() < 0.9 && (p.x - h.x).abs() > 0.1
+    // The same game has the same title, always.
+    for _ in 0..3 { assert chosen(true, false, [mill]) == s }
+    // Trees, of which there are many, and the ground change nothing.
+    let ground = gfx.Stands { at: math.Vec3.ZERO, radius: 120.0 }
+    assert chosen(true, false, [ground]) == chosen(true, false, [])
+    // In first person it looks round: to the mill at the right, but not for nothing.
+    assert chosen(false, true, []).turn == 0.0
+    assert chosen(false, true, [gfx.Stands { at: math.Vec3.new(17.0, 3.0, 4.0), radius: 4.0 }]).turn < 0.0
+}
+fn stands(x: f32, y: f32) -> Vec<gfx.Stands> { [gfx.Stands { at: math.Vec3.new(x, y, 0.0), radius: 2.5 }] }
+test "a landmark counts when it is seen: not cut off, not behind something, and nothing stands before the lens" {
+    let v = seq.View.look(math.Vec3.new(0.0, 2.0, 20.0), math.Vec3.new(0.0, 2.0, 0.0), 0.7)
+    let open = worth_of(v, .None, 1.78, 0.0, stands(3.0, 3.0), { _f, _d, _m => .None })
+    assert open.0 > 0.4 && open.1 == 0.0
+    assert worth_of(v, .None, 1.78, 0.0, stands(3.0, 9.5), { _f, _d, _m => .None }).0 < open.0 * 0.3
+    assert worth_of(v, .None, 1.78, 0.0, stands(30.0, 3.0), { _f, _d, _m => .None }).0 == 0.0
+    let wall = geo.Hit { t: 5.0, pos: math.Vec3.ZERO, nrm: math.Vec3.Z }
+    assert worth_of(v, .None, 1.78, 0.0, stands(3.0, 3.0), { _f, _d, m => if m > 5.0 { .Some(wall) } else { .None } }).0 == 0.0
+    assert worth_of(v, .None, 1.78, 0.0, [gfx.Stands { at: math.Vec3.new(0.0, 2.0, 19.0), radius: 2.0 }], { _f, _d, _m => .None }).1 == 1.0
+}

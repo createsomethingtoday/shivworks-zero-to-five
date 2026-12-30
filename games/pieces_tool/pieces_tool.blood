@@ -1,0 +1,146 @@
+namespace pieces_tool
+
+fn say(t: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$t\n") catch { std.sys.IoError { .. } => {} } }
+fn count(said: Option<str>, other: u32) -> u32 { (std.num.parse_u64(said ?? "") ?? other.to_u64()).to_u32() }
+fn now() -> f64 { if std.os.target() is .Wasm { 0.0 } else { std.perf.now_ns().to_f64() / 1.0e6 } }
+fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+/// The set with its shapes, and what is wrong with them: `model`'s own complaints first.
+fn shapes(s: pieces.Set) -> (pieces.Shapes, Vec<str>) needs { std.tasks.Tasks, plat.Plat } {
+    let (k, wrong): (pieces.Shapes, Vec<str>) = (pieces.Shapes.new(s), [])
+    for i in 0..s.pieces.len() { if s.pieces[i].recipe != "" {
+        match try model.build_text(s.recipe(i), "") {
+            .Ok(x) => k.take(s, i, x.finish(model.Bake { apart: true, ao_rays: 16, texture: 256 }))
+            .Err(e) => wrong.push("fault, ${s.told(i, e.text)}")
+        }
+    } }
+    if app.env("LOOKS").is_some() { app.log("${k.materials.len()} materials, ${k.textures.len()} pictures; looks: ${std.text.join(k.looks.clone(), " ")}") }
+    (k, wrong)
+}
+/// A path of `nav` over the real triangles, from the landing to the top, the landmark and the end of each way: how many of them can be reached, and the first that cannot.
+fn walked(k: pieces.Shapes, s: pieces.Set, t: pieces.Town) -> (u32, u32, f32, str) needs { std.tasks.Tasks } {
+    let w = nav.World.new()
+    for i in 0..t.parts() { let _ = w.place(w.mesh(k.solid(s, t, i)), math.Mat4.IDENTITY, nav.WALK, false) }
+    let mesh = nav.Mesh.bake(w, nav.Bake { cell: 0.15, walker: nav.Walker { radius: 0.35, jump_up: 0.0, jump_far: 0.0, drop: 0.0 } })
+    let find = nav.Search.new()
+    let (all, yes, long, why) = (0u32, 0u32, 0.0f32, "")
+    for q in 0..t.columns.len() {
+        let c = t.columns[q]
+        if c.use_ != pieces.Use.Way { continue }
+        all += 1
+        let p = mesh.path(mut find, t.spot(s, t.start.to_u64()), t.spot(s, q), nav.Filter {})
+        if p.partial || p.turns.len() == 0 {
+            if why == "" { let e = t.spot(s, q); why = "column $q, ${s.pieces[s.tiles[t.cells[c.base.to_u64() * t.columns.len() + q].to_u64()].piece.to_u64()].name} at ${e.x} ${e.y} ${e.z}; the path ends ${if p.turns.len() > 0 { "at ${p.turns[p.turns.len() - 1].pos.x} ${p.turns[p.turns.len() - 1].pos.y} ${p.turns[p.turns.len() - 1].pos.z}" } else { "at once" }}" }
+        } else {
+            yes += 1
+            if q == t.goal.to_u64() { long = p.length }
+        }
+    }
+    (yes, all, long, why)
+}
+/// `check FILE [TOWNS]`: rules, shapes, then some towns; 1 when something is wrong.
+fn check(s: pieces.Set, n: u32) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, plat.Plat } {
+    let (faults, hints) = (0u32, 0u32)
+    let found = s.check()
+    let (k, wrong) = shapes(s)
+    for f in k.check(s) { found.push(pieces.Finding { line: f.line, text: f.text.clone(), hard: f.hard }) }
+    for w in wrong { say(w) }
+    faults += wrong.len().to_u32()
+    for hard in [true, false] { for f in found { if f.hard == hard {
+        say(f.print())
+        if hard { faults += 1 } else { hints += 1 }
+    } } }
+    say("${s.pieces.len()} pieces, ${s.tiles.len() - 1} tiles with their turns; $faults faults, $hints hints")
+    if faults > 0 { return 1 }
+    let (bad, walks, all, out): (u32, u32, u32, Map<str, u32>) = (0, 0, 0, Map.new())
+    for i in 1..=n {
+        let t = s.build(seed.Seed.new(i.to_u64()))
+        if !t.ok || t.faults(s) > 0 { bad += 1; say("fault, seed $i: ${t.why}") }
+        for x in t.left_out { out.insert(x.clone(), (out.lookup(x) ?? 0) + 1) }
+        if i <= 8 {
+            let (yes, of, _, why) = walked(k, s, t)
+            walks += yes
+            all += of
+            if why != "" { say("fault, seed $i: nobody gets to $why") }
+        }
+    }
+    let list: Vec<(u32, str)> = []
+    out.for_each { x, c => list.push((c, x.clone())) }
+    list.sort_by { a, b => if a.0 > b.0 { Ordering.Less } else if a.0 < b.0 { Ordering.Greater } else { Ordering.Equal } }
+    for i in 0..std.num.min(list.len(), 12) { say("left out in ${list[i].0} of $n: ${list[i].1}") }
+    say("$n built, $bad not sound; nav walks to $walks of $all pieces of way in the first ${std.num.min(n, 8)}")
+    if bad > 0 || walks < all { 1 } else { 0 }
+}
+fn middle(mut v: Vec<f64>) -> str { v.sort(); if v.len() == 0 { "-" } else { "${round2(v[v.len() / 2])} ms in the middle, ${round2(v[v.len() * 99 / 100])} in one of a hundred, ${round2(v[v.len() - 1])} at worst" } }
+/// `measure FILE [SEEDS] [CHANGES]`: how long building, changing and shaping take, and whether changes break anything.
+fn measure(s: pieces.Set, n: u32, edits: u32) -> u8 needs { std.sys.Stdio, std.tasks.Tasks, plat.Plat } {
+    let (made, tries): (Vec<f64>, u32) = ([], 0)
+    for i in 1..=n {
+        let t0 = now()
+        let t = s.build(seed.Seed.new(i.to_u64()))
+        made.push(now() - t0)
+        tries += t.tries
+    }
+    say("built $n: ${middle(mut made)}; ${tries.to_f32() / n.to_f32()} tries each")
+    let (k, _) = shapes(s)
+    let (decide, shape, saved): (Vec<f64>, Vec<f64>, Vec<u64>) = ([], [], [])
+    let (done, no, broken, moved, parts, walks, walkable) = (0u32, 0u32, 0u32, 0u64, 0u64, 0u32, 0u32)
+    let whys: Map<str, u32> = Map.new()
+    for one in 1..=4u64 {
+        let t = s.build(seed.Seed.new(one))
+        let dice = seed.Seed.new(one).of("player", 0).dice()
+        for i in 0..edits / 4 {
+            let q = dice.index(t.columns.len())
+            let w = [pieces.Wish.Up, pieces.Wish.Up, pieces.Wish.Down, pieces.Wish.Way, pieces.Wish.Garden][dice.pick([4, 2, 5, 2, 1])]
+            let t0 = now()
+            let r = t.change(s, q, w)
+            decide.push(now() - t0)
+            match r {
+                .Err(e) => { no += 1; whys.insert(e.clone(), (whys.lookup(e) ?? 0) + 1) }
+                .Ok(c) => {
+                    done += 1
+                    moved += c.columns.len()
+                    parts += c.parts.len()
+                    if !t.ok || t.faults(s) > 0 { broken += 1 }
+                    for p in c.parts {
+                        let t1 = now()
+                        let m = k.model(s, t, p)
+                        shape.push(now() - t1)
+                        if m.meshes.len() == 0 { broken += 1 }
+                    }
+                }
+            }
+            if i % 50 == 49 {
+                let (yes, all, _, why) = walked(k, s, t)
+                walkable += 1
+                if yes == all { walks += 1 } else { say("town $one after change $i: $why") }
+            }
+        }
+        let b = t.save(s)
+        saved.push(b.len())
+        match try s.load(b) { .Ok(x) => if x.save(s) != b { say("saved and loaded differ"); broken += 1 }, .Err(e) => { say(e.text); broken += 1 } }
+    }
+    say("changes: $done done, $no refused, $broken broken; to decide ${middle(mut decide)}; a district anew ${middle(mut shape)}")
+    say("a change moves ${moved.to_f32() / std.num.max(done, 1).to_f32()} columns and touches ${parts.to_f32() / std.num.max(done, 1).to_f32()} districts; $walks of $walkable towns between the changes can be walked everywhere; saved: ${saved[0]} bytes")
+    whys.for_each { e, c => say("refused $c times: $e") }
+    if broken > 0 || walks < walkable { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks, std.sys.Host } {
+        let a = std.os.args()
+        let file = if a.len() > 1 { a[1].clone() } else { app.env("SET") ?? "" }
+        let text = if file == "" || file == "harbour" { pieces.HARBOUR } else if file == "station" { pieces.STATION } else { std.sys.Fs.read_text(file) catch { _ => { say("cannot read $file"); return 1 } } }
+        if a.len() > 0 && a[0] == "print" { say(text.trim()); return 0 }
+        let s = pieces.Set.parse(text) catch { pieces.Bad { text } => { say("fault: $text"); return 1 } }
+        let n = if a.len() > 2 { count(.Some(a[2].clone()), 40) } else { 40 }
+        if a.len() > 0 { match a[0] {
+            "check" => return check(s, n)
+            "measure" => return measure(s, n, if a.len() > 3 { count(.Some(a[3].clone()), 800) } else { 800 })
+            _ => {}
+        } }
+        let g = init(move s)
+        while !g.k.app.quit { frame(mut g) }
+        0
+    }
+}

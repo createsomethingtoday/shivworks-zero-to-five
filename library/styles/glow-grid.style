@@ -1,0 +1,15 @@
+style glow-grid version=1
+about Night on a glowing grid: things are nearly black, their edges shine, and a striped sun stands at the end.
+for 3d
+needs shader
+
+ground=#120a2e paper=#1b0f3d ink=#ff2bd6 main=#ff2bd6 second=#22e6ff accent=#ffd23f light=#ffffff dark=#070314
+normals=smooth pattern=0 steps=0 line=2 inner=2
+
+# in a running game
+own lines=#ff2bd6 the lines on the ground
+own edge=#22e6ff the edges of things
+own field=2 0.1 50 metres from one line to the next
+own sunset=1 0 1 whether the striped sun stands in the sky
+own body=0.20 0 1 how much of a thing's own colour one sees
+game shader=glow-grid calm=200 line=2 inner=1.8 thin=0.35 glow=0.8 rim=0.8 reach=260 air=0

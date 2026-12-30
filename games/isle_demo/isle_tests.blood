@@ -1,0 +1,15 @@
+namespace isle_demo
+
+priv fn whole(form: Form, n: u64) -> str needs { std.tasks.Tasks } {
+    let i = Isle.new(seed.Seed.new(n), .Some(form)) catch { worlds.Refused { why } => return why }
+    if i.crypt.floor_y() < 0.9 { return "the crypt lies in the sea" }
+    let p = i.prove(true)
+    if p.back && p.broken == 0 && i.tries == 1 { "" } else { "${form.name()}: tries ${i.tries}, way ${p.way}, there ${p.there}, back ${p.back}, broken ${p.broken}; ${p.report}" }
+}
+test "a body walks from the beach through the village into the crypt and back: ridge" { provide { std.tasks.PoolTasks } { let why = whole(.Ridge, 1); if why != "" { dbg(why.clone()) }; assert why == "" } }
+test "a body walks from the beach through the village into the crypt and back: hills" { provide { std.tasks.PoolTasks } { let why = whole(.Hills, 2); if why != "" { dbg(why.clone()) }; assert why == "" } }
+test "a body walks from the beach through the village into the crypt and back: bay" { provide { std.tasks.PoolTasks } { let why = whole(.Bay, 3); if why != "" { dbg(why.clone()) }; assert why == "" } }
+test "a body walks from the beach through the village into the crypt and back: lagoon" { provide { std.tasks.PoolTasks } { let why = whole(.Lagoon, 4); if why != "" { dbg(why.clone()) }; assert why == "" } }
+test "a body walks from the beach through the village into the crypt and back: long" { provide { std.tasks.PoolTasks } { let why = whole(.Long, 5); if why != "" { dbg(why.clone()) }; assert why == "" } }
+test "the same seed gives the same island" { provide { std.tasks.PoolTasks } { assert Isle.new(seed.Seed.new(8), .None)?.hash() == Isle.new(seed.Seed.new(8), .None)?.hash() } }
+test "another seed gives another island" { provide { std.tasks.PoolTasks } { assert Isle.new(seed.Seed.new(8), .None)?.hash() != Isle.new(seed.Seed.new(9), .None)?.hash() } }

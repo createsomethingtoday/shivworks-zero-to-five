@@ -1,0 +1,76 @@
+namespace seed
+
+// Written down once: whoever changes these changes every level and every world made from a seed.
+test "known values" {
+    let s = Seed.new(7)
+    assert [s.of("floor", 3).n, s.of("floor", 4).n, s.of("", 0).n] == [12466989992748624055, 9058127152794824223, 8268583613289333267]
+    assert [s.at(-1, 2).n, s.at(2, -1).n] == [7858421816290402366, 13545585045182521912]
+    assert Seed.from_words("lonely harbour").n == 9828916083624342396
+    assert s.small() == 291881594
+    let d = s.dice()
+    assert d.bits() == 7191089600892374487
+    assert (d.below(100), d.between(-5, 5), d.pick([1, 0, 3]), d.unit().to_bits()) == (1, 4, 2, 1055368822)
+}
+test "a number typed is the number, words are a seed, however they are written" {
+    assert Seed.from_words(" 42 ") == Seed.new(42)
+    assert Seed.from_words("18446744073709551615").n == std.u64.MAX
+    assert Seed.from_words("Lonely   HARBOUR ") == Seed.from_words("lonely harbour")
+    assert Seed.from_words("lonely harbor") != Seed.from_words("lonely harbour")
+    assert Seed.from_words("18446744073709551616") != Seed.from_words("")
+    assert Seed.from_words("Ä 雪") == Seed.from_words("Ä  雪")
+}
+test "branches do not meet" {
+    let seen: Set<u64> = Set.new()
+    let n: u64 = 0
+    for root in [0u64, 1, 2, std.u64.MAX] {
+        let s = Seed.new(root)
+        for name in ["floor", "loot", "a", "b", "ab", ""] { for k in 0..200u64 {
+            let c = s.of(name, k)
+            let _ = seen.insert(c.n)
+            let _ = seen.insert(c.of("loot", 0).n)
+            n += 2
+        } }
+        for y in -15..15i64 { for x in -15..15i64 {
+            let _ = seen.insert(s.at(x, y).n)
+            n += 1
+        } }
+    }
+    assert seen.len() == n
+}
+test "small seeds stay in their range and far apart" {
+    let s = Seed.new(1)
+    let seen: Vec<u32> = []
+    for k in 0..20000u64 {
+        let x = s.of("town", k).small()
+        assert x >= 1 && x <= 3999999999
+        seen.push(x)
+    }
+    // Neighbours are not each other's second try: `dungeon` adds 7919 to its seed.
+    for k in 1..seen.len() { for t in 1..6i64 { assert (seen[k].to_i64() - seen[k - 1].to_i64()).abs() != 7919 * t } }
+}
+test "dice are fair and keep to their bounds" {
+    let d = Seed.new(3).dice()
+    let six: Vec<u32> = Vec.filled(6, 0u32)
+    let (yes, three) = (0u32, Vec.filled(3, 0u32))
+    for _ in 0..60000u32 {
+        six[d.below(6).to_u64()] += 1
+        let b = d.between(2, -1)
+        assert b >= -1 && b <= 2
+        if d.chance(0.25) { yes += 1 }
+        three[d.pick([1, 0, 3])] += 1
+        let u = d.unit()
+        assert u >= 0.0 && u < 1.0
+    }
+    for n in six { assert n > 9600 && n < 10400 }
+    assert yes > 14500 && yes < 15500
+    assert three[1] == 0 && three[2] > 44000 && three[2] < 46000
+    assert !d.chance(0.0) && d.chance(1.0) && d.below(0) == 0 && d.index(0) == 0 && d.pick([]) == 0
+    let _ = d.between(std.i32.MIN, std.i32.MAX)
+    let list: Vec<u32> = [k for k in 0..50u32]
+    d.shuffle(mut list)
+    let moved: u32 = 0
+    for k in 0..50u64 { if list[k] != k.to_u32() { moved += 1 } }
+    list.sort()
+    assert moved > 40
+    for k in 0..50u64 { assert list[k] == k.to_u32() }
+}

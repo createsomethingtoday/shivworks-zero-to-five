@@ -1,0 +1,52 @@
+namespace nav
+
+fn hill(x: f32, z: f32) -> f32 { (x * 0.11).sin() * 1.5 + (z * 0.13).cos() * 1.2 }
+/// Ground of 32 m from tile (i, 0) on, with a wall across it that has a gap.
+fn strip(i: i32) -> geo.Heights {
+    let g = geo.Heights { n: 17, cell: 2.0, origin_x: i.to_f32() * 32.0, origin_z: 0.0, h: [] }
+    for b in 0..17u32 { for a in 0..17u32 { g.h.push(hill(g.origin_x + a.to_f32() * 2.0, b.to_f32() * 2.0)) } }
+    g
+}
+fn wall_at(i: i32) -> math.Mat4 { math.Mat4.from_translation(math.Vec3.new(i.to_f32() * 32.0 + 16.0, 0.0, if i % 2 == 0 { 8.0f32 } else { 24.0 })) }
+const HERE: Bake = Bake { cell: 0.3, tile: 32, walker: Walker { jump_far: 0.0, jump_up: 0.0, drop: 0.0 } }
+
+test "a mesh that goes along is the same as one made on the spot, and nobody loses the ground under their feet" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new()
+        let wall = w.mesh(geo.box(math.Vec3.new(1.0, 8.0, 24.0)))
+        for i in -2i32..3 {
+            w.ground(strip(i))
+            let _ = w.place(wall, wall_at(i), BLOCKED, true)
+        }
+        let m = Mesh.open(w, HERE, 0.0, 16.0, 120.0)
+        while m.update_some(w, math.Vec3.ZERO) {}
+        let c = Crowd.new()
+        let a = c.add(m, math.Vec3.new(0.0, hill(0.0, 16.0), 16.0), Body { speed: 4.0 })
+        c.go(a, math.Vec3.new(50.0, hill(50.0, 16.0), 16.0))
+        let (first, lost): (i32, u32) = (-2, 0)
+        for t in 0..2400u32 {
+            let x = c.pos(a).x
+            // A strip behind becomes one ahead, one step of work for each tick.
+            if x > (first.to_f32() + 2.7) * 32.0 {
+                let k = std.i32.cast_unsigned(((first + 2) % 5 + 5) % 5)
+                w.swap_ground(k, strip(first + 5))
+                w.swap_shape(k, wall, wall_at(first + 5), BLOCKED, true)
+                first += 1
+            }
+            let _ = m.roam(x, 16.0)
+            let _ = m.update_some(w, c.pos(a))
+            if t % 60 == 0 { c.go(a, math.Vec3.new(x + 40.0, hill(x + 40.0, 16.0), 16.0)) }
+            c.tick(m)
+            if !c.spot(a).found() { lost += 1 }
+        }
+        let at = c.pos(a)
+        assert lost == 0 && at.x > 110.0
+        while m.update_some(w, at) {}
+        let fresh = Mesh.open(w, HERE, (m.wx.to_f32() + m.nx.to_f32() * 0.5) * m.side, (m.wz.to_f32() + m.nz.to_f32() * 0.5) * m.side, 120.0)
+        while fresh.update_some(w, math.Vec3.ZERO) {}
+        assert fresh.wx == m.wx && fresh.polygons() == m.polygons() && fresh.links() == m.links() && m.polygons() > 40
+        let (s, to) = (Search.new(), math.Vec3.new(at.x - 45.0, hill(at.x - 45.0, 16.0), 16.0))
+        let (p, q) = (m.path(mut s, at, to, Filter {}), fresh.path(mut s, at, to, Filter {}))
+        assert !p.partial && p.length > 45.0 && p.length.to_bits() == q.length.to_bits()
+    }
+}

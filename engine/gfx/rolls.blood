@@ -1,0 +1,110 @@
+namespace gfx
+
+// Copies of one mesh lie in the order in which they came, but a view sees some of them and shows them with different meshes of `Part.thin`. Where that would break them up
+// into many calls, the view writes down which copies it wants, those with the same mesh side by side, and one call for each mesh goes over that list.
+
+/// An instance with this bit is a place in the list; `item_of` in batch.blood knows the number.
+const ROLL: u32 = 0x40000000
+/// Room for so many views in one submission. More draw as if there were no list.
+const ROLL_VIEWS: u64 = 6
+/// Up to so many chunks no list is worth it.
+const ROLL_CHUNKS: u64 = 4
+
+/// How many copies of a lot may stand in a list.
+fn Batch.enrolled(b: Batch, l: Lot) -> u64 {
+    let n: u64 = 0
+    for r in l.runs {
+        let p = b.parts[r.part.to_u64()]
+        if r.count.to_u64() > CHUNK * ROLL_CHUNKS && !p.heaped && p.kind != BENT { n += r.count.to_u64() }
+    }
+    n
+}
+/// Makes room for the lists of all lots, and binds them for those that are new.
+fn Batch.supply_rolls(mut b: Batch) needs { rhi.Host } {
+    if b.traced { return }
+    let want: u64 = 0
+    for l in b.loose { want += b.enrolled(b.lots[l.to_u64()]) }
+    for s in b.sheets { want += b.enrolled(s.lot) }
+    if want == 0 { return }
+    want *= ROLL_VIEWS
+    if want > b.roll_room {
+        if b.roll_buf.id != 0 { rhi.destroy_buffer(b.roll_buf) }
+        b.roll_room = want + want / 2
+        b.roll_buf = rhi.buffer(b.roll_room * 4 / 16 * 16 + 16, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        for l in mut b.lots { l.unroll() }
+        for s in mut b.sheets { s.lot.unroll() }
+    }
+    for l in b.loose { if b.lots[l.to_u64()].roll.id == 0 && b.enrolled(b.lots[l.to_u64()]) > 0 { b.lots[l.to_u64()].roll = b.bound(b.lots[l.to_u64()].buf, b.roll_buf) } }
+    for i in 0..b.sheets.len() { if b.sheets[i].lot.roll.id == 0 && b.enrolled(b.sheets[i].lot) > 0 { b.sheets[i].lot.roll = b.bound(b.sheets[i].lot.buf, b.roll_buf) } }
+}
+/// `n` copies from slot `at` on that a view sees, all with the same mesh. `kind` is twice that mesh, and one more where the eye is outside of them.
+@derive(Copy) struct Stretch { at: u32, n: u32, kind: u32 }
+fn Pen.note(mut pen: Pen, at: u32, n: u32, step: u64, away: bool) {
+    let kind = step.to_u32() * 2 + if away { 1 } else { 0 }
+    let last = pen.list.len()
+    if last > 0 {
+        let s = pen.list[last - 1]
+        if s.kind == kind && s.at + s.n == at {
+            pen.list[last - 1].n += n
+            return
+        }
+    }
+    pen.list.push(Stretch { at, n, kind })
+}
+fn count_up(mut row: [u32], from: u32) { for i in 0..row.len() { row[i] = from + i.to_u32() } }
+/// Draws the stretches that `pen` has noted of a run: by a list, or each by itself where they are few or there is no room.
+fn Batch.call_list(b: Batch, mut c: rhi.Cmd, mut pen: Pen, l: u64, id: u32, mut with: rhi.Pipeline, plain: rhi.Pipeline) {
+    let list = std.mem.take(mut pen.list)
+    let part = b.parts[id.to_u64()]
+    let counts: Vec<u64> = Vec.filled(part.thin.len() * 2 + 2, 0u64)
+    for s in list { counts[s.kind.to_u64()] += s.n.to_u64() }
+    let seen: u64 = 0
+    for n in counts { seen += n }
+    let to = if list.len() > counts.len() / 2 + ROLL_CHUNKS { c.sending(b.roll_buf) } else { 0 }
+    if list.len() <= counts.len() / 2 + ROLL_CHUNKS || c.sends[to].count + seen > b.roll_room {
+        for s in list {
+            b.turn_to(mut c, mut pen, l, id, mut with, s.kind % 2 == 1, plain, (s.kind / 2).to_u64(), s.n)
+            b.span(mut c, mut pen, l, id, with, s.at, s.n, true)
+        }
+    } else {
+        // A few that could do with a coarser mesh come along with those that need the finer one.
+        let becomes: Vec<u64> = [s for s in 0..counts.len()]
+        for back in 1..counts.len() - 1 {
+            let s = counts.len() - back
+            if counts[s] * (part.corners(s / 2 - 1) - part.corners(s / 2)).to_u64() > DRAW_WORTH.to_u64() * 3 { continue }
+            counts[s - 2] += counts[s]
+            counts[s] = 0
+            for q in s..counts.len() { if becomes[q] == s { becomes[q] = s - 2 } }
+        }
+        let first = c.sends[to].count
+        c.sends[to].reserve(seen)
+        let next: Vec<u64> = Vec.filled(counts.len(), first)
+        for s in 1..counts.len() { next[s] = next[s - 1] + counts[s - 1] }
+        let starts = next.clone()
+        let words = std.mem.take(mut c.sends[to].words)
+        for s in list {
+            let k = becomes[s.kind.to_u64()]
+            count_up(mut words[next[k]..next[k] + s.n.to_u64()], s.at)
+            next[k] += s.n.to_u64()
+        }
+        c.sends[to].words = words
+        c.sends[to].count = first + seen
+        pen.rolls = true
+        if pen.heeds {
+            pen.moves = pen.moves || l == 0 || part.kind != RIGID
+            for s in list { pen.sum = mixed(mixed(pen.sum, s.at.to_u64() << 32 | s.n.to_u64()), s.kind.to_u64()) }
+        }
+        for s in 0..counts.len() {
+            if counts[s] == 0 { continue }
+            pen.step = s / 2
+            b.ink(mut c, mut pen, l, id, if s % 2 == 1 && part.closed(pen.step) { b.shut_pipe(part) } else { plain })
+            let (from, base) = part.place(pen.step)
+            c.draw_indexed(part.corners(pen.step), counts[s].to_u32(), from, base, ROLL + starts[s].to_u32())
+        }
+        pen.step = 0
+        pen.rolls = false
+    }
+    list.clear()
+    pen.list = list
+    pen.lists = false
+}

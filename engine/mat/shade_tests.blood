@@ -1,0 +1,121 @@
+namespace mat
+
+fn wrong(k: Kind, s: str) -> str { check(k, s).report() }
+fn body(s: str) -> str { wrong(.Surface, "fn surface(in: SurfaceIn) -> Look {\n${s}\nreturn standard(in);\n}") }
+
+test "ready shaders and effects pass, with their parameters" {
+    for n in surface_names() {
+        let c = check(.Surface, surface_source(n))
+        let r = "${n}: ${c.report()}"
+        assert r == "${n}: "
+        assert c.params.len() > 1 && c.cost.ops > 5
+    }
+    for n in effect_names() {
+        let c = check(.Screen, effect_source(n))
+        let r = "${n}: ${c.report()}"
+        assert r == "${n}: "
+        assert c.params.len() > 0 && c.cost.samples > 0
+    }
+    let t = check(.Surface, surface_source("toon")).params
+    assert t[0].name == "color" && t[0].color && t[1].lo == 2.0 && t[1].hi == 6.0 && t[1].value[0] == 3.0 && t[1].doc == "steps from shadow to light"
+    assert check(.Surface, surface_source("hologram")).blend && check(.Surface, surface_source("flag")).moves && check(.Surface, surface_source("dissolve")).cuts
+}
+test "only a surface that may have holes can drop a pixel" {
+    let hole = "if (s.alpha < 0.5) { discard; }"
+    let plain = "fn surface(in: SurfaceIn) -> Look { return look(in.tint, in.normal, 0.5, 0.0); }"
+    assert !check(.Surface, plain).wrap(.Draw).text.contains(hole)
+    for with in [STANDARD.clone(), "fn surface(in: SurfaceIn) -> Look { var s = look(in.tint, in.normal, 0.5, 0.0); s.alpha = in.uv.x; return s; }"] { assert check(.Surface, with).wrap(.Draw).text.contains(hole) }
+}
+test "mistakes are found before the GPU, by line, with a hint" {
+    assert body("let a = lerp(0.0, 1.0, 0.5);").contains("line 2: `lerp` is not WGSL; use `mix(a, b, t)`")
+    assert body("\nlet a = smothstep(0.0, 1.0, 0.5);").contains("line 3: nothing is called `smothstep`. Did you mean `smoothstep`?")
+    assert body("while (true) { }").contains("no fixed bound")
+    assert body("var n = 3; for (var i = 0; i < n; i++) { }").contains("no bound the checker can see")
+    assert body("for (var i = 0; i < 100; i++) { for (var j = 0; j < 100; j++) { } }").contains("under 4096")
+    assert body("for (var i = 0; i < 9; i++) { i = 0; }").contains("loop counter `i`")
+    assert body("if (in.uv.x > 0.5) { let d = dpdx(in.uv.x); }").contains("must not sit inside `if`")
+    assert body("let a = (1.0;").contains("does not match") || body("let a = (1.0;").contains("never closed")
+    assert wrong(.Surface, "fn colour() -> f32 { return 1.0; }").contains("define `fn surface(")
+    assert wrong(.Surface, "@group(1) @binding(9) var<uniform> x: f32;\nfn surface(in: SurfaceIn) -> Look { return standard(in); }").contains("bindings belong to the engine")
+    assert wrong(.Surface, "fn a(x: f32) -> f32 { return a(x); }\nfn surface(in: SurfaceIn) -> Look { return standard(in); }").contains("no recursion")
+    assert wrong(.Surface, "fn bones_x() -> f32 { return 1.0; }\nfn surface(in: SurfaceIn) -> Look { return standard(in); }").contains("engine name")
+    assert wrong(.Screen, "fn effect(in: ScreenIn) -> vec3f { var c = vec3f(0); for (var i = 0; i < 100; i++) { c += scene(in.uv); } return c; }").contains("texture reads per pixel")
+    assert wrong(.Surface, "fn displace(in: VertexIn) -> vec3f { return in.local * sun_at(in, in.local); }\nfn surface(in: SurfaceIn) -> Look { return standard(in); }").contains("shadow pass")
+}
+test "a file that is not there is named, not a missing function" {
+    assert wrong(.Surface, "// cannot read this file: shaders/ice.wgsl\n") == "cannot read this file: shaders/ice.wgsl; a path is counted from the folder in which the game was started"
+}
+test "cost counts loops and called functions" {
+    let c = check(.Screen, "fn twice(uv: vec2f) -> vec3f { return scene(uv) + scene(uv); }\nfn effect(in: ScreenIn) -> vec3f { var c = vec3f(0); for (var i = 0; i < 4; i++) { c += twice(in.uv); } return c; }")
+    assert c.cost.samples >= 8 && c.cost.samples <= 10
+}
+test "struct parameters read their notes" {
+    let c = check(.Surface, "struct Params {\n  // how strong\n  force: f32, // @range 0 2 @default 1.5\n  tone: vec3f, // @color @default 1 0.5 0 paint\n}\nfn surface(in: SurfaceIn) -> Look { var s = standard(in); s.albedo *= params.tone * params.force; return s; }")
+    assert c.report() == ""
+    assert c.params[0].value[0] == 1.5 && c.params[0].hi == 2.0 && c.params[1].value[1] == 0.5
+}
+test "compiler messages point at the author's line" {
+    let b = explain("Shader validation error: \n  ┌─ wgsl:103:9\n  type mismatch", Wrapped { text: "", first: 100 }, "a\nb\nc\nd")
+    assert b.line == 3 && b.why.contains("WGSL never converts")
+}
+test "the shader of the README and the names it lists are right" {
+    let c = check(.Surface, """
+        param tide: f32 = 0.0; // @range -6 1 where the sea stands
+        fn surface(in: SurfaceIn) -> Look {
+          var s = standard(in);
+          let wet = 1.0 - smoothstep(tide, tide + 1.0, in.world.y + fbm2(in.world.xz) * 0.3);
+          s.albedo *= mix(1.0, 0.5, wet); s.rough = mix(s.rough, 0.1, wet);
+          return s;
+        }
+        """)
+    assert c.report() == ""
+    assert c.params[0].name == "tide" && c.params[0].lo == -6.0
+    let every = check(.Surface, """
+        fn displace(in: VertexIn) -> vec3f { return in.local + in.normal * sin(in.time + in.seed + in.uv.x) * in.wind.x; }
+        fn cutout(in: CutIn) -> f32 { return in.uv.x + in.local.y + in.time + in.seed; }
+        fn surface(in: SurfaceIn) -> Look {
+          var s = look(in.tint * hash21(in.pixel) * hash31(in.world) * noise2(in.uv) * noise3(in.local) * fbm3(in.view), in.normal, 0.5, 0.0);
+          let b = base(turn2(parallax(in, in.uv, 0.02), 0.5)); let x = base_box(in.local, in.normal);
+          s.normal = bump(vec3f(0.0, base_height(in.uv), 1.0)); s.metal = b.metal + x.clearcoat + x.sheen + x.translucency + x.aniso;
+          s.emissive = vec3f(s.ao * s.ior * s.alpha * s.unlit * s.transmission * s.height * s.curve) * sun_at(in, in.normal) * grain3(in.world, 4.0);
+          if (in.front) { s.rough = in.time * in.seed; }
+          return weather(s, in);
+        }
+        """)
+    assert every.report() == ""
+}
+test "palette effects pass the checker and keep each byte of a colour" {
+    let c = check(.Screen, palette_effect([0x14261e, 0x3c6446, 0x86ab5a, 0xd9e8a2]))
+    assert c.report() == ""
+    assert c.params.len() == 3
+    for v in 0..256u32 { assert ((std.num.parse_f64(part(v)) ?? 9.0) * 255.0 + 0.5).to_u32() == v }
+    let w = check(.Screen, effect_source("underwater")).wrap_flat()
+    assert !w.text.contains("bones_scene_depth") && w.text.contains("fn depth_at") && w.text.contains("fn grey")
+}
+fn surface_of(s: str) -> Checked { check(.Surface, "fn surface(in: SurfaceIn) -> Look { ${s} }") }
+test "a surface that is unlit for certain brings no light, and one that may not be brings it" {
+    let start = "var s = look(vec3f(0), in.normal, 1.0, 0.0);"
+    for t in ["$start s.unlit = 1.0; s.emissive = in.tint; return s;", "$start s.unlit = 1; return s;", "$start s = look(vec3f(1), in.normal, 1.0, 0.0); s.unlit = 2.0; if (in.front) { s.alpha = 0.0; return s; } return s;", "return written(in.tint);", "if (in.front) { return written(vec3f(1)); } return written(in.tint * (1.0 + in.uv.x));"] {
+        let c = surface_of(t)
+        assert "$t ${c.report()} ${c.dark}" == "$t  true"
+        let w = c.wrap(.Draw).text
+        assert !w.contains("bones_light(b, in.world") && w.contains("fn mat_shade(")
+    }
+    for t in [
+        "$start return s;", "$start s.unlit = 0.5; return s;", "$start s.unlit = in.uv.x; return s;", "$start s.unlit = 1.0 * in.uv.x; return s;", "$start s.unlit = -1.0; return s;", "$start s.unlit += 1.0; return s;"
+        // Not on every way, or not of what is answered.
+        "$start if (in.front) { s.unlit = 1.0; } return s;", "$start if (in.front) { return s; } s.unlit = 1.0; return s;", "$start s.unlit = 1.0; return look(vec3f(1), in.normal, 1.0, 0.0);", "$start var t = s; t.unlit = 1.0; return s;", "if (in.front) { return look(vec3f(1), in.normal, 1.0, 0.0); } return written(in.tint);"
+        // Changed afterwards: as a whole, by its other name, through a pointer, or by a field that is said twice.
+        "$start s.unlit = 1.0; s = look(vec3f(1), in.normal, 1.0, 0.0); return s;", "$start s.unlit = 1.0; { var s = look(vec3f(1), in.normal, 1.0, 0.0); return s; }", "$start let p = &s; s.unlit = 1.0; *p = look(vec3f(1), in.normal, 1.0, 0.0); return s;", "$start let p = &(s); s.unlit = 1.0; return s;", "$start s.unlit = 1.0; s.unlit = 0.0; return s;"
+    ] { assert "$t ${surface_of(t).dark}" == "$t false" && surface_of(t).wrap(.Draw).text.contains("bones_light(b, in.world") }
+    // One that every function can reach.
+    assert !check(.Surface, "var<private> s: Look;\nfn other() { s = look(vec3f(1), vec3f(0, 1, 0), 1.0, 0.0); }\nfn surface(in: SurfaceIn) -> Look { s.unlit = 1.0; other(); return s; }").dark
+    // Said in a comment, or by a parameter of that name.
+    assert !surface_of("$start // s.unlit = 1.0;\n return s;").dark && !check(.Surface, "param unlit: f32 = 0.0;\nfn surface(in: SurfaceIn) -> Look { $start s.unlit = 1.0; return s; }").dark
+}
+test "coats, cloth and baked textures come only to surfaces that can ask for them" {
+    let start = "var s = look(in.tint, in.normal, 0.5, 0.0);"
+    for t in ["$start s.ao = base_height(parallax(in, in.uv, 0.01)); s.alpha = 0.5; s.ior = 1.4; return s;", "// base(uv), s.sheen and Look(\n $start return s;"] { assert "$t ${surface_of(t).report()} ${surface_of(t).rich}" == "$t  false" }
+    for t in ["$start s.clearcoat = 1.0; return s;", "$start s . sheen = 1.0; return s;", "return base (in.uv);", "return standard(in);", "$start return weather(s, in);", "$start s.transmission = 1.0; return s;", "return Look(vec3f(0), 1.0, in.normal, 0.0, vec3f(0), 1.0, 1.0, 0.0, 0.0, 1.5, 1.0, 0.0, 0.0, 0.0, 0.5, 0.5);"] { assert "$t ${surface_of(t).report()} ${surface_of(t).rich}" == "$t  true" }
+    assert surface_of("return standard(in);").wrap(.Draw).text.contains("const MAT_RICH") && !surface_of("$start return s;").wrap(.Draw).text.contains("const MAT_RICH")
+}

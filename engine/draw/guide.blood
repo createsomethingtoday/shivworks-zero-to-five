@@ -1,0 +1,244 @@
+namespace draw
+
+const TOPICS: str = "recipes use paint shapes looks text place frames variants example"
+/// Short focused help for agents: without a topic the one page to begin with, else a topic or several, as in `shapes,looks`.
+pub fn guide(topic: str) -> str {
+    let list = [t.clone() for t in topic.replace(",", " ").split(" ") if !t.is_empty()]
+    if list.is_empty() { return GUIDE_CARD.trim() }
+    std.text.join([about(t) for t in list], "\n\n")
+}
+fn about(t: str) -> str {
+    if t == "paint" { GUIDE_PAINT.trim() } else if t == "recipes" { GUIDE_RECIPES.trim() } else if t == "use" { GUIDE_USE.trim() } else if t == "shapes" { GUIDE_SHAPES.trim() } else if t == "looks" { GUIDE_LOOKS.trim() } else if t == "text" { GUIDE_TEXT.trim() } else if t == "place" { GUIDE_PLACE.trim() } else if t == "frames" { GUIDE_FRAMES.trim() } else if t == "variants" { GUIDE_VARIANTS.trim() } else if t == "example" { GUIDE_EXAMPLE.trim() } else {
+        "no topic `${t}`${model.meant(t, TOPICS.split(" "))}\nTopics: ${TOPICS}. Without a topic: the one page to begin with." }
+}
+/// What an agent needs before its first picture, on one page. The first block, up to the empty line, is enough to begin: `tools/agent/make.mjs` prints
+/// the page without building anything, and puts that block into the description of the MCP tool.
+const GUIDE_CARD: str = """
+Write build/icon.draw, one statement per line. x runs right and y down. The view is in your units, size is pixels across.
+  picture badge view=(100,100) size=256 palette=orchard finish=gouache light=(-1,-2)
+  plate: circle 46 at=(50,50) second stroke=ink width=2
+  ring i 8 r=26 at=(50,50)
+    outer: petal (19,32) bend=2 main seed=17+i
+  ring i 8 r=16 at=(50,50) start=23
+    inner: petal (14,24) bend=-1 paper seed=45+i
+  heart: circle 11 at=(50,50) accent finish=enamel
+
+tools/bones sprite draw build/icon.draw --save build/icon.png
+  --with "size=96" draws again for a small screen. Look at actual size. Keep important lines at least a pixel wide.
+NAME: SHAPE sizes at=(x,y) COLOUR …    parts are centred there. Later lines lie on top. Clear ground unless picture says back=…
+  rect (w,h) round=r | circle r | ellipse (rx,ry) | star points r inner | polygon sides r | polygon [(x,y),…] round=r
+  curve [(x,y),…] through points, closed | line [(x,y),…] smooth=1 width=3 taper=(0,1,0) | arc r from=-90 to=45
+  path "M0 0 L10 0 C10 5 5 10 0 10 Z" | text "Hello" size=20 font=bold align=center fit=60
+  leaf (w,h) bend=3 | petal (w,h) | fur=length or feather=length on closed shapes
+Colour alone fills or draws a line. stroke=ink width=2 join=round edge=inside | opacity=0.5
+  color ruby = #c01830      also red #c0183080 linear(90, white, blue) radial(white, blue) mix(ruby,white,0.4)
+  palette=orchard lagoon heather ember arcade gives ink paper main second accent light dark ground
+  finish=gouache ink watercolour pencil paper enamel none, also on a part. light=(x,y) points to the lamp. form=folds or facets
+  use brush     then on a new line: spark: flame at=(50,50) hot=main glow=accent
+  Leave off finish and light for exact colours. These are marks on shapes. No photo tracing, anatomy or real fluid simulation.
+Place: turn=45 clockwise scale=2 flip=x about=(x,y). Blocks have indented lines
+  group NAME at=(…) | group NAME fuse=2 main stroke=ink for one soft silhouette | clip NAME | shape pip r=9 then a: pip 20
+  row i 5 step=20 | grid i 4 3 step=(20,30) | repeat i 5 | mirror x at=50 | if i>2 … else … i counts from 0
+  cut NAME: SHAPE … takes away. param rank=7 | let r = 5+rank | sin(30) rand(0,1). Outside brackets keep sums together
+  frame NAME for each picture of a sheet. --save writes names in a .json alongside
+tools/bones sprite guide paint     eight parts to use (use brush), finishes and light
+More topics: shapes,looks | recipes text place frames variants use example
+"""
+const GUIDE_PAINT: str = """
+Start with the large masses. Pick a light direction and three colours. A few tapered marks suggest detail.
+  picture lamp view=(100,100) size=256 palette=ember light=(-2,-3) finish=gouache
+  use brush
+  fire: flame at=(50,41) scale=0.8 hot=main glow=accent
+  bowl: curve [(12,68),(88,68),(75,84),(47,91),(25,85)] second stroke=ink width=2
+  lip: line [(12,68),(48,72),(88,68)] smooth=1 taper=(0,1,0) width=4 accent
+Draw library/drawings/brush.draw to see all eight original parts (MIT). Each fits about (0,0) in 100 units. Move with at=,
+turn=, scale= or flip=x. A file brush.draw beside your own takes precedence. Recolour only what you need:
+  hand skin=… shade=…        eye iris=… lash=… gaze=4 (pupil to the right)      sprig green=… vein=…
+  cloud mist=… shade=…       flame hot=… glow=… core=…      wave deep=… crest=… foam=…
+  drape silk=… braid=…       finial metal=… gem=…
+The palette names on the picture give eight roles. Try orchard for warm reds and greens, lagoon for sea blues,
+heather for muted violets, ember for firelight or arcade for high contrast. A color line of your own wins.
+On picture, frame, group or part:
+  finish=gouache       dense curved strokes       ink           dry hatching and a slightly shifted outline
+         watercolour   pale pools, darker edges   pencil        broken crosshatching
+         paper         cut edges, short shadows   enamel        glossy bevel and a streak of light
+  seed=17              same marks on a moving part. Vary copies with seed=17+i, bend=sin(i*52)*3 or turn=rand(-4,4).
+  light=(-1,-2)        toward the upper left. Shade follows the silhouette. Shadows fall only on paint already there.
+  form=round           or folds for cloth, facets for stone. To keep exact colours use finish=none light=(0,0).
+  group puff fuse=2 paper stroke=ink width=1.5
+    head: circle 20 at=(40,40)
+    tail: ellipse (24,12) at=(58,49)
+One solid fill and one inside stroke for the group. fuse=0 joins, a radius rounds joins too. Thin tips can disappear.
+A named clip takes the whole part including its stroke. Paint the outline last to keep it above details.
+Finishes use the colours of a style but replace its surface effects on that part. Marks follow placement, not arbitrary
+changes of shape. Exact pixel and palette work calls for plain colours. For photos and free painting bring your own image.
+"""
+const GUIDE_RECIPES: str = """
+A picture as text, one statement per line. x runs right and y runs DOWN, in units of your own. Turns are degrees, clockwise.
+`#` and a space start a comment.
+  picture card view=(250,350) size=500     needed once: a name, the view in your units, the width in pixels
+      view=(-50,-50,100,100) says left and top too; size=(W,H); back=COLOUR paints behind all; pivot=(x,y), else the middle
+  param rank=7 suit=hearts                 --with "rank=8 size=1000" changes params, colours of the palette, and the size
+  color ruby = #c01830                     the palette; also: color dusk = linear(90, navy, orange)
+  style art=comic-ink main=#2f6fd0         an art style, with settings of your own; its colours are ground paper ink main second
+                                           accent light dark; art=none leaves a shape as it is: `bones style guide`
+  let r = 5+rank                           a name for a value
+  use parts/frame.draw                     shapes, params and colours of another recipe: guide use
+  NAME: SHAPE sizes key=value …            draws a shape; later lines lie on top. Sizes: guide shapes
+  cut NAME: SHAPE …                        takes an area away from what NAME drew (a shape or a group); `cut NAME: OTHER` takes
+                                           away what the part OTHER covers
+Blocks hold indented lines:
+  group NAME at=(…) turn=30 scale=2 opacity=0.5     clip circle 20 at=(…)      shows the lines only inside of the shape
+  clip NAME                                shows them only on what the part or group NAME above covers: light, dirt, a pattern
+  shape pip suit=hearts size=10            your own shape, used as often as you like: `a: pip spades at=(…)`
+  repeat i 5 | repeat i 2..8 (2 to 7)      row i 5 step=20 | step=(20,5) center=1
+  grid i 4 3 step=(20,30) center=1         4 across, 3 down; col and row count too
+  ring i 6 r=40 turn=360 start=0           the first copy above the middle, then clockwise; upright=1 keeps copies upright
+  mirror x at=50                           the lines, and once more with left and right changed around x=50
+  frame NAME …                             one picture of a sheet: guide frames
+  if rank>10 … else …                      max(a,b) of two conditions is "or", min(a,b) is "and"
+Values: 12  size/2  (1,2)  sin(30)  min(a,b)  lerp(a,b,t)  if(i%2==0,a,b)  at(list,i)  len(list)  rand(0,1)  join(a,b). Outside
+brackets write sums without spaces, `size-t*2`, or put them in brackets.
+"""
+const GUIDE_USE: str = """
+For eight ready parts, `use brush` (guide paint). A bare name looks next to your file, then in library/drawings.
+One frame for many cards: write it once, and `use` it.
+  # parts/frame.draw
+  picture frame view=(250,350) size=250    so that it can be drawn alone; the recipe that uses it has its own
+  param title="Frame"
+  color cloth = #305080
+  shape pip r=9
+    c: circle r gold
+  body: rect (244,344) at=(125,175) round=16 cloth
+  name: text title at=(125,40) size=24 white
+
+  # lion.draw
+  picture lion view=(250,350) size=500
+  use parts/frame.draw
+  color cloth = #a02030
+  back: frame title="Lion"
+  p: pip 20 at=(125,300)
+FILE counts from the recipe that uses it, .draw may be left out, .. may go up inside the project. `use` stands at the start of a
+line, before the lines that need it. The parts of the file, which are not in a shape, come together as one shape with the file's
+name, here `frame`; its params go on that line. A param or colour of yours sets that of the same name in the file; so does --with.
+Everything else stays apart: a `let` or a loop of yours never changes a shape of the file, and it does not see your names; hand
+them over, `gem tone=ruby`. Its `style` line is for its own shapes; an art style is named by your recipe and holds for all.
+Two files must not give the same name to a shape. A fault in a used file is told with its name and line.
+"""
+const GUIDE_SHAPES: str = """
+Sizes may be given in this order or by name. Shapes are centred on their place, at=(x,y).
+  rect (w,h)             round=r | (r,r,r,r) from the top left on, clockwise; bevel=r cuts corners straight
+  rect from=(0,0) to=(20,10)     from corner to corner
+  circle r               ellipse (rx,ry)   | leaf (w,h) or petal (w,h) bend=2 bows right. The tip points up
+  curve [(x,y),…]        smooth closed curve through three points or more
+  fur=2 | feather=2      pointed or rounded tufts along one closed outline. The number is their length
+  taper=(0,1,0)          widths along a stroke as factors of width. taper=0 goes from full to a point
+  polygon sides r        polygon [(x,y),(x,y),…]        star points r inner        round=r for soft corners
+  gear teeth r           tooth=r*0.18 is their height, bore=r*0.3 the radius of the hole
+  arc r from=-90 to=45           a line like `line`, 0 to the right, 90 down; inner=R makes it a piece of a ring, inner=0 of a cake
+  line from=(0,0) to=(9,9)       line [(x,y),(x,y),…]        smooth=1 for a curve, closed=1
+  path "M0 0 L10 0 C10 5 5 10 0 10 Z"      the letters of SVG paths; small letters count from the last point; holes=1: where
+                                           loops lie in each other, every second one is a hole
+  text "Hello" size=20                     guide text
+A shape of your own takes the settings of its `shape` line by name or in their order.
+"""
+const GUIDE_LOOKS: str = """
+  red | #c01830 | #c0183080 | ruby         a bare colour fills (on a line: draws it); also fill=…
+  stroke=ink width=2                       alone it is an outline without a fill
+  edge=inside | middle | outside           where the stroke lies: on the middle of the edge, round filled letters outside
+  join=miter | round | bevel               cap=butt | round | square           dash=(6,3)
+  opacity=0.5                              of each shape, also when it stands on a group
+  linear(90, white, blue)                  0 runs to the right, 90 down; linear(90, white, (red,0.3), blue): red at 0.3
+  radial(white, blue) | radial((0.3,0.3), white, blue)      from the middle, or from that part of the box, outwards
+  mix(a,b,0.5)  lighter(a,0.2)  darker(a,0.2)  fade(a,0.5)  none
+  style ruby stroke=ink width=2 font=serif for all lines after it in the same block; groups and own shapes take the same words
+A gradient spans the box of its shape.
+"""
+const GUIDE_TEXT: str = """
+  t: text "Queen" size=24 font=serif       fonts: sans bold heavy serif, those of the engine; size is that of the font
+  align=left | center | right              where the text stands from its place on
+  valign=top | middle | base               top of the capitals, their middle, or the line they stand on
+  fit=60 | fit=(60,20)                     smaller letters when it would be wider (or higher) than that
+  wrap=80                                  breaks lines at that width; line=1.3 is their distance, spacing=0.05 that of letters
+  white stroke=ink width=3                 an outline round the letters, which stay whole; edge=middle lays it over their edges
+  text rank | text join(rank, " of ", suit)       any value; "\\n" starts a line
+A text that leaves the picture is drawn, and a note says by how much.
+"""
+const GUIDE_PLACE: str = """
+  at=(x,y) turn=45 scale=2 | (2,1) flip=x | y      about=(x,y) turns, scales and flips around that point
+turn=90, 180 and 270 are exact: a symbol and its copy turned by 180 around the middle of the picture are the same pixel for
+pixel. A place inside a group, an own shape or a repeat counts from there.
+"""
+const GUIDE_FRAMES: str = """
+One recipe can give many pictures. Each `frame` is one, with the whole view; what stands outside of frames is drawn under
+every frame that follows.
+  repeat s 4
+    repeat r 1..14
+      frame at(suits,s) r                  the values make the name: hearts-1, hearts-2, …
+        c: card at(suits,s) r
+A frame may have its own view=, size= and pivot=. Names must differ.
+--save games/NAME/assets/cards.png writes the sheet and cards.json beside it, with every frame under its name.
+"""
+const GUIDE_VARIANTS: str = """
+One recipe with many settings: a text file with one variant a line, its name first.
+  # name     what differs from the recipe
+  gold-7     rank=7 ruby=#c0a020
+  gold-8     rank=8 ruby=#c0a020 title="Eight of gold"     # and a remark
+Keys are the params and colours of the recipe, and size. No spaces around =. A value with spaces stands in quotes or brackets.
+Each name is there once; it is made of a-z 0-9 - _ .
+  bones sprite draw card.draw --variants cards.txt --with "size=300" --save games/NAME/assets/cards.png
+      all in one static sheet with cards.json beside it: in a game every name is a still. --with holds for all, the list wins.
+A recipe with `frame` lines gives every frame of every variant, named VARIANT-FRAME: gold-7-front, gold-7-back.
+A wrong line stops all, with its number and its name: nothing is written.
+"""
+const GUIDE_EXAMPLE: str = """
+# Playing cards. One card: --with "only=1 suit=spades rank=12"
+picture cards view=(250,350) size=200
+param only=0 suit=hearts rank=7
+color paper = #fbf7ec
+color ruby = #c01f34
+color ink = #1d1b26
+let suits = [hearts, diamonds, clubs, spades]
+# Where the pips of 1 to 10 lie: columns at -1, 0, 1, rows from -3 to 3.
+let spots = [[(0,0)], [(0,-3),(0,3)], [(0,-3),(0,0),(0,3)], [(-1,-3),(1,-3),(-1,3),(1,3)], [(-1,-3),(1,-3),(0,0),(-1,3),(1,3)], [(-1,-3),(1,-3),(-1,0),(1,0),(-1,3),(1,3)], [(-1,-3),(1,-3),(0,-1.5),(-1,0),(1,0),(-1,3),(1,3)], [(-1,-3),(1,-3),(0,-1.5),(-1,0),(1,0),(0,1.5),(-1,3),(1,3)], [(-1,-3),(1,-3),(-1,-1),(1,-1),(0,0),(-1,1),(1,1),(-1,3),(1,3)], [(-1,-3),(1,-3),(0,-2),(-1,-1),(1,-1),(-1,1),(1,1),(0,2),(-1,3),(1,3)]]
+
+shape pip suit=hearts                      # about 84 units high, around its middle
+  if suit==hearts
+    p: path "M0 40 C-12 24 -42 6 -42 -16 C-42 -32 -31 -40 -21 -40 C-11 -40 -3 -34 0 -25 C3 -34 11 -40 21 -40 C31 -40 42 -32 42 -16 C42 6 12 24 0 40 Z"
+  if suit==diamonds
+    p: path "M0 -44 Q12 -18 33 0 Q12 18 0 44 Q-12 18 -33 0 Q-12 -18 0 -44 Z"
+  if suit==spades
+    p: path "M0 -42 C12 -26 41 -8 41 13 C41 27 31 33 22 33 C13 33 6 28 3 20 C4 32 8 38 15 42 L-15 42 C-8 38 -4 32 -3 20 C-6 28 -13 33 -22 33 C-31 33 -41 27 -41 13 C-41 -8 -12 -26 0 -42 Z"
+  if suit==clubs
+    ring i 3 r=22 at=(0,2)
+      p: circle 19.5
+    p: path "M-10 -6 L10 -6 L3 12 C3 28 8 37 16 42 L-16 42 C-8 37 -3 28 -3 12 Z"
+
+shape corner suit=hearts rank=1
+  t: text if(rank==1, A, if(rank==11, J, if(rank==12, Q, if(rank==13, K, rank)))) at=(25,34) size=36 font=bold fit=30
+  p: pip suit at=(25,68) scale=0.27
+
+shape card suit=hearts rank=1
+  body: rect (244,344) at=(125,175) round=16 paper stroke=#b9b2a0 width=2 edge=inside
+  let red = max(suit==hearts, suit==diamonds)
+  group face fill=if(red, ruby, ink)
+    c1: corner suit rank
+    c2: corner suit rank turn=180 about=(125,175)
+    if rank<=10
+      let list = at(spots,rank-1)
+      repeat i len(list)
+        let p = at(list,i)
+        s: pip suit at=(125+at(p,0)*46,175+at(p,1)*40) scale=if(rank==1,1.3,0.5) turn=if(at(p,1)>0,180,0)
+    else
+      f: rect (150,250) at=(125,175) round=8 linear(90, fade(gold,0.35), fade(gold,0.1)) stroke=gold width=3
+      t: text at([J,Q,K],rank-11) at=(125,150) size=120 font=serif
+      p: pip suit at=(125,245) scale=0.6
+
+if only
+  c: card suit rank
+else
+  repeat s 4
+    repeat r 1..14
+      frame at(suits,s) r
+        c: card at(suits,s) r
+"""

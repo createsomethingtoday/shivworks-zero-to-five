@@ -1,0 +1,249 @@
+namespace kit
+
+/// Buildings that break, in a game: drawn in baked materials, solid, with the dust and the noise of their fall. Each tick call `step` in
+/// place of `World.step`, each frame `draw`. Everything `ruin` can do is in `ruins`: `hit`, `blast`, `mend`, `snapshot`, `events`.
+///
+/// ```
+/// let wrecks = kit.Wrecks.new(mut k, mut w, ruin.Options {})
+/// let inn = wrecks.house(mut k, mut w, town.House { kind: "inn", seed: 4 }, pos, 0.3)?
+/// let tower = wrecks.add(mut k, mut w, ruin.TOWER, pos, 0.0)?
+/// let _ = wrecks.ruins.blast(mut w, at, 4.0, 2000000.0)
+/// ```
+pub struct Wrecks {
+    pub ruins: ruin.Ruins
+    skins: Vec<Coating> = []
+    baked: Vec<Coat> = []
+    /// One, from the first picture on.
+    bakers: Vec<mat.Baker> = []
+    /// The model of each structure, by its number.
+    models: Vec<u32> = []
+    views: Vec<ruin.View> = []
+    n: u32 = 0
+    /// Where dust rose lately, and ticks until it may again.
+    spots: Vec<(math.Vec3, u32)> = []
+    racket: Racket = Racket {}
+    /// The effect of each flame, by its number, and the noise of all of them.
+    flames: ruin.Flames = ruin.Flames {}
+    lit: Vec<(u32, vfx.Playing)> = []
+    roar: Option<mixer.Voice> = Option.None
+}
+/// What a look of `ruin` is drawn with.
+/// `mean` is the average colour of its picture.
+struct Coating { maps: gfx.Maps, stuff: geo.Material, tile: f32, mean: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 } }
+/// `map` is none where there are no compute shaders to bake it: then the mean colour has to do.
+struct Coat { name: str, map: Option<mat.Baked>, mean: math.Vec3 }
+/// Colours of a structure, linear, in place of the usual ones.
+@derive(Copy) pub struct Paint { pub plaster: Option<math.Vec3> = .None, pub wood: Option<math.Vec3> = .None, pub roof: Option<math.Vec3> = .None }
+
+/// For each look of `ruin`: the material of the library, its tint, metres a tile covers.
+const COATINGS: [(str, math.Vec3, f32); 17] = [
+    ("rock", math.Vec3 { x: 1.5, y: 1.36, z: 1.15 }, 1.6), ("rock", math.Vec3 { x: 2.0, y: 1.85, z: 1.6 }, 1.1)
+    ("terracotta", math.Vec3 { x: 0.62, y: 0.42, z: 0.36 }, 0.7), ("plaster", math.Vec3 { x: 0.62, y: 0.58, z: 0.52 }, 0.8)
+    ("concrete", math.Vec3 { x: 1.0, y: 1.0, z: 0.98 }, 2.0), ("gravel", math.Vec3 { x: 0.9, y: 0.88, z: 0.84 }, 0.6)
+    ("timber", math.Vec3 { x: 0.55, y: 0.45, z: 0.38 }, 1.0), ("timber", math.Vec3 { x: 1.05, y: 0.92, z: 0.75 }, 0.5)
+    ("plaster", math.Vec3 { x: 1.05, y: 0.98, z: 0.84 }, 1.5), ("plaster", math.Vec3 { x: 0.8, y: 0.62, z: 0.42 }, 0.5)
+    ("", math.Vec3 { x: 0.75, y: 0.88, z: 0.85 }, 1.0), ("", math.Vec3 { x: 0.75, y: 0.88, z: 0.85 }, 1.0)
+    ("terracotta", math.Vec3 { x: 0.52, y: 0.37, z: 0.32 }, 0.8), ("timber", math.Vec3 { x: 0.42, y: 0.34, z: 0.28 }, 0.6)
+    ("timber", math.Vec3 { x: 1.15, y: 1.0, z: 0.72 }, 0.35), ("timber", math.Vec3 { x: 1.35, y: 1.1, z: 0.75 }, 0.25)
+    ("rust", math.Vec3 { x: 0.42, y: 0.38, z: 0.36 }, 0.5)
+]
+/// Most flames drawn at a time: they stand farther apart and are larger when more burns.
+const FLAMES: u32 = 20
+const STRAW: math.Vec3 = math.Vec3 { x: 0.33, y: 0.25, z: 0.135 }
+
+pub fn Wrecks.new(mut k: Kit, mut w: phys.World, o: ruin.Options) -> Wrecks needs { rhi.Host } {
+    for e in ["masonry_puff", "dust_billow", "splinters", "glass_shards", "house_fire"] { k.add_effect(e, vfx.preset(e) ?? vfx.Effect {}) }
+    let s = Wrecks { ruins: ruin.Ruins.new(mut w, o), racket: Racket.new(mut k) }
+    for q in COATINGS {
+        s.skins.push(match s.bake(q.0) {
+            .Some(b) => match b.map {
+                .Some(t) => Coating { maps: gfx.Maps { tag: tag_of(b.name), ..t.maps() }, stuff: geo.Material { albedo: q.1, ..t.material() }, tile: q.2, mean: b.mean }
+                .None => Coating { maps: gfx.Maps { size: 0 }, stuff: geo.Material { albedo: q.1.mul(b.mean), rough: 0.9 }, tile: q.2 }
+            }
+            // Glass has no pictures.
+            .None => Coating { maps: gfx.Maps { size: 0 }, stuff: geo.Material { albedo: q.1, rough: 0.04, alpha: .Blend, opacity: 0.35, transmission: 1.0, double_sided: true }, tile: q.2 }
+        })
+    }
+    s
+}
+/// The same recipe is the same picture: all houses share one copy of it on the card.
+@overflow(wrap) fn tag_of(name: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..name.len() { h = (h ^ name.byte(i).to_u64()) * 0x100000001b3 }
+    h | 1
+}
+fn Wrecks.bake(mut s: Wrecks, name: str) -> Option<Coat> needs { rhi.Host } {
+    if name.is_empty() { return .None }
+    for b in s.baked { if b.name == name { return .Some(b.clone()) } }
+    let p = mat.library(name, [], 1) catch { mat.Bad { .. } => return .None }
+    let i = p.run(32).images()
+    let sum = math.Vec3.ZERO
+    let n = i.albedo.pixels.len() / 4
+    for q in 0..n { sum = sum.add(math.Vec3.new(linear(i.albedo.pixels[q * 4]), linear(i.albedo.pixels[q * 4 + 1]), linear(i.albedo.pixels[q * 4 + 2]))) }
+    let map: Option<mat.Baked> = .None
+    if rhi.caps().compute {
+        if s.bakers.is_empty() { s.bakers.push(mat.Baker.new()) }
+        map = .Some(s.bakers[0].bake(p, 1024, .Fine, 0))
+    }
+    let b = Coat { name: name.clone(), map, mean: sum.scale(1.0 / n.to_f32()) }
+    s.baked.push(b.clone())
+    .Some(b)
+}
+/// Puts up what a text of `ruin` describes, turned by `yaw`. What is wrong with it comes back with its line.
+pub fn Wrecks.add(mut s: Wrecks, mut k: Kit, mut w: phys.World, text: str, pos: math.Vec3, yaw: f32) -> u32 needs { rhi.Host } fails { ruin.Bad } { s.put(mut k, mut w, ruin.build(text)?, Paint {}, pos, yaw)? }
+/// Puts up a house of `town` in pieces, in its own colours. See `blueprints` for what becomes of it. Returns its number, or for a castle those of
+/// its keep, walls and towers.
+pub fn Wrecks.house(mut s: Wrecks, mut k: Kit, mut w: phys.World, h: town.House, pos: math.Vec3, yaw: f32) -> Vec<u32> needs { rhi.Host } fails { ruin.Bad } { s.house_with(mut k, mut w, h, "", false, pos, yaw)? }
+/// `first` goes before each text; `open` leaves the doorways free.
+fn Wrecks.house_with(mut s: Wrecks, mut k: Kit, mut w: phys.World, h: town.House, first: str, open: bool, pos: math.Vec3, yaw: f32) -> Vec<u32> needs { rhi.Host } fails { ruin.Bad } {
+    let wings = blueprints(h)
+    if wings.is_empty() { fail ruin.Bad { line: 0, what: "a ${h.kind} is too large to break" } }
+    // All of them are read before the first is put up.
+    let plans: Vec<ruin.Plan> = [ruin.build("$first${if open { q.text.replace(" shut\n", "\n") } else { q.text }}")? for q in wings]
+    let turn = math.Quat.from_rotation_y(yaw)
+    let out: Vec<u32> = []
+    for i in 0..plans.len() { out.push(s.put(mut k, mut w, plans[i], paint_of(h), pos.add(turn.mul_vec3(wings[i].at)), yaw)?) }
+    out
+}
+fn paint_of(h: town.House) -> Paint {
+    let t = h.kit()
+    let paint = Paint { plaster: .Some(t.wall), wood: .Some(t.wood), roof: .Some(t.tile) }
+    for q in t.structure().walls { if q.beyond < 0 && (q.finish is .Planks | .Logs) { paint.wood = .Some(q.color) } }
+    // Nobody thatches a tower: slate, as `town` does.
+    if h.kind == "castle" && t.style.cover is .Thatch { paint.roof = .Some(math.Vec3.new(0.115, 0.122, 0.135)) }
+    paint
+}
+/// The same for a plan, such as one of your own meshes cut with `cloth.fracture`.
+pub fn Wrecks.put(mut s: Wrecks, mut k: Kit, mut w: phys.World, p: ruin.Plan, paint: Paint, pos: math.Vec3, yaw: f32) -> u32 needs { rhi.Host } fails { ruin.Bad } {
+    s.racket.learn(mut k, p)
+    let id = s.ruins.add(mut w, p, pos, math.Quat.from_rotation_y(yaw))?
+    let tiles: Vec<f32> = [c.tile for c in s.skins]
+    let view = ruin.View.new([p.clone()], id, tiles)
+    let m = view.model()
+    for i in 0..m.materials.len() {
+        m.materials[i] = s.skins[i].stuff
+        let own: Option<math.Vec3> = match i.to_u32() {
+            x if x == ruin.skin_of(.Plaster) => paint.plaster
+            x if x == ruin.skin_of(.Wood) => paint.wood
+            x if x == ruin.skin_of(.Tile) => paint.roof
+            // Straw stays straw, with a breath of the colour: moss, or age.
+            x if x == ruin.skin_of(.Thatch) => .Some(match paint.roof {
+                .Some(c) => STRAW.mix(c, 0.3)
+                .None => STRAW
+            })
+            x if x == ruin.inside_of(.Thatch) => .Some(STRAW.scale(0.8))
+            _ => .None
+        }
+        let mean = s.skins[i].mean
+        if own is .Some(c) { m.materials[i].albedo = math.Vec3.new(c.x / mean.x.max(0.02), c.y / mean.y.max(0.02), c.z / mean.z.max(0.02)) }
+    }
+    let maps: Vec<gfx.Maps> = [c.maps for c in s.skins]
+    let model = k.batch.add_mapped(m, maps)
+    s.models.push(model)
+    s.views.push(move view)
+    id
+}
+
+/// One tick: everything moves on, what bears too much gives way, and the dust and noise of it go to the kit.
+pub fn Wrecks.step(mut s: Wrecks, mut k: Kit, mut w: phys.World) needs { std.tasks.Tasks } {
+    s.before(mut w)
+    w.step()
+    s.after(mut k, mut w)
+}
+/// The same in two halves, for a game in which more than this goes round a step of the world, such as `kit.Voxels`:
+/// `land.before(…)`, `wrecks.before(mut w)`, `w.step()`, `land.after(…)`, `wrecks.after(mut k, mut w)`.
+pub fn Wrecks.before(mut s: Wrecks, mut w: phys.World) { s.ruins.before(mut w) }
+pub fn Wrecks.after(mut s: Wrecks, mut k: Kit, mut w: phys.World) {
+    s.ruins.after(mut w)
+    s.tell(mut k)
+    s.burn(mut k, w)
+}
+/// Draws every structure, between the last two ticks, and lights what is round a fire.
+pub fn Wrecks.draw(mut s: Wrecks, mut k: Kit, w: phys.World) needs { rhi.Host } {
+    for i in 0..s.views.len() {
+        for f in s.views[i].update(s.ruins) { k.batch.remesh(s.models[i], f.mesh, s.views[i].rubble[f.look], f.from, f.from_idx) }
+        k.batch.push_skinned(s.models[i], math.Mat4.IDENTITY, s.views[i].joints(s.ruins, w, k.alpha()))
+    }
+    for l in s.flames.lamps() {
+        let t = k.ticks.to_f32() * 0.0166667
+        k.light(gfx.Light { pos: l.pos, range: l.reach, color: math.Vec3.new(1.0, 0.42, 0.14).scale(l.power.sqrt() * (50.0 + 9.0 * (t * 11.0).sin() * (t * 7.3).sin())) })
+    }
+}
+
+fn Wrecks.tell(mut s: Wrecks, mut k: Kit) {
+    for q in mut s.spots { q.1 -= 1 }
+    s.spots = [q for q in s.spots if q.1 > 0]
+    s.racket.hear(mut k, s.ruins.events)
+    let clouds: u32 = 0
+    // When a house goes up there are hundreds: take them from all over it, and make fewer, larger clouds.
+    let n = s.ruins.events.len()
+    let (many, jump) = (n > 60, if n % 37 == 0 { 41u64 } else { 37 })
+    for j in 0..n {
+        let e = s.ruins.events[j * jump % n]
+        s.n += 1
+        let size = e.volume.max(0.0001).cbrt()
+        let wood = e.stuff is .Wood
+        let tint = match e.stuff { .Brick | .Tile => math.Vec3.new(1.0, 0.83, 0.75), .Plaster => math.Vec3.new(1.25, 1.22, 1.15), _ => math.Vec3.splat(1.0) }
+        let there = Option.Some(mixer.Place { pos: e.pos, near: 7.0, far: 200.0 })
+        match e.what {
+            .Break | .Dust | .Split => {
+                if clouds < 7 && s.free(e.pos, if many { 1.4 } else { 0.55 }, 6) {
+                    clouds += 1
+                    let up = e.dir.scale(0.6).add(math.Vec3.new(0.0, 0.8, 0.0)).normalize_or_zero()
+                    let _ = k.burst_as(if wood { "splinters" } else if e.stuff is .Glass { "glass_shards" } else if many { "dust_billow" } else { "masonry_puff" }, vfx.Place { pos: e.pos, dir: up, scale: (0.5 + size * 1.7).clamp(0.6, 1.7), tint, seed: s.n })
+                }
+            }
+            .Land => {
+                let loud = (e.energy.max(1.0).ln() / 11.0 - 0.15).clamp(0.0, 1.0)
+                if e.energy > 900.0 && !wood && clouds < 7 && s.free(e.pos, 1.3, 14) {
+                    clouds += 1
+                    let _ = k.burst_as(if e.energy > 9000.0 { "dust_billow" } else { "masonry_puff" }, vfx.Place { pos: e.pos, scale: (loud * 1.35).clamp(0.5, 1.5), tint, alpha: 0.85, seed: s.n })
+                }
+            }
+            .Fall => {
+                if e.volume > 0.3 { k.play(if wood { "wreck give" } else { "wreck slide" }, mixer.Play { gain: (0.35 + 0.2 * size).clamp(0.4, 1.0), pitch: (1.25 - 0.22 * size).clamp(0.6, 1.2), place: there }) }
+                if clouds < 7 && s.free(e.pos, 1.0, 20) {
+                    clouds += 1
+                    let _ = k.burst_as("dust_billow", vfx.Place { pos: e.pos, scale: (0.4 + size * 0.5).clamp(0.5, 1.4), tint, alpha: 0.6, seed: s.n })
+                }
+            }
+            .Creak | .Crack | .Catch | .Ash => {}
+        }
+    }
+}
+/// Keeps a flame wherever something burns.
+fn Wrecks.burn(mut s: Wrecks, mut k: Kit, w: phys.World) {
+    s.flames.update(s.ruins, w, FLAMES)
+    for l in s.lit { if !s.flames.has(l.0) { k.fx.stop(l.1) } }
+    s.lit = [l for l in s.lit if s.flames.has(l.0)]
+    let (sum, mid) = (0.0f32, math.Vec3.ZERO)
+    for a in s.flames.all {
+        let at = vfx.Place { pos: a.pos, scale: (0.35 + 0.65 * a.power) * (0.45 + 0.7 * a.size), alpha: a.power, seed: a.id }
+        let found = false
+        for l in s.lit { if l.0 == a.id {
+            k.fx.move_to(l.1, at)
+            found = true
+        } }
+        if !found { s.lit.push((a.id, k.burst_as("house_fire", at))) }
+        sum += a.power
+        mid = mid.add(a.pos.scale(a.power))
+    }
+    if sum <= 0.0 {
+        if s.roar is .Some(h) { k.mix.stop(h, 1.0) }
+        s.roar = .None
+        return
+    }
+    let place = mixer.Place { pos: mid.scale(1.0 / sum), near: 5.0, far: 140.0 }
+    if s.roar is .None { if k.find_sound("wreck fire") is .Some(x) { s.roar = .Some(k.mix.play(x, mixer.Play { gain: 0.01, looped: true, fade_in: 0.5, place: .Some(place) })) } }
+    if s.roar is .Some(h) {
+        k.mix.set_gain(h, (0.25 + 0.12 * sum).min(1.6), 0.1)
+        k.mix.set_pitch(h, (1.05 - 0.02 * sum).max(0.7))
+        k.mix.move_to(h, place.pos, math.Vec3.ZERO)
+    }
+}
+/// Whether no dust rose there lately; it does now.
+fn Wrecks.free(mut s: Wrecks, p: math.Vec3, near: f32, ticks: u32) -> bool {
+    for q in s.spots { if q.0.distance(p) < near { return false } }
+    s.spots.push((p, ticks))
+    true
+}

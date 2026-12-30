@@ -1,0 +1,119 @@
+/// Tools for maps that the makers and the proof share: steps, areas, cheap ways.
+namespace gen
+
+/// Steps on foot from some cells to every other, -1 where one cannot get. Doors are open, locked ones too.
+pub fn Level.steps(l: Level, from: [(i32, i32)]) -> Vec<i32> { l.spread_steps(from, true) }
+/// Steps straight across, through walls as well.
+pub fn Level.across(l: Level, from: [(i32, i32)]) -> Vec<i32> { l.spread_steps(from, false) }
+fn Level.spread_steps(l: Level, from: [(i32, i32)], foot: bool) -> Vec<i32> {
+    let d: Vec<i32> = Vec.filled(l.cells.len(), -1i32)
+    let list: Vec<i32> = Vec.with_capacity(l.cells.len())
+    for c in from { if l.has(c.0, c.1) { let k = c.1 * l.w + c.0; if d[k.to_u64()] < 0 && (!foot || l.open(c.0, c.1)) { d[k.to_u64()] = 0; list.push(k) } } }
+    let i: u64 = 0
+    while i < list.len() {
+        let c = list[i]
+        i += 1
+        let (x, y, far) = (c % l.w, c / l.w, d[c.to_u64()] + 1)
+        for s in SIDES {
+            let (nx, ny) = (x + s.1, y + s.2)
+            if nx < 0 || ny < 0 || nx >= l.w || ny >= l.h { continue }
+            let k = (ny * l.w + nx).to_u64()
+            if d[k] >= 0 || foot && l.flags[l.cells[k].to_u64()] & (SOLID | HURTS) != 0 { continue }
+            d[k] = far
+            list.push(k.to_i32())
+        }
+    }
+    d
+}
+/// The way from a cell back to where `steps` began, both included; empty when there is none.
+pub fn Level.way_back(l: Level, d: [i32], x: i32, y: i32) -> Vec<(i32, i32)> {
+    if !l.has(x, y) || d[(y * l.w + x).to_u64()] < 0 { return [] }
+    let out: Vec<(i32, i32)> = [(x, y)]
+    let (cx, cy) = (x, y)
+    while d[(cy * l.w + cx).to_u64()] > 0 {
+        let now = d[(cy * l.w + cx).to_u64()]
+        for s in SIDES {
+            let (nx, ny) = (cx + s.1, cy + s.2)
+            if !l.has(nx, ny) || d[(ny * l.w + nx).to_u64()] != now - 1 { continue }
+            cx = nx
+            cy = ny
+            break
+        }
+        out.push((cx, cy))
+    }
+    out
+}
+/// Numbers the open areas from 1 on, 0 for rock, and says how large each is. `shut` has the cells that are closed for this once.
+pub fn Level.areas(l: Level, shut: [bool]) -> (Vec<i32>, Vec<i32>) {
+    let (own, sizes): (Vec<i32>, Vec<i32>) = (Vec.filled(l.cells.len(), 0i32), [])
+    let list: Vec<i32> = []
+    for k in 0..l.cells.len() {
+        if own[k] != 0 || l.flags[l.cells[k].to_u64()] & (SOLID | HURTS) != 0 || k < shut.len() && shut[k] { continue }
+        list.clear()
+        list.push(k.to_i32())
+        let id = sizes.len().to_i32() + 1
+        own[k] = id
+        let i: u64 = 0
+        while i < list.len() {
+            let (x, y) = (list[i] % l.w, list[i] / l.w)
+            i += 1
+            for s in SIDES {
+                let (nx, ny) = (x + s.1, y + s.2)
+                if nx < 0 || ny < 0 || nx >= l.w || ny >= l.h { continue }
+                let n = (ny * l.w + nx).to_u64()
+                if own[n] == 0 && l.flags[l.cells[n].to_u64()] & (SOLID | HURTS) == 0 && !(n < shut.len() && shut[n]) { own[n] = id; list.push(n.to_i32()) }
+            }
+        }
+        sizes.push(list.len().to_i32())
+    }
+    (own, sizes)
+}
+/// The cheapest way over a grid from one of some cells to one of others, each cell with a price from 1 to 255; 0 is closed. Empty when there is none. Buckets instead of a heap (Dial 1969).
+pub fn cheapest(price: [u8], w: i32, from: [i32], to: [bool]) -> Vec<i32> {
+    let h = price.len().to_i32() / std.num.max(w, 1)
+    let (far, back): (Vec<i32>, Vec<i32>) = (Vec.filled(price.len(), std.i32.MAX), Vec.filled(price.len(), -1i32))
+    let ring: Vec<Vec<i32>> = [[] for _ in 0..256u64]
+    let left: u64 = 0
+    for c in from { if far[c.to_u64()] != 0 { far[c.to_u64()] = 0; ring[0].push(c); left += 1 } }
+    let now: i32 = 0
+    while left > 0 {
+        let slot = (now & 255).to_u64()
+        while ring[slot].len() > 0 {
+            let c = ring[slot].pop() ?? 0
+            left -= 1
+            if far[c.to_u64()] != now { continue }
+            if to[c.to_u64()] {
+                let (out, p): (Vec<i32>, i32) = ([], c)
+                while p >= 0 { out.push(p); p = back[p.to_u64()] }
+                out.reverse()
+                return out
+            }
+            let (x, y) = (c % w, c / w)
+            for s in SIDES {
+                let (nx, ny) = (x + s.1, y + s.2)
+                if nx < 0 || ny < 0 || nx >= w || ny >= h { continue }
+                let n = (ny * w + nx).to_u64()
+                if price[n] == 0 { continue }
+                let f = now + price[n].to_i32()
+                if f < far[n] { far[n] = f; back[n] = c; ring[(f & 255).to_u64()].push(n.to_i32()); left += 1 }
+            }
+        }
+        now += 1
+    }
+    []
+}
+fn floor_div(a: i32, b: i32) -> i32 { if a >= 0 { a / b } else { -((b - 1 - a) / b) } }
+/// Smooth noise from 0 to 65535, a hill about `size` cells wide.
+pub fn noise(s: seed.Seed, x: i32, y: i32, size: i32) -> i32 {
+    let (cx, cy) = (floor_div(x, size), floor_div(y, size))
+    let (tx, ty) = ((x - cx * size) * 256 / size, (y - cy * size) * 256 / size)
+    let (sx, sy) = (tx * tx * (768 - 2 * tx) >> 16, ty * ty * (768 - 2 * ty) >> 16)
+    let c: [i32; 4] = [0; 4]
+    for k in 0..4i32 { c[k.to_u64()] = (s.at((cx + (k & 1)).to_i64(), (cy + (k >> 1)).to_i64()).n >> 48).to_i32() }
+    let (a, b) = (c[0] * (256 - sx) + c[1] * sx >> 8, c[2] * (256 - sx) + c[3] * sx >> 8)
+    a * (256 - sy) + b * sy >> 8
+}
+/// Hills with smaller hills on them, 0 to 65535.
+pub fn hills(s: seed.Seed, x: i32, y: i32, size: i32) -> i32 {
+    noise(s, x, y, std.num.max(size, 2)) / 8 * 5 + noise(s.of("half", 0), x, y, std.num.max(size / 2, 2)) / 8 * 2 + noise(s.of("quarter", 0), x, y, std.num.max(size / 4, 2)) / 8
+}

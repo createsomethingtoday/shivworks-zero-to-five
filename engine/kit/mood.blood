@@ -1,0 +1,65 @@
+/// Whole looks by one name, for a game (`KitDesc.look`), a scene (`sky look=moonlit`) and while it runs (`Kit.wear`): hour, weather, wet ground and grading together.
+namespace kit
+
+/// Puts on a look: `k.wear(sky.Look.named("moonlit") ?? sky.Look {})`, or `a.mix(b, t)` in every picture while evening falls. The sun, the weather and the bearing of
+/// `KitDesc` become those of the look, and so do contrast, colours and glow of the picture; what you set after it counts.
+pub fn Kit.wear(mut k: Kit, l: sky.Look) {
+    k.desc.weather = l.weather.clone()
+    k.desc.sun = l.weather.sun_height
+    k.desc.bearing = l.bearing
+    let _ = l.dress(mut k.frame, k.env)
+    k.worn_look = .Some((l.exposure, l.wet))
+}
+/// The look of this name, or a line in the log that tells which there are.
+fn Kit.wear_named(mut k: Kit, name: str) needs { plat.Plat } {
+    if sky.Look.named(name) is .Some(l) { k.wear(l) } else { app.mistake("no look \"$name\"; there are ${std.text.join(sky.look_names(), ", ")}") }
+}
+/// How dark the hour is, 0 by day to 1 at night; 0, too, where the dark is meant (`sky black=1`).
+fn Kit.dim(k: Kit) -> f32 { k.hour() * (1.0 - (k.scene_black ?? k.desc.weather.black)) }
+fn Kit.hour(k: Kit) -> f32 {
+    if k.air.is_empty() { return 1.0 - std.f32.smoothstep(0.25, 1.2, bright(k.env.sun_color) * k.env.sun_dir.y.max(0.0) + bright(k.env.zenith.add(k.env.horizon)) * 0.5) }
+    std.f32.smoothstep(6.0, -3.0, k.desc.sun)
+}
+fn bright(c: math.Vec3) -> f32 { c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722 }
+/// A faint light from the eye's side on somebody at `at` in a dark hour, so that a figure in dark clothes does not vanish on dark ground. It has no shadow,
+/// reaches little farther than they do, and is there for the first few near the eye. `sky black=1` leaves it out.
+fn Kit.show_figure(mut k: Kit, at: math.Mat4, tall: f32) {
+    // A look that is dark promises a dark night, not a hero nobody finds.
+    let dim = if k.scene_black.is_none() && k.worn_look.is_some() { k.dim().max(k.hour() * 0.4) } else { k.dim() }
+    if dim <= 0.0 || k.lit_figures >= 8 { return }
+    let feet = axis(at.w_axis)
+    let to = math.Vec3.new(k.view.eye.x - feet.x, 0.0, k.view.eye.z - feet.z)
+    if to.length() > 18.0 { return }
+    k.lit_figures += 1
+    // In a box round the figure, as wide as the room that grass gives it, or it would lie on the ground as a pool. Warm, as dark hair shows mostly the light itself and would look grey.
+    let from = feet.add(math.Vec3.Y.scale(tall * 1.05)).add(to.normalize_or_zero().scale(3.2))
+    let round = gfx.Room { centre: feet.add(math.Vec3.Y.scale(tall * 0.62)), half: math.Vec3.new(tall * 0.27, tall * 0.6, tall * 0.27) }
+    k.light(gfx.Light { pos: from, range: 7.0, color: math.Vec3.new(1.0, 0.84, 0.68).scale(FIGURE * dim / k.open_eye), shadow: false, hazy: false, room: round })
+}
+/// Its strength on the screen: the wider the eye is open, the fainter it is.
+const FIGURE: f32 = 1.4
+/// The light that glowing solids of an item throw on what stands round them, from its middle. It has no shadow, so that many cost little.
+fn halo_of(i: scene.Item, s: scene.Schemas) -> Option<gfx.Light> {
+    let (sum, power, at, wide) = (math.Vec3.ZERO, 0.0f32, math.Vec3.ZERO, 0.0f32)
+    for b in i.blocks { if b.word == "mesh" && s.num(b, "glow") > 0.0 {
+        let q = scene.parse_numbers(s.value(b, "size"), "m") ?? [1.0f32, 1.0f32, 1.0f32]
+        let r = (q[0] + if q.len() > 2 { q[2] } else { q[0] }) * 0.25 * axis(i.world.x_axis).length()
+        let more = s.num(b, "glow") * (0.12 + r * r) * 9.0
+        sum = sum.add(s.color(b, "color").scale(more))
+        power += more
+        at = at.add(i.world.transform_vector3(s.vec(b, "offset").add(math.Vec3.Y.scale(0.3))).scale(more))
+        wide = wide.max(r)
+    } }
+    if power <= 0.0 { return .None }
+    let most = power.min(10.0)
+    .Some(gfx.Light { pos: at.scale(1.0 / power), range: (2.6 + 1.5 * most.sqrt() + wide).min(9.0), color: sum.mix(math.Vec3.splat(bright(sum)), 0.35).scale(most / power), shadow: false })
+}
+test "a scene may name every look there is, and no other" {
+    let s = schemas()
+    for n in sky.look_names() { assert wrongs("sky look=$n", s) == 0 }
+    assert wrongs("sky look=moonlight", s) > 0
+}
+fn wrongs(line: str, s: scene.Schemas) -> u64 {
+    let d = scene.parse("scene a min=-9,-1,-9 max=9,9,9\nentity air\n  $line", s)
+    d.problems.len() + d.flatten(s).problems.len()
+}

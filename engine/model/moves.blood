@@ -1,0 +1,341 @@
+namespace model
+
+// What runs into what while a clip plays. Every clip goes through its whole length; a part counts only against parts that do not move with it, and only
+// for what goes deeper than it is at rest: hinges, axles and sockets are sunk into each other on purpose.
+
+/// One part that goes into another during a clip.
+@derive(Copy) struct Crash {
+    /// The part that moves, and the one that it goes into.
+    who: u64
+    into: u64
+    /// Metres below the surface, more than at rest, and when that is; and when it begins.
+    deep: f32
+    at: f32
+    first: f32
+}
+/// The parts of a kit on the stage: how each of them is moved, from where it stands at rest, at a time of a clip.
+struct Stage {
+    /// Nodes for the parts, then for the bones; no meshes.
+    play: geo.Model
+    still: Vec<math.Transform>
+    parts: u64
+}
+fn Stage.of(k: Kit, motions: [Motion]) -> Stage {
+    let m = geo.Model {}
+    for p in k.parts { m.nodes.push(geo.Node { name: "", parent: p.parent, local: p.place }) }
+    for b in k.bones {
+        let up = if b.parent < 0 { math.Vec3.ZERO } else { k.bones[b.parent.to_u64()].head }
+        m.nodes.push(geo.Node { name: "", parent: if b.parent < 0 { -1 } else { k.parts.len().to_i32() + b.parent }, local: math.Transform.from_translation(b.head.sub(up)) })
+    }
+    Kit { motions: motions.to_vec() }.animate(mut m, [i.to_u32() for i in 0..k.parts.len()], k.parts.len().to_u32())
+    let still = [solid_of(q) for q in pose(m, "", 0.0)]
+    Stage { play: move m, still, parts: k.parts.len() }
+}
+fn solid_of(m: math.Mat4) -> math.Transform { math.Transform.from_cols(m.transform_vector3(math.Vec3.X), m.transform_vector3(math.Vec3.Y), m.transform_vector3(math.Vec3.Z), m.transform_point3(math.Vec3.ZERO)) }
+/// For each node the way from its place at rest to where it is then, both in the model.
+fn Stage.moved(s: Stage, clip: str, t: f32) -> Vec<math.Transform> {
+    let w = pose(s.play, clip, t)
+    [solid_of(w[i]).mul(s.still[i].inverse()) for i in 0..w.len()]
+}
+/// The nearest node that has a track in the clip, from `j` upwards; -1 for none.
+fn Stage.turning(s: Stage, c: geo.Clip, j: i32) -> i32 {
+    let at = j
+    while at >= 0 {
+        if c.tracks.any({ t => t.node.to_i32() == at }) { return at }
+        at = s.play.nodes[at.to_u64()].parent
+    }
+    -1
+}
+/// Per part the node that a clip moves it with, or -1: the nearest above it, or itself. A part held by a bone goes by its bones.
+fn Stage.movers(s: Stage, k: Kit, c: geo.Clip) -> Vec<i32> {
+    [s.turning(c, if !k.parts[i].skinned { i.to_i32() } else if k.parts[i].hold < 0 { -1 } else { s.parts.to_i32() + k.parts[i].hold }) for i in 0..k.parts.len()]
+}
+/// Moments of a clip, so close that nothing goes further than `step` metres between two of them, as far as `most` allows; and every key.
+fn moments(c: geo.Clip, way: f32, step: f32) -> Vec<f32> {
+    let n = std.f32.clamp(way / fmax(step, 0.0000001), 16.0, 96.0).ceil().to_u32()
+    let v = [c.duration * i.to_f32() / n.to_f32() for i in 0..n]
+    // The end of a clip is its beginning again, for it loops; just before it is the last that anybody sees.
+    let end = c.duration * 0.99999
+    for t in c.tracks { for x in t.times { v.push(fmin(x, end)) } }
+    sorting.by(mut v) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let o: Vec<f32> = []
+    for x in v { if o.is_empty() || x - o[o.len() - 1] > c.duration * 0.0005 { o.push(x) } }
+    o
+}
+/// The box round a box that was moved.
+fn carried(b: math.Aabb, m: math.Transform) -> math.Aabb {
+    let mid = m.transform_point3(middle_of(b))
+    let h = b.max.sub(b.min).scale(0.5)
+    let r = m.x_axis.abs().scale(h.x).add(m.y_axis.abs().scale(h.y)).add(m.z_axis.abs().scale(h.z))
+    math.Aabb.new(mid.sub(r), mid.add(r))
+}
+fn both(a: math.Aabb, b: math.Aabb) -> math.Aabb { math.Aabb.new(a.min.min(b.min), a.max.max(b.max)) }
+/// Points all over the surface of a part, about `most` of them.
+fn Solid.spots(s: Solid, most: u64) -> Vec<math.Vec3> {
+    let o: Vec<math.Vec3> = []
+    let every = s.p.len() * 2 / most + 1
+    for i in 0..s.p.len() { if i % every == 0 { o.push(s.p[i]) } }
+    let area: f32 = 0.0
+    for f in 0..s.faces() { area += s.area_normal(f).length() * 0.5 }
+    let step = fmax((area * 2.0 / most.to_f32()).sqrt(), 0.0000001)
+    // What a face has left over goes to the next one, so that many small faces get their share too.
+    let due: f32 = 0.0
+    for f in 0..s.faces() {
+        due += s.area_normal(f).length() * 0.5 / (step * step)
+        if due < 1.0 { continue }
+        let v = s.face(f)
+        let (a, b, c) = (s.p[v[0].to_u64()], s.p[v[1].to_u64()], s.p[v[2].to_u64()])
+        let n = std.num.clamp((due * 2.0).sqrt().ceil().to_u64(), 1, 16)
+        due = 0.0
+        for x in 0..n { for y in 0..n - x { o.push(a.add(b.sub(a).scale((x.to_f32() + 0.3333333) / n.to_f32())).add(c.sub(a).scale((y.to_f32() + 0.3333333) / n.to_f32()))) } }
+    }
+    o
+}
+/// How deep a point is in a body: 0 on it and outside.
+fn Held.sunk(s: Held, j: u64, p: math.Vec3) -> f32 {
+    if !near_box(p, s.box[j], 0.0) || !s.tree[j].inside(p) { return 0.0 }
+    s.tree[j].nearest(p, std.f32.MAX.sqrt()).0
+}
+/// The line that a motion turns around, as a point and a direction. None for one that only shifts.
+fn hinge_of(m: math.Transform) -> Option<(math.Vec3, math.Vec3)> {
+    let q = quat_of(m)
+    let axis = v3(q.x, q.y, q.z)
+    // Half the angle: a turn of less than a degree has no axis worth the name.
+    if axis.length() < 0.008 { return .None }
+    let a = axis.normalize_or_zero()
+    let t = m.translation.sub(a.scale(m.translation.dot(a)))
+    // The point c with c = R c + t, nearest to the origin.
+    let half = q.w / axis.length()
+    .Some((t.add(a.cross(t).scale(half)).scale(0.5), a))
+}
+fn off_line(p: math.Vec3, l: (math.Vec3, math.Vec3)) -> f32 { p.sub(l.0).cross(l.1).length() }
+
+/// Where two groups of parts that move apart from each other are sunk into each other at rest: the points, and how deep the deepest is.
+struct Joint { one: i32, other: i32, at: Vec<math.Vec3> = [], deep: f32 = 0.0 }
+/// How near to the hinge everything belongs to the joint: an eighth of what moves, or as far as the two are sunk into each other at rest, up to a third.
+/// Parts that only touch, or are sunk in by a hair, have no socket: a door turned about the wrong line has nothing to hide behind.
+fn Joint.reach(q: Joint, line: (math.Vec3, math.Vec3), arm: f32) -> f32 {
+    if q.deep < arm * JOINED { return arm * 0.125 }
+    let r: f32 = 0.0
+    for p in q.at { r = fmax(r, off_line(p, line)) }
+    std.f32.clamp(r * 1.5, arm * 0.125, arm * 0.35)
+}
+/// What of a part is held against another one: points all over it, and its long edges, for where a wall is thin no point may fall into it.
+struct Feel { spots: Vec<math.Vec3> = [], edges: Vec<(math.Vec3, math.Vec3)> = [] }
+/// Edges that a part has at most; those of a finely divided one are short, and there its points are close enough.
+const EDGES: u64 = 96
+fn Feel.of(s: Solid) -> Feel {
+    let spots = s.spots(200)
+    let area: f32 = 0.0
+    for f in 0..s.faces() { area += s.area_normal(f).length() * 0.5 }
+    let long = (area / 100.0).sqrt()
+    let edges: Vec<(math.Vec3, math.Vec3)> = []
+    for f in 0..s.faces() {
+        let v = s.face(f)
+        for i in 0..v.len() {
+            let (a, b) = (v[i], v[(i + 1) % v.len()])
+            // Its neighbour has the same edge the other way round.
+            if a < b && edges.len() < EDGES && s.p[a.to_u64()].distance(s.p[b.to_u64()]) > long { edges.push((s.p[a.to_u64()], s.p[b.to_u64()])) }
+        }
+    }
+    Feel { spots, edges }
+}
+/// The middle of each piece that a body cuts an edge into.
+fn Held.pieces(s: Held, j: u64, a: math.Vec3, b: math.Vec3, mut out: Vec<f32>) {
+    out.clear()
+    let long = a.distance(b)
+    if !s.box[j].intersects(math.Aabb.new(a.min(b), a.max(b))) || long < 0.000001 { return }
+    let d = b.sub(a).scale(1.0 / long)
+    let from: f32 = 0.0
+    for _i in 0..8 {
+        let h = s.tree[j].ray(a.add(d.scale(from)), d, long - from, false).0
+        if h < 0.0 { break }
+        if h > long * 0.0001 { out.push((from + h * 0.5) / long) }
+        from += h + long * 0.00001
+    }
+    if from > 0.0 && from < long { out.push((from + long) * 0.5 / long) }
+}
+/// Two parts that do not move together, with how deep the points of each lie in the other at rest.
+struct Pair { i: u64, j: u64, own: Vec<f32>, other: Vec<f32> }
+fn no_box() -> math.Aabb { math.Aabb.new(math.Vec3.splat(std.f32.MAX), math.Vec3.splat(-std.f32.MAX)) }
+/// How the first of two parts stands against the second at a moment, off their joint.
+struct Brush { m: math.Transform, line: Option<(math.Vec3, math.Vec3)>, free: f32
+    /// What is less deep than this is nothing.
+    hair: f32
+    most: f32 = 0.0
+    place: math.Aabb = no_box()
+}
+/// Counts a point, `p` in the body `into`, at the place `at` in the second part, that was `was` deep at rest. Only what is new counts: not deeper than it was, nor further
+/// than the place is from where the first part was sunk in already.
+fn Brush.count(mut q: Brush, s: Held, first: u64, into: u64, p: math.Vec3, at: math.Vec3, was: f32) {
+    if q.free > 0.0 { if q.line is .Some(l) { if off_line(at, l) <= q.free { return } } }
+    let d = s.sunk(into, p) - was
+    if d <= q.hair { return }
+    let new = fmin(d, s.off(first, at, d))
+    q.most = fmax(q.most, new)
+    if new > q.hair {
+        q.place = both(q.place, math.Aabb.new(at, at))
+    }
+}
+/// How deep one of a pair goes into the other, and how long the place is where it does.
+fn Pair.gain(q: Pair, s: Held, feel: [Feel], start: Brush) -> (f32, f32) {
+    let k = Brush { ..start }
+    let back = k.m.inverse()
+    let cuts: Vec<f32> = []
+    for way in 0..2u32 {
+        let (me, was, into) = if way == 0 { (q.i, q.own.view_of(), q.j) } else { (q.j, q.other.view_of(), q.i) }
+        let go = if way == 0 { k.m } else { back }
+        for n in 0..feel[me].spots.len() {
+            let (own, p) = (feel[me].spots[n], go.transform_point3(feel[me].spots[n]))
+            k.count(s, q.i, into, p, if way == 0 { p } else { own }, was[n])
+        }
+        for e in feel[me].edges {
+            let (a, b) = (go.transform_point3(e.0), go.transform_point3(e.1))
+            s.pieces(into, a, b, mut cuts)
+            for c in cuts {
+                let (own, p) = (e.0.lerp(e.1, c), a.lerp(b, c))
+                k.count(s, q.i, into, p, if way == 0 { p } else { own }, s.sunk(into, own))
+            }
+        }
+    }
+    (k.most, if k.most > k.hair { k.place.max.sub(k.place.min).length() } else { 0.0 })
+}
+/// How far a point is from a body, up to `far`: 0 inside.
+fn Held.off(s: Held, i: u64, p: math.Vec3, far: f32) -> f32 { if s.tree[i].inside(p) { 0.0 } else { s.tree[i].nearest(p, far).0 } }
+/// What goes into something by less than this share of what moves is no fault: straps, latches and rims that nobody sees brush past.
+const SHALLOW: f32 = 0.02
+/// But where walls are thin nothing gets deep: then the length of the place counts that goes in, against this share of what moves.
+const LONG: f32 = 0.3
+/// Two parts are joined when they are sunk into each other by more than this share of what moves.
+const JOINED: f32 = 0.03
+/// Whether a part is the knuckle of its own joint: small, with the pivot inside, as the ball of a shoulder or the cap over it. It turns on the spot, so what it
+/// goes into is where the two are joined.
+fn Held.knuckle(s: Held, i: u64, pivot: math.Vec3, arm: f32) -> bool {
+    near_box(pivot, s.box[i], 0.0) && s.tree[i].inside(pivot) && s.body[i].p.all({ p => p.distance(pivot) < arm * 0.5 })
+}
+fn way_of(at: [math.Transform], mover: i32) -> math.Transform { if mover < 0 { math.Transform.IDENTITY } else { at[mover.to_u64()] } }
+/// What a clip runs into: the deepest place of each pair of parts. `close`: whatever goes deeper than `least` counts; else also what is shallow for its size does not.
+fn Held.crashes(s: Held, k: Kit, stage: Stage, c: geo.Clip, least: f32, close: bool) -> Vec<Crash> {
+    let n = k.parts.len()
+    let mover = stage.movers(k, c)
+    let size = fmax(s.long(), 0.000001)
+    let shut = [s.solid(i) && !(k.parts[i].skinned && k.parts[i].hold < 0) && s.body[i].open_edges() == 0 for i in 0..n]
+    let going = [i for i in 0..n if shut[i] && mover[i] >= 0]
+    if going.is_empty() { return [] }
+    // How far anything goes, from a few looks at the clip.
+    let way: f32 = 0.0
+    let last: Vec<math.Transform> = []
+    for t in 0..25u32 {
+        let now = stage.moved(c.name, c.duration * 0.99999 * t.to_f32() / 24.0)
+        let most: f32 = 0.0
+        if last.len() > 0 { for i in going {
+            let (a, b) = (last[mover[i].to_u64()], now[mover[i].to_u64()])
+            for p in [s.box[i].min, s.box[i].max] { most = fmax(most, a.transform_point3(p).distance(b.transform_point3(p))) }
+        } }
+        way += most
+        last = now
+    }
+    let times = moments(c, way, size * 0.015)
+    let at = [stage.moved(c.name, t) for t in times]
+    let all = [s.box[i] for i in 0..n]
+    for t in 0..times.len() { for i in going { all[i] = both(all[i], carried(s.box[i], way_of(at[t], mover[i]))) } }
+    // How far what moves with a part reaches from its pivot.
+    let arm: Vec<f32> = Vec.filled(stage.play.nodes.len(), 0.0f32)
+    for i in going {
+        let g = mover[i]
+        while g >= 0 {
+            for p in s.body[i].p { arm[g.to_u64()] = fmax(arm[g.to_u64()], p.distance(stage.still[g.to_u64()].translation)) }
+            g = stage.play.nodes[g.to_u64()].parent
+        }
+    }
+    let feel: Vec<Feel> = [Feel {} for _i in 0..n]
+    let joints: Vec<Joint> = []
+    let pairs: Vec<(Pair, u64)> = []
+    for i in going { for j in 0..n {
+        if !shut[j] || mover[i] == mover[j] || mover[j] >= 0 && j < i || !all[i].intersects(all[j]) { continue }
+        // Joined are only what turns and what carries its pivot.
+        let joined = false
+        for (a, b) in [(i, j), (j, i)] { if mover[a] >= 0 {
+            let g = mover[a].to_u64()
+            if stage.turning(c, stage.play.nodes[g].parent) == mover[b] && s.knuckle(a, stage.still[g].translation, arm[g]) { joined = true }
+        } }
+        if joined { continue }
+        for x in [i, j] { if feel[x].spots.is_empty() { feel[x] = Feel.of(s.body[x]) } }
+        let q = Pair { i, j, own: [s.sunk(j, p) for p in feel[i].spots], other: [s.sunk(i, p) for p in feel[j].spots] }
+        // What lies wholly inside at rest is to come out: a blade in its sheath.
+        if q.own.all({ d => d > 0.0 }) || q.other.all({ d => d > 0.0 }) { continue }
+        let g = joints.len()
+        for x in 0..joints.len() { if joints[x].one == mover[i] && joints[x].other == mover[j] { g = x } }
+        if g == joints.len() { joints.push(Joint { one: mover[i], other: mover[j] }) }
+        for (list, deep) in [(feel[i].spots.view_of(), q.own.view_of()), (feel[j].spots.view_of(), q.other.view_of())] { for x in 0..list.len() { if deep[x] > 0.0 {
+            joints[g].at.push(list[x])
+            joints[g].deep = fmax(joints[g].deep, deep[x])
+        } } }
+        pairs.push((move q, g))
+    } }
+    let out: Vec<Crash> = []
+    for (q, g) in pairs {
+        let (i, j) = (q.i, q.j)
+        let far = if mover[j] < 0 { arm[mover[i].to_u64()] } else { fmin(arm[mover[i].to_u64()], arm[mover[j].to_u64()]) }
+        let limit = if close { least } else { fmax(least, far * SHALLOW) }
+        let worst = Crash { who: i, into: j, deep: 0.0, at: 0.0, first: -1.0 }
+        for t in 0..times.len() {
+            let m = way_of(at[t], mover[j]).inverse().mul(way_of(at[t], mover[i]))
+            if !carried(s.box[i], m).intersects(s.box[j]) { continue }
+            let line = hinge_of(m)
+            let free: f32 = if line is .Some(l) { joints[g].reach(l, far) } else { 0.0 }
+            let (d, long) = q.gain(s, feel, Brush { m, line, free, hair: least * 0.25 })
+            let hits = d > limit || !close && long > far * LONG
+            if hits && worst.first < 0.0 { worst.first = times[t] }
+            if d > worst.deep {
+                worst.deep = d
+                worst.at = times[t]
+            }
+        }
+        if worst.first >= 0.0 { out.push(worst) }
+    }
+    out
+}
+
+/// Whether a clip runs clear when what moves part `i` turns the other way round, with all that carries it.
+fn Held.clear_back(s: Held, k: Kit, stage: Stage, c: geo.Clip, i: u64, least: f32) -> bool {
+    let chain: Vec<i32> = []
+    let j = stage.movers(k, c)[i]
+    while j >= 0 {
+        chain.push(j)
+        j = stage.play.nodes[j.to_u64()].parent
+    }
+    let list = [q.clone() for q in k.motions]
+    for q in mut list { if q.clip == c.name && q.path is .Rotation && chain.contains(q.target.to_i32() + if q.bone { stage.parts.to_i32() } else { 0 }) { for v in mut q.values { v = v.neg() } } }
+    let other = Stage.of(k, list)
+    for o in other.play.clips { if o.name == c.name { return s.crashes(k, other, o, least, false).is_empty() } }
+    false
+}
+/// Tells what runs into what while the clips play. What moves together is one finding for each clip, led by the deepest place.
+fn Kit.collides(k: Kit, s: Held, mut r: Report) {
+    if k.motions.is_empty() { return }
+    let stage = Stage.of(k, k.motions)
+    let least = touch_reach(s.bounds())
+    for c in stage.play.clips {
+        let mover = stage.movers(k, c)
+        let rows: Vec<Vec<Crash>> = []
+        for x in s.crashes(k, stage, c, least, false) {
+            let row = rows.len()
+            for i in 0..rows.len() { if mover[rows[i][0].who] == mover[x.who] && mover[rows[i][0].into] == mover[x.into] { row = i } }
+            if row == rows.len() { rows.push([x]) } else { rows[row].push(x) }
+        }
+        for row in mut rows {
+            sorting.by(mut row) { a, b => if a.deep > b.deep { .Less } else if a.deep < b.deep { .Greater } else { .Equal } }
+            let x = row[0]
+            let first = x.first
+            let others: Vec<str> = []
+            for q in row {
+                first = fmin(first, q.first)
+                let name = "`${k.parts[q.into].origin.name}`"
+                if !k.alike(q.into, x.into) && !others.contains(name) { others.push(name) }
+            }
+            let back = if s.clear_back(k, stage, c, x.who, least) { "; turned the other way round, with the signs of its anim line changed, it runs clear" } else { "" }
+            r.faults.push(Finding { text: "clip `${c.name}` runs into something: ${k.wrote(x.who)} goes ${fine(x.deep)} m into ${k.wrote(x.into)}${if others.is_empty() { "" } else { ", also into ${some(others, 3)}" }}, worst at ${fine(x.at)} s, from ${fine(first)} s on$back; see it: --clip \"${c.name} ${fine(x.at)}\"", places: ["${k.parts[q.who].name} into ${k.parts[q.into].name}: ${fine(q.deep)} m at ${fine(q.at)} s, from ${fine(q.first)} s on" for q in row] })
+        }
+    }
+}

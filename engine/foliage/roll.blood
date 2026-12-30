@@ -1,0 +1,164 @@
+/// Ground for grass in a land without an end: a window of heights and masks that goes with the eye. It wraps round, so a step on sends only
+/// what is new at its rim.
+namespace foliage
+
+@derive(Copy) pub struct RollDesc {
+    /// Metres to the last blade: the same number as `GrassDesc.distance`.
+    pub distance: f32 = 130.0
+    /// Metres between two heights: those of the finest ground that is drawn, on multiples of it. A power of two, at most 8.
+    pub cell: f32 = 2.0
+    /// Metres of a texel of the mask, a power of two from 0.25 to 4. 1 shows a path of 2 m.
+    pub texel: f32 = 1.0
+}
+/// Metres of a block, the window's smallest part.
+const BLOCK: f32 = 16.0
+const NONE: (i32, i32) = (2000000000, 0)
+struct Roll {
+    desc: RollDesc
+    /// Blocks a side, a power of two; samples and texels a side of a block.
+    n: i32
+    hs: u32
+    ms: u32
+    heights: rhi.Texture
+    /// The same once more here, to ask how high the ground is.
+    h: Vec<f32>
+    /// Which block lies in each place.
+    whose: Vec<(i32, i32)>
+    /// Blocks still to be asked, the nearest last.
+    row: Vec<(i32, i32)> = []
+    /// The block under way, and how many of its places were asked.
+    now: (i32, i32) = NONE
+    done: u32 = 0
+    ys: Vec<f32> = []
+    px: Vec<u8> = []
+    at: (i32, i32) = NONE
+}
+/// Empty when the description is usable; otherwise what to change.
+pub fn RollDesc.problem(d: RollDesc) -> str {
+    if !(d.distance >= 16.0 && d.distance <= 200.0) { return "distance must be 16..200 metres" }
+    if ![0.5f32, 1.0, 2.0, 4.0, 8.0].any({ x => x == d.cell }) { return "cell must be 0.5, 1, 2, 4 or 8 metres" }
+    if ![0.25f32, 0.5, 1.0, 2.0, 4.0].any({ x => x == d.texel }) { return "texel must be 0.25, 0.5, 1, 2 or 4 metres" }
+    ""
+}
+/// `TURF` for ground that wraps round.
+fn turf_code(rolls: bool) -> str {
+    if !rolls { return TURF }
+    TURF.replace("clamp(i, vec2i(0), vec2i(i32(turf.n.x) - 1))", "i & vec2i(i32(turf.n.x) - 1)").replace("clamp((xz - turf.origin) / turf.cell, vec2f(0), vec2f(turf.n.x - 1.0))", "xz / turf.cell").replace("(xz - turf.origin) / turf.size", "xz / (turf.cell * turf.n.x)")
+}
+/// Ground for `Grass` where the land has no end. `follow` fills it; something else draws the ground, in the colours of `d` where the grass should
+/// melt into it. `RollDesc.problem` says what is wrong with `r`.
+pub fn Turf.rolling(d: TurfDesc, r: RollDesc) -> Turf needs { rhi.Host } {
+    let n: i32 = 4
+    // The eye may stand at the rim of its block, and the next blocks must lie ready.
+    while n.to_f32() * BLOCK < 2.0 * (r.distance + 2.0 * BLOCK) { n *= 2 }
+    let (hs, ms) = ((BLOCK / r.cell).to_u32(), (BLOCK / r.texel).to_u32())
+    let (hn, mn) = (n.to_u32() * hs, n.to_u32() * ms)
+    let use_ = rhi.TEX_BIND | rhi.TEX_COPY_DST
+    let heights = rhi.texture(rhi.TextureDesc { w: hn, h: hn, format: rhi.Format.R32F, usage: use_ })
+    let masks = rhi.texture(rhi.TextureDesc { w: mn, h: mn, format: rhi.Format.RGBA8, usage: use_ })
+    let layout = turf_layout(false)
+    // No place lies beyond it: the shaders wrap.
+    let u: Vec<f32> = [-1.0e9, -1.0e9, 2.0e9, r.cell, hn.to_f32(), 0.0, 0.0, 0.0]
+    d.colours(mut u)
+    let binds: Vec<rhi.Bind> = [rhi.Bind.buffer(0, rhi.buffer_f32(u, rhi.BUF_UNIFORM)), rhi.Bind.texture(1, heights), rhi.Bind.texture(2, masks), rhi.Bind.sampler(3, rhi.sampler(rhi.SamplerDesc { wrap: .Repeat }))]
+    let all = n.to_u64() * n.to_u64()
+    let roll = Roll { desc: r, n, hs, ms, heights, h: Vec.filled(hn.to_u64() * hn.to_u64(), 0.0f32), whose: Vec.filled(all, NONE) }
+    Turf { layout, desc: d.clone(), n: hn, cell: r.cell, x0: 0.0, z0: 0.0, bounds: [], masks, group: rhi.group(layout, binds), ib: rhi.Buffer {}, tiles: rhi.Buffer {}, pipe: rhi.Pipeline {}, far: .None, roll: .Some(roll) }
+}
+fn Roll.place(r: Roll, b: (i32, i32)) -> u64 { ((b.1 & r.n - 1) * r.n + (b.0 & r.n - 1)).to_u64() }
+fn Roll.away(b: (i32, i32), x: f32, z: f32) -> f32 { Area.square(b.0.to_f32() * BLOCK, b.1.to_f32() * BLOCK, BLOCK).away(x, z) }
+/// Which blocks are wanted from here, and which of them are missing.
+fn Turf.look(t: Turf, mut r: Roll, x: f32, z: f32) needs { rhi.Host } {
+    let far = r.desc.distance + BLOCK
+    let k = (far / BLOCK).ceil().to_i32()
+    r.row.clear()
+    for j in r.at.1 - k..=r.at.1 + k { for i in r.at.0 - k..=r.at.0 + k {
+        let b = (i, j)
+        if Roll.away(b, x, z) > far { continue }
+        let p = r.place(b)
+        if r.whose[p] == b || r.now == b { continue }
+        if r.whose[p] != NONE {
+            // What lay here belongs to land far behind: nothing grows from it.
+            r.whose[p] = NONE
+            t.send_mask(r, b, Vec.filled(r.ms.to_u64() * r.ms.to_u64() * 4, 0u8))
+        }
+        r.row.push(b)
+    } }
+    r.row.sort_by { a, b =>
+        let (p, q) = (Roll.away(a, x, z), Roll.away(b, x, z))
+        if p > q { .Less } else if p < q { .Greater } else if a.1 == b.1 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+}
+fn Turf.send_mask(t: Turf, r: Roll, b: (i32, i32), px: [u8]) needs { rhi.Host } {
+    rhi.write_texture(t.masks, rhi.Region { x: (b.0 & r.n - 1).to_u32() * r.ms, y: (b.1 & r.n - 1).to_u32() * r.ms, w: r.ms, h: r.ms }, r.ms * 4, px)
+}
+/// For `Turf.rolling`, once a frame: looks what is new round the eye at (x, z) and asks for at most `most` places of it, the nearest first. `ground` gives the
+/// height, `mask` grass, crown cover, bare earth and flowers, each 0..1, as for `Turf.new`. True when nothing is missing: at the start go on until then.
+pub fn Turf.follow(mut t: Turf, x: f32, z: f32, most: u32, ground: |f32, f32| -> f32 from {}, mask: |f32, f32| -> (f32, f32, f32, f32) from {}) -> bool needs { rhi.Host } {
+    let .Some(roll) = std.mem.take(mut t.roll) else { return true }
+    let r = roll
+    let at = ((x / BLOCK).floor().to_i32(), (z / BLOCK).floor().to_i32())
+    if at != r.at {
+        r.at = at
+        t.look(mut r, x, z)
+    }
+    let left = most
+    while left > 0 {
+        if r.now == NONE {
+            r.now = r.row.pop() ?? NONE
+            if r.now == NONE { break }
+            r.done = 0
+            r.ys.clear()
+            r.px.clear()
+        }
+        let (x0, z0) = (r.now.0.to_f32() * BLOCK, r.now.1.to_f32() * BLOCK)
+        let (hs, ms) = (r.hs, r.ms)
+        while left > 0 && r.done < hs * hs + ms * ms {
+            if r.done < hs * hs { r.ys.push(ground(x0 + (r.done % hs).to_f32() * r.desc.cell, z0 + (r.done / hs).to_f32() * r.desc.cell)) } else {
+                let i = r.done - hs * hs
+                let m = mask(x0 + ((i % ms).to_f32() + 0.5) * r.desc.texel, z0 + ((i / ms).to_f32() + 0.5) * r.desc.texel)
+                for v in [m.0, m.1, m.2, m.3] { r.px.push(unorm8(v)) }
+            }
+            r.done += 1
+            left -= 1
+        }
+        if r.done == hs * hs + ms * ms {
+            let (i, j) = ((r.now.0 & r.n - 1).to_u32() * hs, (r.now.1 & r.n - 1).to_u32() * hs)
+            rhi.write_texture_f32(r.heights, rhi.Region { x: i, y: j, w: hs, h: hs }, hs * 4, r.ys)
+            for k in 0..r.ys.len() { r.h[(j.to_u64() + k / hs.to_u64()) * t.n.to_u64() + i.to_u64() + k % hs.to_u64()] = r.ys[k] }
+            t.send_mask(r, r.now, r.px)
+            let p = r.place(r.now)
+            r.whose[p] = r.now
+            r.now = NONE
+        }
+    }
+    let whole = r.now == NONE && r.row.is_empty()
+    t.roll = .Some(r)
+    whole
+}
+/// For `Turf.rolling`: something changed within `radius` (a tree fell, a path was trodden, a hole was dug). `follow` asks there again; until then the old stays.
+/// Crowns shade about 12 m beyond a trunk.
+pub fn Turf.redo(mut t: Turf, x: f32, z: f32, radius: f32) {
+    let .Some(roll) = std.mem.take(mut t.roll) else { return }
+    let r = roll
+    let ((i0, i1), (j0, j1)) = (cells(x - radius, x + radius, BLOCK), cells(z - radius, z + radius, BLOCK))
+    for j in j0..=j1 { for i in i0..=i1 {
+        let b = (i, j)
+        if r.now == b { r.now = NONE }
+        let p = r.place(b)
+        if r.whose[p] == b { r.whose[p] = NONE }
+    } }
+    // Looks round again at the next call.
+    r.at = NONE
+    t.roll = .Some(r)
+}
+/// The height that `follow` was told last, 0 where nothing is known yet.
+fn Roll.height(r: Roll, x: f32, z: f32) -> f32 {
+    let (u, v) = (x / r.desc.cell, z / r.desc.cell)
+    let (i, j) = (u.floor().to_i32(), v.floor().to_i32())
+    lerp(lerp(r.sample(i, j), r.sample(i + 1, j), u - u.floor()), lerp(r.sample(i, j + 1), r.sample(i + 1, j + 1), u - u.floor()), v - v.floor())
+}
+fn Roll.sample(r: Roll, i: i32, j: i32) -> f32 {
+    let m = r.n * r.hs.to_i32() - 1
+    r.h[((j & m) * (m + 1) + (i & m)).to_u64()]
+}

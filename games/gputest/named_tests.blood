@@ -1,0 +1,76 @@
+namespace gputest
+
+// Files that a scene names in other ways than by its own text.
+
+const ONE_THING: str = "scene a min=-20,-2,-20 max=20,20,20\n\nentity one\n  model file=one.txt\n"
+const BOX: str = "model box\na: box 1 at=(0,0.5,0)\n"
+const TONES: str = "ground=#808080 paper=#ffffff ink=#101010 second=#3060d0 accent=#ffcc30 dark=#000040"
+fn put(dir: std.r#test.TempDir, file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.make_dir_all(std.path.parent("${dir.path()}/$file") ?? "") ?? ()
+    std.sys.write_text("${dir.path()}/$file", text)?
+}
+fn in_folder(dir: std.r#test.TempDir) -> kit.Kit needs { rhi.Host, plat.Plat, std.tasks.Tasks } { kit.Kit.open(kit.KitDesc { title: "t", assets: dir.path().clone(), sky: false, pause_away: false }) }
+/// Frames until the level has been built `n` times and nothing more is on its way.
+fn play_until(mut k: kit.Kit, mut l: kit.Level, n: u32) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let frames: u32 = 0
+    let after: u32 = 0
+    while after < 3 {
+        assert k.begin()
+        let _ = l.follow(mut k)
+        k.show()
+        if l.builds >= n && k.models.len() == 0 { after += 1 }
+        frames += 1
+        assert frames < 3000
+    }
+}
+test "the files that only the edits of open_with name are loaded" {
+    provide { rhi.Host, plat.Plat, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("named")?
+        defer dir.close_quiet()
+        put(dir, "a.scene", ONE_THING)?
+        put(dir, "one.txt", BOX)?
+        put(dir, "parts/leg.txt", BOX)?
+        // Two steps: the recipe, and what it uses.
+        put(dir, "two.txt", "model two\nuse parts/leg\nl: leg at=(1,0,0)\n")?
+        let k = in_folder(dir)
+        let l = kit.Level.open_with(k, "a", "set one model.file=two.txt")
+        k.start()
+        play_until(mut k, mut l, 1)
+        assert l.model("two.txt").is_some() && l.builds == 1
+    }
+}
+test "an edit of a running scene waits for files that are still on their way" {
+    provide { rhi.Host, plat.Plat, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("named")?
+        defer dir.close_quiet()
+        put(dir, "a.scene", ONE_THING)?
+        put(dir, "one.txt", BOX)?
+        put(dir, "parts/leg.txt", BOX)?
+        put(dir, "two.txt", "model two\nuse parts/leg\nl: leg at=(1,0,0)\n")?
+        let k = in_folder(dir)
+        let l = kit.Level.open(k, "a")
+        k.start()
+        play_until(mut k, mut l, 1)
+        assert k.begin()
+        let _ = l.edit(mut k, "t", "set one model.file=two.txt")
+        k.show()
+        play_until(mut k, mut l, 2)
+        assert l.model("two.txt").is_some()
+    }
+}
+test "a scene builds a recipe in an art style, the game's own before that of the library" {
+    provide { rhi.Host, plat.Plat, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("named")?
+        defer dir.close_quiet()
+        put(dir, "a.scene", ONE_THING)?
+        put(dir, "one.txt", "model one\nstyle art=ours\na: box 1 at=(0,0.5,0) color=main\nb: box 1 at=(3,0.5,0) color=light\n")?
+        put(dir, "library/styles/ours.style", "style ours version=1\nabout Of the library.\nfor 3d\n$TONES main=#0000ff light=#ffffff\n")?
+        put(dir, "styles/ours.style", "style ours version=1\nabout Our own.\nfor 3d\n$TONES main=#ff0000 light=#00ff00\n")?
+        let k = in_folder(dir)
+        let l = kit.Level.open(k, "a")
+        k.start()
+        play_until(mut k, mut l, 1)
+        assert l.model("one.txt").is_some()
+        assert rhi.take_error() == ""
+    }
+}

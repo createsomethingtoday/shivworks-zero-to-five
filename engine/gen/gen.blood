@@ -1,0 +1,102 @@
+/// Levels for 2D games from a short text and a seed. `parse` reads the text, `Rules.make` or `Builder.step` makes a level of it, `Level.prove` says whether it can be played.
+/// Plain data; what is decided is decided with whole numbers, so every machine makes the same level.
+namespace gen
+
+/// What a letter of the map means to the rules. How it looks is up to the game.
+pub struct Kind { pub letter: u8, pub name: str, pub flags: u8 = 0 }
+/// Nobody gets in.
+pub const SOLID: u8 = 1
+/// From the side: ground that holds from above only, a plank.
+pub const TOP: u8 = 2
+/// One can walk there, but it takes longer.
+pub const SLOW: u8 = 4
+/// Whoever touches it begins anew: the proof never goes through it.
+pub const HURTS: u8 = 8
+pub const DOOR: u8 = 16
+pub const FLAGS: [(str, u8); 5] = [("solid", SOLID), ("top", TOP), ("slow", SLOW), ("hurts", HURTS), ("door", DOOR)]
+
+/// A room, a drawn piece or a field: where it is and what it is for. `depth` counts the rooms from the start, `tension` runs from 0 to 100.
+pub struct Room { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub role: str, pub name: str = "", pub depth: u32 = 0, pub tension: i32 = 0 }
+/// A door or a gate. `key` is the name of what opens it, "" when nothing is needed; `spent`: the key is used up. `way`: 0 both ways, else only towards north, east, south or west, 1 to 4.
+pub struct Door { pub x: i32, pub y: i32, pub key: str = "", pub way: u8 = 0, pub spent: bool = false }
+/// Something that stands in a cell. `id` lasts as long as the rules do ("treasure/1/bone_key"): keep it in a save. `seed` is for what the game decides about it.
+pub struct Spot { pub id: str, pub role: str, pub name: str, pub x: i32, pub y: i32, pub room: i32 = -1, pub seed: seed.Seed }
+
+/// A level, made or drawn. `cells` has the letter of each cell, row by row from the top.
+pub struct Level {
+    pub name: str = "", pub side: bool = false
+    pub w: i32 = 0, pub h: i32 = 0
+    pub cells: Vec<u8> = [], pub kinds: Vec<Kind> = []
+    pub rooms: Vec<Room> = [], pub doors: Vec<Door> = [], pub spots: Vec<Spot> = []
+    pub start: (i32, i32), pub goal: (i32, i32)
+    /// What each `pick` came to.
+    pub picks: Vec<(str, str)> = []
+    /// It can be played, and nothing that `prove` asks for is missing. Else `why` has the reason.
+    pub ok: bool = false, pub why: str = ""
+    /// Wishes that could not be had, with what to do about them.
+    pub left_out: Vec<str> = []
+    pub proof: Proof = Proof {}
+    /// How often it was begun, and how many places had to be opened again.
+    pub tries: u32 = 0, pub mends: u32 = 0
+    /// What each letter means, for speed.
+    flags: Vec<u8> = []
+}
+/// A level drawn by hand: the kinds of its letters and its rows. Set `start`, `goal`, `doors` and `spots`, then `prove` it. A cell that a row lacks is as the first kind.
+pub fn Level.drawn(move kinds: Vec<Kind>, rows: [str]) -> Level {
+    let (w, h) = (0i32, rows.len().to_i32())
+    for r in rows { w = std.num.max(w, r.len().to_i32()) }
+    let l = Level.blank(kinds, w, h)
+    for y in 0..rows.len() { for x in 0..rows[y].len() { l.cells[y * w.to_u64() + x] = rows[y].byte(x) } }
+    l
+}
+/// A level full of the first kind.
+pub fn Level.blank(move kinds: Vec<Kind>, w: i32, h: i32) -> Level {
+    let flags: Vec<u8> = Vec.filled(256, 0u8)
+    for k in kinds { flags[k.letter.to_u64()] = k.flags }
+    let first: u8 = if kinds.is_empty() { '.' } else { kinds[0].letter }
+    Level { w, h, cells: Vec.filled((w * h).to_u64(), first), kinds, flags, start: (0, 0), goal: (0, 0) }
+}
+pub fn Level.has(l: Level, x: i32, y: i32) -> bool { x >= 0 && y >= 0 && x < l.w && y < l.h }
+/// The letter of a cell, 0 beside the map.
+pub fn Level.at(l: Level, x: i32, y: i32) -> u8 { if l.has(x, y) { l.cells[(y * l.w + x).to_u64()] } else { 0 } }
+pub fn Level.put(mut l: Level, x: i32, y: i32, c: u8) { if l.has(x, y) { l.cells[(y * l.w + x).to_u64()] = c } }
+/// What a letter means: `SOLID`, `TOP`, `SLOW`, `HURTS` and `DOOR` added up.
+pub fn Level.means(l: Level, letter: u8) -> u8 { l.flags[letter.to_u64()] }
+/// Whether somebody can be in that cell unhurt. Doors count, locked ones too.
+pub fn Level.open(l: Level, x: i32, y: i32) -> bool { l.has(x, y) && l.flags[l.cells[(y * l.w + x).to_u64()].to_u64()] & (SOLID | HURTS) == 0 }
+/// What a `pick` came to: `made.picked("mood")` is "flooded". "" when there is no such pick.
+pub fn Level.picked(l: Level, name: str) -> str { for p in l.picks { if p.0 == name { return p.1.clone() } }; "" }
+/// The room that holds a cell, -1 for none; the last in the list, for that is the smallest.
+pub fn Level.room_at(l: Level, x: i32, y: i32) -> i32 {
+    let best = -1i32
+    for i in 0..l.rooms.len() { if x >= l.rooms[i].x && y >= l.rooms[i].y && x < l.rooms[i].x + l.rooms[i].w && y < l.rooms[i].y + l.rooms[i].h { best = i.to_i32() } }
+    best
+}
+/// The level as letters, for agents, logs and tests. With `spots` the first letter of its name stands where something is, large, and `@` and `>` for the start and the goal.
+pub fn Level.print(l: Level, spots: bool) -> str {
+    let c = l.cells.clone()
+    if spots {
+        for s in l.spots { if l.has(s.x, s.y) && !s.name.is_empty() { c[(s.y * l.w + s.x).to_u64()] = (if s.name.byte(0) >= 'a' && s.name.byte(0) <= 'z' { s.name.byte(0) - 32 } else { s.name.byte(0) }) } }
+        if l.has(l.goal.0, l.goal.1) { c[(l.goal.1 * l.w + l.goal.0).to_u64()] = '>' }
+        if l.has(l.start.0, l.start.1) { c[(l.start.1 * l.w + l.start.0).to_u64()] = '@' }
+    }
+    let out = std.bytes.Bytes.with_capacity(c.len() + l.h.to_u64())
+    for i in 0..c.len() {
+        out.push_byte(if c[i] >= 32 && c[i] < 127 { c[i] } else { '?' })
+        if (i + 1) % l.w.to_u64() == 0 { out.push_byte('\n') }
+    }
+    out.to_str() ?? ""
+}
+/// Everything of a level in one number, to compare machines.
+@overflow(wrap) pub fn Level.hash(l: Level) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64 ^ l.w.to_u64() << 32 ^ l.h.to_u64()
+    for c in l.cells { h = (h ^ c.to_u64()) * 0x100000001B3u64 }
+    let words: str = l.why.clone()
+    for r in l.rooms { words.push("${r.role} ${r.name} ${r.x} ${r.y} ${r.w} ${r.h} ${r.depth} ${r.tension};") }
+    for d in l.doors { words.push("${d.key} ${d.x} ${d.y} ${d.way};") }
+    for s in l.spots { words.push("${s.id} ${s.name} ${s.x} ${s.y} ${s.room} ${s.seed.n};") }
+    for s in l.left_out { words.push(s) }
+    for k in 0..words.len() { h = (h ^ words.byte(k).to_u64()) * 0x100000001B3u64 }
+    for p in l.proof.presses { h = (h ^ p.to_u64()) * 0x100000001B3u64 }
+    h
+}

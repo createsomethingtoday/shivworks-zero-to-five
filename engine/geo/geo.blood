@@ -1,0 +1,311 @@
+namespace geo
+
+// Metres, seconds, radians, kilograms. Right-handed, +Y up, -Z forward. Counter-clockwise front faces.
+// Colours in data are linear Rec.709.
+
+/// A triangle mesh as flat arrays. `pos` and `nrm` hold 3 floats per vertex, `uv` 2, `color` 4.
+/// `uv` and `color` may be empty; so may `joints`/`weights` (4 per vertex when skinned).
+@derive(kept.Data) pub struct Mesh {
+    pub name: str = ""
+    pub pos: Vec<f32> = []
+    pub nrm: Vec<f32> = []
+    pub uv: Vec<f32> = []
+    pub color: Vec<f32> = []
+    pub joints: Vec<u32> = []
+    pub weights: Vec<f32> = []
+    /// Skinning mixes the turns of joints instead of their matrices: limbs keep their thickness where they bend and wring.
+    pub firm: bool = false
+    /// For each vertex of a firm mesh how far it mixes matrices all the same, 0..1 in eighths: hollows such as an armpit draw in.
+    /// Empty: nowhere.
+    pub loose: Vec<f32> = []
+    pub idx: Vec<u32> = []
+    /// Index into `Model.materials`.
+    pub material: u32 = 0
+    /// Shapes this mesh can blend towards: final = base + sum(weight * morph).
+    pub morphs: Vec<Morph> = []
+    /// Vertices that coarser levels of detail leave where they are, such as those on the border of a printed picture.
+    pub held: Vec<u32> = []
+    /// The parts of a model that this mesh was joined from, in the order of its triangles. Empty: not known.
+    pub pieces: Vec<Piece> = []
+    /// What `settle` found out about its far sides, with a sum of its places and triangles: it counts only as long as these are the same. 0: nothing. See `settled`.
+    pub verdict: u64 = 0
+}
+/// The triangles of a mesh from number `from` up to the next piece came from the part `name`.
+/// `keep` is how much of its shape coarser levels of detail must leave: 0 what their share allows, 1 all of it, between them that share of its triangles.
+@derive(kept.Data) pub struct Piece { pub name: str = "", pub from: u32 = 0, pub keep: f32 = 0.0 }
+/// One morph target: offsets from the base mesh, 3 floats per vertex. `nrm` may be empty.
+@derive(kept.Data) pub struct Morph { pub name: str = "", pub pos: Vec<f32>, pub nrm: Vec<f32> = [], pub weight: f32 = 0.0 }
+
+@derive(Copy, Eq, kept.Data) pub enum Alpha { Opaque, Mask, Blend }
+
+/// Shading that looks painted by hand instead of physically right, for solid materials. `Hair` draws streaks and highlights along v of the
+/// texture coordinates. Skin is what has translucency, metal what has `metal`; lower `rough` gives clearer highlights.
+/// The alpha of vertex colours is then how open a place is: 0 in deep creases.
+/// `Written` is not lit at all: the colour (`albedo` with its texture, the vertices' colours and the tint, plus `emissive`) comes out on the screen as it is written, to 1 in 255,
+/// whatever exposure, tone curve and fog do to the rest. For opaque things; it casts shadows like any other, and `contour` draws round it in a dark of its own colour.
+@derive(Copy, Eq, kept.Data) pub enum Paint { Off, Plain, Hair, Written }
+
+/// Which sides of its triangles a solid surface shows. `Any`: both, but `gfx.Batch` leaves out the far ones where it finds that nobody can see them. `Front`: only the side
+/// from which the corners go round against the clock, in every place and also where the mesh has a hole, on the word of whoever made it. That is up to half the work of drawing it.
+@derive(Copy, Eq, kept.Data) pub enum Sides { Any, Front }
+
+/// Physically based surface. Texture fields index `Model.textures`; -1 means none.
+@derive(Copy, kept.Data) pub struct Material {
+    pub albedo: math.Vec3 = math.Vec3 { x: 0.8, y: 0.8, z: 0.8 }
+    /// Counts with `alpha` as `Blend`: 0 is not there, 1 solid.
+    pub opacity: f32 = 1.0
+    pub alpha: Alpha = Alpha.Opaque
+    /// Counts with `alpha` as `Mask`: what has less alpha than this is cut out.
+    pub cutoff: f32 = 0.5
+    /// 0 a mirror, 1 chalk.
+    pub rough: f32 = 0.6
+    /// 0 for everything else, 1 for bare metal.
+    pub metal: f32 = 0.0
+    pub emissive: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// A layer of varnish on top, 0..1: car paint, polished wood.
+    pub clearcoat: f32 = 0.0
+    /// A soft glow at grazing angles, 0..1: velvet, felt.
+    pub sheen: f32 = 0.0
+    /// Light passing through thin or waxy surfaces: leaves, skin, cloth. 0..1.
+    pub translucency: f32 = 0.0
+    /// 1 for glass and clear liquids.
+    pub transmission: f32 = 0.0
+    pub ior: f32 = 1.5
+    /// 1: living skin. Light enters, spreads and leaves it redder, so shadows on it end softly and warm; pores and stubble come
+    /// from the shader: vertex alpha 1 is bare, down to 0 more stubble, up to 2 more freckles. 2: the skin of a face, where uv.x
+    /// says how much a place shines, 0..1, and uv.y how open it lies. -1: an eyeball, where uv is 0 in the pupil and 1 long at the rim of the
+    /// iris; the vertex colour is that of the iris, and its alpha the shade of the lids. A colour texture is multiplied in; an eye that has
+    /// one brings its own iris there. `Model.enliven` sets all this on models made elsewhere.
+    pub skin: f32 = 0.0
+    /// Hair and other fibres: light glances off across them in two bands. 0..1. Such a surface is lit by the normals of its
+    /// vertices from both sides, and `gfx.combed` puts the way the fibres run into the alpha of its vertex colours.
+    pub strands: f32 = 0.0
+    pub double_sided: bool = false
+    /// `Front` for a solid thing whose far sides nobody needs to see. Files of glTF say it of every material that is not `doubleSided`. `double_sided` goes before it, and what is cut out, blended or glass goes on as it was.
+    pub sides: Sides = Sides.Any
+    /// False for the paper, glass or bulb around a lamp: the light inside must get out.
+    pub casts: bool = true
+    pub paint: Paint = Paint.Off
+    /// With `paint`: a thin dark contour, pixels wide in a picture 1080 high.
+    pub contour: f32 = 0.0
+    /// Groups of lights that reach it, a sum of powers of two below 2^24: see `gfx.Light.groups`. Lights without groups reach everything.
+    pub groups: u32 = 1
+    pub albedo_tex: i32 = -1
+    pub normal_tex: i32 = -1
+    /// Occlusion, roughness, metalness in R, G, B.
+    pub orm_tex: i32 = -1
+    pub emissive_tex: i32 = -1
+}
+
+/// Tightly packed RGBA8. `ktx` may hold the same picture as a KTX2 file, whose blocks go as they are to a graphics card that has them. `w`, `h` and
+/// `pixels` are then a stand-in for all else, such as bounced light: a small copy is enough. Without one the picture counts as white there.
+@derive(kept.Data) pub struct Image { pub w: u32, pub h: u32, pub srgb: bool = true, pub pixels: Vec<u8>, pub ktx: Vec<u8> = [] }
+
+/// A node in a model's hierarchy. Parents come before children; -1 is a root.
+/// `skin` indexes `Model.skeletons`; -1 on a skinned mesh means the first one.
+@derive(kept.Data) pub struct Node { pub name: str, pub parent: i32 = -1, pub local: math.Transform, pub mesh: i32 = -1, pub skin: i32 = -1 }
+
+@derive(kept.Data) pub struct Skeleton {
+    /// Indices into `Model.nodes`.
+    pub joints: Vec<u32> = []
+    pub inverse_bind: Vec<math.Mat4> = []
+}
+
+@derive(Copy, Eq, kept.Data) pub enum Path { Translation, Rotation, Scale }
+/// Keyframes for one node. `values` holds 3 floats per key, or 4 (x, y, z, w) for rotation.
+@derive(kept.Data) pub struct Track { pub node: u32, pub path: Path, pub times: Vec<f32>, pub values: Vec<f32>, pub step: bool = false }
+@derive(kept.Data) pub struct Clip { pub name: str, pub duration: f32, pub tracks: Vec<Track>, pub morphs: Vec<MorphTrack> = [] }
+/// Keyframed morph weights for one mesh: `values` holds one float per morph per key.
+@derive(kept.Data) pub struct MorphTrack { pub mesh: u32, pub times: Vec<f32>, pub values: Vec<f32>, pub step: bool = false }
+
+/// Everything a modelled, imported or generated object is made of.
+@derive(kept.Data) pub struct Model {
+    pub name: str = ""
+    pub meshes: Vec<Mesh> = []
+    pub materials: Vec<Material> = []
+    pub textures: Vec<Image> = []
+    pub nodes: Vec<Node> = []
+    pub skeletons: Vec<Skeleton> = []
+    pub clips: Vec<Clip> = []
+    /// What `materials` are called, in their order: `oak`, `trim`. Shorter or empty where nobody named them.
+    pub material_names: Vec<str> = []
+}
+/// The name of material `i`, or "".
+pub fn Model.material_name(m: Model, i: u64) -> str { if i < m.material_names.len() { m.material_names[i].clone() } else { "" } }
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 { m.pos.len() / 3 }
+pub fn Mesh.triangle_count(m: Mesh) -> u64 { m.idx.len() / 3 }
+@inline(always) pub fn Mesh.at(m: Mesh, i: u64) -> math.Vec3 { math.Vec3.new(m.pos[i * 3], m.pos[i * 3 + 1], m.pos[i * 3 + 2]) }
+@inline(always) pub fn Mesh.normal_at(m: Mesh, i: u64) -> math.Vec3 { math.Vec3.new(m.nrm[i * 3], m.nrm[i * 3 + 1], m.nrm[i * 3 + 2]) }
+/// Appends a vertex and returns its index.
+pub fn Mesh.add(mut m: Mesh, p: math.Vec3, n: math.Vec3, u: f32, v: f32) -> u32 {
+    let i = m.vertex_count().to_u32()
+    for f in [p.x, p.y, p.z] { m.pos.push(f) }
+    for f in [n.x, n.y, n.z] { m.nrm.push(f) }
+    m.uv.push(u)
+    m.uv.push(v)
+    i
+}
+pub fn Mesh.tri(mut m: Mesh, a: u32, b: u32, c: u32) { for i in [a, b, c] { m.idx.push(i) } }
+pub fn Mesh.bounds(m: Mesh) -> math.Aabb {
+    let lo = math.Vec3.splat(std.f32.from_bits(0x7f800000u32))
+    let hi = lo.neg()
+    for i in 0..m.vertex_count() {
+        lo = lo.min(m.at(i))
+        hi = hi.max(m.at(i))
+    }
+    math.Aabb { min: lo, max: hi }
+}
+/// Replaces normals with area-weighted smooth ones.
+pub fn Mesh.smooth_normals(mut m: Mesh) {
+    let n = m.vertex_count()
+    let acc: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    for t in 0..m.triangle_count() {
+        let (a, b, c) = (m.idx[t * 3].to_u64(), m.idx[t * 3 + 1].to_u64(), m.idx[t * 3 + 2].to_u64())
+        let f = m.at(b).sub(m.at(a)).cross(m.at(c).sub(m.at(a)))
+        for i in [a, b, c] { acc[i] = acc[i].add(f) }
+    }
+    m.nrm.clear()
+    for v in acc {
+        let u = v.normalize_or_zero()
+        for f in [u.x, u.y, u.z] { m.nrm.push(f) }
+    }
+}
+/// Empty when the mesh is sound; otherwise what is wrong with it.
+pub fn Mesh.problem(m: Mesh) -> str {
+    let n = m.vertex_count()
+    if m.pos.len() % 3 != 0 || m.nrm.len() != m.pos.len() { return "pos and nrm must hold 3 floats per vertex" }
+    if m.uv.len() != 0 && m.uv.len() != n * 2 { return "uv must hold 2 floats per vertex" }
+    if m.color.len() != 0 && m.color.len() != n * 4 { return "color must hold 4 floats per vertex" }
+    if m.joints.len() != m.weights.len() || (m.joints.len() != 0 && m.joints.len() != n * 4) { return "joints and weights must hold 4 values per vertex" }
+    if m.loose.len() != 0 && m.loose.len() != n { return "loose must hold one value per vertex" }
+    if m.idx.len() % 3 != 0 { return "idx must hold whole triangles" }
+    for k in m.morphs { if k.pos.len() != m.pos.len() || (k.nrm.len() != 0 && k.nrm.len() != m.pos.len()) { return "a morph must hold 3 floats per vertex" } }
+    for i in m.idx { if i.to_u64() >= n { return "an index is out of range" } }
+    for f in m.pos { if !f.is_finite() { return "a position is not finite" } }
+    for f in m.nrm { if !f.is_finite() { return "a normal is not finite" } }
+    ""
+}
+
+pub fn box(size: math.Vec3) -> Mesh {
+    let m = Mesh { name: "box" }
+    let h = size.scale(0.5)
+    for f in 0..6u32 {
+        let s: f32 = if f % 2 == 0 { 1.0 } else { -1.0 }
+        let (n, u) = if f / 2 == 0 { (math.Vec3.X.scale(s), math.Vec3.Y) } else if f / 2 == 1 { (math.Vec3.Y.scale(s), math.Vec3.Z) } else { (math.Vec3.Z.scale(s), math.Vec3.X) }
+        let v = n.cross(u)
+        let b = m.vertex_count().to_u32()
+        for q in [(-1.0f32, -1.0f32), (1.0f32, -1.0f32), (1.0f32, 1.0f32), (-1.0f32, 1.0f32)] {
+            let _ = m.add(n.add(u.scale(q.0)).add(v.scale(q.1)).mul(h), n, q.0 * 0.5 + 0.5, q.1 * 0.5 + 0.5)
+        }
+        m.tri(b, b + 1, b + 2)
+        m.tri(b, b + 2, b + 3)
+    }
+    m
+}
+pub fn sphere(radius: f32, segments: u32) -> Mesh {
+    let m = Mesh { name: "sphere" }
+    let rings = segments / 2
+    for r in 0..=rings {
+        for s in 0..=segments {
+            let (u, v) = (s.to_f32() / segments.to_f32(), r.to_f32() / rings.to_f32())
+            let (a, t) = (u * std.f32.PI * 2.0, v * std.f32.PI)
+            let n = math.Vec3.new(t.sin() * a.cos(), t.cos(), -(t.sin() * a.sin()))
+            let _ = m.add(n.scale(radius), n, u, v)
+        }
+    }
+    for r in 0..rings {
+        for s in 0..segments {
+            let i = r * (segments + 1) + s
+            m.tri(i, i + segments + 1, i + 1)
+            m.tri(i + 1, i + segments + 1, i + segments + 2)
+        }
+    }
+    m
+}
+
+/// One colour channel, 0..1, from the sRGB numbers of pictures and hex codes to the linear light the engine works in.
+pub fn from_srgb(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
+/// The way back, for writing pictures.
+pub fn to_srgb(x: f32) -> f32 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
+
+/// A rising function from 0..1 to a byte, kept as the places where the byte changes. `of` gives exactly what the function
+/// gives, without its powers: worth it from some ten thousand calls on.
+pub struct Steps { at: Vec<f32>, from: Vec<u8> }
+pub fn Steps.new(f: |f32| -> u8 from {}) -> Steps {
+    // The least number that gives each byte, found among all the floats from 0 to 1.
+    let at: Vec<f32> = Vec.filled(257, std.f32.INFINITY)
+    let (least, most) = (f(0.0).to_u64(), f(1.0).to_u64())
+    for b in 0..=most {
+        let (lo, hi) = (0u32, 1.0f32.to_bits())
+        if b > least { while hi - lo > 1 {
+            let m = lo + (hi - lo) / 2
+            if f(std.f32.from_bits(m)).to_u64() >= b { hi = m } else { lo = m }
+        } } else { hi = 0 }
+        at[b] = std.f32.from_bits(hi)
+    }
+    let from: Vec<u8> = Vec.filled(4097, 0u8)
+    let b: u64 = 0
+    for i in 0..from.len() {
+        while at[b + 1] <= i.to_f32() / 4096.0 { b += 1 }
+        from[i] = b.to_u8()
+    }
+    Steps { at, from }
+}
+/// The byte for `x`; what lies outside 0..1 counts as its nearer end.
+pub fn Steps.of(s: Steps, x: f32) -> u8 {
+    let q = if x > 0.0 { if x < 1.0 { x } else { 1.0 } } else { 0.0 }
+    let b = s.from[(q * 4096.0).to_u64()].to_u64()
+    while s.at[b + 1] <= q { b += 1 }
+    b.to_u8()
+}
+
+test "steps give the very bytes of their function" {
+    let srgb = Steps.new { x => (to_srgb(x) * 255.0 + 0.5).to_u8() }
+    let floor = Steps.new { x => (x.sqrt() * 200.0 + 3.0).to_u8() }
+    for i in 0..60000u32 {
+        // Every size of number, not only an even spread.
+        let x = std.f32.from_bits(i * 17755)
+        assert srgb.of(x) == (to_srgb(x) * 255.0 + 0.5).to_u8() && floor.of(x) == (x.sqrt() * 200.0 + 3.0).to_u8()
+        let y = i.to_f32() / 59999.0
+        assert srgb.of(y) == (to_srgb(y) * 255.0 + 0.5).to_u8() && floor.of(y) == (y.sqrt() * 200.0 + 3.0).to_u8()
+    }
+    assert srgb.of(-1.0) == 0 && srgb.of(7.0) == 255 && floor.of(0.0) == 3
+}
+
+test "primitives are sound and face outwards" {
+    for m in [box(math.Vec3.ONE), sphere(1.0, 24)] {
+        assert m.problem() == ""
+        for t in 0..m.triangle_count() {
+            let (a, b, c) = (m.at(m.idx[t * 3].to_u64()), m.at(m.idx[t * 3 + 1].to_u64()), m.at(m.idx[t * 3 + 2].to_u64()))
+            assert b.sub(a).cross(c.sub(a)).dot(a.add(b).add(c)) > -0.000001
+        }
+    }
+}
+
+test "sRGB there and back" {
+    for i in 0..256u32 {
+        let x = i.to_f32() / 255.0
+        assert (to_srgb(from_srgb(x)) - x).abs() < 0.00001
+    }
+}
+
+/// The alpha of a vertex colour that tells a material with `strands` which way hair runs there, for normal `n`.
+/// A normal must not lie quite level in z: move it to 0.002 first.
+pub fn combed(n: math.Vec3, way: math.Vec3) -> f32 {
+    let s = std.f32.copysign(1.0, n.z)
+    let a = -1.0 / (s + n.z)
+    let b = n.x * n.y * a
+    let turn = std.f32.atan2(way.dot(math.Vec3 { x: b, y: s + n.y * n.y * a, z: -n.y }), way.dot(math.Vec3 { x: 1.0 + s * n.x * n.x * a, y: s * b, z: -s * n.x }))
+    2.0 + if turn < 0.0 { turn + std.f32.TAU } else { turn }
+}
+
+/// What a crowd of characters needs of whoever draws it: `gfx.Batch` is one. So `cast` moves and dresses them without a graphics card.
+pub trait Crowd {
+    /// Queues a skinned model for this frame. `joints` are the matrices of its first skeleton.
+    fn push_skinned(mut b: Self, model: u32, m: math.Mat4, joints: [math.Mat4])
+    /// The same for one that moves by its nodes and by shapes: a matrix for each node, and weights for each mesh.
+    fn push_posed(mut b: Self, model: u32, m: math.Mat4, nodes: [math.Mat4], weights: [Vec<f32>])
+    /// Gives a model the colours of `m`, which is the same model painted anew, from this frame on.
+    fn dye(mut b: Self, model: u32, m: Model)
+}

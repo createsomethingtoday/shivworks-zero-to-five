@@ -1,0 +1,195 @@
+/// The proof: a mesh for feet over everything that is solid, a path on it, and then a body in `phys` that walks it, there and back.
+namespace isle_demo
+
+pub struct Proof {
+    /// Whether `nav` finds a way from the beach to the crypt's last room, and how long it is.
+    pub way: bool = false
+    pub metres: f32 = 0.0
+    /// Pieces of roads and streets that feet cannot follow.
+    pub broken: u32 = 0
+    /// Whether the body arrived, and came back.
+    pub there: bool = false
+    pub back: bool = false
+    pub seconds: f32 = 0.0
+    pub turns: Vec<math.Vec3> = []
+    pub report: str = ""
+}
+/// `town`, `dungeon` and the stair each have a form of box of their own; here all of the crypt's are slabs.
+pub fn Isle.boxes(i: Isle) -> Vec<Slab> {
+    let out = i.slabs.clone()
+    for b in i.crypt.d.boxes { out.push(Slab { pos: i.crypt.at.transform_point3(b.pos), half: b.half, yaw: b.yaw + i.crypt.turn }) }
+    for d in i.crypt.d.doors { for b in d.solids(1.0) { out.push(Slab { pos: i.crypt.at.transform_point3(b.pos), half: b.half, yaw: b.yaw + i.crypt.turn }) } }
+    out
+}
+/// Where the hero goes: the beach, the village, before the gate, the last room.
+pub fn Isle.stops(i: Isle) -> Vec<math.Vec3> {
+    let end = i.roads[1].points[i.roads[1].points.len() - 1]
+    [i.start, end, i.crypt.gate.add(i.crypt.out.scale(1.2)), i.goal]
+}
+pub fn Isle.floor(i: Isle, solid: geo.Mesh) -> nav.Mesh needs { std.tasks.Tasks } {
+    let w = nav.World.new()
+    // Water is ground like any other to `terrain`: mark what is too deep to wade.
+    let g = i.map.heights.clone()
+    let c = worlds.Chart.of(i.map, g.cell)
+    for k in 0..g.h.len() { if g.h[k] < i.map.water.sea - 0.5 || i.map.pool[k] > 0.6 || c.river[k] <= 0.0 && g.h[k] < c.level[k] - 0.4 { g.ground[k] = geo.WATER.to_u8() } }
+    // Only as much as the walk may need: a mesh over the whole island costs four times as much.
+    let about = i.stops()
+    for r in i.chart.roads { for p in r.points { about.push(p) } }
+    w.ground(part(g, about, 50.0))
+    // Finer where it is narrow: between the furniture of the crypt.
+    let pit = i.crypt.wider(0.0)
+    let reach = pit.hx.max(pit.hz) * 1.3
+    w.finer(v3(pit.x, i.crypt.floor_y(), pit.z), v3(reach, 20.0, reach), 3)
+    let _ = w.place(w.mesh(i.lid), math.Mat4.IDENTITY, nav.WALK, false)
+    let one = w.mesh(geo.box(v3(1.0, 1.0, 1.0)))
+    for b in i.boxes() { let _ = w.place(one, b.mat().mul(math.Mat4.from_scale(b.half.scale(2.0))), nav.WALK, true) }
+    for b in i.town.solids { let _ = w.place(one, math.Mat4.from_rotation_translation(b.rot, b.pos).mul(math.Mat4.from_scale(b.half.scale(2.0))), nav.WALK, true) }
+    for r in i.woods.plants { if i.woods.plan.kinds[r.species.to_u64()].trunk > 0.1 && i.near_way(r.pos, 60.0) { let _ = w.place(one, math.Mat4.from_translation(r.pos.add(v3(0.0, 1.0, 0.0))).mul(math.Mat4.from_scale(v3(0.7, 2.6, 0.7))), nav.BLOCKED, true) } }
+    let _ = w.add(solid, i.crypt.at)
+    nav.Mesh.bake(w, nav.Bake { cell: 0.3, walker: nav.Walker { radius: 0.32, slope: 0.75, drop: 0.0, ..nav.Walker.of(hero(math.Vec3.ZERO).stride(), 0.0) } })
+}
+fn Isle.near_way(i: Isle, p: math.Vec3, reach: f32) -> bool {
+    for r in i.roads { let k: u64 = 0; while k < r.points.len() { if flat(r.points[k], p) < reach { return true }; k += 8 } }
+    false
+}
+/// A square cut out of a height map, on its own samples.
+fn part(g: geo.Heights, about: [math.Vec3], more: f32) -> geo.Heights {
+    let (lo, hi) = (about[0], about[0])
+    for p in about {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let side = (hi.x - lo.x).max(hi.z - lo.z) + more * 2.0
+    let n = std.num.min((side / g.cell).ceil().to_u32() + 1, g.n)
+    let i0 = (((lo.x + hi.x - side) * 0.5 - g.origin_x) / g.cell).round().clamp(0.0, (g.n - n).to_f32()).to_u32()
+    let j0 = (((lo.z + hi.z - side) * 0.5 - g.origin_z) / g.cell).round().clamp(0.0, (g.n - n).to_f32()).to_u32()
+    let out = geo.Heights { n, cell: g.cell, origin_x: g.origin_x + i0.to_f32() * g.cell, origin_z: g.origin_z + j0.to_f32() * g.cell, h: [], ground: [] }
+    for j in 0..n { for i in 0..n {
+        let k = (j0 + j).to_u64() * g.n.to_u64() + (i0 + i).to_u64()
+        out.h.push(g.h[k])
+        out.ground.push(g.ground[k])
+    } }
+    out
+}
+/// The body that walks. The mesh is made for one a little wider, so that it does not scrape along every corner.
+fn hero(pos: math.Vec3) -> phys.CharacterDesc { phys.CharacterDesc { pos, radius: 0.28, height: 1.75, step: 0.4 } }
+
+/// Puts everything solid into a physics world.
+pub fn Isle.stand(i: Isle, mut w: phys.World, solid: geo.Mesh) {
+    let earth = w.heights(i.map.heights)
+    let _ = w.add(phys.BodyDesc { shape: earth, kind: .Static })
+    let lid = w.mesh(i.lid, [geo.GRASS.to_u8()])
+    let _ = w.add(phys.BodyDesc { shape: lid, kind: .Static })
+    for b in i.boxes() {
+        let shape = w.box(b.half.scale(2.0))
+        let _ = w.add(phys.BodyDesc { shape, kind: .Static, pos: b.pos, rot: b.turn(), ground: if b.wood { geo.WOOD } else { geo.ROCK } })
+    }
+    for s in i.town.solids {
+        let shape = w.box(s.half.scale(2.0))
+        let _ = w.add(phys.BodyDesc { shape, kind: .Static, pos: s.pos, rot: s.rot, ground: s.ground })
+    }
+    for h in i.town.hulls { if w.hull(h) is .Some(shape) { let _ = w.add(phys.BodyDesc { shape, kind: .Static }) } }
+    let rock = w.mesh(solid, [geo.ROCK.to_u8()])
+    let _ = w.add(phys.BodyDesc { shape: rock, kind: .Static, pos: i.crypt.at.w_axis.truncate(), rot: math.Quat.from_rotation_y(i.crypt.turn) })
+    for p in i.woods.plants {
+        if i.woods.plan.kinds[p.species.to_u64()].trunk <= 0.1 || !i.near_way(p.pos, 60.0) { continue }
+        for t in i.woods.trunks(p.pos.x, p.pos.z, 0.1) {
+            let shape = w.capsule(t.radius.max(0.1), 3.0)
+            let _ = w.add(phys.BodyDesc { shape, kind: .Static, pos: p.pos.add(v3(0.0, 1.4, 0.0)), ground: geo.WOOD })
+        }
+    }
+}
+pub fn Isle.prove(i: Isle, body: bool) -> Proof needs { std.tasks.Tasks } {
+    let out = Proof {}
+    let solid = i.crypt.d.shape(dungeon.Look {}).solid
+    let mesh = i.floor(solid)
+    let find = nav.Search.new()
+    let f = nav.Filter { allow: 0xffff - (1u32 << nav.SHALLOWS.to_u32()) }
+    // Is every road and street a way from its beginning to its end? A detour round a bridge that nobody can cross would hide it.
+    for r in i.chart.roads {
+        let k: u64 = 3
+        while k < r.points.len() {
+            let (a, b) = (r.points[k - 3], r.points[k])
+            let p = mesh.path(mut find, a, b, f)
+            if p.partial || p.turns.len() == 0 || p.length > flat(a, b) * 2.0 + 3.0 {
+                out.broken += 1
+                if out.broken == 1 { out.report = "'${r.name}' is broken at ${say(b)}, point $k of ${r.points.len()}, partial ${p.partial}, ${p.length} m by ${std.text.join([say(t.pos) for t in p.turns], " / ")}, bridge ${r.over[k]}, land ${i.map.heights.height(b.x, b.z)}, shown ${i.shown.height(b.x, b.z)}; ${i.what(a, b)}; " }
+            }
+            k += 3
+        }
+    }
+    let stops = i.stops()
+    for k in 1..stops.len() {
+        let p = mesh.path(mut find, stops[k - 1], stops[k], f)
+        if p.partial || p.turns.len() == 0 {
+            let e = if p.turns.len() > 0 { p.turns[p.turns.len() - 1].pos } else { stops[k - 1] }
+            out.report.push("no way to stop $k: it ends at ${say(e)}, on the way to ${say(stops[k])}; ${i.what(e, stops[k])}")
+            return out
+        }
+        out.metres += p.length
+        for t in p.turns { out.turns.push(t.pos) }
+    }
+    out.way = true
+    if !body { return out }
+    let w = phys.World.new()
+    i.stand(mut w, solid)
+    let me = w.character(hero(i.start.add(v3(0.0, 0.1, 0.0))))
+    let ticks: u32 = 0
+    for leg in 0..2u32 {
+        for k in 0..out.turns.len() {
+            let to = out.turns[if leg == 0 { k } else { out.turns.len() - 1 - k }]
+            let since: u32 = 0
+            while flat(to, me.pos) > 0.15 {
+                let d = v3(to.x - me.pos.x, 0.0, to.z - me.pos.z)
+                me.step(mut w, phys.Walk { go: d.normalize_or_zero().scale((d.length() * 8.0).min(5.4)) })
+                w.step()
+                ticks += 1
+                since += 1
+                if since > 60 * 60 {
+                    out.report.push("the body stopped at ${say(me.pos)} on leg $leg, its turn ${say(to)}; grounded ${me.grounded}, normal ${say(me.ground_nrm)}; ${i.what(me.pos, to)}")
+                    out.seconds = ticks.to_f32() / 60.0
+                    return out
+                }
+            }
+        }
+        if leg == 0 { out.there = (me.pos.y - i.goal.y).abs() < 1.0 } else { out.back = (me.pos.y - i.start.y).abs() < 1.0 }
+    }
+    out.seconds = ticks.to_f32() / 60.0
+    out
+}
+fn say(p: math.Vec3) -> str { "${(p.x * 10.0).round() / 10.0} ${(p.y * 10.0).round() / 10.0} ${(p.z * 10.0).round() / 10.0}" }
+/// What stands around a point, in words: for finding out why somebody cannot get past.
+fn Isle.what(i: Isle, p: math.Vec3, to: math.Vec3) -> str {
+    let s = "around it:"
+    for b in i.town.solids { if flat(b.pos, p) < b.half.x.max(b.half.z) + 1.0 && (b.pos.y - p.y).abs() < b.half.y + 1.8 { s.push(" town ${say(b.half)} at ${b.pos.y - p.y}") } }
+    for h in i.town.hulls { for q in h { if flat(q, p) < 1.0 { s.push(" hull ${say(q)}") } } }
+    for b in i.boxes() { if flat(b.pos, p) < b.half.x.max(b.half.z) + 0.5 && (b.pos.y - p.y).abs() < b.half.y + 1.8 { s.push(" slab ${say(b.half)} at ${b.pos.y - p.y}") } }
+    for t in i.woods.plants { if flat(t.pos, p) < 1.2 && i.woods.plan.kinds[t.species.to_u64()].trunk > 0.1 { s.push(" tree") } }
+    let own = math.Quat.from_rotation_y(-i.crypt.turn).mul_vec3(p.sub(i.crypt.at.w_axis.truncate()))
+    let k = i.chart.at(p.x, p.z)
+    s.push(" in the crypt's space ${say(own)}, river ${i.chart.river[k].min(999.0)}, slope ${i.chart.slope[k]}; the ground ahead")
+    for k in 0..=8u32 { let q = p.mix(to, k.to_f32() / 6.0); s.push(" ${((i.map.heights.height(q.x, q.z) - p.y) * 100.0).round() / 100.0}") }
+    s
+}
+
+fn mark(mut p: geo.Image, at: math.Vec3, r: f32, c: math.Vec3) {
+    let w = p.w.to_f32()
+    let (x, z) = ((at.x / SIZE + 0.5) * w, (at.z / SIZE + 0.5) * w)
+    for j in (z - r).max(0.0).to_u32()..(z + r + 1.0).clamp(0.0, w).to_u32() { for i in (x - r).max(0.0).to_u32()..(x + r + 1.0).clamp(0.0, w).to_u32() {
+        let k = (j * p.w + i).to_u64() * 4
+        for q in [(0u64, c.x), (1u64, c.y), (2u64, c.z)] { p.pixels[k + q.0] = q.1.to_u8() }
+    } }
+}
+/// The island from above with what stands on it, for looking at many at once.
+pub fn Isle.picture(i: Isle, w: u32, way: [math.Vec3]) -> geo.Image {
+    let p = i.map.picture(w)
+    // What is under the lid shows as a pit; the crypt is drawn over it.
+    for t in i.woods.plants { if i.woods.plan.kinds[t.species.to_u64()].trunk > 0.1 { mark(mut p, t.pos, 0.4, v3(38.0, 66.0, 30.0)) } }
+    for r in i.roads { for q in r.points { mark(mut p, q, 0.6, v3(196.0, 160.0, 105.0)) } }
+    for s in i.slabs { if s.half.x * s.half.z > 3.0 { for k in 0..60u32 { for j in 0..60u32 { mark(mut p, s.pos.add(s.turn().mul_vec3(v3((k.to_f32() / 30.0 - 1.0) * s.half.x, 0.0, (j.to_f32() / 30.0 - 1.0) * s.half.z))), 0.0, if s.wood { v3(120.0, 70.0, 30.0) } else { v3(200.0, 200.0, 205.0) }) } } } }
+    for s in i.town.solids { if s.half.y > 0.6 { mark(mut p, s.pos, 0.4, v3(150.0, 60.0, 45.0)) } }
+    for q in way { mark(mut p, q, 1.0, v3(255.0, 60.0, 220.0)) }
+    mark(mut p, i.start, 3.0, v3(255.0, 240.0, 60.0))
+    mark(mut p, i.goal, 2.0, v3(255.0, 40.0, 40.0))
+    p
+}

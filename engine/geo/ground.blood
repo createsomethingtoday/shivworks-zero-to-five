@@ -1,0 +1,184 @@
+namespace geo
+
+/// Where a ray, sweep or probe touched something.
+@derive(Copy) pub struct Hit {
+    /// Distance along the ray in metres.
+    pub t: f32
+    pub pos: math.Vec3
+    /// Unit normal facing the ray's origin.
+    pub nrm: math.Vec3
+    /// Body, prop or tile id in the system that answered.
+    pub id: u32 = 0
+    /// Surface kind for friction, sound and particles. See `Ground.*`.
+    pub ground: u32 = 0
+}
+
+/// Surface kinds shared by terrain, physics, vehicles, audio and effects.
+pub const ROCK: u32 = 0
+pub const DIRT: u32 = 1
+pub const GRASS: u32 = 2
+pub const SAND: u32 = 3
+pub const SNOW: u32 = 4
+pub const MUD: u32 = 5
+pub const GRAVEL: u32 = 6
+pub const ASPHALT: u32 = 7
+pub const WOOD: u32 = 8
+pub const METAL: u32 = 9
+pub const ICE: u32 = 10
+pub const WATER: u32 = 11
+
+/// A square grid of heights: the world's ground as every package reads it. Cell (i, j) sits at
+/// `origin + (i * cell, j * cell)` in x and z. Row-major in z.
+@derive(kept.Data) pub struct Heights {
+    /// Samples per side.
+    pub n: u32
+    /// Metres between samples.
+    pub cell: f32
+    pub origin_x: f32 = 0.0
+    pub origin_z: f32 = 0.0
+    pub h: Vec<f32>
+    /// Surface kind per sample; empty means GRASS everywhere.
+    pub ground: Vec<u8> = []
+}
+pub fn Heights.flat(n: u32, cell: f32) -> Heights {
+    let half = (n - 1).to_f32() * cell * 0.5
+    Heights { n, cell, origin_x: -half, origin_z: -half, h: Vec.filled(n.to_u64() * n.to_u64(), 0.0f32) }
+}
+/// A map sampled from `f(x, z)`.
+pub fn Heights.from_fn(n: u32, cell: f32, f: |f32, f32| -> f32 from {}) -> Heights {
+    let g = Heights.flat(n, cell)
+    for j in 0..n { for i in 0..n { g.h[(j * n + i).to_u64()] = f(g.origin_x + i.to_f32() * cell, g.origin_z + j.to_f32() * cell) } }
+    g
+}
+pub fn Heights.sample(g: Heights, i: i32, j: i32) -> f32 {
+    let m = g.n.to_i32() - 1
+    let (a, b) = (std.num.clamp(i, 0, m), std.num.clamp(j, 0, m))
+    g.h[(b * g.n.to_i32() + a).to_u64()]
+}
+/// `x` held within 0..m, and 0 for what is no number. Plain comparisons: `min` and `max` are dear in WebAssembly.
+@inline fn held(x: f32, m: f32) -> f32 { if x > 0.0 { if x < m { x } else { m } } else { 0.0 } }
+/// Bilinear height in metres; clamps outside the grid. Worlds ask for it millions of times while they are built.
+@overflow(wrap) pub fn Heights.height(g: Heights, x: f32, z: f32) -> f32 {
+    let n = g.n.to_u64()
+    let m = (n - 1).to_f32()
+    let (u, v) = (held((x - g.origin_x) / g.cell, m), held((z - g.origin_z) / g.cell, m))
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (fu, fv) = (u - i.to_f32(), v - j.to_f32())
+    let k = j * n + i
+    let (right, down) = (if i + 1 < n { 1u64 } else { 0 }, if j + 1 < n { n } else { 0 })
+    let a = g.h[k] * (1.0 - fu) + g.h[k + right] * fu
+    let b = g.h[k + down] * (1.0 - fu) + g.h[k + down + right] * fu
+    a * (1.0 - fv) + b * fv
+}
+pub fn Heights.normal(g: Heights, x: f32, z: f32) -> math.Vec3 {
+    let e = g.cell
+    math.Vec3.new(g.height(x - e, z) - g.height(x + e, z), 2.0 * e, g.height(x, z - e) - g.height(x, z + e)).normalize_or_zero()
+}
+pub fn Heights.kind(g: Heights, x: f32, z: f32) -> u32 {
+    if g.ground.len() == 0 { return GRASS }
+    let m = g.n.to_i32() - 1
+    let i = std.num.clamp(((x - g.origin_x) / g.cell + 0.5).floor().to_i32(), 0, m)
+    let j = std.num.clamp(((z - g.origin_z) / g.cell + 0.5).floor().to_i32(), 0, m)
+    g.ground[(j * g.n.to_i32() + i).to_u64()].to_u32()
+}
+/// Height and unit normal of the flat triangle under a point: the ground as `phys` lets people stand on it, `nav` measures it and
+/// `mesh` draws it. Each cell is two triangles, cut from its (1, 0) corner to (0, 1). `height` is smooth in between and up to a
+/// quarter of the cell's twist away; its slope can be gentle where a triangle is a wall.
+@overflow(wrap) pub fn Heights.facet(g: Heights, x: f32, z: f32) -> (f32, math.Vec3) {
+    if g.n < 2 { return (g.height(x, z), math.Vec3.Y) }
+    let n = g.n.to_u64()
+    let m = (n - 1).to_f32()
+    let (u, v) = (held((x - g.origin_x) / g.cell, m), held((z - g.origin_z) / g.cell, m))
+    let (i, j) = (std.num.min(u.to_u64(), n - 2), std.num.min(v.to_u64(), n - 2))
+    let (fu, fv) = (u - i.to_f32(), v - j.to_f32())
+    let k = j * n + i
+    let (b, d) = (g.h[k + n], g.h[k + 1])
+    let (h, dx, dz) = if fu + fv <= 1.0 {
+        let a = g.h[k]
+        (a + (d - a) * fu + (b - a) * fv, d - a, b - a)
+    } else {
+        let e = g.h[k + n + 1]
+        (e + (b - e) * (1.0 - fu) + (d - e) * (1.0 - fv), e - b, e - d)
+    }
+    let s = 1.0 / (g.cell * g.cell + dx * dx + dz * dz).sqrt()
+    (h, math.Vec3.new(-dx * s, g.cell * s, -dz * s))
+}
+/// First point where a ray (unit `dir`) goes under the ground within `max` metres.
+pub fn Heights.ray(g: Heights, from: math.Vec3, dir: math.Vec3, max: f32) -> Option<Hit> {
+    let t: f32 = 0.0
+    let last: f32 = 0.0
+    let step = g.cell * 0.5
+    while t <= max {
+        let p = from.add(dir.scale(t))
+        if p.y <= g.height(p.x, p.z) {
+            let lo = last
+            let hi = t
+            for _i in 0..12 {
+                let mid = (lo + hi) * 0.5
+                let q = from.add(dir.scale(mid))
+                if q.y <= g.height(q.x, q.z) { hi = mid } else { lo = mid }
+            }
+            let q = from.add(dir.scale(hi))
+            return .Some { value: Hit { t: hi, pos: q, nrm: g.normal(q.x, q.z), ground: g.kind(q.x, q.z) } }
+        }
+        if t == max { return .None }
+        last = t
+        t = std.f32.min(t + step, max)
+    }
+    .None
+}
+/// A renderable mesh of the whole map, one vertex per sample.
+pub fn Heights.mesh(g: Heights) -> Mesh {
+    let m = Mesh { name: "ground" }
+    for j in 0..g.n { for i in 0..g.n {
+        let (x, z) = (g.origin_x + i.to_f32() * g.cell, g.origin_z + j.to_f32() * g.cell)
+        let _ = m.add(math.Vec3.new(x, g.h[(j * g.n + i).to_u64()], z), g.normal(x, z), x, z)
+    } }
+    for j in 0..g.n - 1 { for i in 0..g.n - 1 {
+        let a = j * g.n + i
+        m.tri(a, a + g.n, a + 1)
+        m.tri(a + 1, a + g.n, a + g.n + 1)
+    } }
+    m
+}
+
+/// How somebody walks: what the physics that moves a body and the mesh that plans its ways must both know. `phys.CharacterDesc.stride`
+/// gives it, `nav.Walker.of` takes it, so the two cannot differ.
+@derive(Copy) pub struct Stride {
+    /// Metres: half its width, and its whole height.
+    pub radius: f32 = 0.35
+    pub height: f32 = 1.8
+    /// The highest step it walks up, metres.
+    pub step: f32 = 0.35
+    /// The steepest ground it stands on, radians.
+    pub slope: f32 = 0.85
+    /// How high its feet rise in a jump, metres, and what pulls it down again, m/s².
+    pub jump: f32 = 1.1
+    pub gravity: f32 = 9.81
+}
+
+test "a facet is the triangle that the mesh of the map has there" {
+    let g = Heights.from_fn(9, 0.5) { x, z => (x * 2.3).sin() * (z * 1.7).cos() }
+    let m = g.mesh()
+    for t in 0..m.triangle_count() {
+        let (a, b, c) = (m.at(m.idx[t * 3].to_u64()), m.at(m.idx[t * 3 + 1].to_u64()), m.at(m.idx[t * 3 + 2].to_u64()))
+        let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+        for w in [(0.2f32, 0.3f32), (0.8, 0.1), (0.05, 0.9)] {
+            let p = a.scale(w.0).add(b.scale(w.1)).add(c.scale(1.0 - w.0 - w.1))
+            let (h, q) = g.facet(p.x, p.z)
+            assert (h - p.y).abs() < 0.00001 && q.distance(n) < 0.00001
+        }
+    }
+    // Outside it answers with the edge, as `height` does, and a map of one sample is flat.
+    assert g.facet(99.0, 99.0).0 == g.height(99.0, 99.0) && g.facet(-99.0, 0.3).0 == g.facet(-2.0, 0.3).0
+    assert Heights { n: 1, cell: 1.0, h: [2.0] }.facet(5.0, 5.0) == (2.0, math.Vec3.Y)
+}
+test "rays land on the ground they pass under" {
+    let g = Heights.from_fn(65, 1.0) { x, z => x * 0.5 + z * 0.0 }
+    assert g.mesh().problem() == ""
+    match g.ray(math.Vec3.new(4.0, 10.0, 0.0), math.Vec3.new(0.0, -1.0, 0.0), 50.0) {
+        .Some { value } => assert (value.pos.y - 2.0).abs() < 0.01 && value.nrm.x < -0.4 && value.ground == GRASS
+        .None => assert false
+    }
+    assert g.ray(math.Vec3.new(4.0, 10.0, 0.0), math.Vec3.new(0.0, 1.0, 0.0), 50.0) is .None
+}

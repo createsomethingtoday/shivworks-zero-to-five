@@ -1,0 +1,12 @@
+namespace gputest
+
+test "plants of a scene stand in the picture, throw shadows and leave the path free" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let eye = math.Vec3.new(0.0, 5.0, 12.0)
+        let (bare, full) = (scene_shot("bare", eye), scene_shot("grove", eye))
+        let (w, h): (u64, u64) = (1280, 720)
+        assert bare.len() == full.len() && bare.len() == w * h * 4
+        assert changed(bare, full, w, 0, 400, 250, 700) > 15000
+        assert changed(bare, full, w, 880, 1280, 250, 700) > 15000
+    }
+}

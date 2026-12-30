@@ -1,0 +1,409 @@
+namespace rhi
+
+/// Records GPU work. Build one per frame (or reuse with `reset`), then `submit`.
+pub struct Cmd {
+    pub words: Vec<u32> = []
+    /// What the pass being recorded looks at, for culling. Set by `gfx`, read with `gfx.view_of`; empty when unknown.
+    pub view: Vec<f32> = []
+    /// Set by `gfx` in scene passes while somebody wants labels or motion: drawing then leaves notes on how to draw the same again. See `gfx.twin`.
+    pub noting: bool = false
+    /// While `noting`: labels or a whole map of motion are wanted, and not only what `taa` needs of it.
+    pub naming: bool = false
+    /// Pipelines whose twin is there already.
+    pub known: Vec<u32> = []
+    /// The highest id of a pipeline that was drawn with here. Ids grow, so a higher one than a picture ago is a pipeline that no picture drew with before.
+    pub newest: u32 = 0
+    pub notes: Vec<Note> = []
+    pub casts: Vec<Cast> = []
+    /// Its passes use no timer slots: for all but one of several views in a frame, or a slot would show the last of them only.
+    pub untimed: bool = false
+    /// What each index has bound in this pass: id, and above it the offset plus one. True as long as nobody else added words, which `held_at` tells.
+    held: [u64; 4] = [0, 0, 0, 0]
+    held_at: u64 = 0
+    /// What `submit` writes into buffers before anything is drawn: numbers that are known only while a pass is recorded. See `sending`.
+    pub sends: Vec<Sent> = []
+    /// Parts of passes that draw what they drew before while their words and `stamp` are the same. See `still`.
+    pub stills: Vec<Still> = []
+    /// Whoever leaves out such passes has looked at the words before this one already.
+    pub judged: u64 = 0
+    last: Last = Last {}
+    /// No pipeline that leaves its depth in the scene was set after this word.
+    pub deep_until: u64 = 0
+}
+/// The words from `from` up to `to`, and what they do not tell of what they draw. From 0, where no part of a pass begins, once they were taken out.
+@derive(Copy) pub struct Still { pub from: u64, pub to: u64, pub stamp: u64 }
+/// Says of all that was recorded since word `from`: whenever these words come again with this stamp, and the pass looks through the same view, they draw the very same.
+/// A pass that is nothing else may then be left out by whoever keeps its picture, as `gfx` does with shadow maps.
+pub fn Cmd.still(mut c: Cmd, from: u64, stamp: u64) { c.stills.push(Still { from, to: c.words.len(), stamp }) }
+/// The first `count` of `words` go to the start of `buffer`.
+pub struct Sent { pub buffer: Buffer, pub words: Vec<u32> = [], pub count: u64 = 0 }
+/// Makes room for `n` more words after the `count` that are there.
+pub fn Sent.reserve(mut s: Sent, n: u64) {
+    if s.count + n <= s.words.len() { return }
+    let more: Vec<u32> = Vec.filled(std.num.max(s.words.len() * 2, s.count + n), 0u32)
+    for i in 0..s.count { more[i] = s.words[i] }
+    s.words = more
+}
+/// The place in `sends` of what goes to this buffer (BUF_COPY_DST).
+pub fn Cmd.sending(mut c: Cmd, b: Buffer) -> u64 {
+    for i in 0..c.sends.len() { if c.sends[i].buffer.id == b.id { return i } }
+    c.sends.push(Sent { buffer: b })
+    c.sends.len() - 1
+}
+/// What `at_last` was given. `waits` until it is drawn, which was at word `at`; `from` is the first word it may stand at. `over` is the pipeline set since.
+@derive(Copy) struct Last { pipe: u32 = 0, over: u32 = 0, groups: [u32; 2] = [0, 0], waits: bool = false, from: u64 = 0, at: u64 = 0 }
+/// A note on the command that begins at word `at`: what draws the same surface with labels for colours, and which list of things it belongs to.
+pub struct Note { pub at: u64, pub pipe: u32 = 0, pub twin: Option<Twin> = Option.None, pub things: u32 = 0 }
+/// Shader and pipeline of a twin; `gfx` fills in shaders, targets and samples. `still` tells that the surface never moves, or cannot tell how it did:
+/// when only `taa` asks, it is left out. One with `plain` has no labels: it repeats, with colours, targets and samples of its own, the part of a see-through
+/// draw that does not count as see-through.
+pub struct Twin { pub wgsl: str, pub desc: PipelineDesc, pub still: bool = false, pub plain: bool = false }
+/// What moved in a pass: numbers that only the package `of` which wrote them reads again.
+pub struct Cast { pub of: u32, pub words: Vec<Vec<u32>>, pub names: Vec<str> }
+pub fn Cmd.new() -> Cmd { Cmd {} }
+/// Forgets everything recorded and keeps the memory.
+@inline(never) pub fn Cmd.reset(mut c: Cmd) {
+    c.words.clear()
+    c.held = [0, 0, 0, 0]
+    c.held_at = 0
+    c.last = Last {}
+    c.deep_until = 0
+    c.view.clear()
+    c.noting = false
+    c.notes.clear()
+    c.casts.clear()
+    c.sends.clear()
+    c.stills.clear()
+    c.judged = 0
+}
+/// Takes back what was recorded after word `n`, which has to be the end of a command. `view` stays that of the last pass.
+@inline(never) pub fn Cmd.back_to(mut c: Cmd, n: u64) {
+    c.words.truncate(n)
+    let kept = c.notes.len()
+    while kept > 0 && c.notes[kept - 1].at >= n { kept -= 1 }
+    c.notes.truncate(kept)
+    for s in mut c.stills { if s.to > n { s.from = 0 } }
+    c.judged = std.num.min(c.judged, n)
+    c.held = [0, 0, 0, 0]
+    c.held_at = n
+    c.deep_until = std.num.min(c.deep_until, n)
+    if n < c.last.from { c.last = Last {} } else if c.last.pipe != 0 && c.last.at >= n { c.last.waits = true }
+}
+/// Takes out the whole passes from word `from` up to `to`, in which nothing was noted, and leaves what was recorded after them as it is.
+@inline(never) pub fn Cmd.cut(mut c: Cmd, from: u64, to: u64) {
+    let (n, by) = (c.words.len(), to - from)
+    for i in to..n { c.words[i - by] = c.words[i] }
+    c.words.truncate(n - by)
+    for x in mut c.notes { if x.at >= to { x.at -= by } }
+    for x in mut c.stills { if x.from >= to {
+        x.from -= by
+        x.to -= by
+    } else if x.from >= from { x.from = 0 } }
+    if c.last.from >= to { c.last.from -= by }
+    if c.last.at >= to { c.last.at -= by }
+    if c.held_at == n { c.held_at = n - by }
+    if c.judged >= to { c.judged -= by }
+    if c.deep_until >= to { c.deep_until -= by } else { c.deep_until = std.num.min(c.deep_until, from) }
+}
+fn put(mut c: Cmd, words: [u32]) {
+    let ours = c.held_at == c.words.len()
+    for w in words { c.words.push(w) }
+    if ours { c.held_at = c.words.len() }
+}
+/// Whether this group is bound there already, and notes that it is from now on. A command that a note points at stays, for `gfx` repeats it by its place.
+fn Cmd.holds(mut c: Cmd, index: u32, group: u64) -> bool {
+    if index >= 4 { return false }
+    if c.held_at != c.words.len() {
+        c.held = [0, 0, 0, 0]
+        c.held_at = c.words.len()
+    }
+    let same = c.held[index.to_u64()] == group && !(c.notes.len() > 0 && c.notes[c.notes.len() - 1].at == c.words.len())
+    c.held[index.to_u64()] = group
+    same
+}
+
+/// Three corners that fill the picture, for what stands behind everything: drawn at the end of this pass, so that no pixel is worked out that something covers later.
+/// Whatever is not `Pipeline.solid`, and so may let it through, finds it drawn already. `p` tests for the farthest depth, and `a` and `b` are its groups 0 and 1.
+@inline(never) pub fn Cmd.at_last(mut c: Cmd, p: Pipeline, a: Group, b: Group) { c.newest = std.num.max(c.newest, p.id); c.last = Last { pipe: p.id, groups: [a.id, b.id], waits: true, from: c.words.len() } }
+/// Draws what `at_last` was given, if it still waits, and leaves the pipeline and groups 0 and 1 as they were. Only for whoever adds words to a pass by hand.
+@inline(never) pub fn Cmd.settle(mut c: Cmd) {
+    if !c.last.waits { return }
+    c.draw_last(true)
+    if c.last.over != 0 { put(mut c, [2, c.last.over]) }
+}
+@inline(never) fn Cmd.meet(mut c: Cmd, p: Pipeline) { if p.solid { c.last.over = p.id } else { c.draw_last(true) } }
+/// `more`: something follows in this pass.
+@inline(never) fn Cmd.draw_last(mut c: Cmd, more: bool) {
+    c.last.waits = false
+    c.last.at = c.words.len()
+    let was: [u64; 4] = if c.held_at == c.words.len() { c.held } else { [0, 0, 0, 0] }
+    put(mut c, [2, c.last.pipe])
+    for i in 0..2u32 { c.group(i, Group { id: c.last.groups[i.to_u64()] }) }
+    c.draw(3, 1)
+    if !more { return }
+    for i in 0..2u32 {
+        let g = was[i.to_u64()]
+        if g == 0 || c.holds(i, g) { continue }
+        if g >> 32 == 0 { put(mut c, [3, i, g.to_u32(), 0]) } else { put(mut c, [3, i, (g & 0xffffffff).to_u32(), 1, (g >> 32).to_u32() - 1]) }
+    }
+}
+
+@derive(Copy) pub struct Color {
+    pub view: View
+    /// Multisample resolve target.
+    pub resolve: View = View {}
+    /// `None` keeps what is there.
+    pub clear: Option<(f32, f32, f32, f32)> = Option.None
+    /// False throws the result away after the pass: for multisampled targets that are resolved.
+    pub store: bool = true
+}
+@derive(Copy) pub struct Depth {
+    pub view: View
+    /// Reverse-Z: clear to 0.
+    pub clear: Option<f32> = Option.None
+    pub store: bool = true
+    pub read_only: bool = false
+}
+/// Starts a render pass. `timer` 1..64 records GPU time, 0 does not.
+@inline(never) pub fn Cmd.render(mut c: Cmd, colors: [Color], depth: Option<Depth>, timer: u32) {
+    c.view.clear()
+    c.noting = false
+    c.held = [0, 0, 0, 0]
+    c.last.waits = false
+    put(mut c, [1, colors.len().to_u32()])
+    for a in colors {
+        let k = a.clear ?? (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        put(mut c, [a.view.id, a.resolve.id, if a.clear.is_some() { 1 } else { 0 }, if a.store { 1 } else { 0 }, k.0.to_bits(), k.1.to_bits(), k.2.to_bits(), k.3.to_bits()])
+    }
+    if depth is .Some(d) {
+        let z: f32 = d.clear ?? 0.0
+        put(mut c, [d.view.id, if d.clear.is_some() { 1 } else { 0 }, if d.store { 1 } else { 0 }, z.to_bits(), if d.read_only { 1 } else { 0 }])
+    } else {
+        put(mut c, [0, 0, 0, 0, 0])
+    }
+    put(mut c, [if c.untimed { 0 } else { timer }])
+}
+/// Starts a compute pass. `timer` as in `render`.
+@inline(never) pub fn Cmd.compute(mut c: Cmd, timer: u32) {
+    c.held = [0, 0, 0, 0]
+    put(mut c, [13, if c.untimed { 0 } else { timer }])
+}
+/// Ends the current render or compute pass.
+@inline(never) pub fn Cmd.end(mut c: Cmd) {
+    if c.last.waits { c.draw_last(false) }
+    put(mut c, [12])
+}
+@inline(never) pub fn Cmd.pipeline(mut c: Cmd, p: Pipeline) {
+    if c.last.waits { c.meet(p) }
+    c.newest = std.num.max(c.newest, p.id)
+    put(mut c, [2, p.id])
+    if p.deepens { c.deep_until = c.words.len() }
+}
+/// Costs nothing when the group is bound there already in this pass: groups outlive a change of pipeline.
+@inline(never) pub fn Cmd.group(mut c: Cmd, index: u32, g: Group) { if !c.holds(index, g.id.to_u64()) { put(mut c, [3, index, g.id, 0]) } }
+/// Binds a group with one `uniform_dynamic` slot; the offset is a multiple of `caps().uniform_align`.
+@inline(never) pub fn Cmd.group_at(mut c: Cmd, index: u32, g: Group, dynamic_offset: u32) { if !c.holds(index, g.id.to_u64() | ((dynamic_offset.to_u64() + 1) << 32)) { put(mut c, [3, index, g.id, 1, dynamic_offset]) } }
+/// Binds a vertex buffer from byte `offset` to its end.
+pub fn Cmd.vertices(mut c: Cmd, slot: u32, b: Buffer, offset: u64) { put(mut c, [4, slot, b.id, offset.to_u32(), 0]) }
+/// Binds 32-bit indices.
+pub fn Cmd.indices(mut c: Cmd, b: Buffer) { put(mut c, [5, b.id, 1, 0]) }
+/// Binds 16-bit indices.
+pub fn Cmd.indices_u16(mut c: Cmd, b: Buffer) { put(mut c, [5, b.id, 0, 0]) }
+/// In pixels from the top left. A pass starts with its whole target.
+@inline(never) pub fn Cmd.viewport(mut c: Cmd, x: f32, y: f32, w: f32, h: f32) {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    c.settle()
+    put(mut c, [6, x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits(), lo.to_bits(), hi.to_bits()])
+}
+/// In pixels, and wholly inside the target, or the submit is rejected.
+@inline(never) pub fn Cmd.scissor(mut c: Cmd, x: u32, y: u32, w: u32, h: u32) {
+    c.settle()
+    put(mut c, [7, x, y, w, h])
+}
+@inline(never) pub fn Cmd.draw(mut c: Cmd, vertices: u32, instances: u32) { put(mut c, [8, vertices, instances, 0, 0]) }
+@inline(never) pub fn Cmd.draw_range(mut c: Cmd, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) { put(mut c, [8, vertices, instances, first_vertex, first_instance]) }
+pub fn Cmd.draw_indexed(mut c: Cmd, count: u32, instances: u32, first: u32, base_vertex: i32, first_instance: u32) { put(mut c, [9, count, instances, first, i32_bits(base_vertex), first_instance]) }
+/// The buffer (BUF_INDIRECT) holds vertices, instances, first vertex, first instance.
+@inline(never) pub fn Cmd.draw_indirect(mut c: Cmd, b: Buffer, offset: u64) { put(mut c, [10, b.id, offset.to_u32()]) }
+/// The buffer (BUF_INDIRECT) holds indices, instances, first index, base vertex, first instance.
+@inline(never) pub fn Cmd.draw_indexed_indirect(mut c: Cmd, b: Buffer, offset: u64) { put(mut c, [11, b.id, offset.to_u32()]) }
+/// Runs workgroups, not single invocations: at most 65535 each way.
+@inline(never) pub fn Cmd.dispatch(mut c: Cmd, x: u32, y: u32, z: u32) { put(mut c, [14, x, y, z]) }
+/// The buffer (BUF_INDIRECT) holds the three counts.
+@inline(never) pub fn Cmd.dispatch_indirect(mut c: Cmd, b: Buffer, offset: u64) { put(mut c, [15, b.id, offset.to_u32()]) }
+/// Outside passes. Offsets and size are multiples of 4.
+@inline(never) pub fn Cmd.copy_buffer(mut c: Cmd, src: Buffer, src_off: u64, dst: Buffer, dst_off: u64, size: u64) { put(mut c, [16, src.id, src_off.to_u32(), dst.id, dst_off.to_u32(), size.to_u32()]) }
+/// `bytes_per_row` must be a multiple of 256.
+@inline(never) pub fn Cmd.copy_to_buffer(mut c: Cmd, src: Texture, r: Region, dst: Buffer, offset: u64, bytes_per_row: u32) { put(mut c, [18, src.id, r.mip, r.x, r.y, r.z, dst.id, offset.to_u32(), bytes_per_row, r.h, r.w, r.h, r.d]) }
+/// Copies buffer data into a texture. `bytes_per_row` must be a multiple of 256. For BC formats a row is a row of blocks,
+/// `rows` counts block rows, and `r` is in texels rounded up to whole blocks.
+@inline(never) pub fn Cmd.copy_to_texture(mut c: Cmd, src: Buffer, offset: u64, bytes_per_row: u32, rows: u32, dst: Texture, r: Region) { put(mut c, [17, src.id, offset.to_u32(), bytes_per_row, rows, dst.id, r.mip, r.x, r.y, r.z, r.w, r.h, r.d]) }
+/// Copies region `r` to the same place in `dst`.
+@inline(never) pub fn Cmd.copy_texture(mut c: Cmd, src: Texture, dst: Texture, r: Region) { put(mut c, [19, src.id, r.mip, r.x, r.y, r.z, dst.id, r.mip, r.x, r.y, r.z, r.w, r.h, r.d]) }
+/// Fills the whole buffer with zeros. Outside passes.
+@inline(never) pub fn Cmd.clear_buffer(mut c: Cmd, b: Buffer) { put(mut c, [20, b.id, 0, 0]) }
+/// Sends the recorded work to the GPU. False means it was rejected; see `take_error`.
+@inline(never) pub fn Cmd.submit(c: Cmd) -> bool needs { Host } {
+    for s in c.sends { if s.count > 0 { write_u32(s.buffer, 0, s.words[0..s.count]) } }
+    Host.submit(c.words) == 0
+}
+
+/// Reads a buffer back, blocking. Returns zeros on the web, where only `read_start` and `read_done` across frames can get the data.
+pub fn read_now(b: Buffer, offset: u64, size: u64) -> Vec<u8> needs { Host } {
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    // A browser cannot finish mapping the buffer until this frame returns.
+    if std.os.target() is .Wasm { return out }
+    let t = Host.read(b.id, offset.to_u32(), size.to_u32())
+    while Host.read_poll(t, 1, mut out) == 0 {}
+    out
+}
+/// Asks for part of a BUF_COPY_SRC buffer; give the ticket to `read_done` in later frames until it answers true.
+pub fn read_start(b: Buffer, offset: u64, size: u64) -> u32 needs { Host } { Host.read(b.id, offset.to_u32(), size.to_u32()) }
+/// True once `out` has been filled.
+pub fn read_done(ticket: u32, mut out: [u8]) -> bool needs { Host } { Host.read_poll(ticket, 0, mut out) == 1 }
+
+/// Reads a BGRA8 or RGBA8 texture as tightly packed RGBA. Returns zeros on the web.
+pub fn read_pixels(t: Texture, w: u32, h: u32, bgra: bool) -> Vec<u8> needs { Host } {
+    if std.os.target() is .Wasm { return Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8) }
+    let row = (w * 4 + 255) / 256 * 256
+    let b = buffer((row * h).to_u64(), BUF_COPY_DST | BUF_COPY_SRC)
+    let c = Cmd.new()
+    c.copy_to_buffer(t, Region { w, h }, b, 0, row)
+    let _ = c.submit()
+    let raw = read_now(b, 0, (row * h).to_u64())
+    destroy_buffer(b)
+    let out: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let i = y * row.to_u64() + x * 4
+            out.push(raw[if bgra { i + 2 } else { i }])
+            out.push(raw[i + 1])
+            out.push(raw[if bgra { i } else { i + 2 }])
+            out.push(raw[i + 3])
+        }
+    }
+    out
+}
+
+test "a group that is bound already takes no words, and every pass begins with none" {
+    let c = Cmd.new()
+    c.render([], .None, 0)
+    let g = Group { id: 7 }
+    c.group(1, g)
+    let n = c.words.len()
+    c.pipeline(Pipeline { id: 3 })
+    c.group(1, g)
+    assert c.words.len() == n + 2
+    // Another index, another group, the same at an offset, and at another one: each is a change.
+    c.group(2, g)
+    c.group(1, Group { id: 8 })
+    c.group_at(1, Group { id: 8 }, 0)
+    c.group_at(1, Group { id: 8 }, 256)
+    assert c.words.len() == n + 2 + 4 + 4 + 5 + 5
+    c.group_at(1, Group { id: 8 }, 256)
+    assert c.words.len() == n + 20
+    // Words that somebody added by hand may have bound anything.
+    for w in [3u32, 1, 9, 0] { c.words.push(w) }
+    c.group_at(1, Group { id: 8 }, 256)
+    assert c.words.len() == n + 29
+    // A note points at the command that follows.
+    c.notes.push(Note { at: c.words.len() })
+    c.group_at(1, Group { id: 8 }, 256)
+    assert c.words.len() == n + 34
+    c.end()
+    c.compute(0)
+    let m = c.words.len()
+    c.group_at(1, Group { id: 8 }, 256)
+    assert c.words.len() == m + 5
+}
+test "what is taken back leaves nothing bound" {
+    let c = Cmd.new()
+    c.render([], .None, 0)
+    c.group(0, Group { id: 5 })
+    let n = c.words.len()
+    c.group(1, Group { id: 6 })
+    c.notes.push(Note { at: c.words.len() })
+    c.draw(3, 1)
+    c.end()
+    c.back_to(n)
+    assert c.words.len() == n && c.notes.len() == 0
+    // Whether these are bound already is not known any more: they are named again.
+    c.group(0, Group { id: 5 })
+    assert c.words.len() == n + 4
+}
+/// For the test: a pass with something solid in it, and more to come.
+fn half_drawn() -> Cmd {
+    let c = Cmd.new()
+    c.render([], .None, 0)
+    c.group(0, Group { id: 5 })
+    c.at_last(Pipeline { id: 9 }, Group { id: 5 }, Group { id: 6 })
+    c.pipeline(Pipeline { id: 3, solid: true })
+    c.group_at(1, Group { id: 7 }, 256)
+    c.draw(36, 1)
+    c
+}
+test "what stands behind everything is drawn last, but before anything that lets it through" {
+    let sheer = Pipeline { id: 4 }
+    let drawn: [u32; 11] = [2, 9, 3, 1, 6, 0, 8, 3, 1, 0, 0]
+    // Only solid things: at the end of the pass, once.
+    let c = half_drawn()
+    let n = c.words.len()
+    c.end()
+    assert c.words[n..c.words.len() - 1] == drawn && c.words[c.words.len() - 1] == 12
+    // Gone back to before that, also from a later pass, it waits again, and the next pass knows nothing of it.
+    c.render([], .None, 0)
+    c.back_to(n)
+    c.end()
+    assert c.words.len() == n + 16
+    c.render([], .None, 0)
+    let m = c.words.len()
+    c.end()
+    assert c.words.len() == m + 1
+    // Something sheer: right before it, and the group it may rely on is bound again.
+    let d = half_drawn()
+    d.pipeline(sheer)
+    d.draw(6, 1)
+    d.end()
+    assert d.words[n..n + 11] == drawn && d.words[n + 11..n + 16] == [3, 1, 7, 1, 256] && d.words[n + 16..d.words.len()] == [2, 4, 8, 6, 1, 0, 0, 12]
+    // A smaller field is meant for what follows it, and that keeps its pipeline.
+    let e = half_drawn()
+    e.scissor(0, 0, 8, 8)
+    assert e.words[n..n + 11] == drawn && e.words[n + 16..n + 19] == [2, 3, 7]
+    // The whole pass taken back takes it along.
+    e.back_to(0)
+    e.compute(0)
+    e.end()
+    assert e.words == [13, 0, 12]
+}
+
+test "a recorder knows the newest pipeline it drew with, whichever way it was given" {
+    let c = half_drawn()
+    assert c.newest == 9
+    c.pipeline(Pipeline { id: 12 })
+    c.pipeline(Pipeline { id: 4 })
+    assert c.newest == 12
+}
+test "passes that are taken out leave the rest where it belongs, one after another" {
+    let c = Cmd.new()
+    let ends: Vec<u64> = [0]
+    for i in 0..4u32 {
+        c.render([], .Some(Depth { view: View { id: i + 1 } }), 0)
+        let from = c.words.len()
+        // The later, the longer.
+        for k in 0..(i * i * 8 + 1) { c.draw(k, 1) }
+        c.still(from, i.to_u64())
+        c.end()
+        ends.push(c.words.len())
+    }
+    let last = c.words[ends[3]..ends[4]].to_vec()
+    c.deep_until = ends[4] - 1
+    c.cut(ends[2], ends[3])
+    c.cut(ends[0], ends[1])
+    c.cut(0, ends[2] - ends[1])
+    assert c.words == last && c.deep_until == last.len() - 1
+    let kept = [s for s in c.stills if s.from > 0]
+    assert kept.len() == 1 && kept[0].stamp == 3 && kept[0].from == 8 && kept[0].to == last.len() - 1
+    c.back_to(0)
+    assert !(c.stills.any { s => s.from > 0 })
+}

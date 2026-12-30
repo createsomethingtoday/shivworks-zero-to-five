@@ -1,0 +1,216 @@
+/// A platformer: a mountain goat climbs a ridge of four stages, made anew from a seed, for the way this goat runs and jumps.
+/// `assets/ridge.level` says what a stage is made of: change it while the game runs, and check it with `tools/bones level check`. Rules are in `rules.blood`, pictures in `art.blood`; here is what brings them together.
+namespace start_platform
+
+const SOUNDS: [(str, str); 13] = [("step", "soft footstep on grass"), ("jump", "jump"), ("land", "soft thud on earth"), ("clover", "coin"), ("apple", "powerup"), ("bell", "bell"), ("stomp", "pop"), ("ouch", "hurt"), ("back", "teleport"), ("stage", "fanfare"), ("win", "fanfare"), ("begin", "whoosh"), ("wind", "whoosh")]
+/// For the second star this share of the clover, for the third at most so many falls.
+const SHARE: f32 = 0.7
+const FALLS: u32 = 5
+
+pub struct Game {
+    pub k: kit.Kit, pub run: Run, rules: gen.Rules, text: scene.Watch, look: Look, batch: sprite.Batch, paint: sprite.Painter, camera: sprite.Camera
+    /// The next stage: in the making while one plays, then done. And which one is played: its ridge and number.
+    digs: Vec<gen.Builder<sprite.Jumper>> = [], next: Vec<gen.Level> = [], here: (u64, u32)
+    /// The ridge that is played or comes next, and what an earlier visit left.
+    seed: u64 = 1, kept: Kept
+    /// Where the goat, the camera and the foes were a tick ago; how much it squats after landing; how much the last save knew.
+    was: Vec<(f32, f32)> = [], squat: f32 = 0.0, noted: u64 = 0
+    /// Above 0.5 the goat climbs by itself, with the presses that proved the stage: to watch, and for the playtester. PILOT=1 or CALM=1.
+    pilot: f32 = 0.0
+}
+pub fn init() -> Game needs { rhi.Host, plat.Plat } {
+    let k = kit.Kit.open(kit.KitDesc { title: "Ridge Goat", tagline: "Four stages to the summit, and clover all the way", assets: "games/start_platform/assets", theme: "Meadow", letters: "bubble", sky: false, mouse_look: false, more: ["New ridge"], song: .Some(mixer.SongDesc { mood: .Happy, key: 7, seed: 4 }) })
+    k.unbind("forward")
+    k.unbind("back")
+    k.bind("jump", "Jump", app.KEY_SPACE, kit.PAD_A)
+    k.quality.flat()
+    k.ready()
+    for s in SOUNDS { k.sound(s.0, s.1) }
+    let b = sprite.Batch.new()
+    let kept = Kept { stage: 0 }
+    if !k.agent.on { let _ = logic.load("ridge", mut kept) }
+    if kept.stage > 0 { k.desc.tagline = "Play goes on at stage ${kept.stage} of ridge ${kept.seed}" }
+    Game {
+        look: Look.new(mut b.sheet, k), text: scene.Watch.new(k.path("ridge.level")), rules: gen.Rules {}, run: Run.enter(gen.Level.blank([gen.Kind { letter: '.', name: "air" }], 1, 1), Kept {}), batch: b, paint: sprite.Painter.new(), kept, here: (0, 0), k
+        camera: sprite.Camera { min_w: 460.0, min_h: 258.0, glide: true, slack_x: 6.0, slack_y: 26.0, shake: 4.0 }
+        pilot: if app.env("PILOT") is .Some(_) || app.env("CALM") is .Some(_) { 1.0 } else { 0.0 }
+        seed: number(app.env("SEED")) ?? if k.agent.on { 1 } else { fresh(plat.Plat.now_ms().to_u64()) }
+    }
+}
+/// A number from outside, to look at a ridge or a stage of it: SEED=7 STAGE=3.
+fn number(t: Option<str>) -> Option<u64> { try std.num.parse_u64(t ?? "") }
+/// Another ridge, with a number that can be told to a friend.
+fn fresh(from: u64) -> u64 { seed.Seed.new(from).of("ridge", 1).small().to_u64() % 99999 + 1 }
+fn anew(seed: u64) -> Kept needs { plat.Plat } { Kept { seed, stage: std.num.clamp((number(app.env("STAGE")) ?? 1).to_u32(), 1, STAGES) } }
+
+/// Where Play begins: where an earlier visit stopped, or at the bottom.
+fn Game.first(g: Game) -> Kept needs { plat.Plat } { if g.kept.stage > 0 { g.kept.clone() } else { anew(g.seed) } }
+
+/// Goes on making the next stage, some steps a frame, each well below a millisecond: it is there within a second, long before the goat is.
+fn Game.dig(mut g: Game) {
+    let b = g.digs.pop() ?? { return }
+    for _ in 0..3u32 { if !b.step() { g.next.push(b.finish()); return } }
+    g.digs.push(move b)
+}
+/// Steps into a stage: the one that stands already, the one that was made meanwhile, or any other, made at once.
+fn Game.begin(mut g: Game, move me: Kept) needs { rhi.Host, plat.Plat } {
+    let (ridge, stage) = (me.seed, me.stage)
+    g.seed = ridge
+    let level = if g.here == (ridge, stage) { g.run.level.clone() } else if g.here == (ridge, stage - 1) { g.next.pop() ?? (g.digs.pop() ?? climbing(g.rules, ridge, stage)).finish() } else { climbing(g.rules, ridge, stage).finish() }
+    if g.here != (ridge, stage) { g.next = []; g.digs = if stage < STAGES { [climbing(g.rules, ridge, stage + 1)] } else { [] } }
+    g.here = (ridge, stage)
+    g.run = Run { calm: g.pilot > 0.5, ..Run.enter(level, me) }
+    let l: view gen.Level = g.run.level
+    g.paint.set_field(sprite.Field.new(g.run.map, true))
+    g.camera.bounds = ui.rect(0.0, 0.0, l.w.to_f32() * CELL, l.h.to_f32() * CELL)
+    g.camera.x = g.run.goat.x + 60.0
+    g.camera.y = g.run.goat.y - 52.0
+    g.was = []
+    g.noted = 0
+}
+fn Game.keep(mut g: Game, me: Kept) needs { plat.Plat } {
+    g.noted = me.gone.len() + 1
+    if g.k.agent.on { return }
+    let why = logic.save("ridge", me, 1)
+    if why != "" { app.log("not saved: $why") }
+}
+
+/// The player's wish, or what the proof of the stage presses in this tick.
+fn Game.wish(mut g: Game) -> sprite.Wish needs { rhi.Host, plat.Plat } {
+    g.k.agent.tune("autopilot", mut g.pilot, 0.0, 1.0)
+    let m = g.k.move_stick()
+    let own = sprite.Wish { move_x: if m.x.abs() < 0.2 { 0.0 } else { (m.x * 1.3).clamp(-1.0, 1.0) }, jump: g.k.actions.pressed("jump"), hold: g.k.actions.held("jump"), down: m.y < -0.6 }
+    if g.pilot < 0.5 { g.run.calm = false; return own }
+    // The presses hold from the first tick on. Whoever takes the reins may; the pilot begins the stage again when its presses are at their end.
+    let end = g.run.level.proof.presses.len()
+    if !g.run.calm || g.run.end == .None && g.run.tick.to_u64() > end + 60 { g.begin(Kept { x: 0.0, y: 0.0, gone: [], of_clover: 0, of_apples: 0, ..g.run.me.clone() }) }
+    let n = g.run.tick.to_u64()
+    if own.move_x != 0.0 || own.hold || own.jump || n >= g.run.level.proof.presses.len() { own } else { sprite.Wish.of_press(g.run.level.proof.presses[n]) }
+}
+fn Game.step(mut g: Game) needs { rhi.Host, plat.Plat } {
+    if g.rules.kinds.is_empty() { return }
+    if g.k.ticks == 1 {
+        // Play goes on with a saved ridge; after the summit another one begins; Restart in a menu takes the same from the bottom.
+        if g.run.end == .Won { g.seed = fresh(g.seed) }
+        g.begin(g.first())
+        g.k.hear("begin")
+    }
+    g.kept.stage = 0
+    let w = g.wish()
+    let r: view Run = g.run
+    g.was = [(r.goat.x, r.goat.y), (g.camera.x, g.camera.y)]
+    for f in r.foes { g.was.push((f.x, f.y)) }
+    g.run.step(w)
+    g.squat = if g.run.goat.landed > 0.0 { (g.run.goat.landed / 400.0).min(1.0) } else { g.squat * 0.82 }
+    for s in g.run.cues {
+        g.k.hear(s)
+        match s { "ouch" => { g.camera.kick(0.6); g.k.shake("hit", 0.7) }, "stomp" => g.camera.kick(0.3), _ => {} }
+    }
+    // The camera looks ahead, and up and down only when it must.
+    g.camera.follow(g.run.goat.x + g.run.look * 44.0, g.run.goat.y - 52.0, 4.5, TICK)
+    g.tell()
+    let (end, after, me) = (g.run.end, g.run.after, g.run.me.clone())
+    if end == .Up && after == 88 { g.begin(Kept { stage: me.stage + 1, gone: [], x: 0.0, y: 0.0, ..me.clone() }) }
+    if end == .None && g.noted <= me.gone.len() { g.keep(me) }
+    if end == .Won && after == 100 {
+        g.keep(Kept { stage: 0 })
+        let rows = [ui.Score { label: "Clover", value: "${me.clover} / ${me.of_clover}" }, ui.Score { label: "Apples", value: "${me.apples} / ${me.of_apples}" }, ui.Score { label: "Falls", value: "${me.falls}" }, ui.Score { label: "Time", value: ui.clock(me.ticks.to_f32() * TICK) }, ui.Score { label: "Ridge", value: "${me.seed}" }]
+        g.k.over("The summit", 1 + (if me.clover.to_f32() >= me.of_clover.to_f32() * SHARE { 1 } else { 0 }) + (if me.falls <= FALLS { 1 } else { 0 }), rows)
+    }
+}
+/// What tools and the playtester see: a goal for each stage. Its place is on the plain x, y: y counts upwards.
+fn Game.tell(mut g: Game) {
+    let r = g.run
+    let a = g.k.agent
+    let up = r.level.h.to_f32()
+    a.player(math.Vec3.new(r.goat.x / CELL, up - r.goat.y / CELL, 0.0), if r.look > 0.0 { -1.571 } else { 1.571 })
+    for n in 1..=STAGES { a.goal("stage $n", n < r.me.stage || n == r.me.stage && r.end != .None) }
+    a.marker("stage ${r.me.stage}", math.Vec3.new(r.level.goal.0.to_f32() + 0.5, up - r.level.goal.1.to_f32() - 1.0, 0.0))
+    for f in r.foes { a.entity(f.id, math.Vec3.new(f.x / CELL, up - f.y / CELL, 0.0), BREEDS[f.kind]) }
+    a.probe("clover", r.me.clover.to_f32())
+    a.probe("falls", r.me.falls.to_f32())
+    a.note("round", if r.end == .Won { "won" } else { "playing" })
+    a.varied("ridge", "${r.me.seed}")
+    g.k.agent = a
+}
+
+fn Game.hud(mut g: Game) {
+    let key = g.k.keys("jump")
+    let top = g.k.corner()
+    let u = g.k.ui
+    let r: view Run = g.run
+    let me: view Kept = r.me
+    u.open("top", ui.Area { anchor: .TopLeft, dx: 22.0, dy: top, gap: 6.0 })
+    u.open("clover", ui.Area { dir: .Row, gap: 8.0 })
+    u.icon(.Leaf, 26.0, c(0x7fe060))
+    u.scene_text("${me.clover}", 24.0)
+    u.close()
+    if me.apples > 0 {
+        u.open("apples", ui.Area { dir: .Row, gap: 8.0 })
+        u.icon(.Heart, 24.0, c(0xff5a4a))
+        u.scene_text("${me.apples}", 22.0)
+        u.close()
+    }
+    u.close()
+    u.open("place", ui.Area { anchor: .TopRight, dx: 22.0, dy: top, gap: 2.0, align: .Some(.End) })
+    u.scene_text("Stage ${me.stage} of $STAGES", 20.0)
+    u.scene_text("Ridge ${me.seed}", 15.0)
+    u.close()
+    let line = if r.end == .Up { "Up and on!" } else if r.end == .Won { "The summit!" } else if r.tick < 150 && me.stage > 1 { "The ${LANDS[((me.stage - 1) % 4).to_u64()]}" } else if me.stage == 1 && me.ticks < 420 { "Jump with $key, hold it to jump higher" } else { "" }
+    if !line.is_empty() {
+        u.open("line", ui.Area { anchor: .Bottom, dy: 34.0 })
+        u.scene_text(line, 20.0)
+        u.close()
+    }
+    g.k.ui = u
+}
+
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat } {
+    if !g.k.begin() { return }
+    g.k.pads_page()  // the settings' page for gamepads, in browsers too
+    if g.text.poll() is .Some(t) {
+        let first = g.rules.kinds.is_empty()
+        match try gen.parse(t) { .Ok(r) => {
+            g.rules = r
+            g.here = (0, 0)
+            // Behind the title stands the stage that comes. A changed text begins the stage again.
+            g.begin(if first { g.first() } else { Kept { seed: g.seed, stage: g.run.me.stage } })
+        }, .Err(e) => app.log("ridge.level: ${e.text}") }
+    }
+    if g.k.agent.variant() is .Some(v) { g.begin(anew(v)) }
+    if g.k.picked is .Some(_) { g.kept.stage = 0; g.seed = fresh(g.seed); g.k.start() }
+    while g.k.tick() { g.step() }
+    g.dig()
+    if !g.look.follow(mut g.batch.sheet) || g.run.level.w == 1 { g.k.loading() }
+    if g.k.app.w < g.k.app.h { g.camera.min_w = 330.0 } else { g.camera.min_w = 460.0 }
+    if !g.k.drawing() { return }
+    g.picture()
+    if g.k.playing() { g.hud() }
+    let light = c(LOOKS[((g.run.me.stage - 1) % 4).to_u64()].light)
+    let cmd = rhi.Cmd.new()
+    g.paint.draw(mut g.batch, sprite.Sky { open: light, deep: c(0x8a86a4), bloom: 0.35, haze: 0.0 }, mut cmd)
+    g.k.show_flat(mut cmd)
+}
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat } {
+        let g = init()
+        let saves: Vec<Game> = []
+        while !g.k.app.quit {
+            frame(mut g)
+            if agent.rewind(g.k.agent.wish(), mut g, mut saves) is .Some(now) {
+                g.k.keep(now.k)
+                g.paint = now.paint
+                g.paint.set_field(sprite.Field.new(g.run.map, true))
+            }
+        }
+        0
+    }
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat } { std.hot.box_new(init()) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

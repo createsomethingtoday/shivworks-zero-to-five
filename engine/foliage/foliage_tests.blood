@@ -1,0 +1,210 @@
+namespace foliage
+
+fn grows_well(names: [str]) {
+    for name in names {
+        let r = preset(name) ?? Recipe {}
+        assert r.problem() == ""
+        let a = grow(r)
+        let last: u64 = 1000000
+        for lod in 0..LODS {
+            for k in 0..3u64 {
+                assert a.lods[lod].parts[k].problem() == ""
+                assert a.lods[lod].wind[k].len() == a.lods[lod].parts[k].vertex_count() * 4
+            }
+            let n = a.triangles(lod.to_u32())
+            assert n > 0 && n <= last
+            last = n
+        }
+        assert a.high > r.height * 0.5 && a.high < r.height * 1.6 + 1.2
+    }
+}
+test "broadleaved trees grow sound meshes" { grows_well(PRESETS[0..2]) }
+test "conifers and palms grow sound meshes" { grows_well(PRESETS[2..5]) }
+test "willow, cherry and dead trees grow sound meshes" { grows_well(PRESETS[5..8]) }
+test "small plants grow sound meshes" { grows_well(PRESETS[8..12]) }
+test "broad crowns and thick trunks grow sound meshes" { grows_well(PRESETS[12..17]) }
+test "plants of dry and warm lands and of the forest floor grow sound meshes" { grows_well(PRESETS[17..24]) }
+test "seasons, ages and siblings change a plant and leave it sound" {
+    for name in ["oak", "spruce", "fern"] {
+        let r = preset(name) ?? Recipe {}
+        for q in [r.in_season(.Spring), r.in_season(.Autumn), r.in_season(.Winter), r.aged(0.2), r.aged(2.0), r.sibling(3)] { assert q.problem() == "" }
+        assert r.aged(0.2).height < r.height && r.aged(1.0).height == r.height
+        assert r.sibling(1).seed != r.seed && r.sibling(1).seed != r.sibling(2).seed && r.sibling(0).height == r.height
+    }
+    assert oak().sheds() && !spruce().sheds()
+    assert oak().in_season(.Winter).leaf.shape is .Twig && spruce().in_season(.Winter).leaf.shape == spruce().leaf.shape
+    assert oak().in_season(.Autumn).leaf.color.x > oak().leaf.color.x * 2.0
+    grows_well(["oak"])
+    let bare = grow(oak().in_season(.Winter))
+    for m in bare.lods[0].parts { assert m.problem() == "" }
+}
+test "large pictures give trunks more shape and nothing else" {
+    let a = grow(birch())
+    let b = grow_at(birch(), 1024, .None)
+    for lod in 0..LODS { for k in 0..3u64 { assert b.lods[lod].parts[k].problem() == "" } }
+    assert b.lods[0].parts[0].vertex_count() > a.lods[0].parts[0].vertex_count() * 4
+    assert b.lods[0].parts[1].pos == a.lods[0].parts[1].pos
+    assert b.textures[0].w == 1024
+    assert a.textures[0].w == PICTURE
+}
+test "a seed grows the same plant twice, another seed another" {
+    let a = grow(oak())
+    let same = grow(oak())
+    for k in 0..3u64 { assert a.lods[0].parts[k].pos == same.lods[0].parts[k].pos }
+    assert a.textures[2].pixels == same.textures[2].pixels
+    let b = grow(Recipe { seed: 2, ..oak() })
+    assert a.lods[0].parts[1].pos != b.lods[0].parts[1].pos
+}
+test "trunks face outwards" {
+    let p = grow(Recipe { flare: 0.0, wiggle: 0.0, lean: 0.0, ..oak() })
+    let m = p.lods[0].parts[0]
+    let out: u64 = 0
+    for t in 0..m.triangle_count() {
+        let (a, b, c) = (m.idx[t * 3].to_u64(), m.idx[t * 3 + 1].to_u64(), m.idx[t * 3 + 2].to_u64())
+        if m.at(b).sub(m.at(a)).cross(m.at(c).sub(m.at(a))).dot(m.normal_at(a)) >= 0.0 { out += 1 }
+    }
+    assert out * 100 > m.triangle_count() * 97
+}
+test "a bad recipe says what to change" {
+    assert Recipe { height: 900.0, ..oak() }.problem().contains("height")
+}
+fn test_plan() -> Planting {
+    Planting {
+        kinds: [oak().kind(), fern().kind(), bush().kind()]
+        rules: [
+            Rule { species: [Share { species: 0 }], spacing: 6.0, slope_max: 0.5 }
+            Rule { species: [Share { species: 1, weight: 3.0 }, Share { species: 2 }], spacing: 1.5, near: 0, near_max: 3.0, clear: 1.0 }
+        ]
+        clearings: [Clearing { x: 0.0, z: 0.0, radius: 20.0 }]
+        paths: [Path { points: [(-100.0, 40.0), (100.0, 40.0)], width: 4.0 }]
+    }
+}
+fn test_land() -> geo.Heights { geo.Heights.from_fn(101, 2.0) { x, _ => if x > 60.0 { (x - 60.0) * 2.0 } else { 0.0 } } }
+
+test "planting in steps gives the same plants" {
+    provide { std.tasks.PoolTasks } {
+        let land = test_land()
+        let whole = Scatter.new(test_plan(), land)
+        let p = Planter.new(test_plan(), land)
+        let steps: u64 = 0
+        while !p.step(land) { steps += 1 }
+        let s = move p.finish(land)
+        assert steps > 14
+        assert s.plants.len() == whole.plants.len()
+        for i in 0..s.plants.len() { assert s.plants[i].id == whole.plants[i].id && s.plants[i].pos == whole.plants[i].pos }
+        assert s.cover == whole.cover
+    }
+}
+test "scattering keeps its rules" {
+    provide { std.tasks.PoolTasks } {
+        let land = test_land()
+        let s = Scatter.new(test_plan(), land)
+        assert s.plan.problem(land) == ""
+        let oaks: u64 = 0
+        for p in s.plants {
+            assert (p.pos.x).hypot(p.pos.z) >= 20.0 && (p.pos.z - 40.0).abs() >= 2.5 && p.pos.x < 63.0
+            if p.species == 0 { oaks += 1 }
+            let close = s.near(p.pos.x, p.pos.z, 5.99)
+            let same: u64 = 0
+            let host = false
+            for i in close {
+                let q = s.plants[i.to_u64()]
+                if q.id >> 28 == 0 && p.id >> 28 == 0 { same += 1 }
+                if q.species == 0 && q.pos.distance(p.pos) <= 3.0 { host = true }
+            }
+            if p.species == 0 { assert same == 1 } else { assert host }
+        }
+        // Blue noise packs 0.5 to 0.7 plants per square of its spacing.
+        let area: f32 = 160.0 * 200.0 - 1257.0 - 1000.0
+        let rate = oaks.to_f32() * 36.0 / area
+        assert rate > 0.5 && rate < 0.85
+    }
+}
+test "plants ask for damp ground, thin out with height and keep to their circle" {
+    provide { std.tasks.PoolTasks } {
+        let land = geo.Heights.from_fn(101, 2.0) { x, _ => x * 0.2 + 20.0 }
+        let plan = Planting { kinds: [bush().kind()], rules: [Rule { species: [Share { species: 0 }], spacing: 2.0, damp_min: 0.5, damp_max: 0.9 }], damp: [if i % 101 < 50 { 0.7 } else { 1.2 } for i in 0..101u64 * 101] }
+        let s = Scatter.new(plan.clone(), land)
+        assert s.plants.len() > 300
+        for p in s.plants { assert p.pos.x < 1.5 }
+        plan.damp = []
+        plan.rules[0].only = [Clearing { x: 30.0, z: -20.0, radius: 15.0 }]
+        let t = Scatter.new(plan.clone(), land)
+        assert t.plants.len() > 50
+        for p in t.plants { assert (p.pos.x - 30.0).hypot(p.pos.z + 20.0) < 15.0 }
+        // The rule ends at 40 m and fades over the 20 m below it.
+        plan.rules[0].only = []
+        plan.rules[0].height_max = 40.0
+        plan.rules[0].fade = 20.0
+        let (low, high): (u32, u32) = (0, 0)
+        for p in Scatter.new(plan.clone(), land).plants {
+            if p.pos.y > 21.0 && p.pos.y < 25.0 { low += 1 }
+            if p.pos.y > 35.0 { high += 1 }
+        }
+        assert high > 0 && low > high * 2
+        plan.damp = [0.5]
+        assert plan.problem(land).contains("damp")
+    }
+}
+test "plants keep their ids, and brushes add and remove them" {
+    provide { std.tasks.PoolTasks } {
+        let land = test_land()
+        let s = Scatter.new(test_plan(), land)
+        let t = Scatter.new(test_plan(), land)
+        assert s.plants.len() == t.plants.len()
+        for i in 0..s.plants.len() { assert s.plants[i].id == t.plants[i].id && s.plants[i].pos == t.plants[i].pos }
+        let id = s.plants[5].id
+        assert (s.find(id) ?? 0) == 5 && s.remove(id) && !s.remove(id) && s.find(id).is_none()
+        let shaded = s.cover_at(-50.0, -50.0)
+        assert s.erase(-50.0, -50.0, 15.0) > 10 && s.near(-50.0, -50.0, 15.0).len() == 0
+        assert s.cover_at(-50.0, -50.0) < shaded * 0.3
+        assert s.paint(land, 0, -50.0, -50.0, 15.0, 1.0) > 5 && s.cover_at(-50.0, -50.0) > shaded * 0.5
+        let oaks = s.trunks(-50.0, -50.0, 15.0)
+        assert oaks.len() > 5
+        for a in oaks { for b in oaks { assert a.id == b.id || a.a.distance(b.a) >= 5.9 } }
+        let mine = s.add(0, math.Vec3.new(0.0, 0.0, 0.0), 0.0, 1.0)
+        assert s.trunks(0.0, 0.0, 1.0).len() == 1 && s.remove(mine) && s.trunks(0.0, 0.0, 1.0).len() == 0
+        assert s.cover_at(-60.0, 0.0) > 0.4 && s.cover_at(0.0, 0.0) < 0.2
+    }
+}
+test "plants that come and go leave nothing behind" {
+    provide { std.tasks.PoolTasks } {
+        let land = test_land()
+        let s = Scatter.new(test_plan(), land)
+        let _ = s.erase(-50.0, -50.0, 15.0)
+        let _ = s.paint(land, 0, -50.0, -50.0, 15.0, 1.0)
+        s.tidy()
+        let n = s.plants.len()
+        let far = s.plants[n / 2]
+        for k in 0..500u32 {
+            let one = s.add(0, math.Vec3.new(k.to_f32() * 0.1, 0.0, 3.0), 0.0, 1.0)
+            assert s.erase(-50.0, -50.0, 15.0) > 5 && s.paint(land, 0, -50.0, -50.0, 15.0, 1.0) > 5
+            assert s.remove(one)
+            if k % 20 == 0 { s.tidy() }
+        }
+        s.tidy()
+        assert s.plants.len() == n
+        for p in s.plants { assert p.scale > 0.0 }
+        // Ids still lead to their plants after the move.
+        for i in 0..n { assert s.find(s.plants[i].id) == .Some(i) }
+        assert s.plants[s.find(far.id) ?? 0].pos == far.pos
+    }
+}
+test "a bad plan says what to change" {
+    let p = test_plan()
+    p.rules[1].near = 1
+    assert p.problem(test_land()).contains("earlier")
+}
+
+test "a bark of one's own replaces the painted one and nothing else" {
+    let mine = blank()
+    let r = bush()
+    let (a, b) = (grow(r), grow_in(r, .Some((mine.0.clone(), mine.1.clone()))))
+    assert b.textures[0].pixels == mine.0.pixels && b.textures[1].pixels == mine.1.pixels && a.textures[0].pixels != mine.0.pixels
+    assert a.textures[2].pixels == b.textures[2].pixels && a.lods[0].parts[1].pos == b.lods[0].parts[1].pos
+}
+test "every picture of a plant has the size that was asked for, bark or no bark" {
+    for r in [bush(), fern(), flowers()] {
+        for t in grow_at(r, PICTURE * 2, .None).textures { assert t.w == PICTURE * 2 && t.h == PICTURE * 2 && t.pixels.len() == (t.w * t.h).to_u64() * 4 }
+    }
+}

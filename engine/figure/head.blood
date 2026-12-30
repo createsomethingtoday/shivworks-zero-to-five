@@ -1,0 +1,31 @@
+/// Fits things to heads of every shape. Faces are in face.blood, hair in hair.blood.
+namespace cast
+
+/// From the painted head to this one: the height of the skull over the brows, the length of the jaw, and children's faces, which are shorter and rounder below the eyes.
+/// Whatever lies on the head goes through it: `head_at().add(b.soft(p).scale(b.head))`.
+fn Body.soft(b: Body, p0: math.Vec3) -> math.Vec3 {
+    let p = if p0.y > 0.105 { v3(p0.x, 0.105 + (p0.y - 0.105) * b.crown, p0.z) } else { p0 }
+    // The lips keep their place under the nose; chin, jaw and the end of the neck move together.
+    if b.long != 1.0 && p.y < MOUTH_Y {
+        let t = std.f32.min(MOUTH_Y - p.y, 0.0585)
+        p.y += (1.0 - b.long) * 1.99 * t * t / (t + 0.020)
+    }
+    if b.baby <= 0.0 { return p }
+    let low = std.f32.max(0.066 - p.y, 0.0)
+    let round = 0.0060 * b.baby * bell(p.y - 0.036, 0.024) * anim.smooth(0.05, -0.02, p.z)
+    v3(p.x + std.f32.copysign(anim.smooth(0.02, 0.055, p.x.abs()) * round, p.x), p.y + low * 0.26 * b.baby, p.z)
+}
+/// Which of the face joints a point of a painted head follows, and what lies on a head. The skin of the others has `Body.face_bones`.
+fn Body.head_bones(b: Body, p: math.Vec3) -> Bones {
+    let front = anim.smooth(-0.02, -0.055, p.z)
+    let my = p.y - MOUTH_Y - 3.2 * p.x * p.x
+    let ax = p.x.abs()
+    let r = Bones.one(b.j(J_HEAD))
+    // The lip line is where the jaw's share jumps, so the mouth opens there.
+    let jaw = if my < -0.0004 { anim.smooth(0.030, 0.021, ax) * 0.95 + 0.6 * anim.smooth(0.021, 0.030, ax) * anim.smooth(-0.002, -0.022, my) } else { 0.0 }
+    r = r.mix(Bones.one(b.j(J_JAW)), jaw * anim.smooth(0.03, -0.03, p.z))
+    let s: u64 = if p.x < 0.0 { 0 } else { 1 }
+    r = r.mix(Bones.one(b.j(J_LIP + s)), 0.85 * front * bell(ax - 0.024, 0.013) * bell(my, 0.014))
+    r = r.mix(Bones.one(b.j(J_LIP_UP)), if my > -0.0004 { 0.8 * front * bell(p.x, 0.013) * bell(my - 0.004, 0.007) } else { 0.0 })
+    r.mix(Bones.one(b.j(J_BROW + s)), 0.45 * front * bell(ax - 0.030, 0.020) * bell(p.y - 0.115, 0.010))
+}

@@ -1,0 +1,67 @@
+/// The motion and the rules run on the same 60 Hz clock. "grounded" locks
+/// locomotion from loss of balance until both feet have regained support.
+namespace shivworks
+
+@derive(Copy)
+pub struct PlayerMotion {
+    /// Fraction of the 1.64 m to 0.46 m change in eye height.
+    pub low: f32 = 0.0
+    pub falling: bool = false
+    pub rising: bool = false
+    /// Supplied by the physical capsule when it cannot fully expand.
+    pub blocked: bool = false
+    elapsed: f32 = 0.0
+    landing: Region = .LeftLeg
+}
+
+pub fn PlayerMotion.busy(m: PlayerMotion) -> bool { m.falling || m.rising }
+
+priv fn advance_motion(mut r: Rules, mut ev: FrameEvents) {
+    if r.motion.falling {
+        let descent: f32 = 1.64 - 0.46
+        let gravity: f32 = 9.81
+        r.motion.elapsed += DT
+        r.motion.low = (0.5 * gravity * r.motion.elapsed * r.motion.elapsed / descent).min(1.0)
+        if r.motion.low < 1.0 { return }
+
+        // Only a tuned fraction of the floor impulse reaches one leg.
+        // The game models the vertical travel separately from capsule motion.
+        let speed = (2.0 * gravity * descent).sqrt()
+        let impulse = math.Vec3.new(0.0, -r.body.kg * speed * 0.15, 0.0)
+        let _ = r.body.receive(r.motion.landing, impulse, 0.009)
+        r.motion = PlayerMotion { low: 1.0 }
+        ev.landed = true
+        r.alert = "ON THE GROUND · G to make space, X to stand"
+        r.alert_t = 2.4
+    } else if r.motion.rising {
+        let next = (r.motion.elapsed + DT * r.body.mobility() / 0.70).min(1.0)
+        let low = 1.0 - next * next * (3.0 - 2.0 * next)
+        if r.motion.blocked && low <= 0.15 {
+            // Freeze the clock as well as the pose. Waiting under a low
+            // ceiling must not cause a one-frame pop when it clears.
+            r.motion.low = r.motion.low.min(0.15)
+            r.alert = "STANDUP PAUSED · No room overhead"
+            r.alert_t = 0.25
+            return
+        }
+        r.motion.elapsed = next
+        r.motion.low = low
+        if next < 1.0 { return }
+
+        r.motion = PlayerMotion {}
+        r.grounded = false
+        r.posture = .Fence
+        r.balance = 84.0
+        r.metrics.stood_up = true
+        ev.standup = true
+        r.alert = "BACK ON YOUR FEET · Movement restored"
+        r.alert_t = 1.8
+        for i in 0..r.contacts.len() {
+            r.contacts[i].last_line = ""
+            r.contacts[i].line_timer = 0.0
+        }
+        r.log.push("Technical standup completed")
+    }
+}
+
+pub fn PlayerMotion.eye_height(m: PlayerMotion) -> f32 { 1.64 - 1.18 * m.low }

@@ -1,0 +1,13 @@
+/// `show_endless`: a land without an end to walk through, and the measuring walk of `worlds.Endless`.
+Package {
+    name: "show_endless"
+    entry: "show_endless.main"
+    caps: [.Scheduler, .Fs]
+    deps: [
+        Dep { name: "kit", caps: [.Scheduler] }, Dep { name: "worlds", caps: [.Scheduler] }, Dep { name: "seed" }, Dep { name: "par", caps: [.Scheduler] }, Dep { name: "nav", caps: [.Scheduler] }, Dep { name: "phys", caps: [.Scheduler] }
+        Dep { name: "anim", caps: [.Scheduler] }, Dep { name: "cast", caps: [.Scheduler] }
+        Dep { name: "foliage", caps: [.Scheduler] }, Dep { name: "model", caps: [.Scheduler] }, Dep { name: "app" }, Dep { name: "geo" }, Dep { name: "gfx" }, Dep { name: "sky" }
+        Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bones_start", "bones_frame"] }
+}

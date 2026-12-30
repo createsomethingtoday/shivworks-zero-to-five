@@ -1,0 +1,298 @@
+/// A town by the sea, as a set to use, to read and to change: masonry, lanes, houses of three kins, three landmarks.
+namespace pieces
+
+pub const HARBOUR: str = """
+// A town on a hill by the sea: masonry, lanes with low walls, houses of three kins, roofs that go on from column to column.
+pieces harbour cell=5 high=3 levels=8
+
+side path open
+side door open meets=path
+side edge                       // a low wall
+side wall
+side home
+side flank                      // of a stair
+side head meets=wall            // the high end of a stair, under its landing
+side ridge joins
+side eave
+
+pick shape
+  4 hill
+  3 ridge
+  3 twins
+  3 crater
+  2 slope
+pick roofs
+  4 clay
+  3 slate
+  2 straw
+  2 copper
+pick walls
+  3 pale
+  3 bright
+  2 white
+pick mark
+  3 belfry
+  2 dome
+  2 beacon
+
+paint tiles #c2593a,#a9482f,#b96a45,#cf7650 if=clay
+paint tiles #6f7f92,#5d6b7c,#7d8a94,#8a7f86 if=slate
+paint tiles #cfae6a,#bd9a58,#d8bd84 if=straw
+paint tiles #7fae98,#6f9f8e,#93b59d,#b5674a if=copper
+paint plaster #eadfc6,#e4d3b0,#efe6d6,#dcc9ab if=pale
+paint plaster #e8b45c,#d98068,#8fb3c4,#e6d08a,#b9c98f,#dba0a0 if=bright
+paint plaster #f3f0e8,#ebe8e2,#f6f2ea if=white
+paint doors #7a2f22,#2f5a6b,#3f6b45,#8a6a2a,#5a3a5e
+paint stone1 #b7ab95,#a79c8c,#bcae90 per=quarter
+
+look
+  style mat=stone soft=0 detail=0.6 seed=3
+  material stone1 = stone color=#e6e2da
+  material flags = stone color=#c2b59c
+  material plaster = plaster color=#f4f1ea
+  material beam = oak color=#5a3b24
+  material tiles = brick color=#eeeae4
+  material pane = darkglass
+  material doors = oak color=#e0d8cc
+  material leaf1 = moss color=#5f7f34
+  shape rail
+    a: box (5,0.75,0.3) at=(0,0.495,-2.35) stone1 bevel=0
+  shape half
+    h: hull [(-2.5,0,-2.5),(2.5,0,-2.5),(0,2.3,-2.5),(0,2.3,0),(2.5,0,2.5),(-2.5,0,2.5)] tiles
+  shape slab
+    s: box (5,0.12,5) at=(0,0.06,0) flags bevel=0
+  shape window w=0.9 h=1.1
+    f: box (w+0.2,h+0.2,0.1) beam bevel=0
+    g: box (w,h,0.16) pane bevel=0
+  shape tree s=1
+    t: cylinder 0.12*s 1.3*s at=(0,0.65*s,0) beam
+    c: ball (1.0*s,1.25*s,1.0*s) at=(0,2.0*s,0) leaf1 noise=(0.2,0.5,4)
+
+piece rock for=base all=wall on=ground,rock top=rock weight=4
+  m: box (5,3,5) at=(0,1.5,0) stone1 bevel=0
+
+piece end for=way front=path rest=edge on=ground,rock
+  s: slab
+  a: rail rot=(0,-90,0)
+  b: rail rot=(0,180,0)
+  c: rail rot=(0,90,0)
+piece lane for=way front=path back=path rest=edge on=ground,rock
+  s: slab
+  a: rail rot=(0,-90,0)
+  b: rail rot=(0,90,0)
+piece corner for=way front=path right=path rest=edge on=ground,rock
+  s: slab
+  a: rail rot=(0,180,0)
+  b: rail rot=(0,90,0)
+piece side for=way front=path right=path back=path left=edge on=ground,rock
+  s: slab
+  b: rail rot=(0,90,0)
+piece open for=way all=path on=ground,rock
+  s: slab
+piece well for=square all=path on=ground,rock
+  s: slab
+  w: tube 0.7 0.5 0.8 at=(0,0.5,0) stone1
+  ring i 2 r=0.6
+    o: box (0.12,2.6,0.12) at=(0,1.4,0) beam
+  k: hull [(-1,2.6,-0.8),(1,2.6,-0.8),(1,2.6,0.8),(-1,2.6,0.8),(-1,3.0,0),(1,3.0,0)] tiles
+piece plane for=square all=path on=ground,rock weight=0.7
+  s: slab
+  r: tube 0.8 0.6 0.5 at=(0,0.3,0) stone1
+  t: tree s=1.25
+piece garden for=garden front=path rest=edge on=ground,rock
+  s: box (5,0.12,5) at=(0,0.06,0) leaf1 bevel=0
+  p: box (1.4,0.06,2.6) at=(0,0.14,-1.2) flags bevel=0
+  a: rail rot=(0,-90,0)
+  b: rail rot=(0,180,0)
+  c: rail rot=(0,90,0)
+  t: tree at=(1,0.1,1) s=1
+  u: tree at=(-1.2,0.1,0.9) s=0.6
+piece beds for=garden front=path rest=edge on=ground,rock
+  s: slab
+  a: rail rot=(0,-90,0)
+  b: rail rot=(0,180,0)
+  c: rail rot=(0,90,0)
+  repeat i 3
+    b: box (0.8,0.35,3) at=(i*1.35-1.35,0.25,0.6) leaf1 bevel=0
+piece meadow for=wild all=edge on=ground,rock
+  m: box (5,0.5,5) at=(0,0.25,0) leaf1 noise=(0.25,1.4) subdiv=2
+  t: tree at=(0.8,0.3,0.6) s=1.3
+  u: tree at=(-1.1,0.3,-0.9) s=0.9
+piece crag for=wild all=edge on=ground,rock weight=0.6
+  m: box (5,0.3,5) at=(0,0.15,0) leaf1 bevel=0
+  a: rock 1.5 at=(0.5,0.6,0.3) stone1
+  b: rock 0.8 at=(-1.3,0.4,-1) stone1
+
+piece stair for=stair tall=2 front=path back=head rest=flank up.back=path on=ground,rock
+  repeat i 20
+    s: box (4.7,0.15*(i+1)+0.12,0.25) at=(0,0.075*(i+1)+0.06,-2.375+i*0.25) flags bevel=0
+  mirror x
+    q: hull [(2.2,0,-2.5),(2.5,0,-2.5),(2.2,1.0,-2.5),(2.5,1.0,-2.5),(2.2,0,2.5),(2.5,0,2.5),(2.2,3.87,2.5),(2.5,3.87,2.5)] stone1
+piece bridge for=bridge front=path back=path rest=air on=air
+  d: box (3.4,1.1,5) at=(0,-0.43,0) stone1 bevel=0
+  cut d: cylinder 2.7 from=(-2,-3.05,0) to=(2,-3.05,0)
+  f: box (2.9,0.1,5) at=(0,0.09,0) flags bevel=0
+  mirror x
+    q: box (0.3,0.75,5) at=(1.55,0.45,0) stone1 bevel=0
+piece passage for=passage front=path back=path rest=wall on=ground,rock top=rock
+  m: box (5,3,5) at=(0,1.5,0) stone1 bevel=0
+  cut m: box (2.8,1.5,5.2) at=(0,0.75,0)
+  cut m: cylinder 1.4 from=(0,1.45,-2.6) to=(0,1.45,2.6)
+  s: box (2.9,0.12,5) at=(0,0.06,0) flags bevel=0
+
+// Timber: beams at the corners, small windows.
+piece timber for=house kin=timber all=home on=ground,rock,house top=house weight=2
+  b: box (4.96,3,4.96) at=(0,1.5,0) plaster bevel=0
+  ring i 4
+    p: box (0.2,3,0.2) at=(2.41,1.5,2.41) beam bevel=0
+    t: box (0.1,0.16,4.9) at=(2.49,2.92,0) beam bevel=0
+    u: box (0.1,0.16,4.9) at=(2.49,0.08,0) beam bevel=0
+    repeat j 2
+      w: window at=(2.47,1.65,j*2-1) rot=(0,90,0)
+piece braced for=house kin=timber all=home on=ground,rock,house top=house weight=0.8
+  b: box (4.96,3,4.96) at=(0,1.5,0) plaster bevel=0
+  ring i 4
+    p: box (0.2,3,0.2) at=(2.41,1.5,2.41) beam bevel=0
+    t: box (0.1,0.16,4.9) at=(2.49,2.92,0) beam bevel=0
+    x: box (0.1,0.16,5.2) at=(2.48,1.5,0) rot=(31,0,0) beam bevel=0
+    y: box (0.1,0.16,5.2) at=(2.48,1.5,0) rot=(-31,0,0) beam bevel=0
+piece inn for=house kin=timber front=door rest=home on=ground,rock,house top=house
+  b: box (4.96,3,4.96) at=(0,1.5,0) plaster bevel=0
+  ring i 4
+    p: box (0.2,3,0.2) at=(2.41,1.5,2.41) beam bevel=0
+    t: box (0.1,0.16,4.9) at=(2.49,2.92,0) beam bevel=0
+  d: box (1.4,2.35,0.14) at=(0,1.2,-2.48) beam bevel=0
+  e: box (1.1,2.05,0.2) at=(0,1.12,-2.48) doors bevel=0
+  mirror x
+    v: window at=(1.6,1.65,-2.47) w=0.7
+    w: window at=(2.47,1.65,0) rot=(0,90,0)
+  z: window at=(0,1.65,2.47)
+// Stone below, tall windows with shutters.
+piece shutters for=house kin=stucco all=home on=ground,rock,house top=house weight=2
+  b: box (4.96,3,4.96) at=(0,1.5,0) plaster bevel=0
+  ring i 4
+    c: box (0.14,0.2,5.02) at=(2.5,2.9,0) stone1 bevel=0
+    repeat j 2
+      w: window at=(2.46,1.6,j*2.2-1.1) rot=(0,90,0) w=0.75 h=1.5
+      s: box (0.08,1.5,0.4) at=(2.52,1.6,j*2.2-1.1+0.66) doors bevel=0
+      r: box (0.08,1.5,0.4) at=(2.52,1.6,j*2.2-1.1-0.66) doors bevel=0
+piece balcony for=house kin=stucco all=home on=rock,house top=house weight=0.6
+  b: box (4.96,3,4.96) at=(0,1.5,0) plaster bevel=0
+  ring i 4
+    c: box (0.14,0.2,5.02) at=(2.5,2.9,0) stone1 bevel=0
+    w: window at=(2.46,1.35,0) rot=(0,90,0) w=1.1 h=2.0
+    l: box (0.3,0.12,1.9) at=(2.6,0.3,0) stone1 bevel=0
+    r: box (0.05,0.7,1.9) at=(2.74,0.7,0) beam bevel=0
+piece porch for=house kin=stucco front=door rest=home on=ground,rock,house top=house
+  b: box (4.96,3,4.96) at=(0,1.5,0) plaster bevel=0
+  ring i 4
+    c: box (0.14,0.2,5.02) at=(2.5,2.9,0) stone1 bevel=0
+  d: box (1.7,2.6,0.12) at=(0,1.3,-2.49) stone1 bevel=0
+  e: box (1.2,2.1,0.2) at=(0,1.12,-2.48) doors bevel=0
+  mirror x
+    v: window at=(1.65,1.6,-2.46) w=0.65 h=1.3
+    w: window at=(2.46,1.6,0) rot=(0,90,0) w=0.75 h=1.5
+  z: window at=(0,1.6,2.46) w=0.75 h=1.5
+// Rough stone with narrow slits.
+piece keep for=house kin=stone all=home on=ground,rock,house top=house
+  b: box (4.98,3,4.98) at=(0,1.5,0) stone1 bevel=0
+  ring i 4
+    w: window at=(2.46,1.7,0) rot=(0,90,0) w=0.5 h=1.2
+    c: box (0.12,0.25,5.0) at=(2.5,0.12,0) flags bevel=0
+piece gate for=house kin=stone front=door rest=home on=ground,rock,house top=house
+  b: box (4.98,3,4.98) at=(0,1.5,0) stone1 bevel=0
+  d: box (1.7,2.5,0.12) at=(0,1.25,-2.49) flags bevel=0
+  e: box (1.2,2.0,0.2) at=(0,1.07,-2.48) doors bevel=0
+  mirror x
+    w: window at=(2.46,1.7,0) rot=(0,90,0) w=0.5 h=1.2
+  z: window at=(0,1.7,2.46) w=0.5 h=1.2
+
+piece hip for=cap all=eave on=house
+  h: hull [(-2.65,0,-2.65),(2.65,0,-2.65),(0,2.4,0),(2.65,0,2.65),(-2.65,0,2.65)] tiles
+piece spire for=cap tall=2 all=eave on=house weight=0.3
+  k: hull [(-2.6,0,-2.6),(2.6,0,-2.6),(2.6,0,2.6),(-2.6,0,2.6),(0,5.4,0)] tiles
+piece terrace for=cap kin=stone all=eave on=house
+  f: box (5,0.2,5) at=(0,0.1,0) flags bevel=0
+  ring i 4
+    r: box (0.35,0.8,5.1) at=(2.4,0.4,0) stone1 bevel=0
+    repeat j 3
+      z: box (0.37,0.5,0.9) at=(2.4,1.0,j*1.8-1.8) stone1 bevel=0
+piece altana for=cap kin=stucco all=eave on=house weight=0.5
+  f: box (5,0.2,5) at=(0,0.1,0) flags bevel=0
+  ring i 4
+    r: box (0.2,0.7,5.0) at=(2.4,0.4,0) plaster bevel=0
+    p: box (0.2,2.2,0.2) at=(1.9,1.2,1.9) beam bevel=0
+  c: hull [(-2.2,2.3,-2.2),(2.2,2.3,-2.2),(2.2,2.3,2.2),(-2.2,2.3,2.2),(0,2.9,0)] tiles
+piece gable for=cap front=ridge rest=eave on=house
+  a: half
+piece ridge for=cap front=ridge back=ridge rest=eave on=house
+  a: half
+  b: half rot=(0,180,0)
+piece bend for=cap front=ridge right=ridge rest=eave on=house
+  a: half
+  b: half rot=(0,-90,0)
+piece tee for=cap front=ridge right=ridge back=ridge left=eave on=house
+  a: half
+  b: half rot=(0,-90,0)
+  c: half rot=(0,180,0)
+piece cross for=cap all=ridge on=house
+  ring i 4
+    a: half
+
+piece belfry for=landmark tall=4 front=door rest=home on=ground,rock if=belfry
+  b: box (4.4,7.4,4.4) at=(0,3.7,0) stone1 bevel=0
+  ring i 4
+    e: box (0.5,7.6,0.5) at=(2.1,3.8,2.1) flags bevel=0
+    w: window at=(2.2,4.4,0) rot=(0,90,0) w=0.6 h=1.6
+    o: box (0.2,1.8,1.6) at=(2.18,6.1,0) pane bevel=0
+  c: box (5,0.3,5) at=(0,7.5,0) flags bevel=0
+  s: hull [(-2.4,7.6,-2.4),(2.4,7.6,-2.4),(2.4,7.6,2.4),(-2.4,7.6,2.4),(0,12.6,0)] tiles
+  d: box (1.7,2.7,0.2) at=(0,1.35,-2.25) flags bevel=0
+  f: box (1.3,2.3,0.3) at=(0,1.17,-2.25) doors bevel=0
+  g: box (0.12,1.6,0.12) at=(0,13.2,0) beam bevel=0
+  h: box (0.9,0.12,0.12) at=(0,13.4,0) beam bevel=0
+piece dome for=landmark tall=3 front=door rest=home on=ground,rock if=dome
+  b: box (4.9,4.4,4.9) at=(0,2.2,0) plaster bevel=0
+  c: box (5.1,0.3,5.1) at=(0,4.4,0) stone1 bevel=0
+  style detail=1.2
+  t: cylinder 2.0 1.2 at=(0,5.1,0) plaster
+  o: ball (2.1,2.1,2.1) at=(0,5.7,0) tiles
+  l: cylinder 0.35 1.1 at=(0,8.0,0) plaster
+  k: cone 0.5 0.7 at=(0,8.8,0) tiles
+  ring i 4
+    w: window at=(2.45,2.9,0) rot=(0,90,0) w=0.8 h=1.8
+  d: box (1.9,2.7,0.2) at=(0,1.35,-2.45) stone1 bevel=0
+  f: box (1.4,2.3,0.3) at=(0,1.17,-2.45) doors bevel=0
+piece beacon for=landmark tall=4 front=door rest=home on=ground,rock if=beacon
+  style detail=1.2
+  a: box (5,0.4,5) at=(0,0.2,0) flags bevel=0
+  b: cone 2.2 9.0 top=1.5 at=(0,4.5,0) plaster
+  repeat i 2
+    r: cone 2.06-i*0.32 1.3 top=1.96-i*0.32 at=(0,2.6+i*3.4,0) doors
+  g: cylinder 2.0 0.25 at=(0,9.1,0) stone1
+  l: cylinder 1.0 1.5 at=(0,9.9,0) pane
+  k: cone 1.4 1.1 at=(0,11.2,0) tiles
+  d: box (1.7,2.6,0.8) at=(0,1.3,-1.9) stone1 bevel=0
+  f: box (1.2,2.2,0.9) at=(0,1.12,-1.95) doors bevel=0
+
+plan
+  grid loose rings=5
+  land hill high=3..4 if=hill
+  land ridge high=3..4 if=ridge
+  land twins high=3..4 if=twins
+  land crater high=2..3 if=crater
+  land slope high=3..4 if=slope
+  way start -> top
+  square 1 size=6..10 at=top
+  square 1..2 size=5..9
+  landmark 1 at=square
+  branch 3..6
+  high 1..2
+  quarters 2..3
+  houses share=0.72 tall=1..3 lot=1..3
+  gardens share=0.7
+  passages share=0.35
+prove top
+prove all ways
+prove landmark
+"""

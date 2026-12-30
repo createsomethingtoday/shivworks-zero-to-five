@@ -1,0 +1,41 @@
+namespace model
+
+fn flaw_of(s: Solid) -> Option<Flaw> {
+    let t = s.clone()
+    t.triangulate()
+    t.flaw(t.tree())
+}
+test "a solid that is folded over is found, and one that touches itself or sinks into itself is not" {
+    let b = box(v3(1.0, 1.0, 1.0), 0.0, 0)
+    assert flaw_of(b) is .None
+    // Two boxes in one solid: apart, with a common wall, and one in the other. Then with the second of them inside out.
+    for q in [(1.5f32, false), (1.0f32, false), (0.6f32, false), (0.6f32, true)] {
+        let s = b.clone()
+        let o = b.clone()
+        o.translate(v3(q.0, 0.3, 0.2))
+        if q.1 { o.flip() }
+        s.append(o)
+        assert flaw_of(s) is .Some(_) == q.1 && s.clear() == (q.0 > 0.6)
+    }
+    // A wall as thick as this comes out on the other side of the middle.
+    let s = b.walls(0.7, math.Vec3.ZERO)
+    let .Some(f) = flaw_of(s) else { assert false }
+    assert f.share == 0.0
+    assert flaw_of(b.walls(0.2, math.Vec3.ZERO)) is .None && flaw_of(b.walls(0.2, math.Vec3.Y)) is .None
+    // Inside out.
+    b.flip()
+    assert flaw_of(b) is .Some(_)
+}
+test "check names a part that is folded over, with its line, and leaves small folds and tight bends alone" {
+    provide { std.tasks.PoolTasks } {
+        // The outline crosses itself, so its outer loop runs the other way round.
+        let r = faults_of("a: lathe [(0,0),(0.3,0),(0.8,0.5),(0.8,0.1),(0.2,0.6),(0,0.6)]")
+        assert r.contains("folded over, so that ") && r.contains("`a` (line 1) near (")
+        assert faults_of("style soft=0\na: pipe [(0,0,0),(0,0.5,0),(0.1,0,0)] r=0.12 smooth=0") == ""
+        assert faults_of("a: ball (0.15,0.02,0.15) at=(0,0.26,0) noise=(0.008,0.03,3)") == ""
+        // Parts that sink into each other are meant.
+        assert faults_of("a: box 1 at=(0,0.5,0)\nb: box 1 at=(0.6,0.5,0.1)") == ""
+        // Named once.
+        assert faults_of("a: box 1 at=(0,0.5,0) flip=1").lines().len() == 1
+    }
+}

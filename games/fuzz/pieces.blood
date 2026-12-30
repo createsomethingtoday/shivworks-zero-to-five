@@ -1,0 +1,80 @@
+namespace fuzz
+
+// Sets of pieces that players wrote, and towns that somebody saved.
+
+const PIECE_SETS: [str; 2] = ["pieces/set", "pieces/town"]
+/// The smallest set that builds everything, without shapes.
+const BLOCKS_SET: str = """
+pieces blocks cell=4 high=3 levels=6
+side path open
+side joint joins
+pick shape
+  2 hill
+  1 slope
+paint wall #aabbcc,#ffffff if=hill
+look
+  style mat=stone
+piece rock for=base all=air on=ground,rock top=rock
+piece end for=way front=path rest=air on=ground,rock
+piece lane for=way front=path back=path rest=air on=ground,rock
+piece bend for=way front=path right=path rest=air on=ground,rock
+piece fork for=way front=path right=path back=path left=air on=ground,rock
+piece open for=way all=path on=ground,rock
+piece stair for=stair tall=2 front=path rest=air up.back=path on=ground,rock
+piece bridge for=bridge front=path back=path rest=air on=air
+piece arch for=passage front=path back=path rest=air on=ground,rock top=rock
+piece door for=house front=path rest=air on=ground,rock,house top=house
+piece room for=house all=air on=ground,rock,house top=house
+  b: box (4,3,4) at=(0,1.5,0)
+piece roof for=cap all=air on=house
+piece bed for=garden front=path rest=air on=ground,rock
+piece tower for=landmark tall=3 front=path rest=air on=ground,rock
+plan
+  grid loose rings=2
+  land hill high=2 if=hill
+  land slope high=1..2 if=slope
+  way start -> top
+  square 1 size=4..6 at=top
+  landmark 1 at=square
+  branch 1..3
+  high 1
+  quarters 1..2
+  houses share=0.7 tall=1..2 lot=1..3
+  gardens share=0.5
+  passages share=0.3
+prove top
+prove all ways
+"""
+fn piece_samples(name: str) -> (bool, Vec<Vec<u8>>) {
+    if name == "pieces/set" { return (true, of([BLOCKS_SET, BLOCKS_SET.replace("loose rings=2", "square size=6x5"), pieces.STATION])) }
+    let s = pieces.Set.parse(BLOCKS_SET) catch { pieces.Bad { .. } => return (false, []) }
+    let t = s.build(seed.Seed.new(1))
+    let before = t.save(s)
+    for q in 0..t.columns.len() { let _ = t.change(s, q, if q % 3 == 0 { pieces.Wish.Down } else { pieces.Wish.Up }) }
+    (false, [before, t.save(s)])
+}
+/// Builds, changes, saves and loads: whatever the text said, the rules hold and nothing stops.
+fn piece_play(s: pieces.Set, start: pieces.Town) -> str {
+    let t = start.clone()
+    for q in 0..std.num.min(t.columns.len(), 24) {
+        if t.change(s, q, [pieces.Wish.Up, pieces.Wish.Down, pieces.Wish.Way, pieces.Wish.Garden][q % 4]) is .Ok(c) { for p in c.parts { if p >= t.parts() { return "a change names a district that is not there" } } }
+    }
+    let b = t.save(s)
+    let u = s.load(b) catch { pieces.Bad { text } => return "a town that was built cannot be loaded: $text" }
+    if u.save(s) != b { "a loaded town saves other bytes" } else { "" }
+}
+fn piece_call(name: str, b: [u8]) -> str {
+    if name == "pieces/town" {
+        let s = pieces.Set.parse(BLOCKS_SET) catch { pieces.Bad { text } => return text }
+        let t = s.load(b) catch { pieces.Bad { text } => return told(text) }
+        if t.faults(s) > 0 { return "a loaded town breaks the rules" }
+        return piece_play(s, t)
+    }
+    let s = pieces.Set.parse(std.text.from_utf8_lossy(b)) catch { pieces.Bad { text } => return told(text) }
+    let sound = !s.check().any { f => f.hard }
+    let t = s.build(seed.Seed.new(7))
+    if sound && !t.ok { return "the check found no fault, and still no town was built: ${t.why}" }
+    if !t.ok { return "" }
+    if t.faults(s) > 0 { return "a town that calls itself sound breaks the rules" }
+    piece_play(s, t)
+}

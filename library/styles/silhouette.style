@@ -1,0 +1,15 @@
+style silhouette version=1
+about Black figures before pale mist, without colour: a dark film with its grain and its dark corners.
+for 3d
+needs shader
+
+ground=#8a8a8a paper=#e8e8e8 ink=#000000 main=#101010 second=#404040 accent=#ffffff light=#ffffff dark=#000000
+normals=smooth pattern=0
+
+# in a running game
+own clear=6 0 200 metres before the mist begins
+own floor=0.35 0 1 how pale the ground is, on which figures stand
+own blur=1 0 3 how soft the picture is
+own film=1 0 2 how strong the grain of the film is
+own frame=1 0 1.1 how dark the corners are
+game shader=silhouette calm=80 rim=1 nights=0.35 air=1 glow=0.35 light=#f4f4f2

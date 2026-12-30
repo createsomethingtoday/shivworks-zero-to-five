@@ -1,0 +1,115 @@
+namespace gfx
+
+// The shadow maps of the sun and of lamps take 90 MB of a graphics card at the usual sizes. A 2D game never begins a frame of the scene, and most games in the open
+// have no lamp that throws a shadow. So groups hold a texture of one texel until the maps are needed: the sun's from the first `Frame.begin` on, by when the quality
+// has said how large they are to be, and the lamps' from the first view of a lamp, or from above, that is due. `begin` knows both before anything is recorded, so
+// the first picture has them. A game without a sun says so (`Frame.sun_casts`) and never has the first.
+
+fn shadow_layers(size: u32, layers: u32) -> rhi.Texture needs { rhi.Host } {
+    rhi.texture(rhi.TextureDesc { w: size, h: size, layers, format: DEPTH, usage: rhi.TEX_RENDER | rhi.TEX_BIND })
+}
+fn layer_views(t: rhi.Texture, layers: u32) -> Vec<rhi.View> needs { rhi.Host } { [rhi.view(t, rhi.ViewDesc { dim: .D2, layer: i, layers: 1 }) for i in 0..layers] }
+/// Puts views of `t` in the place of those from `first` on, and gives those back.
+fn Frame.look_into(mut f: Frame, t: rhi.Texture, first: u64, layers: u32) needs { rhi.Host } {
+    let views = layer_views(t, layers)
+    for i in 0..views.len() {
+        rhi.destroy_view(f.shadow_views[first + i])
+        f.shadow_views[first + i] = views[i]
+    }
+}
+/// Makes the sun's maps, or makes them anew, `shadow_size` texels wide.
+fn Frame.make_sun(mut f: Frame) needs { rhi.Host } {
+    let old = f.shadow
+    f.shadow = shadow_layers(f.shadow_size, CASCADES)
+    f.look_into(f.shadow, 0, CASCADES)
+    f.cascades = Vec.filled(CASCADES.to_u64(), Cascade {})
+    rhi.destroy_group(f.lean)
+    f.lean = lean_of(f.lean_layout, f.uni, f.shadow, f.cmp, f.lights, f.linear)
+    if f.w != 0 { f.regroup() }
+    if old.id != f.no_maps.id { rhi.destroy_texture(old) }
+}
+/// The same for lamps and the view from above, `lamp_size` texels wide.
+fn Frame.make_lamps(mut f: Frame) needs { rhi.Host } {
+    let old = f.lamps
+    f.lamps = shadow_layers(f.lamp_size, LAMP_LAYERS + 1)
+    f.look_into(f.lamps, CASCADES.to_u64(), LAMP_LAYERS + 1)
+    if f.w != 0 { f.regroup() }
+    if old.id != f.no_maps.id { rhi.destroy_texture(old) }
+}
+/// Megabytes that the shadow maps of the frame take on the graphics card now, those of the sun and those of lamps: 0 for maps that nothing has needed yet.
+pub fn Frame.shadow_mb(f: Frame) -> (f32, f32) {
+    let sun: f32 = if f.shadow.id == f.no_maps.id { 0.0 } else { layers_mb(f.shadow_size, CASCADES) }
+    (sun, if f.lamps.id == f.no_maps.id { 0.0 } else { layers_mb(f.lamp_size, LAMP_LAYERS + 1) })
+}
+fn layers_mb(size: u32, layers: u32) -> f32 { size.to_f32() * size.to_f32() * layers.to_f32() * 4.0 / 1048576.0 }
+fn share_of(n: u32, scale: f32) -> u32 { std.num.max((n.to_f32() * scale).round().to_u32(), 1) }
+fn close_to(a: u32, b: u32) -> bool { std.num.max(a, b) - std.num.min(a, b) <= std.num.min(a / 256, 2) }
+/// The size to draw the scene at when `new` is wanted, the last one was `old` and the screen has `full` pixels. When the canvas and the share of it that is drawn change together, rounding
+/// moves the scene by a pixel or two: not worth all its targets anew. A scene as large as the screen has its pixels exactly.
+fn steady_size(new: (u32, u32), old: (u32, u32), full: (u32, u32)) -> (u32, u32) {
+    if new != full && old != full && close_to(new.0, old.0) && close_to(new.1, old.1) { old } else { new }
+}
+
+/// What a shadow map shows: a sum over the words of the pass that drew it and all they stand for, or 0 where something in it may move without them. And the frame that drew it.
+@derive(Copy) struct Shown { sum: u64 = 0, at: u32 = 0 }
+/// A map is drawn again after so many frames though it would show the same, and the maps of a frame not all at once: a draw whose pipeline came late, or a picture that came
+/// after its thing, may be missing in it.
+const MAP_AGE: u32 = 50
+/// Takes those passes out of `c` that would draw into a shadow map what it shows: nothing in its view has moved, come or gone, and light and view are the same. Whoever draws
+/// something says that of it with `rhi.Cmd.still`; one pass with anything else in it is drawn in every frame that it is due.
+fn Frame.rest_maps(mut f: Frame, mut c: rhi.Cmd) {
+    let was = f.shown.clone()
+    // What is due and not in `c` was drawn elsewhere, or not at all.
+    for v in f.due { f.shown[v.to_u64()] = Shown {} }
+    let at = c.judged
+    while at < c.words.len() && !(c.words[at] == 1 && c.words[at + 1] > 0 && c.words[at + 2] == f.ms_color.view().id) {
+        let from = at
+        let view: Option<u64> = if c.words[at] == 1 && c.words[at + 1] == 0 { shadow_layer(f.shadow_views, c.words[at + 2]) } else { .None }
+        while at < c.words.len() && c.words[at] != 12 { at = command_end(c.words, at) }
+        at = std.num.min(at + 1, c.words.len())
+        let .Some(i) = view else { continue }
+        let sum = f.sum_of(c, from, at, i)
+        if sum != 0 && was[i].sum == sum && f.moment - was[i].at < MAP_AGE + (i % 8).to_u32() * 3 {
+            f.shown[i] = was[i]
+            c.cut(from, at)
+            at = from
+        } else { f.shown[i] = Shown { sum, at: f.moment } }
+    }
+    c.judged = c.words.len()
+}
+/// The sum over the shadow pass from word `from` up to `to`, of view `i`: 0 unless all in it is `still`.
+fn Frame.sum_of(f: Frame, c: rhi.Cmd, from: u64, to: u64, i: u64) -> u64 {
+    // It begins as `begin_shadow` does: 8 words for the pass, 5 for the group.
+    let done = from + 13
+    if done >= to || c.words[from + 8] != 3 || c.words[from + 9] != 0 || c.words[from + 10] != f.cast_group.id { return 0 }
+    let sum: u64 = 1
+    for s in c.stills { if s.from == done && s.to < to {
+        done = s.to
+        sum = mixed(sum, s.stamp)
+    } }
+    if done + 1 != to { return 0 }
+    let vp: Vec<f32> = []
+    push_mat(mut vp, f.casts[i].vp)
+    for x in vp { sum = mixed(sum, x.to_bits().to_u64()) }
+    // The timer is no part of the picture.
+    for k in from..to { if k != from + 7 { sum = mixed(sum, c.words[k].to_u64()) } }
+    std.num.max(sum, 1)
+}
+fn shadow_layer(views: [rhi.View], id: u32) -> Option<u64> {
+    for i in 0..views.len() { if views[i].id == id { return .Some(i) } }
+    .None
+}
+
+test "rounding alone does not change the size of the scene, anything more does" {
+    // The canvas of Low and that of Medium, on a screen of 3024 x 1704.
+    assert steady_size((1703, 960), (1704, 960), (2840, 1600)) == (1704, 960)
+    assert steady_size((1702, 962), (1704, 960), (2840, 1600)) == (1704, 960)
+    assert steady_size((1701, 960), (1704, 960), (2840, 1600)) == (1701, 960)
+    assert steady_size((1704, 957), (1704, 960), (2840, 1600)) == (1704, 957)
+    // Every pixel of the screen, or none of the old size.
+    assert steady_size((1703, 960), (1704, 960), (1703, 960)) == (1703, 960)
+    assert steady_size((1703, 960), (1704, 960), (1704, 960)) == (1703, 960)
+    assert steady_size((1703, 960), (0, 0), (2840, 1600)) == (1703, 960)
+    // In a small picture two pixels are much.
+    assert steady_size((126, 126), (128, 128), (256, 256)) == (126, 126)
+}

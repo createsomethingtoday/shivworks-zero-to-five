@@ -1,0 +1,46 @@
+namespace worlds
+
+/// Ground beside a village on which one can walk well: at most 1 m of rise over 6 m to each side.
+fn meadow_near(mut w: Endless) -> math.Vec3 {
+    for k in 0i32..4000 {
+        let (x, z) = ((k % 60 - 30).to_f32() * 13.0, (k / 60 - 30).to_f32() * 13.0)
+        let y = w.spot(x, z).y
+        let good = y > 4.0
+        for (a, b) in [(6.0f32, 0.0f32), (-6.0, 0.0), (0.0, 6.0), (0.0, -6.0)] { if (w.spot(x + a, z + b).y - y).abs() > 1.0 { good = false } }
+        if good { return v3(x, y, z) }
+    }
+    math.Vec3.ZERO
+}
+
+test "whoever stands where a hole is dug or earth is heaped has ground again" {
+    provide { std.tasks.PoolTasks } {
+        for (r, up) in [(3.0f32, 1.8f32), (3.0, -1.0), (6.0, 6.0), (6.0, -6.0), (12.0, 20.0), (4.0, 20.0), (24.0, 20.0), (12.0, -20.0)] {
+            let w = Endless.new(seed.Seed.new(5), sample_rules())
+            let at = meadow_near(mut w)
+            let (share, foot, body, ways, crowd) = (par.Share.whole(), Footing.new(), phys.World.new(), Ways.new(Ways.bake(), 80.0), nav.Crowd.new())
+            w.attend([at], mut share, { => 0.0 })
+            foot.follow(mut w, mut body, [at])
+            let hero = body.character(phys.CharacterDesc { pos: at.add(v3(0.0, 0.4, 0.0)) })
+            let crate = body.add(phys.BodyDesc { shape: body.box(v3(0.6, 0.6, 0.6)), kind: .Dynamic, pos: at.add(v3(1.2, 1.0, 0.0)) })
+            ways.attend(w, at)
+            let foe = crowd.add(ways.mesh, at.add(v3(0.0, 0.0, 1.0)), nav.Body { speed: 5.0 })
+            let lost: u32 = 0
+            for t in 0..480u32 {
+                if t == 60 { w.dig(at.x, at.z, r, up) }
+                w.attend([hero.pos], mut share, { => 0.0 })
+                foot.follow(mut w, mut body, [hero.pos])
+                hero.step(mut body, phys.Walk {})
+                body.step()
+                ways.attend(w, hero.pos)
+                crowd.tick(ways.mesh)
+                if !crowd.spot(foe).found() { lost += 1 }
+            }
+            let (c, q) = (body.position(crate), crowd.pos(foe))
+            // On the ground, not in it and not above it; a hero, a crate that lay there, and one that follows by `nav`.
+            assert hero.grounded && (hero.pos.y - w.height(hero.pos.x, hero.pos.z)).abs() < 0.4
+            assert c.y - w.height(c.x, c.z) > 0.1 && c.y - w.height(c.x, c.z) < 0.9
+            assert crowd.spot(foe).found() && (q.y - w.height(q.x, q.z)).abs() < 0.4 && lost < 90
+            assert foot.rising.is_empty()
+        }
+    }
+}

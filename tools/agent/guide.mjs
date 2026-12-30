@@ -1,0 +1,88 @@
+// Offline guides: one topic, one short page; or a game idea in the maker's own words, one plan. docs/GUIDES.md holds the loops; the README of the package follows.
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { ROOT, Refusal, packages } from './core.mjs'
+import { advice, ideaArg, plan, techniques } from './gameplay.mjs'
+import { answer, brief, speaks } from './idea.mjs'
+
+const SAME = { theme: 'interface', themes: 'interface', menus: 'interface', 'title screen': 'interface', cloak: 'characters', cloaks: 'characters', hat: 'characters', hats: 'characters', golem: 'characters', cel: 'styles', 'cel shading': 'styles', toon: 'styles', plants: 'ground', grass: 'ground', night: 'ground', endless: 'worlds', stack: 'physics', light: 'lighting', lights: 'lighting', shadows: 'lighting', 'baked lighting': 'lighting', mod: 'grafts', mods: 'grafts', graft: 'grafts', organ: 'organs', module: 'organs', modules: 'organs', scene: 'scenes', level: 'levels', 'level text': 'levels', 'random level': 'levels', 'random levels': 'levels', 'level generator': 'levels', roguelike: 'levels', roguelite: 'levels', rogue: 'levels', procedural: 'levels', 'procedural levels': 'levels', procgen: 'levels', 'dungeon crawler': 'levels', platform: 'levels', gen: 'levels', model: 'models', mesh: 'models', material: 'materials', mat: 'materials', texture: 'materials', vfx: 'effects', character: 'characters', cast: 'characters', people: 'characters', npc: 'characters', creature: 'characters', effect: 'effects', particles: 'effects', sound: 'sounds', audio: 'sounds', music: 'sounds', land: 'terrain', town: 'towns', film: 'films', seq: 'films', camera: 'films', ui: 'interface', menu: 'interface', play: 'playing', input: 'playing', playtest: 'playing', profile: 'speed', performance: 'speed', web: 'browser', publish: 'browser', release: 'browser', itch: 'browser', hosting: 'browser', build: 'browser', pack: 'browser', html: 'browser', new: 'start', kit: 'start', 'games in 3d': '3d', 'games in 2d': '2d', sprites: '2d', pixel: '2d', platformer: 'levels', puzzle: 'board', 'board game': 'board', 'first person': 'first', 'third person': 'third', 'top down': 'top', 'side view': 'side', 'tile map': 'tiles', style: 'styles', 'art style': 'styles', 'art styles': 'styles', restyle: 'styles', comic: 'styles', drawing: 'drawings', cards: 'drawings', card: 'drawings', icons: 'drawings', icon: 'drawings', badge: 'drawings', mmo: 'many', multiplayer: 'many', online: 'many', coop: 'many', server: 'many', 'worlds for many': 'many' }
+/// The sections of docs/GUIDES.md: { topic: { packages, about, text } }.
+export function topics() {
+  const out = {}; for (const part of readFileSync(join(ROOT, 'docs/GUIDES.md'), 'utf8').split(/^## /m).slice(1)) { const [head, second, third, ...rest] = part.split('\n'); out[head.trim()] = { packages: second.replace('packages: ', '').split(', '), about: third.replace('about: ', ''), text: rest.join('\n').trim() } } return out
+}
+const readme = p => { const f = ['engine', 'organs'].map(d => join(ROOT, d, p, 'README.md')).find(existsSync); return f ? readFileSync(f, 'utf8').trim() : '' }
+/// Is there a guide of exactly this name: a topic, another word for one, or a package?
+export const hasGuide = name => { const q = name.toLowerCase(); return games.includes(q) || Object.hasOwn(topics(), q) || Object.hasOwn(SAME, q) || packages().some(p => /^(engine|organs)\//.test(p) && p.replace(/^\w+\//, '') === q && readme(q) !== '') }
+/// One recipe of docs/RECIPES.md by its title, in any case.
+export function recipe(title) {
+  const q = title.toLowerCase(), part = readFileSync(join(ROOT, 'docs/RECIPES.md'), 'utf8').split(/^## /m).slice(1).find(t => t.slice(0, t.indexOf('\n')).trim().toLowerCase() === q)
+  return part?.trim()
+}
+// The table of commands imports this file, so it is asked for only when a plan is made.
+async function planned(idea, p) { const { OPS } = await import('./ops.mjs'); return { text: brief(idea) ?? answer(idea, { ops: OPS, feel: p.hits, skip: p.omit, kind: p.kind }).text } }
+export const games = ['third', 'first', 'side', 'top', 'race', 'tiles', 'blocks', 'board']
+/// Those whose page is one whole game, never cut into pages: it is read once and written from.
+export const wholes = ['third', 'first', 'side']
+const kinds = 'A whole running game on one page, all you need to begin: bones guide third (or first, side). A whole game and the ten changes that made it, on one page: ' + games.filter(g => !wholes.includes(g)).join(', ') + '.'
+
+const browser = `tools/bones playtest GAME --quick --keys "Enter, hold W 2s, Space, move 320 180, click, shot finish"
+Real browser input, pictures and console lines with times. In Game.step, g.k.app.log("jump") logs in the same frame. Omit --quick for the build to give away.
+tools/bones playtest --folder DIR --keys "shot title, Enter"
+Uses only the folder with index.html. Exit 1 for page or GPU errors, missing files or outside requests.
+tools/build-web.sh GAME --quick writes build/try/GAME for trials. Use tools/build-web.sh GAME for delivery.
+tools/bones playtest GAME --web compares native and browser states.`
+
+/// Page breaks prefer whole paragraphs. A long table or code block can still
+/// be read to its end. Keep space for the way forward and the CLI newline.
+function page(text, a) {
+  const parts = []
+  while (text.length > 3850) {
+    let i = text.lastIndexOf('\n\n', 3850)
+    if (i < 2200) i = text.lastIndexOf('\n', 3850)
+    if (i < 1) i = 3850
+    parts.push(text.slice(0, i))
+    text = text.slice(i).replace(/^\n+/, '')
+  }
+  parts.push(text)
+  const n = a.page ?? 1
+  if (!Number.isInteger(n) || n < 1 || n > parts.length) throw new Refusal('no such page', 'choose a page from 1 to ' + parts.length)
+  const topic = a.idea !== undefined ? '--idea ' + JSON.stringify(a.idea) : a.topic ?? ''
+  const next = topic.length > 70 ? 'repeat the same command with' : 'bones guide ' + topic
+  return { text: parts[n - 1] + (n < parts.length ? `\n\nNext (${n + 1}/${parts.length}): ${next}${a.short ? ' --short' : ''} --page ${n + 1}` : '') }
+}
+export const guide = {
+  about: 'How to make things, offline: third, first or side gives one page with a whole running game that uses what small 3D games need; another game kind one page with its whole game and the ten changes that made it. A topic gives commands and the next page. A game idea in your own words gives a plan: the starter, the calls for each need, what is missing, the order of work. Without a topic: the list. Package names and titles of recipes work too.',
+  args: { topic: { type: 'string', pos: 0, rest: true, about: 'such as gameplay, lighting, scenes, models, effects, sounds, films, playing, speed, or a package; or a game idea, such as "two pirates look for gold on an island"' }, idea: ideaArg, page: { type: 'number', about: 'which page of a long guide, from 1' }, short: { type: 'boolean', about: 'only the loop or matching names' } },
+  run: async (ctx, a) => { const r = await lookup(a); return r.whole ? { text: r.text } : page(r.text, a) }
+}
+/// The page of a kind that is a game and ten changes, with that game printed after its commands: one reading, and no files to open.
+/// `package.blood`, `start.blood` and the tests are as every new game has them.
+async function withGame(kind, text) {
+  const name = /node skills\/bones\/game\.mjs \w+ (\w+)/.exec(text)?.[1], at = text.indexOf('\n```\n', text.indexOf('```sh')); if (!name || at < 0) return text
+  const { files } = await import('../../skills/bones/game.mjs'), all = files(kind, name), shown = [name + '.blood', 'assets/world.scene'].filter(f => all[f])
+  const game = shown.map(f => `\`${f}\`\n\`\`\`${f.endsWith('.blood') ? 'blood' : 'text'}\n${all[f].trimEnd()}\n\`\`\``).join('\n\n')
+  return `${text.slice(0, at + 5)}\nThe game that the first command writes, whole. What stands below it are ten changes that made it from the plain starter: each shows where such a change goes.\n\n${game}\n${text.slice(at + 5)}`
+}
+async function lookup(a) {
+  if (a.idea !== undefined) {
+    if (a.topic) throw new Refusal('choose a topic or an idea', 'try bones guide --idea "forgiving jumps"')
+    // Words about feel or light alone ask for techniques, not for a whole game.
+    const p = plan(a.idea); return a.short || (p.hits.length || p.omit.length) && !p.kind && !speaks(a.idea) ? { text: advice(p, a.short) } : planned(a.idea, p)
+  }
+  const all = topics(), names = packages().filter(p => /^(engine|organs)\//.test(p)).map(p => p.replace(/^\w+\//, '')); if (!a.topic) return { text: kinds + '\ntopics\n' + Object.entries(all).map(([k, t]) => `  ${k}: ${t.about}`).join('\n') + '\npackages\n' + names.join(', ') + '\nor a game idea in your own words, for a plan: bones guide "two pirates look for gold on an island"' }
+  const q = a.topic.trim().toLowerCase(), key = Object.hasOwn(all, q) ? q : SAME[q], t = all[key]
+  const game = SAME[q] ?? q
+  if (games.includes(game)) { const text = readFileSync(join(ROOT, 'skills/bones/references', game + '.md'), 'utf8').trim(); return { text: wholes.includes(game) ? text : await withGame(game, text), whole: true } }
+  if (q === 'package blocks') return { text: readme('blocks') }
+  if (key === 'gameplay') return { text: t.text + '\n\n' + advice({ hits: techniques(), omit: [] }, a.short) }
+  if (t) {
+    const next = ['start', '3d', '2d'].includes(key) ? kinds : ''
+    return { text: [key, key === 'browser' && browser, t.text, next, ...(a.short ? [] : t.packages.map(readme))].filter(Boolean).join('\n\n') }
+  }
+  if (names.includes(q) && readme(q)) return { text: readme(q) }
+  const one = techniques().find(t => t.name.toLowerCase() === q); if (one) return { text: advice({ hits: [one], omit: [] }) }
+  const how = recipe(q); if (how) return { text: how }
+  if (q && speaks(q)) { const p = plan(a.topic); return a.short ? { text: advice(p, true) } : planned(a.topic, p) }
+  if (q.split(/\s+/).length > 2) throw new Refusal(`none of these words says what the game needs: "${a.topic.slice(0, 80)}"`, `say in English who the player is, what the player does, and from where it is seen; or look for words with: bones docs ${a.topic.slice(0, 80)}; or pick a topic: ${Object.keys(all).join(', ')}`)
+  throw new Refusal(`there is no guide "${a.topic}"`, `pick a topic: ${Object.keys(all).join(', ')}; or a package: ${names.join(', ')}; or search with: bones docs ${a.topic}`)
+}

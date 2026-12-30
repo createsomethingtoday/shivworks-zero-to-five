@@ -1,0 +1,582 @@
+namespace sprite
+
+// Painters of pixel art. Each takes a ramp of colours from dark to light and puts whole pixels of them, so one painter serves four greens and sixty colours. Light comes
+// from the upper left. `seed` gives another one of the same kind.
+
+fn Art.dot(mut a: Art, x: i32, y: i32, c: u32) {
+    if x < 0 || y < 0 || x >= a.w || y >= a.h { return }
+    let i = ((y * a.w + x) * 4).to_u64()
+    a.px[i] = (c >> 16 & 255).to_u8()
+    a.px[i + 1] = (c >> 8 & 255).to_u8()
+    a.px[i + 2] = (c & 255).to_u8()
+    a.px[i + 3] = 255
+}
+fn Art.bar(mut a: Art, x: i32, y: i32, w: i32, h: i32, c: u32) { for j in y..y + h { for i in x..x + w { a.dot(i, j, c) } } }
+/// Whether something is drawn there.
+pub fn Art.full(a: Art, x: i32, y: i32) -> bool { x >= 0 && y >= 0 && x < a.w && y < a.h && a.px[((y * a.w + x) * 4 + 3).to_u64()] > 127 }
+/// The colour there as 0xrrggbb; 0 outside the picture.
+pub fn Art.color_at(a: Art, x: i32, y: i32) -> u32 { if x < 0 || y < 0 || x >= a.w || y >= a.h { 0 } else { a.hex_at(((y * a.w + x) * 4).to_u64()) } }
+/// The same picture with each point `n` times as wide and as high, for `Canvas.add_image` of `ui`, which would blur it otherwise.
+pub fn Art.times(a: Art, n: i32) -> Art {
+    let o = Art.new(a.w * n, a.h * n)
+    for y in 0..o.h { for x in 0..o.w { for k in 0..4i32 { o.px[((y * o.w + x) * 4 + k).to_u64()] = a.px[((y / n * a.w + x / n) * 4 + k).to_u64()] } } }
+    o
+}
+/// A colour index into a ramp for a brightness.
+fn lit(ramp: [u32], t: f32) -> u32 { tone(ramp, t.clamp(0.0, 0.999)) }
+/// Smooth noise between lattice points, 0 to 1.
+pub fn soft_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let (i, j) = (x.floor().to_i32(), y.floor().to_i32())
+    let (u, v) = (x - x.floor(), y - y.floor())
+    let (p, q) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let a = noise(i, j, seed) + (noise(i + 1, j, seed) - noise(i, j, seed)) * p
+    let b = noise(i, j + 1, seed) + (noise(i + 1, j + 1, seed) - noise(i, j + 1, seed)) * p
+    a + (b - a) * q
+}
+/// Turns lonely pixels into the colour most of their neighbours have: clusters instead of noise. A pixel is lonely when none of the eight around it has its colour.
+/// Bright and dark points set on purpose (an eye, a rivet) go too, so paint those afterwards. Returns how many it changed.
+pub fn Art.settle(mut a: Art) -> u32 {
+    let (w, h) = (a.w, a.h)
+    a.settle_in([], 0, 0, w, h)
+}
+/// Only within the box, and only what a painter has just put over `under`, the picture's bytes before it: the dither of a sky behind a cloud is not its business.
+fn Art.settle_in(mut a: Art, under: [u8], x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
+    let was = Art { w: a.w, h: a.h, px: a.px.clone() }
+    let n: u32 = 0
+    for y in std.num.max(y0, 0)..std.num.min(y1, a.h) { for x in std.num.max(x0, 0)..std.num.min(x1, a.w) { if was.lonely(x, y) && was.fresh(under, x, y) {
+        a.dot(x, y, was.around(x, y))
+        n += 1
+    } } }
+    n
+}
+fn Art.fresh(a: Art, under: [u8], x: i32, y: i32) -> bool {
+    let i = ((y * a.w + x) * 4).to_u64()
+    under.is_empty() || a.px[i..i + 4] != under[i..i + 4]
+}
+/// Alone in its colour amid others. At a rim only what has at least five neighbours counts, so tips and corners stay.
+fn Art.lonely(a: Art, x: i32, y: i32) -> bool {
+    if !a.full(x, y) { return false }
+    let c = a.hex_at(((y * a.w + x) * 4).to_u64())
+    let n: u32 = 0
+    for j in y - 1..y + 2 { for i in x - 1..x + 2 { if (i != x || j != y) && a.full(i, j) {
+        if a.hex_at(((j * a.w + i) * 4).to_u64()) == c { return false }
+        n += 1
+    } } }
+    n >= 5
+}
+/// The most frequent colour of the eight around a pixel.
+fn Art.around(a: Art, x: i32, y: i32) -> u32 {
+    let seen: Vec<(u32, u32)> = []
+    for j in y - 1..y + 2 { for i in x - 1..x + 2 { if (i != x || j != y) && a.full(i, j) {
+        let c = a.hex_at(((j * a.w + i) * 4).to_u64())
+        let known = false
+        // The four that touch with a side count double.
+        let w: u32 = if i == x || j == y { 2 } else { 1 }
+        for s in mut seen { if s.0 == c {
+            s.1 += w
+            known = true
+        } }
+        if !known { seen.push((c, w)) }
+    } } }
+    let (best, at): (u32, u32) = (0, 0)
+    for s in seen { if s.1 > best {
+        best = s.1
+        at = s.0
+    } }
+    at
+}
+/// A rim of one pixel around what is drawn, inside the picture's size, that follows the light: each pixel takes the colour beside it made darker, darker still away from the
+/// light. `x`, `y` point to the light, such as -1, -1. `dark` 0 to 1: 0.5 is soft, 0.9 nearly black.
+pub fn Art.rim(mut a: Art, x: f32, y: f32, dark: f32) {
+    let was = Art { w: a.w, h: a.h, px: a.px.clone() }
+    let n = (x * x + y * y).sqrt().max(0.001)
+    for j in 0..a.h { for i in 0..a.w {
+        if was.full(i, j) { continue }
+        let (sx, sy, at): (f32, f32, Option<(i32, i32)>) = (0.0, 0.0, .None)
+        for q in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] { if was.full(i + q.0, j + q.1) {
+            sx -= q.0.to_f32()
+            sy -= q.1.to_f32()
+            at = .Some((i + q.0, j + q.1))
+        } }
+        let .Some(p) = at else { continue }
+        let m = (sx * sx + sy * sy).sqrt()
+        let turned = if m > 0.0 { (sx * x + sy * y) / (m * n) } else { 0.0 }
+        a.dot(i, j, shaded(was.hex_at(((p.1 * a.w + p.0) * 4).to_u64()), dark * (0.80 - 0.24 * turned)))
+    } }
+}
+/// A colour in shadow: darker by `k`, and nearer to violet.
+fn shaded(c: u32, k: f32) -> u32 {
+    let e = Eye.of(c)
+    let cold = Eye.of(0x3a2a78)
+    let s = cold.strength()
+    e.turned(cold.a / s, cold.b / s, 0.5 * k, e.l * (1.0 - k * 0.86), e.strength() * (1.0 - 0.45 * k) + 0.02 * k).color()
+}
+/// Rows of colours with a patterned edge between them, over the whole width from the top to `h`: a sky, or far water. `rough` 0 gives hard bands, 1 a wide pattern.
+pub fn Art.bands(mut a: Art, h: i32, bands: [u32], rough: f32) {
+    let n = bands.len().to_f32()
+    for y in 0..h { for x in 0..a.w {
+        let t = y.to_f32() / h.to_f32() * n - 0.5 + (dither(x, y) - 0.5) * rough
+        a.dot(x, y, bands[std.num.clamp(t.round().to_i32(), 0, bands.len().to_i32() - 1).to_u64()])
+    } }
+}
+fn ridge(x: f32, wide: f32, seed: u32) -> f32 { soft_noise(x / wide, 0.5, seed) * 0.64 + soft_noise(x / wide * 2.3, 3.5, seed) * 0.26 + soft_noise(x / wide * 5.7, 7.5, seed) * 0.10 }
+/// A range of hills over the whole width: up to `top` high above `foot`, `wide` from one summit to the next. The slopes that look to the light are bright.
+pub fn Art.hills(mut a: Art, foot: i32, top: f32, wide: f32, ramp: [u32], seed: u32) {
+    let under = a.px.clone()
+    let step = 1.0 / ramp.len().to_f32()
+    for x in 0..a.w {
+        let h = ridge(x.to_f32(), wide, seed) * top
+        for k in 0..h.to_i32() {
+            let deep = (h - k.to_f32()) / top
+            // The line between the lit and the dark side of a summit wanders on its way down.
+            let u = x.to_f32() - deep * wide * 0.10 + (soft_noise(k.to_f32() / (top * 0.12).max(2.0), 9.5, seed) - 0.5) * wide * 0.16
+            let rise = (ridge(u + wide * 0.10, wide, seed) - ridge(u - wide * 0.10, wide, seed)) * 5.0
+            // Gullies: a second, finer relief that ends before the foot.
+            let fine = (soft_noise((x.to_f32() + deep * wide * 0.12) / (wide * 0.11), deep * 2.2, seed + 5) - 0.5) * (1.0 - deep).max(0.0)
+            a.dot(x, foot - k, lit(ramp, 0.56 + (rise * 0.8).clamp(-step * 1.3, step * 1.3) + fine * step * 2.6 - deep * 0.22))
+        }
+    }
+    let _ = a.settle_in(under, 0, foot - top.ceil().to_i32(), a.w, foot + 1)
+}
+/// A heaped cloud on a level foot, `w` wide and about `h` high, its foot's middle at `x`, `foot`.
+pub fn Art.cloud(mut a: Art, x: f32, foot: f32, w: f32, h: f32, ramp: [u32], seed: u32) {
+    let under = a.px.clone()
+    // Large balls in the middle, smaller ones outward, all of them on one flat foot. Light falls on the whole and a little on each ball, so that they melt together.
+    let balls: Vec<(f32, f32, f32)> = []
+    let n = std.num.clamp((w / h * 1.6).to_i32() + 1, 3, 16)
+    let top = 0.0f32
+    for i in 0..n * 2 {
+        let u = (i.to_f32() + 0.5) / n.to_f32() - 1.0
+        let peak = (1.0 - u * u).max(0.0).sqrt() * (0.70 + 0.30 * noise(i / 2, 1, seed))
+        let r = h * (0.14 + 0.22 * peak) * (0.85 + 0.3 * noise(i, 2, seed))
+        let y = if i % 2 == 0 { (h * peak - r).max(r * 0.3) } else { r * (0.2 + 0.5 * noise(i, 3, seed)) }
+        balls.push((x + u * (w * 0.5 - r * 0.6), foot - y, r))
+        top = top.max(y + r)
+    }
+    let (x0, y0) = ((x - w * 0.62).floor().to_i32(), (foot - h * 1.3).floor().to_i32())
+    for j in y0..=foot.to_i32() { for i in x0..=(x + w * 0.62).ceil().to_i32() {
+        let (sum, all, inside) = (0.0f32, 0.0f32, false)
+        for b in balls {
+            let (dx, dy) = ((i.to_f32() + 0.5 - b.0) / b.2, (j.to_f32() + 0.5 - b.1) / b.2)
+            let d = dx * dx + dy * dy
+            if d > 1.0 { continue }
+            inside = true
+            // The nearest ball counts most, its neighbours a little.
+            let k = b.2 / h * (1.0 - d).sqrt() + 0.02
+            let k4 = k * k * k * k
+            sum += k4 * (-dx * 0.34 - dy * 0.66)
+            all += k4
+        }
+        if !inside { continue }
+        let up = (foot - j.to_f32()) / top
+        a.dot(i, j, lit(ramp, 0.26 + 0.62 * up + 0.26 * sum / all))
+    } }
+    let _ = a.settle_in(under, x0, y0, (x + w * 0.62).to_i32() + 2, foot.to_i32() + 1)
+}
+/// The crown of a tree or a bush, `w` wide and `h` high around `x`, `y`: masses of leaves, each with a bright top and a dark foot, and tufts at their rims. `ramp` wants 5 to 7
+/// greens, the darkest first.
+pub fn Art.crown(mut a: Art, x: f32, y: f32, w: f32, h: f32, ramp: [u32], seed: u32) {
+    // Masses on a spiral, the upper ones behind.
+    let n = std.num.clamp((w * h / 260.0).to_i32() + 4, 5, 26)
+    let list: Vec<(f32, f32, f32)> = []
+    let (cx, cy) = (0.7373688f32, 0.6754902f32)
+    let (u, v) = (1.0f32, 0.0f32)
+    for i in 0..n {
+        // Turned by the golden angle each time.
+        let (p, q) = (-u * cx - v * cy, u * cy - v * cx)
+        u = p
+        v = q
+        let r = ((i.to_f32() + 0.35) / n.to_f32()).sqrt()
+        let size = (w * h).sqrt() * (0.19 + 0.09 * noise(i, 0, seed)) / (1.0 + n.to_f32() * 0.012)
+        list.push((x + u * r * (w * 0.5 - size * 0.72), y + v * r * (h * 0.5 - size * 0.72), size))
+    }
+    list.sort_by({ p, q => if p.1 < q.1 { .Less } else if p.1 > q.1 { .Greater } else if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { .Equal } })
+    a.masses(list, x - w * 0.5, y - h * 0.5, w, h, ramp, seed)
+}
+/// The same from masses of your own, each a place and a size, the front ones last.
+pub fn Art.leaves(mut a: Art, list: [(f32, f32, f32)], ramp: [u32], seed: u32) {
+    if list.is_empty() { return }
+    let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for b in list {
+        x0 = x0.min(b.0 - b.2)
+        y0 = y0.min(b.1 - b.2)
+        x1 = x1.max(b.0 + b.2)
+        y1 = y1.max(b.1 + b.2)
+    }
+    a.masses(list, x0, y0, x1 - x0, y1 - y0, ramp, seed)
+}
+fn Art.masses(mut a: Art, list: [(f32, f32, f32)], left: f32, top: f32, w: f32, h: f32, ramp: [u32], seed: u32) {
+    let under = a.px.clone()
+    let step = 1.0 / ramp.len().to_f32()
+    // Under the leaves lies the shade of each mass.
+    for b in list { for j in (b.1 - b.2).floor().to_i32()..=(b.1 + b.2).ceil().to_i32() { for i in (b.0 - b.2).floor().to_i32()..=(b.0 + b.2).ceil().to_i32() {
+        let t = shade_of(b, i.to_f32() + 0.5, j.to_f32() + 0.5)
+        if t > -1.0 { a.dot(i, j, lit(ramp, t - step * 0.9 - 0.20 * (j.to_f32() - top) / h)) }
+    } } }
+    // Tufts: small arcs with a bright upper edge and a dark end, dark ones first and the lightest last. The mass in front says how much light one gets, so each mass has its
+    // bright top and its dark foot. They reach over the edge of the crown and make it ragged.
+    let n = (w * h / 7.0).to_i32()
+    for turn in 0..3i32 { for i in 0..n {
+        let (x, y) = (left + w * noise(i, turn, seed), top + h * noise(i, turn + 7, seed + 1))
+        let t: f32 = -1.0
+        for b in list {
+            let own = shade_of(b, x, y)
+            if own > -1.0 { t = own }
+        }
+        if t <= -1.0 { continue }
+        t += 0.06 - 0.20 * (y - top) / h - 0.10 * (x - left) / w + (noise(i, turn, seed + 2) - 0.5) * 0.20 - (2 - turn).to_f32() * step * 0.6
+        let (c, up, low) = (lit(ramp, t), lit(ramp, t + step), lit(ramp, t - step))
+        let (px, py) = (x.to_i32(), y.to_i32())
+        let to: i32 = if noise(i, 5, seed) > 0.5 { 1 } else { -1 }
+        for q in [(0i32, 0i32, up), (1, 0, up), (-1, 1, up), (0, 1, c), (1, 1, c), (2, 1, c), (-1, 2, c), (0, 2, low), (1, 2, low), (2, 2, low)] { a.dot(px + q.0 * to, py + q.1, q.2) }
+    } }
+    let _ = a.settle_in(under, left.to_i32() - 4, top.to_i32() - 4, (left + w).to_i32() + 5, (top + h).to_i32() + 5)
+}
+/// Light on a round mass: bright above and to the left; -1 outside.
+fn shade_of(b: (f32, f32, f32), x: f32, y: f32) -> f32 {
+    let (dx, dy) = ((x - b.0) / b.2, (y - b.1) / b.2)
+    if dx * dx + dy * dy < 1.0 { 0.50 - dx * 0.24 - dy * 0.44 } else { -1.0 }
+}
+/// A trunk from `foot` up to `h`, `r` half its width, with roots and two boughs. Put the crown over it afterwards.
+pub fn Art.trunk(mut a: Art, x: i32, foot: i32, h: i32, r: i32, ramp: [u32]) {
+    for side in [-1i32, 1] { for k in 0..h * 7 / 10 {
+        let u = k.to_f32() / h.to_f32()
+        let (bx, by) = (x.to_f32() + side.to_f32() * (0.1 + u * (0.55 + u * 0.35)) * h.to_f32(), foot - h * 11 / 20 - (u * h.to_f32() * 0.72).to_i32())
+        let thick = std.num.max((r.to_f32() * 1.1 * (1.0 - u * 0.75)).round().to_i32(), 1)
+        for i in 0..=thick { a.dot(bx.to_i32() + i - thick / 2, by, lit(ramp, if i == 0 { 0.62 } else if i == thick { 0.05 } else if side < 0 { 0.5 } else { 0.3 })) }
+    } }
+    for k in 0..h {
+        let t = k.to_f32() / h.to_f32()
+        let root = (1.0 - t * 6.0).max(0.0)
+        let wide = r.to_f32() * (1.0 + 1.1 * root * root - 0.28 * t)
+        let mid = x.to_f32() + (soft_noise(t * 2.5, 0.5, 77) - 0.5) * r.to_f32() * 1.2
+        for i in (mid - wide).round().to_i32()..=(mid + wide).round().to_i32() {
+            let u = (i.to_f32() - mid) / wide.max(0.5)
+            // Bark: long strips that wander.
+            let strip = noise(((i.to_f32() + (soft_noise(k.to_f32() / 9.0, 1.5, 78) - 0.5) * 4.0) / 2.0).floor().to_i32(), k / 9, 79)
+            a.dot(i, foot - k, lit(ramp, 0.60 - u * 0.44 - if strip > 0.66 { 0.26 } else { 0.0 } + if strip < 0.14 { 0.14 } else { 0.0 }))
+        }
+    }
+}
+/// Firs or pines along the ridge of `hills` with the same numbers, dark against the light.
+pub fn Art.pines(mut a: Art, foot: i32, top: f32, wide: f32, size: f32, ramp: [u32], seed: u32) {
+    let step = (size * 0.42).max(3.0)
+    for i in 0..(a.w.to_f32() / step).to_i32() + 1 {
+        let x = (i.to_f32() * step + noise(i, 0, seed + 1) * step).to_i32()
+        let h = (size * (0.55 + 0.45 * noise(i, 1, seed + 1))).to_i32()
+        a.pine(x, foot - (ridge(x.to_f32(), wide, seed) * top).to_i32() + 2, h, ramp)
+    }
+}
+/// One fir, `h` high, on `x`, `foot`.
+pub fn Art.pine(mut a: Art, x: i32, foot: i32, h: i32, ramp: [u32]) {
+    let tier = std.num.max(h / 5, 3)
+    for k in 0..h {
+        let half = (k * 2 / 5 + (k % tier) * 2 / 3) * 2 / 3
+        for q in -half..=half { a.dot(x + q, foot - h + k, lit(ramp, 0.46 - q.to_f32() / (half + 1).to_f32() * 0.40 - if k % tier == tier - 1 { 0.18 } else { 0.0 })) }
+    }
+    a.bar(x, foot, 1, std.num.max(h / 8, 1), ramp[0])
+}
+/// Grass and herbs in tufts along the line `y` from `x0` to `x1`, up to `h` high.
+pub fn Art.tufts(mut a: Art, y: i32, x0: i32, x1: i32, h: i32, ramp: [u32], seed: u32) {
+    for i in 0..(x1 - x0) / 2 {
+        let x = x0 + i * 2 + (noise(i, 0, seed) * 2.0).to_i32()
+        if soft_noise(x.to_f32() / 14.0, 0.5, seed) < 0.46 { continue }
+        let up = 1 + (noise(i, 1, seed) * h.to_f32()).to_i32()
+        let lean: i32 = if noise(i, 2, seed) > 0.5 { 1 } else { -1 }
+        for k in 0..up { a.dot(x + if k > up / 2 { lean } else { 0 }, y - k, lit(ramp, 0.2 + k.to_f32() / up.to_f32() * 0.7)) }
+    }
+}
+/// A boulder on a level foot, `w` wide and `h` high: a few flat faces, each in one brightness, with cracks between.
+pub fn Art.rock(mut a: Art, x: i32, foot: i32, w: i32, h: i32, ramp: [u32], seed: u32) {
+    let under = a.px.clone()
+    let (fw, fh) = (w.to_f32(), h.to_f32())
+    let n = std.num.clamp((fw * fh / 90.0).to_i32() + 3, 4, 40)
+    // Each face is what lies nearest to a point; the points stand in rough rows.
+    let faces: Vec<(f32, f32, f32)> = []
+    for i in 0..n {
+        let (u, v) = (noise(i, 0, seed), noise(i, 1, seed))
+        faces.push(((u - 0.5) * fw, v * fh, 0.50 - (u - 0.5) * 0.36 + (v - 0.5) * 0.44 + (noise(i, 2, seed) - 0.5) * 0.34))
+    }
+    for i in -w / 2..=w / 2 {
+        let u = i.to_f32() / fw * 2.0
+        // Straight pieces, not a curve: the outline is that of a stone.
+        let top = fh * (1.0 - u * u * u * u).max(0.0) * (1.0 - 0.45 * u.abs()) * (0.74 + 0.3 * soft_noise(i.to_f32() / (fw * 0.16).max(2.0), 0.5, seed + 4))
+        for k in 0..top.to_i32() {
+            let (near, next, at): (f32, f32, u64) = (1.0e9, 1.0e9, 0)
+            for q in 0..faces.len() {
+                let (dx, dy) = (i.to_f32() - faces[q].0, (k.to_f32() - faces[q].1) * 1.25)
+                let d = (dx * dx + dy * dy).sqrt()
+                if d < near {
+                    next = near
+                    near = d
+                    at = q
+                } else if d < next { next = d }
+            }
+            let t = faces[at].2
+            // The edge of a face is bright where it looks up, dark where the next one lies in its shadow.
+            if next - near < 1.1 { t = if noise(at.to_i32(), 5, seed) > 0.5 { t + 0.2 } else { t - 0.3 } }
+            if top - k.to_f32() < 2.0 { t += 0.16 }
+            if k < 2 { t -= 0.2 }
+            a.dot(x + i, foot - k, lit(ramp, t))
+        }
+    }
+    let _ = a.settle_in(under, x - w / 2 - 1, foot - h, x + w / 2 + 2, foot + 1)
+}
+/// How stones or bricks lie.
+@derive(Copy) pub struct Course {
+    /// Size of one with its joint.
+    pub w: i32 = 16
+    pub h: i32 = 8
+    /// How unlike each other they are in brightness, 0..1, and how many have a chip or a stain.
+    pub vary: f32 = 0.35
+    pub worn: f32 = 0.3
+    /// 0 lays them in line, 2 moves every second row by half a brick, 3 by a third.
+    pub bond: i32 = 2
+}
+/// A wall of bricks or cut stone: a bright edge above, a dark one below, joints in the darkest colour of the ramp. Repeats without a seam when the size of the picture is a multiple of two courses.
+pub fn Art.bricks(mut a: Art, x: i32, y: i32, w: i32, h: i32, ramp: [u32], c: Course, seed: u32) {
+    let step = 1.0 / ramp.len().to_f32()
+    let across = std.num.max(w / c.w, 1)
+    for j in 0..h { for i in 0..w {
+        let row = j / c.h
+        let u = i + if c.bond > 0 { (row % c.bond) * c.w / c.bond } else { 0 }
+        let (cx, cy) = (u % c.w, j % c.h)
+        let block = (u / c.w) % across
+        if cx == 0 || cy == c.h - 1 {
+            a.dot(x + i, y + j, ramp[0])
+            continue
+        }
+        let t = 0.52 + (noise(block, row, seed) - 0.5) * c.vary
+        // A stain is a small blot, not single points.
+        let blot = noise(block, row, seed + 1) < c.worn && c.w > 6 && c.h > 5
+        let (bx, by) = ((noise(block, row, seed + 2) * (c.w - 5).to_f32()).to_i32() + 2, (noise(block, row, seed + 3) * (c.h - 4).to_f32()).to_i32() + 1)
+        if blot && cx >= bx && cx < bx + 3 && (cy == by || cy == by + 1 && cx < bx + 2) { t -= step } else if cy == 0 { t += step } else if cy == c.h - 2 && c.h > 4 { t -= step } else if cx == 1 && c.w > 6 { t += step * 0.6 }
+        a.dot(x + i, y + j, lit(ramp, t.max(step * 1.1)))
+    } }
+}
+/// Boards beside each other, standing or lying, `wide` each, with grain and nails.
+pub fn Art.planks(mut a: Art, x: i32, y: i32, w: i32, h: i32, wide: i32, lying: bool, ramp: [u32], seed: u32) {
+    let step = 1.0 / ramp.len().to_f32()
+    for j in 0..h { for i in 0..w {
+        let (p, q) = if lying { (j, i) } else { (i, j) }
+        let (n, at) = (p / wide, p % wide)
+        let t = 0.52 + (noise(n, 0, seed) - 0.5) * 0.24
+        // Grain: long thin dashes.
+        let dash = noise(p, (q + (noise(p, 9, seed) * 16.0).to_i32()) / 9, seed + 1)
+        if at == wide - 1 { t = 0.0 } else if at == 0 { t += step } else if dash > 0.80 { t -= step } else if dash < 0.08 { t += step }
+        let long = if lying { w } else { h }
+        if (q == 2 || q == long - 3) && at == wide / 2 && wide > 3 { t = step * 0.5 }
+        a.dot(x + i, y + j, lit(ramp, t))
+    } }
+}
+/// A crate with a frame and a brace, `s` wide and high, on `x`, `foot` (its left lower corner).
+pub fn Art.crate(mut a: Art, x: i32, foot: i32, s: i32, ramp: [u32], seed: u32) {
+    let y = foot - s + 1
+    let rim = std.num.max(s / 7, 2)
+    a.planks(x, y, s, s, std.num.max(s / 6, 3), false, ramp[0..std.num.max(ramp.len() - 1, 2)], seed)
+    for j in 0..s { for i in 0..s {
+        let frame = i < rim || j < rim || i >= s - rim || j >= s - rim
+        let brace = (i - (s - 1 - j)).abs() < rim && !frame
+        if i == 0 || j == 0 || i == s - 1 || j == s - 1 { a.dot(x + i, y + j, ramp[0]) } else if frame || brace {
+            let high = j == 1 || i == 1 || brace && i - (s - 1 - j) == 1 - rim
+            let low = j == s - 2 || i == s - 2 || (i == rim - 1 || i == s - rim) && !brace && j >= rim && j < s - rim || brace && i - (s - 1 - j) == rim - 1
+            a.dot(x + i, y + j, lit(ramp, if high { 0.95 } else if low { 0.3 } else { 0.72 }))
+        }
+    } }
+}
+/// A barrel standing on `x`, `foot` (its left lower corner), with two hoops.
+pub fn Art.barrel(mut a: Art, x: i32, foot: i32, w: i32, h: i32, ramp: [u32], iron: [u32]) {
+    for j in 0..h {
+        let v = j.to_f32() / (h - 1).to_f32() * 2.0 - 1.0
+        let half = w.to_f32() * 0.5 * (1.0 - 0.18 * v * v)
+        for i in 0..w {
+            let u = (i.to_f32() + 0.5 - w.to_f32() * 0.5) / half
+            if u.abs() > 1.0 { continue }
+            let hoop = j == h / 5 || j == h / 5 + 1 || j == h * 4 / 5 || j == h * 4 / 5 - 1
+            let t = 0.80 - (u + 0.34).abs() * 0.72
+            a.dot(x + i, foot - h + 1 + j, if j == 0 || j == h - 1 || u.abs() > 1.0 - 1.2 / half { ramp[0] } else if hoop { lit(iron, t) } else if i % std.num.max(w / 5, 3) == 1 { lit(ramp, t - 0.24) } else { lit(ramp, t) })
+        }
+    }
+}
+/// A sheet of iron: a bevel, rivets along the rim, scratches, and with `rust` streaks that run down. `base` 0..1 is how bright it is as a whole.
+pub fn Art.plate(mut a: Art, x: i32, y: i32, w: i32, h: i32, ramp: [u32], rust: [u32], base: f32, seed: u32) {
+    let under = a.px.clone()
+    let step = 1.0 / ramp.len().to_f32()
+    for j in 0..h { for i in 0..w {
+        if i == 0 || j == 0 || i == w - 1 || j == h - 1 {
+            a.dot(x + i, y + j, ramp[0])
+            continue
+        }
+        let t = base + 0.13 - 0.30 * j.to_f32() / h.to_f32() + (soft_noise(i.to_f32() / 9.0, j.to_f32() / 4.0, seed) - 0.5) * 0.18
+        if j == 1 { t += step * 2.0 } else if i == 1 { t += step } else if j == h - 2 { t -= step * 1.6 } else if i == w - 2 { t -= step }
+        // Rust begins as a stain at a rivet and runs down from there, thinner and thinner.
+        let k = (i - 3 + 3) / 7
+        let (side, long) = ((i - 3 - k * 7).abs().to_f32(), h.to_f32() * noise(k, 1, seed + 4))
+        let thin = 2.6 * (1.0 - (j.to_f32() - 3.0) / long.max(1.0)) + noise(i, j / 3, seed + 5) - 0.6
+        let rusty = !rust.is_empty() && noise(k, 0, seed + 4) > 0.55 && j > 2 && side < thin
+        a.dot(x + i, y + j, if rusty { lit(rust, t - 0.05 - if side + 1.0 > thin { 0.25 } else { 0.0 }) } else { lit(ramp, t.max(step)) })
+    } }
+    let _ = a.settle_in(under, x + 2, y + 2, x + w - 2, y + h - 2)
+    if w > 12 && h > 9 {
+        for k in 0..w * h / 300 {
+            let (sx, sy) = (x + 4 + (noise(k, 0, seed + 8) * std.num.max(w - 12, 1).to_f32()).to_i32(), y + 6 + (noise(k, 1, seed + 8) * std.num.max(h - 13, 1).to_f32()).to_i32())
+            for q in 0..3 + k % 3 { a.dot(sx + q, sy + q / 2, lit(ramp, base + 0.32)) }
+        }
+        for i in 0..(w - 6) / 7 + 1 { for j in [3i32, h - 5] { a.rivet(x + 3 + i * 7, y + j, ramp) } }
+    }
+}
+pub fn Art.rivet(mut a: Art, x: i32, y: i32, ramp: [u32]) {
+    a.dot(x, y, ramp[ramp.len() - 1])
+    a.dot(x + 1, y, lit(ramp, 0.6))
+    a.dot(x, y + 1, lit(ramp, 0.5))
+    a.dot(x + 1, y + 1, ramp[0])
+}
+/// A round tube along x (`lying`) or down y, `r` half its width, with a collar every `collar` pixels; 0 for none.
+pub fn Art.tube(mut a: Art, x: i32, y: i32, long: i32, r: i32, lying: bool, ramp: [u32], collar: i32) {
+    for i in 0..long {
+        let ring = collar > 0 && i % collar < 3
+        let half = if ring { r + 1 } else { r }
+        for j in -half..=half {
+            let u = j.to_f32() / half.to_f32()
+            let c = if j.abs() == half { ramp[0] } else { lit(ramp, 0.86 - (u + 0.42).abs() * 0.68 - if ring && i % collar == 2 { 0.25 } else { 0.0 }) }
+            if lying { a.dot(x + i, y + j, c) } else { a.dot(x + j, y + i, c) }
+        }
+    }
+}
+/// A ball, a dome or a boiler: an ellipse lit as a round body, with `seams` lines from pole to pole and a gleam.
+pub fn Art.dome(mut a: Art, x: f32, y: f32, rx: f32, ry: f32, ramp: [u32], seams: f32, half: bool) {
+    for j in (y - ry).floor().to_i32()..=(if half { y } else { y + ry }).to_i32() { for i in (x - rx).floor().to_i32()..=(x + rx).ceil().to_i32() {
+        let (dx, dy) = ((i.to_f32() + 0.5 - x) / rx, (j.to_f32() + 0.5 - y) / ry)
+        let d = dx * dx + dy * dy
+        if d > 1.0 { continue }
+        // A seam lies where the next pixel belongs to another plate.
+        let wide = (1.0 - dy * dy).max(0.02).sqrt()
+        let seam = seams > 0.0 && (dx / wide * seams + 0.5).floor() != ((dx + 1.0 / rx) / wide * seams + 0.5).floor()
+        let gleam = (dx + 0.42).abs() < 0.12 && (dy + 0.5).abs() < 0.16
+        a.dot(i, j, if d > 1.0 - 2.4 / rx.max(ry).max(3.0) && d > 0.8 { ramp[0] } else { lit(ramp, 0.44 - dx * 0.34 - dy * 0.42 + (1.0 - d) * 0.10 - if seam { 0.22 } else { 0.0 } + if gleam { 0.4 } else { 0.0 }) })
+    } }
+}
+/// A wheel with a tyre, five arms and bolts, turned by `turn` radians; `teeth` around the rim, 0 for a smooth one. Paint three or four turns for one that rolls.
+pub fn Art.wheel(mut a: Art, x: f32, y: f32, r: f32, ramp: [u32], turn: f32, teeth: i32) {
+    let deep = 0.9 - if teeth > 0 { 1.6 / r } else { 0.0 }
+    for j in (y - r).floor().to_i32()..=(y + r).ceil().to_i32() { for i in (x - r).floor().to_i32()..=(x + r).ceil().to_i32() {
+        let (dx, dy) = ((i.to_f32() + 0.5 - x) / r, (j.to_f32() + 0.5 - y) / r)
+        let (d, g) = ((dx * dx + dy * dy).sqrt(), std.f32.atan2(dy, dx) - turn)
+        if d > 1.0 || teeth > 0 && d > deep + 0.08 && (g * teeth.to_f32()).sin() < 0.0 { continue }
+        let light = (-dx - dy * 1.3) / 1.64
+        // Tyre, rim, the open part with its arms, hub.
+        let t = if d > deep { 0.30 + light * 0.3 } else if d > deep - 0.12 { 0.62 + light * 0.4 } else if d > deep - 0.20 { 0.0 } else if d < 0.18 { 0.72 + light } else if d < 0.26 { 0.0 } else if (g * 2.5).sin().abs() < 0.36 { 0.52 + light * 0.5 } else { 0.06 }
+        a.dot(i, j, if d > 1.0 - 1.0 / r && teeth == 0 { ramp[0] } else { lit(ramp, t) })
+    } }
+}
+/// Fire `w` wide and `h` high in `n` pictures that follow each other for ever; six to eight, ten a second. It stands on the middle of its lower edge. `ramp` from the dark rim to the white heart.
+pub fn flames(w: i32, h: i32, ramp: [u32], n: u32, seed: u32) -> Vec<Art> {
+    let out: Vec<Art> = []
+    // Tongues are what rising noise leaves of a drop. The noise comes round again after four cells, so the last picture leads to the first.
+    let (fw, fh, cell, count) = (w.to_f32(), h.to_f32(), (w.to_f32() * 0.22).max(2.0), std.num.max(n, 1))
+    for k in 0..count {
+        let a = Art.new(w, h)
+        let turn = k.to_f32() / count.to_f32()
+        for y in 0..h { for x in 0..w {
+            let up = (fh - y.to_f32() - 0.5) / fh
+            let (i, j) = (x.to_f32() / cell, y.to_f32() / cell * 0.6 + turn * 4.0)
+            let (fi, fj) = (i - i.floor(), j - j.floor())
+            let (i0, j0) = (i.floor().to_i32(), j.floor().to_i32())
+            let (top, low) = (std.f32.lerp(noise(i0, j0 % 4, seed), noise(i0 + 1, j0 % 4, seed), fi), std.f32.lerp(noise(i0, (j0 + 1) % 4, seed), noise(i0 + 1, (j0 + 1) % 4, seed), fi))
+            let lick = std.f32.lerp(top, low, fj) - 0.5
+            // The higher, the more it sways and the more of it is torn away.
+            let sway = ((up * 1.1 - turn) * std.f32.TAU).sin() * 0.22 * up
+            let u = ((x.to_f32() + 0.5) / fw * 2.0 - 1.0 - sway).abs()
+            let half = (1.0 - up) * (0.62 + up * 1.5).min(1.0)
+            let heat = half - u + lick * (0.12 + up * 0.95) - up * up * 0.12
+            if heat > 0.04 { a.dot(x, y, lit(ramp, 0.06 + heat * 1.15)) }
+        } }
+        let _ = a.settle()
+        out.push(a)
+    }
+    out
+}
+/// Water over a width of `w`, `h` deep, in `n` pictures that follow each other: crests at the surface, then streaks that grow fewer with depth. The width repeats when it is a multiple of 16.
+/// `ramp` from deep to foam; three colours are enough.
+pub fn water(w: i32, h: i32, ramp: [u32], n: u32, seed: u32) -> Vec<Art> {
+    let out: Vec<Art> = []
+    for k in 0..std.num.max(n, 1) {
+        let a = Art.new(w, h)
+        let move_ = (k * 16 / std.num.max(n, 1)).to_i32()
+        let foam = ramp[ramp.len() - 1]
+        for x in 0..w {
+            let u = (x + move_) % 16
+            let top: i32 = if u < 3 { 2 } else if u < 7 { 1 } else if u < 9 { 0 } else if u < 12 { 1 } else { 2 }
+            for y in top..h { a.dot(x, y, lit(ramp, 0.55 - 0.55 * y.to_f32() / h.to_f32())) }
+            a.dot(x, top, foam)
+            if u < 9 && top < 2 { a.dot(x, top + 1, lit(ramp, 0.8)) }
+        }
+        for i in 0..w * h / 60 {
+            let v = noise(i, 0, seed)
+            let y = 4 + (v * v * (h - 5).to_f32()).to_i32()
+            let long = 3 + (noise(i, 1, seed) * 5.0).to_i32()
+            // Each streak comes and goes in its own time.
+            let turn = (i.to_u32() * 5 + k * 3) % (std.num.max(n, 1) * 3)
+            if turn >= std.num.max(n, 1) * 2 { continue }
+            let x0 = (noise(i, 2, seed) * w.to_f32()).to_i32() + move_ / 4
+            for q in 0..long { a.dot((x0 + q) % w, y, lit(ramp, 0.86 - 0.5 * y.to_f32() / h.to_f32())) }
+        }
+        out.push(a)
+    }
+    out
+}
+/// Pictures for a `Kind` with `auto: true`: three sets of 47 tiles of `size`, by edges and corners, in the order it wants, and it mixes the sets. `earth` fills them; along every free edge lies a skin of `skin`,
+/// such as grass, deepest on top. `skin` empty: bare rock with a lit edge.
+pub fn ground_tiles(size: i32, earth: [u32], skin: [u32], seed: u32) -> Vec<Art> {
+    let out: Vec<Art> = []
+    let bare = skin.is_empty()
+    let step = 1.0 / earth.len().to_f32()
+    // The insides: a calm middle colour, bare in the first set, with a few stones and dents in the others. None touches an edge, so that every set fits every other.
+    let insides: Vec<Art> = []
+    for set in 0..3u32 {
+        let inside = Art.new(size, size)
+        inside.bar(0, 0, size, size, lit(earth, 0.45))
+        for k in 0..(if set == 0 { 1 } else { 1 + size * size / 90 * set.to_i32() }) {
+            let (w, h) = (2 + (noise(k, 2, seed + set) * 4.0).to_i32(), 1 + (noise(k, 3, seed + set) * 2.0).to_i32())
+            let (x, y) = (1 + (noise(k, 0, seed + set) * std.num.max(size - w - 2, 1).to_f32()).to_i32(), 1 + (noise(k, 1, seed + set) * std.num.max(size - h - 3, 1).to_f32()).to_i32())
+            let up = set > 0 && noise(k, 4, seed + set) > 0.5
+            for j in 0..=h { for i in 0..w {
+                // A stone has a lit top and a shadow below; the others are dents.
+                if (i == 0 || i == w - 1) && j == h && w > 2 { continue }
+                let t = if up { if j == 0 { 0.45 + step } else if j == h { 0.45 - step } else { 0.45 + step * 0.4 } } else { 0.45 - step }
+                inside.dot(x + i, y + j, lit(earth, t))
+            } }
+        }
+        insides.push(inside)
+    }
+    let deep = std.num.max(size / 4, 2)
+    for inside in insides { for m in blob_masks() {
+        let a = Art { w: size, h: size, px: inside.px.clone() }
+        // Which neighbours are the same ground: up, right, down, left, then the corners from the upper right on.
+        let (up, right, down, left) = (m & 1 != 0, m & 2 != 0, m & 4 != 0, m & 8 != 0)
+        for y in 0..size { for x in 0..size {
+            let (l, r, u, d) = (x, size - 1 - x, y, size - 1 - y)
+            if !left && l < 2 { a.dot(x, y, lit(earth, if l == 0 { 0.3 } else { 0.45 + step })) }
+            if !right && r < 2 { a.dot(x, y, lit(earth, if r == 0 { 0.02 } else { 0.45 - step })) }
+            if !down && d < 2 { a.dot(x, y, lit(earth, if d == 0 { 0.02 } else { 0.45 - step })) }
+            let hang = deep - 1 + (noise(x / 2, 0, seed + 3) * 3.0).to_i32()
+            if !up {
+                if bare {
+                    if u < 2 { a.dot(x, y, lit(earth, if u == 0 { 0.97 } else if noise(x / 2, 1, seed + 3) > 0.4 { 0.45 + step * 1.3 } else { 0.45 + step * 0.4 })) }
+                } else if u < hang {
+                    a.dot(x, y, lit(skin, if u == 0 { 0.96 } else if u == 1 || u == 2 && x % 4 < 2 { 0.74 } else if u == hang - 1 { 0.22 } else { 0.5 }))
+                } else if u == hang { a.dot(x, y, lit(earth, 0.02)) }
+            }
+            // An open corner between two of the same: the skin of the neighbours meets there.
+            for q in [(up && right && m & 16 == 0, r, u), (up && left && m & 128 == 0, l, u)] { if q.0 && q.1 + q.2 < 2 { a.dot(x, y, lit(if bare { earth } else { skin }, 0.3)) } }
+            for q in [(down && right && m & 32 == 0, r, d), (down && left && m & 64 == 0, l, d)] { if q.0 && q.1 + q.2 < 1 { a.dot(x, y, lit(earth, 0.02)) } }
+            // Rounded where two free edges meet.
+            for q in [(!up && !left, l, u), (!up && !right, r, u), (!down && !left, l, d), (!down && !right, r, d)] { if q.0 && q.1 + q.2 < std.num.max(size / 8, 1) {
+                let i = ((y * size + x) * 4).to_u64()
+                for k in 0..4u64 { a.px[i + k] = 0 }
+            } }
+        } }
+        out.push(a)
+    } }
+    out
+}

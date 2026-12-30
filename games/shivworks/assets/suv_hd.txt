@@ -1,0 +1,283 @@
+# Modern midsize urban SUV (~2.02 x 1.76 x 4.55 m)
+# Origin on ground (y=0), centered x=0 z=0, front facing -Z, right +X.
+model suv_hd ground=yes
+
+material body_paint = carpaint color=#1b2533 rough=0.22 wear=0.22
+material cladding = plastic color=#15181e rough=0.74 wear=0.18
+material weatherstrip = rubber color=#0c0e12 rough=0.86 wear=0.10
+material underbody = iron color=#14171c rough=0.84 wear=0.15
+material tire = rubber color=#131519 rough=0.88 wear=0.12
+material tire_tread_dark = rubber color=#0b0d10 rough=0.94 wear=0.08
+material alloy = steel color=#9ea8b6 rough=0.22 wear=0.16
+material alloy_dark = gunmetal color=#2a3038 rough=0.38 wear=0.20
+material rotor_steel = steel color=#b8c2ce rough=0.22 wear=0.18
+material caliper_red = paint color=#a82824 rough=0.30 wear=0.18
+material rack_satin = aluminium color=#5a6370 rough=0.36 wear=0.20
+material chrome = chrome color=#ccd4de rough=0.10
+material mirror_silver = chrome color=#b8c2ce rough=0.06
+material hl_warm_refl = chrome color=#d6c2a0 rough=0.14
+material hl_warm_bulb = glow color=#ffd498 glow=0.22
+material win_glass = darkglass color=#0a1018 opacity=0.58 rough=0.05 wear=0.0 uneven=0.0
+material lens_glass = darkglass color=#1d2632 opacity=0.26 rough=0.04 wear=0.0 uneven=0.0
+material well_liner = rubber color=#06080b rough=0.96 wear=0.04
+material int_trim = plastic color=#1c2129 rough=0.84 wear=0.08
+material int_seat = rubber color=#232830 rough=0.88 wear=0.10
+material drl = glow color=#cfd8e2 glow=0.08
+material amber = glow color=#d47c22 glow=0.14
+material amber_refl = paint color=#be6818 rough=0.24 wear=0.12
+material taillight = glow color=#a82020 glow=0.08
+material plate_bg = paint old color=#bcbec4 rough=0.66 wear=0.32 uneven=0.22
+
+style mat=body_paint soft=0.35 detail=0.6
+
+# --- Reusable detailed multi-piece 5-spoke SUV wheel w/ sculpted tread/sidewall shoulders, ventilated brake rotor & crimson caliper ---
+shape suv_wheel
+  # Sculpted radial tire carcass with recessed tread grooves, stepped sidewall shoulders & rim-protector bead
+  tire_tread: tube 0.364 0.236 0.246 at=(0,0,0) rot=(0,0,90) sides=24 round=0.024 mat=tire_tread_dark
+  tire_rib_c: tube 0.370 0.354 0.058 at=(0,0,0) rot=(0,0,90) sides=24 bevel=0.005 mat=tire
+  tire_rib_o: tube 0.368 0.350 0.052 at=(0.072,0,0) rot=(0,0,90) sides=24 bevel=0.006 mat=tire
+  tire_rib_i: tube 0.368 0.350 0.052 at=(-0.072,0,0) rot=(0,0,90) sides=24 bevel=0.006 mat=tire
+  tire_shoulder_o: tube 0.348 0.258 0.026 at=(0.118,0,0) rot=(0,0,90) sides=24 round=0.010 mat=tire
+  tire_shoulder_i: tube 0.348 0.258 0.026 at=(-0.118,0,0) rot=(0,0,90) sides=24 round=0.010 mat=tire
+  tire_bead: tube 0.262 0.238 0.018 at=(0.116,0,0) rot=(0,0,90) sides=24 bevel=0.004 mat=tire_tread_dark
+  # 18 outer shoulder tread lug blocks giving real radial tire grip silhouette
+  repeat tl 18
+    tread_lug_o: box (0.048,0.020,0.036) at=(0.094,sin(tl*20)*0.358,cos(tl*20)*0.358) rot=(tl*20,0,0) bevel=0.004 mat=tire
+    tread_lug_i: box (0.048,0.020,0.036) at=(-0.094,sin(tl*20+10)*0.358,cos(tl*20+10)*0.358) rot=(tl*20+10,0,0) bevel=0.004 mat=tire
+  # Recessed dark alloy barrel & stepped brushed outer rim lip
+  rim_barrel: tube 0.240 0.214 0.212 at=(0,0,0) rot=(0,0,90) sides=22 mat=alloy_dark
+  rim_lip: tube 0.244 0.216 0.036 at=(0.104,0,0) rot=(0,0,90) sides=22 bevel=0.005 mat=alloy
+  # Ventilated brushed-steel brake rotor disc, dark hat, cooling slot grooves & crimson multi-piston caliper
+  brake_rotor: cylinder 0.178 0.022 at=(0.014,0,0) rot=(0,0,90) sides=22 mat=rotor_steel
+  brake_hat: cylinder 0.098 0.032 at=(0.022,0,0) rot=(0,0,90) sides=16 mat=alloy_dark
+  repeat vr 6
+    rotor_slot: box (0.006,0.052,0.008) at=(0.025,sin(vr*60)*0.136,cos(vr*60)*0.136) rot=(vr*60,0,0) mat=alloy_dark
+  caliper_mount: box (0.048,0.126,0.072) at=(0.016,0.102,0.102) rot=(42,0,0) bevel=0.008 mat=alloy_dark
+  brake_caliper: box (0.052,0.118,0.068) at=(0.026,0.104,0.106) rot=(42,0,0) bevel=0.010 mat=caliper_red
+  caliper_bridge: box (0.014,0.044,0.050) at=(0.050,0.104,0.106) rot=(42,0,0) bevel=0.003 mat=alloy
+  # Central recessed hub bowl, hubcap & 5 chrome lug nuts
+  hub_drum: cylinder 0.072 0.064 at=(0.054,0,0) rot=(0,0,90) sides=14 bevel=0.008 mat=alloy_dark
+  hub_cap: cylinder 0.038 0.022 at=(0.084,0,0) rot=(0,0,90) sides=12 bevel=0.004 mat=alloy
+  repeat lg 5
+    lug: cylinder 0.0085 0.018 at=(0.086,sin(lg*72)*0.048,cos(lg*72)*0.048) rot=(0,0,90) sides=6 mat=chrome
+  # 5 sculpted concave twin-strut alloy spokes angling outward from hub to rim barrel
+  repeat sp 5
+    spoke_a: cylinder 0.0165 from=(0.068,sin(sp*72+18)*0.044,cos(sp*72+18)*0.044) to=(0.095,sin(sp*72+18)*0.222,cos(sp*72+18)*0.222) sides=6 mat=alloy
+    spoke_b: cylinder 0.0115 from=(0.072,sin(sp*72+30)*0.046,cos(sp*72+30)*0.046) to=(0.095,sin(sp*72+25)*0.222,cos(sp*72+25)*0.222) sides=6 mat=alloy
+  # Inner axle knuckle connecting wheel hub cleanly to chassis
+  axle_stub: cylinder 0.056 0.17 at=(-0.105,0,0) rot=(0,0,90) sides=10 mat=underbody
+
+mirror x
+  wheel_f: suv_wheel at=(0.855,0.370,-1.36)
+  wheel_r: suv_wheel at=(0.855,0.370,1.34)
+
+# --- Dark underbody chassis floorpan, axles & full sealed inner wheel-well liners (zero hollow wheel-well gaps) ---
+chassis_pan: box (1.46,0.18,4.08) at=(0,0.37,0.01) bevel=0.02 mat=underbody
+axle_beam_f: box (1.50,0.09,0.12) at=(0,0.37,-1.36) mat=underbody
+axle_beam_r: box (1.50,0.09,0.12) at=(0,0.37,1.34) mat=underbody
+mirror x
+  # Deep inner wheel-well backing tubs & multi-segment upper arch liners (cleanly tucked above rocker line)
+  well_back_f: box (0.24,0.52,0.96) at=(0.60,0.60,-1.36) mat=well_liner
+  well_back_r: box (0.24,0.52,0.96) at=(0.60,0.60,1.34) mat=well_liner
+  well_shroud_ft: box (0.38,0.08,0.62) at=(0.78,0.79,-1.36) mat=well_liner
+  well_shroud_ff: box (0.38,0.42,0.10) at=(0.78,0.58,-1.78) rot=(28,0,0) mat=well_liner
+  well_shroud_fa: box (0.38,0.42,0.10) at=(0.78,0.58,-0.94) rot=(-28,0,0) mat=well_liner
+  well_shroud_rt: box (0.38,0.08,0.62) at=(0.78,0.79,1.34) mat=well_liner
+  well_shroud_rf: box (0.38,0.42,0.10) at=(0.78,0.58,0.92) rot=(28,0,0) mat=well_liner
+  well_shroud_ra: box (0.38,0.42,0.10) at=(0.78,0.58,1.76) rot=(-28,0,0) mat=well_liner
+  mudflap_f: box (0.24,0.16,0.022) at=(0.84,0.24,-0.94) bevel=0.004 mat=cladding
+  mudflap_r: box (0.24,0.16,0.022) at=(0.84,0.24,1.76) bevel=0.004 mat=cladding
+
+# --- Main sculpted lower body shell with cut circular wheel arches ---
+lower_body: box (1.92,0.58,4.28) at=(0,0.72,0.01) round=0.056 mat=body_paint
+cut lower_body: cylinder 0.430 0.56 at=(0.86,0.37,-1.36) rot=(0,0,90) sides=22
+cut lower_body: cylinder 0.430 0.56 at=(-0.86,0.37,-1.36) rot=(0,0,90) sides=22
+cut lower_body: cylinder 0.430 0.56 at=(0.86,0.37,1.34) rot=(0,0,90) sides=22
+cut lower_body: cylinder 0.430 0.56 at=(-0.86,0.37,1.34) rot=(0,0,90) sides=22
+
+# Sculpted upper fender shoulder tumblehome & crisp beltline crease
+upper_shoulder: box (1.82,0.17,4.12) at=(0,1.02,0.03) round=0.048 mat=body_paint
+mirror x
+  belt_crease: box (0.024,0.028,3.62) at=(0.956,0.94,0.02) bevel=0.006 mat=body_paint
+  # Matte-black lower door cladding & rocker sill step
+  rocker_clad: box (0.075,0.145,1.82) at=(0.940,0.37,-0.01) bevel=0.016 mat=cladding
+  lower_door_clad: box (0.032,0.11,1.76) at=(0.956,0.50,-0.01) bevel=0.008 mat=cladding
+  # Sculpted 5-segment beveled matte-black wheel arch fender flares + upper painted fender flare brows
+  arch_f_brow: box (0.052,0.034,0.68) at=(0.962,0.844,-1.36) bevel=0.012 mat=body_paint
+  arch_f_top: box (0.078,0.050,0.44) at=(0.958,0.808,-1.36) bevel=0.016 mat=cladding
+  arch_f_uf: box (0.074,0.22,0.068) at=(0.956,0.725,-1.64) rot=(50,0,0) bevel=0.015 mat=cladding
+  arch_f_ua: box (0.074,0.22,0.068) at=(0.956,0.725,-1.08) rot=(-50,0,0) bevel=0.015 mat=cladding
+  arch_f_lf: box (0.072,0.26,0.068) at=(0.952,0.515,-1.76) rot=(14,0,0) bevel=0.014 mat=cladding
+  arch_f_la: box (0.072,0.26,0.068) at=(0.952,0.515,-0.96) rot=(-14,0,0) bevel=0.014 mat=cladding
+  arch_r_brow: box (0.052,0.034,0.68) at=(0.962,0.844,1.34) bevel=0.012 mat=body_paint
+  arch_r_top: box (0.078,0.050,0.44) at=(0.958,0.808,1.34) bevel=0.016 mat=cladding
+  arch_r_uf: box (0.074,0.22,0.068) at=(0.956,0.725,1.06) rot=(50,0,0) bevel=0.015 mat=cladding
+  arch_r_ua: box (0.074,0.22,0.068) at=(0.956,0.725,1.62) rot=(-50,0,0) bevel=0.015 mat=cladding
+  arch_r_lf: box (0.072,0.26,0.068) at=(0.952,0.515,0.94) rot=(14,0,0) bevel=0.014 mat=cladding
+  arch_r_la: box (0.072,0.26,0.068) at=(0.952,0.515,1.74) rot=(-14,0,0) bevel=0.014 mat=cladding
+
+# --- Stepped sculpted hood with raised central power dome, twin character creases & cowl ---
+hood_main: box (1.72,0.11,1.40) at=(0,1.05,-1.42) rot=(-4.5,0,0) round=0.040 mat=body_paint
+hood_dome: box (1.00,0.055,1.22) at=(0,1.105,-1.38) rot=(-4.5,0,0) bevel=0.022 mat=body_paint
+mirror x
+  hood_crease: box (0.034,0.024,1.18) at=(0.56,1.095,-1.40) rot=(-4.5,0,12) bevel=0.008 mat=body_paint
+cowl_grille: box (1.64,0.055,0.16) at=(0,1.098,-0.72) bevel=0.010 mat=cladding
+
+# --- Front bumper fascia, lower skid plate, recessed slatted grille & multi-element projector headlights ---
+front_bumper: box (1.94,0.28,0.24) at=(0,0.48,-2.13) round=0.046 mat=cladding
+front_bumper_paint: box (1.86,0.16,0.15) at=(0,0.62,-2.15) round=0.034 mat=body_paint
+front_skid: box (1.16,0.10,0.18) at=(0,0.34,-2.15) rot=(14,0,0) bevel=0.016 mat=alloy_dark
+lower_intake: box (1.08,0.12,0.06) at=(0,0.45,-2.238) bevel=0.008 mat=underbody
+
+# Recessed front radiator grille with dark backing, metallic surround & 4 horizontal slats
+grille_bezel: box (0.98,0.30,0.07) at=(0,0.82,-2.155) bevel=0.014 mat=alloy_dark
+grille_core: box (0.90,0.24,0.05) at=(0,0.82,-2.174) mat=underbody
+repeat gs 4
+  grille_slat: box (0.88,0.018,0.036) at=(0,0.745+gs*0.050,-2.194) bevel=0.004 mat=cladding
+grille_badge: box (0.14,0.044,0.024) at=(0,0.82,-2.210) bevel=0.006 mat=chrome
+
+# Multi-part recessed glass-lensed projector headlamp clusters with warm reflector housing, amber turn signals & DRL signature
+mirror x
+  hl_bucket: box (0.39,0.175,0.115) at=(0.70,0.84,-2.128) bevel=0.016 mat=underbody
+  hl_gasket: box (0.382,0.168,0.022) at=(0.70,0.84,-2.186) bevel=0.005 mat=weatherstrip
+  # Recessed warm-tinted metallic reflector backplate + horizontal chrome accent eyebrow
+  hl_refl_back: box (0.33,0.132,0.018) at=(0.695,0.842,-2.148) bevel=0.004 mat=hl_warm_refl
+  hl_bezel_top: box (0.35,0.014,0.036) at=(0.70,0.910,-2.172) bevel=0.003 mat=chrome
+  hl_bezel_div: box (0.016,0.120,0.038) at=(0.665,0.842,-2.168) bevel=0.003 mat=alloy_dark
+  # Outer low-beam recessed projector shroud ring + warm reflector cup + convex glass projector optic dome
+  hl_proj_ring: tube 0.050 0.036 0.052 at=(0.735,0.846,-2.164) rot=(90,0,0) sides=18 mat=hl_warm_refl
+  hl_proj_collar: tube 0.036 0.028 0.020 at=(0.735,0.846,-2.180) rot=(90,0,0) sides=16 mat=alloy_dark
+  hl_proj_ball: ball (0.030,0.030,0.022) at=(0.735,0.846,-2.178) mat=mirror_silver
+  hl_proj_core: cylinder 0.012 0.016 at=(0.735,0.846,-2.166) rot=(90,0,0) sides=12 mat=hl_warm_bulb
+  # Inner high-beam faceted warm reflector bowl + warm halogen bulb cap
+  hl_hi_ring: tube 0.044 0.032 0.048 at=(0.598,0.846,-2.164) rot=(90,0,0) sides=16 mat=hl_warm_refl
+  hl_hi_bulb: cylinder 0.015 0.026 at=(0.598,0.846,-2.172) rot=(90,0,0) sides=12 mat=hl_warm_bulb
+  # Amber corner turn-signal reflector housing on outer edge of headlamp cluster
+  hl_turn_refl: box (0.058,0.124,0.044) at=(0.844,0.842,-2.164) bevel=0.006 mat=amber_refl
+  hl_turn_led: box (0.028,0.088,0.012) at=(0.844,0.842,-2.186) mat=amber
+  # Slim L-shaped lower LED DRL bar + flush clear-tinted outer polycarbonate glass lens
+  hl_drl_bot: box (0.29,0.011,0.018) at=(0.685,0.776,-2.188) bevel=0.002 mat=drl
+  hl_drl_side: box (0.012,0.068,0.018) at=(0.822,0.806,-2.188) bevel=0.002 mat=drl
+  hl_lens: box (0.372,0.160,0.016) at=(0.70,0.84,-2.202) bevel=0.006 mat=lens_glass
+  fog_bezel: box (0.18,0.11,0.05) at=(0.74,0.50,-2.240) bevel=0.010 mat=underbody
+  fog_refl: tube 0.038 0.026 0.026 at=(0.74,0.50,-2.254) rot=(90,0,0) sides=14 mat=hl_warm_refl
+  fog_lamp: cylinder 0.034 0.018 at=(0.74,0.50,-2.268) rot=(90,0,0) sides=12 mat=lens_glass
+  side_marker_f: box (0.018,0.034,0.10) at=(0.958,0.72,-1.96) bevel=0.004 mat=amber
+
+# Crisp stamped front license-plate frame with mounting bolts, registration tab & embossed dark lettering
+plate_f_frame: box (0.340,0.176,0.018) at=(0,0.48,-2.262) bevel=0.004 mat=cladding
+plate_f_bg: box (0.306,0.142,0.012) at=(0,0.48,-2.269) bevel=0.002 mat=plate_bg
+plate_f_hdr: box (0.284,0.020,0.006) at=(0,0.532,-2.275) mat=body_paint
+plate_f_tag: box (0.034,0.016,0.006) at=(0.118,0.532,-2.277) mat=amber_refl
+plate_f_txt: text "KXN 482" 0.068 0.006 weight=0.22 at=(0,0.474,-2.276) scale=0.46 mat=well_liner
+plate_f_bolt_l: cylinder 0.006 0.008 at=(-0.120,0.534,-2.277) rot=(90,0,0) sides=8 mat=chrome
+plate_f_bolt_r: cylinder 0.006 0.008 at=(0.120,0.534,-2.277) rot=(90,0,0) sides=8 mat=chrome
+
+# --- Rear bumper, tailgate recess, LED taillight bars, exhaust tips & stamped rear license plate ---
+rear_bumper: box (1.94,0.28,0.24) at=(0,0.48,2.15) round=0.046 mat=cladding
+rear_bumper_step: box (1.32,0.032,0.14) at=(0,0.62,2.19) bevel=0.006 mat=cladding
+rear_skid: box (1.20,0.10,0.16) at=(0,0.34,2.17) rot=(-12,0,0) bevel=0.014 mat=alloy_dark
+mirror x
+  exhaust_tip: tube 0.046 0.036 0.14 at=(0.64,0.33,2.21) rot=(90,0,0) sides=14 mat=chrome
+  tail_housing: box (0.32,0.22,0.10) at=(0.74,0.92,2.125) bevel=0.014 mat=underbody
+  tail_bar_top: box (0.28,0.042,0.026) at=(0.74,0.99,2.172) bevel=0.005 mat=taillight
+  tail_bar_bot: box (0.28,0.042,0.026) at=(0.74,0.85,2.172) bevel=0.005 mat=taillight
+  tail_bar_out: box (0.046,0.17,0.026) at=(0.865,0.92,2.172) bevel=0.005 mat=taillight
+  tail_rev: box (0.14,0.036,0.024) at=(0.68,0.92,2.170) bevel=0.004 mat=drl
+  tail_wrap: box (0.024,0.17,0.16) at=(0.942,0.92,2.04) bevel=0.005 mat=taillight
+  rear_reflector: box (0.18,0.030,0.016) at=(0.74,0.49,2.268) bevel=0.003 mat=taillight
+
+tailgate_brow: box (0.64,0.045,0.055) at=(0,0.92,2.165) bevel=0.008 mat=body_paint
+tailgate_trim: box (0.58,0.022,0.024) at=(0,0.90,2.192) bevel=0.004 mat=chrome
+plate_r_frame: box (0.340,0.176,0.018) at=(0,0.79,2.160) bevel=0.004 mat=cladding
+plate_r_bg: box (0.306,0.142,0.012) at=(0,0.79,2.167) bevel=0.002 mat=plate_bg
+plate_r_hdr: box (0.284,0.020,0.006) at=(0,0.842,2.173) mat=body_paint
+plate_r_tag: box (0.034,0.016,0.006) at=(0.118,0.842,2.175) mat=amber_refl
+plate_r_txt: text "KXN 482" 0.068 0.006 weight=0.22 at=(0,0.784,2.174) rot=(0,180,0) scale=0.46 mat=well_liner
+rear_wiper: box (0.28,0.018,0.018) at=(0.10,1.106,2.092) rot=(0,0,-8) bevel=0.003 mat=cladding
+
+# --- Cabin interior silhouettes (anchored cleanly to body deck, clearly visible behind semi-tinted glass) ---
+dash_board: box (1.42,0.22,0.36) at=(0,1.06,-0.56) bevel=0.025 mat=int_trim
+dash_hood: box (0.44,0.11,0.22) at=(-0.38,1.18,-0.54) round=0.022 mat=int_trim
+center_console: box (0.24,0.24,0.98) at=(0,1.02,0.05) bevel=0.020 mat=int_trim
+steer_col: cylinder 0.032 0.24 at=(-0.40,1.08,-0.38) rot=(65,0,0) sides=8 mat=int_trim
+steer_wheel: torus 0.150 0.020 at=(-0.40,1.14,-0.26) rot=(65,0,0) sides=18 ring=8 mat=int_seat
+int_mirror_stalk: cylinder 0.010 0.09 at=(0,1.54,-0.38) rot=(-25,0,0) sides=8 mat=int_trim
+int_mirror: box (0.21,0.058,0.032) at=(0,1.49,-0.35) bevel=0.008 mat=int_trim
+headliner_deck: box (1.36,0.036,2.08) at=(0,1.568,0.74) mat=int_trim
+mirror x
+  int_pillar_b: box (0.088,0.54,0.125) at=(0.71,1.33,0.22) rot=(0,0,10) bevel=0.014 mat=int_trim
+  int_pillar_c: box (0.092,0.54,0.145) at=(0.70,1.33,1.10) rot=(0,0,10) bevel=0.014 mat=int_trim
+  seat_f_back: box (0.46,0.54,0.13) at=(0.40,1.15,0.12) rot=(-14,0,0) round=0.034 mat=int_seat
+  seat_f_post_l: cylinder 0.008 0.08 at=(0.33,1.41,0.17) sides=8 mat=chrome
+  seat_f_post_r: cylinder 0.008 0.08 at=(0.47,1.41,0.17) sides=8 mat=chrome
+  seat_f_head: box (0.24,0.19,0.10) at=(0.40,1.47,0.18) round=0.032 mat=int_seat
+  seat_r_post_l: cylinder 0.008 0.07 at=(0.36,1.39,1.04) sides=8 mat=chrome
+  seat_r_post_r: cylinder 0.008 0.07 at=(0.48,1.39,1.04) sides=8 mat=chrome
+  seat_r_head: box (0.24,0.18,0.10) at=(0.42,1.45,1.05) round=0.030 mat=int_seat
+seat_r_back: box (1.38,0.48,0.15) at=(0,1.12,1.02) rot=(-12,0,0) round=0.034 mat=int_seat
+seat_c_head: box (0.20,0.14,0.09) at=(0,1.41,1.05) round=0.026 mat=int_seat
+
+# --- Framed greenhouse: A/B/C/D pillars, painted roof, beveled satin-alloy roof rack & rubber weatherstripping ---
+roof_panel: box (1.52,0.095,2.24) at=(0,1.625,0.74) round=0.036 mat=body_paint
+roof_spoiler: box (1.50,0.065,0.20) at=(0,1.615,1.92) rot=(6,0,0) bevel=0.016 mat=body_paint
+high_brake: box (0.34,0.022,0.018) at=(0,1.61,2.018) bevel=0.004 mat=taillight
+shark_fin: wedge (0.042,0.062,0.14) at=(0,1.695,1.48) rot=(0,180,0) bevel=0.006 mat=body_paint
+
+mirror x
+  pillar_a: box (0.085,0.68,0.10) at=(0.76,1.35,-0.55) rot=(35,0,11) bevel=0.014 mat=body_paint
+  pillar_b: box (0.068,0.58,0.13) at=(0.81,1.34,0.22) rot=(0,0,11) bevel=0.010 mat=cladding
+  pillar_c: box (0.072,0.58,0.14) at=(0.80,1.34,1.10) rot=(0,0,11) bevel=0.012 mat=cladding
+  pillar_d: box (0.090,0.62,0.20) at=(0.77,1.35,1.94) rot=(-20,0,11) bevel=0.016 mat=body_paint
+  roof_rail_body: box (0.10,0.085,2.28) at=(0.74,1.605,0.74) bevel=0.020 mat=body_paint
+  # Dark rubber roof-ditch weatherstripping + beveled satin-alloy roof rack rails & tapered stanchion feet
+  roof_ditch_trim: box (0.030,0.014,2.14) at=(0.64,1.674,0.75) mat=weatherstrip
+  rack_rail: box (0.042,0.034,1.98) at=(0.64,1.730,0.76) bevel=0.010 mat=rack_satin
+  rack_foot_f: box (0.048,0.072,0.14) at=(0.64,1.694,-0.18) rot=(14,0,0) bevel=0.010 mat=cladding
+  rack_foot_m: box (0.048,0.072,0.10) at=(0.64,1.694,0.76) bevel=0.008 mat=cladding
+  rack_foot_r: box (0.048,0.072,0.14) at=(0.64,1.694,1.70) rot=(-14,0,0) bevel=0.010 mat=cladding
+
+# Low-profile beveled satin roof rack crossbars
+rack_cross_f: box (1.28,0.026,0.062) at=(0,1.748,0.18) bevel=0.008 mat=rack_satin
+rack_cross_r: box (1.28,0.026,0.062) at=(0,1.748,1.26) bevel=0.008 mat=rack_satin
+
+# Tinted glazing panes framed by dark rubber window weatherstripping seals
+windshield: box (1.46,0.68,0.024) at=(0,1.35,-0.55) rot=(35,0,0) bevel=0.005 mat=win_glass
+ws_seal_top: box (1.46,0.028,0.026) at=(0,1.612,-0.388) rot=(35,0,0) mat=weatherstrip
+ws_seal_bot: box (1.48,0.028,0.026) at=(0,1.124,-0.730) rot=(35,0,0) mat=weatherstrip
+# Crisp matte-black twin windshield wiper arms & rubber blades resting along lower windshield cowl
+wiper_pivot_l: cylinder 0.016 0.048 at=(-0.06,1.142,-0.722) rot=(35,0,0) sides=10 mat=cladding
+wiper_arm_l: box (0.34,0.016,0.018) at=(-0.22,1.158,-0.712) rot=(35,0,-6) bevel=0.003 mat=cladding
+wiper_blade_l: box (0.50,0.018,0.020) at=(-0.37,1.178,-0.698) rot=(35,0,-3) bevel=0.003 mat=weatherstrip
+wiper_pivot_r: cylinder 0.016 0.048 at=(0.46,1.142,-0.722) rot=(35,0,0) sides=10 mat=cladding
+wiper_arm_r: box (0.30,0.016,0.018) at=(0.31,1.156,-0.712) rot=(35,0,6) bevel=0.003 mat=cladding
+wiper_blade_r: box (0.44,0.018,0.020) at=(0.18,1.174,-0.700) rot=(35,0,3) bevel=0.003 mat=weatherstrip
+rear_glass: box (1.44,0.60,0.024) at=(0,1.35,1.96) rot=(-20,0,0) bevel=0.005 mat=win_glass
+rg_seal_top: box (1.44,0.028,0.026) at=(0,1.584,1.894) rot=(-20,0,0) mat=weatherstrip
+mirror x
+  side_glass_f: box (0.022,0.50,0.64) at=(0.805,1.34,-0.10) rot=(0,0,11) bevel=0.004 mat=win_glass
+  side_glass_m: box (0.022,0.50,0.80) at=(0.805,1.34,0.66) rot=(0,0,11) bevel=0.004 mat=win_glass
+  side_glass_r: box (0.022,0.48,0.68) at=(0.795,1.34,1.50) rot=(0,0,11) bevel=0.004 mat=win_glass
+  # Dark rubber window weatherstripping (upper drip molding + lower belt seal + satin chrome belt trim + vertical glass run channels)
+  win_top_seal: box (0.030,0.026,2.34) at=(0.768,1.588,0.68) bevel=0.005 mat=weatherstrip
+  win_sill_trim: box (0.040,0.030,2.38) at=(0.880,1.102,0.62) bevel=0.006 mat=weatherstrip
+  win_chrome_trim: box (0.018,0.014,2.36) at=(0.896,1.092,0.62) bevel=0.003 mat=rack_satin
+  win_b_seal: box (0.024,0.46,0.030) at=(0.836,1.36,0.22) rot=(0,0,11) mat=weatherstrip
+  win_c_seal: box (0.024,0.46,0.030) at=(0.830,1.36,1.10) rot=(0,0,11) mat=weatherstrip
+
+# --- Chamfered two-tone side mirrors with reflective mirror glass & repeater strip, door handles & panel seams ---
+mirror x
+  mirror_sail: box (0.036,0.095,0.11) at=(0.848,1.13,-0.48) rot=(0,0,12) bevel=0.006 mat=weatherstrip
+  mirror_stalk: box (0.11,0.038,0.056) at=(0.90,1.12,-0.52) rot=(0,0,14) bevel=0.008 mat=cladding
+  mirror_base: box (0.135,0.044,0.096) at=(0.965,1.118,-0.51) bevel=0.014 mat=cladding
+  mirror_cap: box (0.138,0.072,0.096) at=(0.965,1.162,-0.51) round=0.022 mat=body_paint
+  mirror_turn: box (0.074,0.014,0.016) at=(0.985,1.148,-0.558) bevel=0.003 mat=amber
+  mirror_rim: box (0.116,0.094,0.014) at=(0.965,1.146,-0.464) bevel=0.004 mat=weatherstrip
+  mirror_glass: box (0.098,0.076,0.010) at=(0.965,1.146,-0.458) bevel=0.002 mat=mirror_silver
+  handle_cup_f: box (0.016,0.046,0.15) at=(0.954,0.92,0.02) mat=weatherstrip
+  handle_f: box (0.034,0.030,0.135) at=(0.966,0.92,0.02) bevel=0.007 mat=cladding
+  handle_cup_r: box (0.016,0.046,0.15) at=(0.954,0.92,0.88) mat=weatherstrip
+  handle_r: box (0.034,0.030,0.135) at=(0.966,0.92,0.88) bevel=0.007 mat=cladding
+  seam_f: box (0.012,0.50,0.012) at=(0.960,0.72,-0.74) mat=underbody
+  seam_m: box (0.012,0.50,0.012) at=(0.960,0.72,0.22) mat=underbody
+  seam_r: box (0.012,0.50,0.012) at=(0.960,0.72,1.04) mat=underbody

@@ -1,0 +1,300 @@
+/// Dynamic rigid-body weapon drops and 3D physical ballistic raycasts on `phys.World`.
+namespace shivworks
+
+pub struct DroppedBlade {
+    pub body: u32 = phys.NONE
+    pub active: bool = false
+    pub clanged: bool = false
+}
+
+pub fn DroppedBlade.spawn(mut d: DroppedBlade, mut w: phys.World, pos: math.Vec3, rot: math.Quat, vel: math.Vec3, spin: math.Vec3) {
+    if d.active && d.body != phys.NONE && w.alive(d.body) {
+        w.remove(d.body)
+    }
+    let shape = w.box(math.Vec3.new(0.04, 0.03, 0.24))
+    let safe_pos = math.Vec3.new(pos.x, pos.y.max(0.22), pos.z)
+    d.body = w.add(phys.BodyDesc {
+        shape
+        kind: .Dynamic
+        pos: safe_pos
+        rot
+        vel
+        spin
+        mass: 0.28
+        friction: 0.58
+        restitution: 0.24
+        ground: geo.METAL
+        damping: 0.06
+        spin_damping: 0.14
+        bullet: true
+        events: true
+    })
+    d.active = true
+    d.clanged = false
+}
+
+pub fn DroppedBlade.clear(mut d: DroppedBlade, mut w: phys.World) {
+    if d.active && d.body != phys.NONE && w.alive(d.body) {
+        w.remove(d.body)
+    }
+    d.body = phys.NONE
+    d.active = false
+    d.clanged = false
+}
+
+/// Checks `phys.World.events` for the dropped steel blade striking pavement,
+/// concrete, or vehicles. Returns the impact position when a metallic clang fires.
+pub fn DroppedBlade.check_clang(mut d: DroppedBlade, w: phys.World) -> Option<math.Vec3> {
+    if !d.active || d.clanged || d.body == phys.NONE { return .None }
+    for e in w.events {
+        if !(e.phase is .Enter) || e.trigger || e.impulse < 0.12 { continue }
+        if e.a == d.body || e.b == d.body {
+            d.clanged = true
+            return .Some(e.pos)
+        }
+    }
+    .None
+}
+
+/// Casts a physical 3D ray from Retention #2 pectoral index into `phys.World`.
+/// Floating-index misses carry authentic close-quarters angular dispersion so
+/// errant rounds visibly mark walls, concrete pillars, vehicles, or wet asphalt.
+pub fn trace_retention_shot(w: phys.World, origin: math.Vec3, forward: math.Vec3, right: math.Vec3, up: math.Vec3, skip_body: u32, floating_miss: bool) -> Option<geo.Hit> {
+    let dir = if floating_miss {
+        forward.add(right.scale(0.16)).add(up.scale(-0.14)).normalize_or_zero()
+    } else {
+        forward.normalize_or_zero()
+    }
+    w.ray(origin, dir, 30.0, phys.Filter { skip: skip_body })
+}
+
+/// Transfers physical linear + tipping angular momentum from a moving fighter into nearby
+/// dynamic scene props (trash cans, steel drums, traffic cones, wooden crates) in `phys.World`.
+/// Applies impulse slightly above center-of-mass so props authentically tip and tumble.
+pub fn shove_dynamic_props(mut w: phys.World, actor_pos: math.Vec3, actor_vel: math.Vec3, actor_mass: f32, skip_body: u32) -> Option<math.Vec3> {
+    let speed = math.Vec3.new(actor_vel.x, 0.0, actor_vel.z).length()
+    if speed < 0.75 { return .None }
+    let hit_pos: Option<math.Vec3> = .None
+    let count = w.len()
+    for id in 0..count {
+        if id == skip_body || !w.alive(id) { continue }
+        if !(w.kind_of(id) is .Dynamic) { continue }
+        let m = w.mass(id)
+        if m <= 0.6 || m > 60.0 { continue } // skip tiny dropped blade & static/infinite mass
+        let p = w.position(id)
+        let diff = math.Vec3.new(p.x - actor_pos.x, 0.0, p.z - actor_pos.z)
+        let dist = diff.length()
+        if dist > 0.92 || dist < 0.001 { continue }
+        let dir = diff.scale(1.0 / dist)
+        let approach = actor_vel.x * dir.x + actor_vel.z * dir.z
+        if approach <= 0.25 { continue }
+        let eff_mass = (actor_mass * m) / (actor_mass + m)
+        let mag = (eff_mass * approach * 0.62).clamp(1.5, 32.0)
+        let impulse = math.Vec3.new(dir.x * mag, mag * 0.14, dir.z * mag)
+        w.wake(id)
+        w.kick_at(id, impulse, p.add(math.Vec3.new(0.0, 0.28, 0.0)))
+        if hit_pos is .None { hit_pos = .Some(p) }
+    }
+    hit_pos
+}
+
+/// Computes subtle first-person gait camera roll from bilateral leg impairment during movement.
+/// Returns 0.0 when stationary or with symmetric healthy legs so idle/aimed shots stay level.
+pub fn limp_camera_roll(b: Body, walk_speed: f32, time: f32) -> f32 {
+    let asym = b.leg_r - b.leg_l
+    if asym.abs() < 0.04 || walk_speed < 0.35 { return 0.0 }
+    let cadence = (time * 6.5).sin()
+    let stride = (walk_speed / 3.0).clamp(0.0, 1.0)
+    (asym * 0.055 * (0.45 + 0.55 * cadence) * stride).clamp(-0.08, 0.08)
+}
+
+/// Computes realistic first-person biomechanical stride head-bob, physiological breathing
+/// sway tied to heart rate, and directional impact head-whip roll.
+/// Dampens stride oscillation during Default Guard and Retention #2 visual focus so close-quarters
+/// tracking stays crisp without motion sickness.
+pub fn stride_camera_offset(
+    walk_speed: f32,
+    time: f32,
+    posture: Posture,
+    heart_rate: f32,
+    recoil: math.Vec3,
+    yaw: f32,
+) -> (math.Vec3, f32) {
+    let focus_damp: f32 = match posture {
+        .Retention2 | .DefaultGuard => 0.38
+        .Frame2on1 | .OcReady => 0.65
+        _ => 1.0
+    }
+    let stride01 = ((walk_speed - 0.25) / 4.2).clamp(0.0, 1.0)
+    // Heel-strike vertical bounce is 2x step frequency; lateral weight shift is 1x step frequency
+    let step_hz = 1.65 + 0.75 * stride01
+    let phase = time * step_hz * 6.2831853
+    let bob_y = (phase * 2.0).sin() * 0.020 * stride01 * focus_damp
+    let bob_lat = phase.sin() * 0.011 * stride01 * focus_damp
+
+    // Subtle chest-breathing micro-sway scaling with adrenaline BPM (76..185 bpm)
+    let stress01 = ((heart_rate - 74.0) / 110.0).clamp(0.0, 1.0)
+    let breath_hz = 0.26 + 0.42 * stress01
+    let breath_y = (time * breath_hz * 6.2831853).sin() * (0.0022 + 0.0030 * stress01)
+
+    let right = math.Vec3.new(yaw.cos(), 0.0, -yaw.sin())
+    let offset = right.scale(bob_lat).add(math.Vec3.new(0.0, bob_y + breath_y, 0.0))
+
+    // Directional camera head-whip roll from lateral impact recoil + mild step counter-roll
+    let lat_recoil = recoil.dot(right)
+    let whip_roll = (-lat_recoil * 0.042).clamp(-0.065, 0.065)
+    let step_roll = -phase.sin() * 0.008 * stride01 * focus_damp
+    (offset, (whip_roll + step_roll).clamp(-0.075, 0.075))
+}
+
+test "dropped blade falls under gravity, clangs on asphalt, and settles cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let w = phys.World.new()
+        let _ = w.add(phys.BodyDesc { shape: w.box(math.Vec3.new(20.0, 1.0, 20.0)), kind: .Static, pos: math.Vec3.new(0.0, -0.5, 0.0), friction: 0.85 })
+        let blade = DroppedBlade {}
+        blade.spawn(
+            mut w,
+            math.Vec3.new(0.0, 1.25, 0.0),
+            math.Quat.from_rotation_x(-1.1),
+            math.Vec3.new(0.8, 0.35, -0.4),
+            math.Vec3.new(6.0, 2.5, -4.0),
+        )
+        let heard = false
+        for _ in 0..140 {
+            w.step()
+            if blade.check_clang(w) is .Some(_) { heard = true }
+        }
+        let pos = w.position(blade.body)
+        assert heard
+        assert pos.y >= -0.02 && pos.y < 0.14
+        assert w.velocity(blade.body).length() < 0.25
+        blade.clear(mut w)
+        assert !blade.active
+    }
+}
+
+test "anatomical articulation maps all six body regions to distinct skeleton bones" {
+    let c = anim.HumanDesc { detail: 0 }.make()
+    provide { std.tasks.PoolTasks } {
+        let .Ok(a) = try Articulation.new(c.rig, 82.0, [], math.Vec3.ZERO) else { assert false; return }
+        assert a.bone_for(.Head) != a.bone_for(.Trunk)
+        assert a.bone_for(.LeftArm) != a.bone_for(.RightArm)
+        assert a.bone_for(.LeftLeg) != a.bone_for(.RightLeg)
+        assert a.bone_for(.Head) != a.bone_for(.LeftLeg)
+    }
+}
+
+test "heavier attacker produces stronger reciprocal recoil and barrier slam records trunk load" {
+    let r_light = Rules {}
+    r_light.load_stage(3) // slim 69 kg attacker
+    let p_l = r_light.player_pos
+    r_light.contacts[0].pos = p_l.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r_light.contacts[0].phase = .TelegraphStrike
+    let ev_l = FrameEvents {}
+    r_light.disrupt_or_standup(mut ev_l)
+
+    let r_heavy = Rules {}
+    r_heavy.load_stage(2) // heavy 99 kg attacker
+    let p_h = r_heavy.player_pos
+    r_heavy.contacts[0].pos = p_h.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r_heavy.contacts[0].phase = .TelegraphStrike
+    let ev_h = FrameEvents {}
+    r_heavy.disrupt_or_standup(mut ev_h)
+
+    assert r_heavy.body.recoil.length() > r_light.body.recoil.length()
+    assert r_heavy.body.events == 0 && r_light.body.events == 0
+    assert r_heavy.contacts[0].body.last is .Head
+
+    // Barrier slam test: pushing attacker into concrete pillar records trunk slam load and emits event
+    let r_wall = Rules {}
+    r_wall.load_stage(1)
+    let pw = r_wall.player_pos
+    r_wall.contacts[0].pos = pw.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r_wall.contacts[0].phase = .TelegraphStrike
+    r_wall.barriers = [Barrier { cx: pw.x, cz: pw.z - 1.40, hw: 1.0, hd: 0.08 }]
+    let ev_w = FrameEvents {}
+    r_wall.disrupt_or_standup(mut ev_w)
+    let before_trunk = r_wall.contacts[0].body.trunk
+    let slammed = false
+    for _ in 0..25 {
+        let step = r_wall.tick(pw, 0.0, false, false)
+        if step.barrier_slam { slammed = true }
+    }
+    assert slammed
+    assert r_wall.contacts[0].body.trunk > before_trunk
+}
+
+test "retention ballistic raycast hits concrete wall and applies floating-index dispersion" {
+    provide { std.tasks.PoolTasks } {
+        let w = phys.World.new()
+        let _ = w.add(phys.BodyDesc { shape: w.box(math.Vec3.new(10.0, 6.0, 0.4)), kind: .Static, pos: math.Vec3.new(0.0, 3.0, -6.0) })
+        w.refresh()
+        let origin = math.Vec3.new(0.0, 1.35, 0.0)
+        let hit_clean = trace_retention_shot(w, origin, math.Vec3.NEG_Z, math.Vec3.X, math.Vec3.Y, phys.NONE, false)
+        let hit_float = trace_retention_shot(w, origin, math.Vec3.NEG_Z, math.Vec3.X, math.Vec3.Y, phys.NONE, true)
+        let .Some(a) = hit_clean else { assert false; return }
+        let .Some(b) = hit_float else { assert false; return }
+        assert (a.pos.z - (-5.8)).abs() < 0.05
+        assert b.pos.x > a.pos.x + 0.5
+        assert b.pos.y < a.pos.y - 0.5
+    }
+}
+
+test "oil slick and rain puddle reduce surface traction and increase strike balance loss" {
+    let dry = surface_traction(0, math.Vec3.new(4.0, 0.0, 5.0))
+    let puddle = surface_traction(0, math.Vec3.new(0.6, 0.0, 1.8))
+    let oil = surface_traction(0, math.Vec3.new(-0.8, 0.0, -2.2))
+    assert dry == 1.0 && puddle < 0.85 && oil < puddle
+
+    let r_dry = Rules {}
+    r_dry.load_stage(0)
+    r_dry.set_default()
+    let p_dry = math.Vec3.new(4.0, 0.0, 5.0)
+    r_dry.contacts[0].pos = p_dry.add(math.Vec3.new(0.0, 0.0, -0.9))
+    r_dry.contacts[0].phase = .TelegraphStrike
+    r_dry.contacts[0].phase_t = 0.61
+    let _ = r_dry.tick(p_dry, 0.0, false, false)
+
+    let r_oil = Rules {}
+    r_oil.load_stage(0)
+    r_oil.set_default()
+    let p_oil = math.Vec3.new(-0.8, 0.0, -2.2)
+    r_oil.contacts[0].pos = p_oil.add(math.Vec3.new(0.0, 0.0, -0.9))
+    r_oil.contacts[0].phase = .TelegraphStrike
+    r_oil.contacts[0].phase_t = 0.61
+    let _ = r_oil.tick(p_oil, 0.0, false, false)
+
+    assert r_oil.balance < r_dry.balance
+}
+
+test "dynamic prop shove transfers momentum and tips a standing steel drum" {
+    provide { std.tasks.PoolTasks } {
+        let w = phys.World.new()
+        let _ = w.add(phys.BodyDesc { shape: w.box(math.Vec3.new(20.0, 1.0, 20.0)), kind: .Static, pos: math.Vec3.new(0.0, -0.5, 0.0), friction: 0.75 })
+        let drum = w.add(phys.BodyDesc {
+            shape: w.cylinder(0.30, 0.90)
+            kind: .Dynamic
+            pos: math.Vec3.new(0.0, 0.45, -0.65)
+            mass: 24.0
+            friction: 0.65
+        })
+        let struck = shove_dynamic_props(mut w, math.Vec3.ZERO, math.Vec3.new(0.0, 0.0, -3.2), 82.0, phys.NONE)
+        assert struck is .Some(_)
+        for _ in 0..30 { w.step() }
+        assert w.position(drum).z < -0.70
+        assert w.spin_of(drum).length() > 0.05
+    }
+}
+
+test "bilateral leg impairment produces directional limp camera roll only while moving" {
+    let b = Body { kg: 82.0 }
+    assert limp_camera_roll(b, 2.5, 1.0) == 0.0
+    b.leg_r = 0.65
+    assert limp_camera_roll(b, 0.0, 1.0) == 0.0
+    let roll_r = limp_camera_roll(b, 2.6, 0.24)
+    assert roll_r > 0.01
+    b.leg_r = 0.0
+    b.leg_l = 0.65
+    let roll_l = limp_camera_roll(b, 2.6, 0.24)
+    assert roll_l < -0.01
+}

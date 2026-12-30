@@ -1,0 +1,47 @@
+// The levels of NAME, seen from the side. After a change: bones level check games/NAME/assets/world.level, then bones level show. What else a line can say: bones level guide
+// The hero they are made for, the same as FEEL and BODY in NAME.blood:
+// hero: speed=110 jump=56 w=10 h=14 cell=16
+level world view=side size=90x20 tries=20
+kind . air
+kind # ground solid
+kind = plank top
+kind ^ thorns hurts
+
+plan
+  start camp
+  goal flag
+  way start -> goal pieces=4..20 tension=0.1,0.4,0.2,0.6
+
+piece camp for=start
+  <......>
+  ########
+piece flag for=goal
+  <.....
+  ######
+piece gap for=way tension=0.2..0.6 a=2..reach*0.7
+  %   aa
+  <........>
+  ####..####
+  ####^^####
+piece steps for=way tension=0.2..0.5 turns
+  ......>
+  ....###
+  <...###
+  #######
+piece planks for=way tension=0.3..0.7
+  ........>
+  ....==.##
+  <......##
+  ##^^^^^##
+piece rest for=way tension=0..0.2 a=1..4
+  %  a
+  <.....>
+  #######
+join touch
+
+fill
+  ground # depth=20
+
+place loot coin 8..14 on=jump_arc
+
+prove every coin

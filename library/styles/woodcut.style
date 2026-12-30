@@ -1,0 +1,11 @@
+style woodcut version=1
+about Black ink and paper alone: light opens cuts of the knife that follow each thing.
+for 3d
+needs shader
+
+ground=#ead9b4 paper=#eedcb8 ink=#1b1512 main=#1b1512 second=#1b1512 accent=#b5432c light=#eedcb8 dark=#1b1512
+normals=smooth pattern=0 steps=2 line=3 inner=2
+
+# in a running game
+own cuts=8 3 30 pixels from one cut to the next
+game shader=woodcut calm=200 line=3 inner=1.6 thin=0.5 swell=0.6 breath=0.8 sheet=0.8 paper=#eedcb8 ink=#1b1512 reach=200 air=0

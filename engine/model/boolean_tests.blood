@@ -1,0 +1,120 @@
+namespace model
+
+test "booleans survive flush faces, holes and slits" {
+    let u = box(v3(1.0, 1.0, 1.0), 0.0, 0)
+    let shifted = u.clone()
+    shifted.translate(v3(0.5, 0.5, 0.5))
+    let r = boolean(u, shifted, .Union)
+    assert sound(r) && near(r.volume(), 1.875, 0.0001)
+    assert near(boolean(u, shifted, .Cut).volume(), 0.875, 0.0001) && near(boolean(u, shifted, .Common).volume(), 0.125, 0.0001)
+    let beside = u.clone()
+    beside.translate(v3(1.0, 0.0, 0.0))
+    let wide = boolean(u, beside, .Union)
+    assert sound(wide) && near(wide.volume(), 2.0, 0.0001)
+    let half = u.clone()
+    half.translate(v3(0.5, 0.0, 0.0))
+    assert sound(boolean(u, half, .Union)) && near(boolean(u, half, .Cut).volume(), 0.5, 0.0001)
+    let same = boolean(u, u, .Union)
+    assert sound(same) && near(same.volume(), 1.0, 0.0001)
+    let drill = cylinder(0.3, 0.3, 2.0, 48, 0.0, 0)
+    let h = boolean(u, drill, .Cut)
+    assert sound(h) && near(h.volume(), 1.0 - 0.2819, 0.001)
+    assert h.faces() < 160
+    let flush = cylinder(0.3, 0.3, 1.0, 24, 0.0, 0)
+    assert sound(boolean(u, flush, .Cut)) && sound(boolean(h, flush, .Union))
+    // Cutting again and again must stay closed.
+    let s = box(v3(4.0, 1.0, 1.0), 0.05, 2)
+    for i in 0..7u32 {
+        let c = cylinder(0.2, 0.1, 3.0, 13, 0.0, 0)
+        c.transform(math.Transform.from_rotation_translation(math.Quat.from_rotation_x(i.to_f32() * 0.4), v3(i.to_f32() * 0.5 - 1.5, 0.0, 0.0)))
+        s = boolean(s, c, .Cut)
+        assert sound(s)
+    }
+}
+fn dice(i: i32, k: i32) -> f32 { hash3(i, k, 5, 99) }
+fn odd_shape(i: i32) -> Solid {
+    let k = (dice(i, 0).abs() * 1000.0).to_u32() % 6
+    let a = 0.4 + dice(i, 1).abs() * 0.5
+    let s = if k == 0 { box(v3(a, a * 1.4, 0.7), 0.04, 2) } else if k == 1 { ball(v3(a, 0.5, 0.6), 7) } else if k == 2 { cylinder(a * 0.6, a * 0.4, 1.1, 24, 0.02, 1) } else if k == 3 { torus(a * 0.7, a * 0.2, 28, 10, 360.0) } else if k == 4 { tube(a * 0.6, a * 0.45, 0.8, 24, 0.01, 1) } else { capsule(a * 0.4, 1.2, 18) }
+    // One in three stays on the grid, where faces and edges fall together.
+    let turn = if i % 3 == 0 { math.Quat.IDENTITY } else { math.Quat.from_rotation_x(dice(i, 2) * 3.0).mul(math.Quat.from_rotation_z(dice(i, 3) * 3.0)) }
+    let at = if i % 3 == 0 { v3(((i / 3) % 3).to_f32() * 0.25, 0.0, ((i / 9) % 2).to_f32() * 0.35) } else { v3(dice(i, 5), dice(i, 6), dice(i, 7)).scale(0.35) }
+    s.transform(math.Transform.from_rotation_translation(turn, at))
+    s
+}
+test "booleans of odd pairs stay closed and add up" {
+    let open: u64 = 0
+    let off: u64 = 0
+    for i in 0..30i32 {
+        let (a, b) = (odd_shape(i * 2), odd_shape(i * 2 + 1))
+        let (u, c, m) = (boolean(a, b, .Union), boolean(a, b, .Cut), boolean(a, b, .Common))
+        for s in [u.open_edges(), c.open_edges(), m.open_edges()] { open += s }
+        // What is cut off plus what is left is the whole.
+        if (c.volume() + m.volume() - a.volume()).abs() > a.volume() * 0.002 || (u.volume() + m.volume() - a.volume() - b.volume()).abs() > a.volume() * 0.002 { off += 1 }
+    }
+    assert open == 0 && off == 0
+}
+/// Edges that two triangles have in the same direction.
+fn doubled(s: Solid) -> u64 {
+    let t = s.clone()
+    t.triangulate()
+    let m = Keys.new(t.idx.len())
+    let n: u64 = 0
+    for f in 0..t.faces() {
+        let v = t.face(f)
+        for i in 0..3u64 {
+            let k = pair(v[i], v[(i + 1) % 3])
+            if m.find(k) != NONE { n += 1 }
+            m.put(k, 1)
+        }
+    }
+    n
+}
+test "a plate with many holes keeps flat faces, and as few triangles as they need" {
+    let s = box(v3(8.0, 0.5, 8.0), 0.0, 0)
+    for i in 0..64i32 {
+        let c = cylinder(0.15, 0.15, 1.0, 32, 0.0, 0)
+        c.translate(v3((i % 8).to_f32() - 3.5, 0.0, (i / 8).to_f32() - 3.5))
+        s = boolean(s, c, .Cut)
+    }
+    assert sound(s) && doubled(s) == 0 && s.triangles() < 9000
+    assert near(s.volume(), 32.0 - 64.0 * 0.5 * 16.0 * 0.0225 * (std.f32.PI / 16.0).sin(), 0.001)
+}
+test "twelve cuts and joins in a row leave no edge twice" {
+    for r in 0..12i32 {
+        let s = box(v3(2.0, 1.0, 1.5), 0.0, 0)
+        for i in 0..12i32 {
+            let c = odd_shape(r * 50 + i)
+            c.scale(v3(0.7, 0.7, 0.7))
+            // Every other chain on a grid, where faces fall together.
+            let at = v3(dice(r * 50 + i, 11), dice(r * 50 + i, 12) * 0.5, dice(r * 50 + i, 13) * 0.7)
+            c.translate(if r % 2 == 0 { at } else { v3((at.x * 8.0).round() * 0.125, (at.y * 8.0).round() * 0.125, (at.z * 8.0).round() * 0.125) })
+            s = boolean(s, c, if dice(r * 50 + i, 14) > 0.0 { .Cut } else { .Union })
+        }
+        assert sound(s) && doubled(s) == 0
+    }
+}
+test "cuts keep materials, take what only touches as it is, and go through open surfaces" {
+    let a = box(v3(1.0, 1.0, 1.0), 0.0, 0)
+    a.paint(3)
+    let b = box(v3(0.5, 0.5, 2.0), 0.0, 0)
+    b.paint(5)
+    let s = boolean(a, b, .Cut)
+    // The walls of the hole have the look of the tool.
+    for f in 0..s.faces() { assert s.mat[f] == if s.normal(f).z.abs() < 0.5 && s.centre(f).length() < 0.4 { 5 } else { 3 } }
+    // Bodies that touch in an edge only, and in a corner only.
+    for d in [v3(1.0, 1.0, 0.0), v3(1.0, 1.0, 1.0)] {
+        let c = a.clone()
+        c.translate(d)
+        let u = boolean(a, c, .Union)
+        assert sound(u) && near(u.volume(), 2.0, 0.0001)
+        assert near(boolean(a, c, .Cut).volume(), 1.0, 0.0001) && boolean(a, c, .Common).volume().abs() < 0.0001
+    }
+    // A lid without a box: a hole goes through it, and it stays a surface.
+    let lid = Solid { p: [v3(-1.0, 0.0, -1.0), v3(-1.0, 0.0, 1.0), v3(1.0, 0.0, 1.0), v3(1.0, 0.0, -1.0)] }
+    lid.quad(0, 1, 2, 3, 0)
+    let h = boolean(lid, a, .Cut)
+    let area: f32 = 0.0
+    for f in 0..h.faces() { area += h.area_normal(f).length() * 0.5 }
+    assert near(area, 3.0, 0.001)
+}

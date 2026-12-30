@@ -1,0 +1,68 @@
+# PS5-detail 25 cm tactical street combat/utility fixed-blade knife (9.8 cm ergonomic 4-finger grip + 11.4 cm drop-point blade)
+# Origin (0,0,0) sits at 4-finger grip center; +Y blade tip forward out of fist, +Z cutting edge, -Z spine, +/-X thickness.
+model tactical_knife
+
+material g10 = rubber color=#181c22 rough=0.82 wear=0.14
+material g10_groove = rubber color=#0f1217 rough=0.94 wear=0.04
+material tang = steel color=#8c96a4 rough=0.28 wear=0.24
+material hardware = chrome color=#c2cbd6 rough=0.20 wear=0.18
+material bolster = gunmetal color=#2b323d rough=0.32 wear=0.34
+material jimping = gunmetal color=#1a1f27 rough=0.46 wear=0.28
+material blade = steel color=#68707a rough=0.28 wear=0.26
+material spine_bevel = steel color=#58606a rough=0.34 wear=0.24
+material fuller = gunmetal color=#1d2229 rough=0.44 wear=0.24
+material edge = steel color=#eef4fa rough=0.10 wear=0.06
+
+style mat=g10 soft=0.4
+
+# --- Full-tang exposed brushed-steel chassis, 9.8 cm contoured matte-black G10 scales (y = -0.054..+0.044), grip grooves & hex tang bolts ---
+tang_core: box (0.0046,0.112,0.0220) at=(0,-0.006,0.000) bevel=0.0008 mat=tang
+pommel_base: box (0.0052,0.016,0.0206) at=(0,-0.066,0.000) bevel=0.0014 mat=tang
+pommel_striker: loft [(-0.071,0.0048,0.0170,-0.0004),(-0.077,0.0034,0.0086,-0.0008),(-0.080,0.0016,0.0024,-0.0010)] axis=y square=3 sides=12 smooth=0 mat=tang
+cut pommel_base: cylinder 0.0030 0.012 at=(0,-0.068,-0.001) rot=(0,0,90) sides=16
+lanyard_liner: tube 0.0036 0.0027 0.0064 at=(0,-0.068,-0.001) rot=(0,0,90) sides=16 mat=hardware
+
+# Contoured 9.8 cm G10 grip scales (y = -0.054 to +0.044) with palm swell and CNC traction grooves cleanly framed between hex bolts
+mirror x
+  scale_main: box (0.0058,0.098,0.0228) at=(0.0042,-0.005,0.0004) round=0.0024 mat=g10
+  scale_swell: box (0.0028,0.064,0.0176) at=(0.0063,-0.006,0.0004) round=0.0012 mat=g10
+  repeat g1 3
+    grip_cut_lo: box (0.0016,0.0024,0.0160) at=(0.0073,-0.034+g1*0.0080,0.0008) rot=(14,0,0) bevel=0.0003 mat=g10_groove
+  repeat g2 3
+    grip_cut_hi: box (0.0016,0.0024,0.0160) at=(0.0073,0.006+g2*0.0080,0.0008) rot=(14,0,0) bevel=0.0003 mat=g10_groove
+  # Countersunk hex pivot & tang bolts
+  repeat b 3
+    bolt_collar: cylinder 0.0030 0.0018 at=(0.0074,-0.044+b*0.040,0.0004) rot=(0,0,90) sides=16 mat=bolster
+    bolt_head: prism 6 0.0023 0.0018 at=(0.0080,-0.044+b*0.040,0.0004) rot=(0,0,90) mat=hardware
+    bolt_socket: prism 6 0.0011 0.0010 at=(0.0087,-0.044+b*0.040,0.0004) rot=(0,0,90) mat=jimping
+
+# Subtle ergonomic finger-groove contour along grip belly (+Z)
+grip_finger_1: box (0.0126,0.0082,0.0048) at=(0,0.020,0.0120) round=0.0018 mat=g10
+grip_finger_2: box (0.0122,0.0076,0.0042) at=(0,-0.010,0.0118) round=0.0016 mat=g10
+grip_butt_hook: box (0.0128,0.0102,0.0062) at=(0,-0.049,0.0126) rot=(-14,0,0) round=0.0020 mat=g10
+
+# --- Machined cross-guard bolster (bottom face y = +0.0438) with lower finger guard & upper thumb-ramp shoulder ---
+bolster_core: box (0.0154,0.0084,0.0282) at=(0,0.0480,0.0020) bevel=0.0014 mat=bolster
+guard_lower: box (0.0130,0.0066,0.0130) at=(0,0.0495,0.0170) rot=(-18,0,0) bevel=0.0012 mat=bolster
+guard_upper: box (0.0124,0.0060,0.0072) at=(0,0.0490,-0.0120) rot=(14,0,0) bevel=0.0010 mat=bolster
+ricasso: box (0.0036,0.0138,0.0186) at=(0,0.0560,0.0006) bevel=0.0005 mat=blade
+choil_guard: box (0.0040,0.0046,0.0048) at=(0,0.0628,0.0086) bevel=0.0004 mat=bolster
+
+# --- Slim, razor-sharp drop-point blade with chamfered spine jimping, fuller groove & honed cutting bevel ---
+# Smoothly chamfered machined spine jimping notches tucked flush into the thumb ramp (-Z spine)
+# (zero high-frequency protruding sawtooth staircase aliasing at 200% macro in M05)
+repeat jp 6
+  jimp_tooth: box (0.0034,0.0024,0.0016) at=(0,0.055+jp*0.0036,-0.0079) round=0.0006 mat=jimping
+
+# Slim sabre-ground drop-point dark stonewashed blade tapering cleanly from y=+0.054 to needle tip y=+0.168
+blade_body: loft [(0.054,0.0034,0.0182,0.0006),(0.068,0.0034,0.0195,0.0012),(0.106,0.0030,0.0188,0.0011),(0.128,0.0023,0.0154,0.0010),(0.146,0.0015,0.0094,0.0007),(0.160,0.0009,0.0034,0.0004),(0.168,0.0005,0.0007,0.0002)] axis=y square=1.1 sides=20 smooth=3 mat=blade
+
+# Smoothly beveled continuous satin spine crown tapering seamlessly into the drop-point profile
+blade_spine_flat: loft [(0.056,0.0032,0.0032,-0.0071),(0.074,0.0031,0.0032,-0.0071),(0.094,0.0029,0.0030,-0.0069),(0.112,0.0026,0.0028,-0.0064),(0.128,0.0021,0.0023,-0.0054),(0.142,0.0015,0.0017,-0.0037),(0.154,0.0010,0.0011,-0.0019),(0.162,0.0006,0.0007,-0.0007)] axis=y square=1.8 sides=20 smooth=3 mat=spine_bevel
+
+# Razor-bright honed steel cutting bevel strip running cleanly along the +Z cutting edge to the tip
+blade_edge: loft [(0.066,0.0013,0.0044,0.0102),(0.106,0.0012,0.0042,0.0099),(0.128,0.0010,0.0036,0.0082),(0.146,0.0008,0.0026,0.0052),(0.160,0.0006,0.0016,0.0021),(0.168,0.00045,0.0006,0.0004)] axis=y square=1.0 sides=16 smooth=3 mat=edge
+
+# Recessed dual-sided deep dark machined fuller groove along the blade flats
+mirror x
+  fuller_slot: box (0.0007,0.050,0.0030) at=(0.00155,0.0930,-0.0034) bevel=0.0002 mat=fuller

@@ -1,0 +1,27 @@
+namespace gputest
+
+/// The middle of a ball lit from the camera, with a picture of one colour on it.
+fn wearing(k: geo.Material, c: [u8; 4]) -> Rgb needs { rhi.Host, plat.Plat } {
+    let f = plain()
+    let b = gfx.Batch.new(f)
+    let id = b.add_textured(geo.sphere(1.0, 32), k, [dot(c)])
+    b.push(id, math.Mat4.IDENTITY)
+    let sun = gfx.Environment { sun_dir: math.Vec3.new(0.1, 0.2, 1.0), sun_color: math.Vec3.splat(2.0), fog_density: 0.0, ..dim() }
+    middle(shoot(mut f, mut b, sun, []))
+}
+test "skin and eyes keep the colours of their picture" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        for skin in [1.0f32, -1.0] {
+            let k = geo.Material { rough: 0.6, albedo_tex: 0, skin }
+            let green = wearing(k, [30, 200, 30, 255])
+            // White as without a picture, before.
+            assert green.g > 90 && green.g > green.r * 2 && green.g > green.b * 2
+            let blue = wearing(k, [30, 30, 200, 255])
+            assert blue.b > blue.r * 2 && blue.b > blue.g * 2
+        }
+        // A white picture changes nothing.
+        let (with, without) = (wearing(geo.Material { rough: 0.6, albedo_tex: 0, skin: 1.0 }, [255, 255, 255, 255]), wearing(geo.Material { rough: 0.6, skin: 1.0 }, [255, 255, 255, 255]))
+        assert with.r == without.r && with.g == without.g && with.b == without.b
+    }
+}

@@ -1,0 +1,212 @@
+namespace webgl2_lab
+
+const W: u32 = 640
+const H: u32 = 360
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn hills() -> geo.Heights { geo.Heights.from_fn(65, 4.0) { x, z => std.f32.sin(x * 0.1) * std.f32.cos(z * 0.1) * 3.0 } }
+/// Two pictures of everything a `Batch` and a `Frame` can do at once.
+fn draw(mut f: gfx.Frame, mut b: gfx.Batch) needs { rhi.Host } {
+    b.upload()
+    for i in 0..2u32 {
+        f.begin(W, H, i.to_f64() * 0.016, gfx.Camera { eye: v3(0.1 * i.to_f32(), 1.0, 4.0) }, gfx.Environment {}, [gfx.Light { pos: v3(0.0, 3.0, 0.0), color: v3(5.0, 5.0, 5.0) }])
+        let c = rhi.Cmd.new()
+        for v in f.shadows() {
+            f.begin_shadow(mut c, v)
+            b.cast(mut c)
+            c.end()
+        }
+        f.begin_opaque(mut c)
+        b.draw(mut c)
+        c.end()
+        f.begin_late(mut c)
+        if f.begin_behind(mut c, b) { f.end_behind(mut c) }
+        b.draw_late(mut c)
+        c.end()
+        f.finish(mut c)
+        let _ = c.submit()
+    }
+}
+fn things(mut b: gfx.Batch) needs { rhi.Host } {
+    let ball = geo.sphere(0.5, 16)
+    let k = geo.Material {}
+    for m in [
+        k, geo.Material { clearcoat: 1.0, ..k }, geo.Material { skin: 1.0, ..k }, geo.Material { strands: 1.0, ..k }, geo.Material { sheen: 1.0, ..k }, geo.Material { transmission: 1.0, ..k },
+        geo.Material { opacity: 0.5, alpha: .Blend, ..k }, geo.Material { alpha: .Mask, double_sided: true, ..k }, geo.Material { translucency: 0.5, ..k },
+    ] { b.push(b.add_mesh(ball, m), math.Mat4.IDENTITY) }
+}
+/// A mesh that follows a bone.
+fn limb() -> geo.Mesh {
+    let m = geo.sphere(0.5, 16)
+    let n = m.vertex_count()
+    m.joints = Vec.filled(n * 4, 0u32)
+    m.weights = [if i % 4 == 0 { 1.0f32 } else { 0.0 } for i in 0..n * 4]
+    m
+}
+fn part(k: u32, mut f: gfx.Frame) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    match k {
+        0 => {
+            let b = gfx.Batch.new(f)
+            things(mut b)
+            let far = b.add_levels([gfx.Level { model: geo.Model { meshes: [geo.sphere(0.5, 16)] } }, gfx.Level { model: geo.Model { meshes: [geo.sphere(0.5, 6)] } }], gfx.Far {})
+            for i in 0..3u32 { b.push(far, math.Mat4.from_translation(v3(0.0, 0.0, i.to_f32() * -60.0))) }
+            let puppet = limb()
+            for paint in [geo.Paint.Off, geo.Paint.Plain] { b.push_skinned(b.add_mesh(puppet, geo.Material { paint, contour: 2.0 }), math.Mat4.IDENTITY, [math.Mat4.IDENTITY]) }
+            // What bends: solid, cut out, painted; skinned and by shapes.
+            let morphing = geo.sphere(0.5, 8)
+            morphing.morphs = [geo.Morph { pos: Vec.filled(morphing.pos.len(), 0.1f32) }]
+            for m in [geo.Material {}, geo.Material { alpha: .Mask }, geo.Material { paint: .Plain, contour: 2.0 }, geo.Material { paint: .Written, contour: 2.0 }] {
+                b.push_skinned(b.add_mesh(puppet, m), math.Mat4.IDENTITY, [math.Mat4.IDENTITY])
+                b.push_posed(b.add_mesh(morphing, m), math.Mat4.IDENTITY, [], [[1.0]])
+            }
+            // A clear pane, and a mesh with every map.
+            b.push(b.add_mesh(geo.box(v3(1.0, 1.0, 0.02)), geo.Material { transmission: 1.0, rough: 0.0 }), math.Mat4.from_translation(v3(0.0, 1.0, 1.0)))
+            let map = geo.Image { w: 64, h: 64, pixels: Vec.filled(64 * 64 * 4, 128u8), srgb: false }
+            b.push(b.add_textured(geo.sphere(0.5, 8), geo.Material { albedo_tex: 0, normal_tex: 1, orm_tex: 2, emissive_tex: 3 }, [map.clone(), map.clone(), map.clone(), map.clone()]), math.Mat4.IDENTITY)
+            let skin = rhi.texture(rhi.TextureDesc { w: 64, h: 64, format: rhi.Format.RGBA8, usage: rhi.TEX_BIND })
+            b.push(b.add_maps(geo.sphere(0.5, 8), geo.Material { emissive: v3(1.0, 1.0, 1.0) }, gfx.Maps { size: 64, albedo: skin, normal: skin, orm: skin, glow: skin }), math.Mat4.IDENTITY)
+            f.decals.push(gfx.Decal { picture: f.decals.picture([map.clone(), map.clone(), map.clone()], 64), at: v3(0.0, 0.0, 0.5) })
+            for paint in [geo.Paint.Plain, geo.Paint.Written] { b.push(b.add_mesh(geo.sphere(0.5, 8), geo.Material { paint, contour: 2.0 }), math.Mat4.IDENTITY) }
+            let effects = [f.add_effect("fn effect(uv: vec2f, color: vec3f) -> vec3f { return color; }", light) for light in [true, false]]
+            draw(mut f, mut b)
+            let e = gfx.Eye.new(256, 256)
+            for light in [false, true] {
+                e.mapped = true
+                e.light = light
+                f.trade(mut e)
+                draw(mut f, mut b)
+                f.trade(mut e)
+            }
+            let c = rhi.Cmd.new()
+            let w = gfx.Wall {}
+            w.draw(mut c, W, H, [gfx.Hang { picture: e.picture, x: 0.0, y: 0.0, w: 100.0, h: 100.0 }], .None)
+            for p in [gfx.Post { lens: 1.0, aperture: 0.1, motion_blur: 0.5, grain: 0.2, ..f.post }, gfx.Post { taa: true, ..f.post }, gfx.Post { lens: 1.0, taa: true, ..f.post }, gfx.Post { lens: 1.0, taa: true, one_sample: true, ..f.post }] {
+                f.post = p
+                draw(mut f, mut b)
+            }
+            // Nothing follows the effect on light: it develops the picture itself.
+            f.post = gfx.Post { bloom: 0.0, fxaa: false, sharpen: 0.0, ..gfx.Post.STILL }
+            f.set_effect(effects[1], false, math.Vec4.ZERO)
+            draw(mut f, mut b)
+            f.set_effect(effects[1], true, math.Vec4.ZERO)
+            // The picture is smaller than the window, and only stretched.
+            f.post = gfx.Post { scale: 0.5, sharpen: 0.0, ..gfx.Post.STILL }
+            draw(mut f, mut b)
+            let twice = rhi.shader("@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0); }\n@fragment fn fs() -> @location(0) vec4f { return vec4f(0); }")
+            let _ = gfx.DepthFirst.new(rhi.PipelineDesc { vs: twice, fs: twice, layouts: [f.layout], targets: [rhi.Target { format: gfx.HDR }] })
+            // A sky that is the same everywhere has a shader of its own where there is something to compute with.
+            f.set_sky(gfx.Sky { wgsl: "fn sky(d: vec3f) -> vec3f { return vec3f(0.2, 0.4, 0.6); }" })
+            draw(mut f, mut b)
+        }
+        1 => { let _ = sky.Sky.new(mut f, sky.SkyDesc {}) }
+        2 => {
+            for d in [water.WaterDesc {}, water.WaterDesc { ocean: false, shore_detail: 1.0 }] { let _ = water.Water.new(f, d) }
+        }
+        3 => {
+            let m = terrain.over(terrain.Recipe {}, hills())
+            for fine in [0.0f32, 1.0] { let _ = terrain.View.new(f, m, terrain.ViewDesc { fine }) }
+        }
+        4 => {
+            let land = hills()
+            for floor in [0u32, 512] {
+                let t = foliage.Turf.new(f, land, foliage.TurfDesc { floor }) { _x, _z => (1.0f32, 0.0f32, 0.0f32, 0.0f32) }
+                let _ = foliage.Grass.new(f, t, foliage.GrassDesc { fine: floor > 0 })
+            }
+            for picture in [256u32, 1024] { let _ = foliage.Forest.new(f, [foliage.Recipe {}], foliage.ForestDesc { picture }) }
+        }
+        5 => {
+            let v = vfx.Vfx.new(f, vfx.VfxDesc {})
+            for n in vfx.preset_names() { if vfx.preset(n) is .Some(e) { let _ = v.play(v.define(e), vfx.Place {}) } }
+            v.upload()
+        }
+        6 => {
+            let m = geo.Model { meshes: [geo.sphere(0.5, 16)] }
+            f.begin(W, H, 0.0, gfx.Camera {}, gfx.Environment {}, [])
+            for look in [vgeo.Look.Shaded, vgeo.Look.Clusters, vgeo.Look.Levels] {
+                let v = vgeo.Vgeo.new(f, vgeo.Desc {})
+                v.look = look
+                let _ = v.place(v.add(vgeo.build(m)), vgeo.Place {})
+                v.upload(f)
+            }
+            let _ = vgeo.Impostor.bake(f, m, vgeo.ImpostorDesc {})
+        }
+        7 => { let _ = voxel.View.new(f, voxel.Map.new(voxel.MapDesc {}), voxel.ViewDesc {}) }
+        8 => {
+            let s = sky.Sky.new(mut f, sky.SkyDesc {})
+            let (a, b) = s.tables()
+            let _ = globe.View.new(f, globe.Planet.new(globe.PlanetDesc {}), globe.ViewDesc {}, a, b)
+        }
+        9 => { let _ = city.View.new(f, city.City { ground: hills() }, city.ViewDesc {}) }
+        10 => { let _ = town.View.new(f, town.Town {}, town.ViewDesc {}) }
+        11 => { let _ = cloth.Drape.new(f) }
+        12 => {
+            let s = fluid.Solids.new(.Some(hills()), [geo.sphere(0.3, 8)])
+            for matter in [fluid.Matter.water(), fluid.Matter { opaque: true, ..fluid.Matter.water() }] { let _ = fluid.Liquid.new(f, s, fluid.LiquidDesc { matter }) }
+            let _ = fluid.Gas.new(f, s, fluid.GasDesc {})
+            let _ = fluid.Strands.new(f, s, fluid.StrandDesc { count: 300 }, geo.sphere(0.3, 16)) { _p, _n => 1.0 }
+            let _ = fluid.Coat.new(f, geo.Model { meshes: [geo.sphere(0.5, 16)] }, math.Mat4.IDENTITY, hills(), fluid.CoatDesc {})
+            let _ = fluid.Coat.new(f, geo.Model { meshes: [geo.sphere(0.5, 16)] }, math.Mat4.IDENTITY, hills(), fluid.CoatDesc { fine_drops: true })
+        }
+        13 => {
+            let _ = mat.Baker.new()
+            let p = mat.Painter.new(f)
+            let ball = p.mesh(geo.sphere(0.5, 8))
+            for e in mat.surface_names() { p.push(ball, p.custom(p.shader(e, mat.surface_source(e)), .None), math.Mat4.IDENTITY) }
+            // A colour that comes out as it is written brings a part of its own.
+            p.push(ball, p.custom(p.shader("written", "fn surface(in: SurfaceIn) -> Look { return written(in.tint); }"), .None), math.Mat4.IDENTITY)
+            for i in 0..2u32 { p.upload() }
+            let s = mat.Screen.new(f)
+            for e in mat.effect_names() { let _ = s.add(e, mat.effect_source(e)) }
+            f.w = W
+            f.h = H
+            s.upload(f)
+        }
+        14 => { let _ = seq.Overlay.new() }
+        15 => { let _ = vehicle.MarksView.new(f, vehicle.Marks.new(64, 4)) }
+        16 => { let _ = sprite.Painter.new() }
+        17 => { let _ = ui.Painter.new() }
+        18 => { let _ = gi.Gi.new(mut f, gi.GiDesc {}) }
+        // A level with a meadow: the cover of the ground.
+        19 => {
+            let _ = kit.Pools.new(f)
+            let k = kit.Kit.open(kit.KitDesc { title: "lab" })
+            let l = kit.Level.open(k, "lab")
+            for i in 0..8u32 { let _ = l.follow(mut k) }
+        }
+        20 => { let _ = stage.Stage.new(stage.Scene { grove: [foliage.spruce()], woods: [foliage.spruce()] }) }
+        21 => { let _ = standee.Standees.new(f) }
+        // Grass on land without an end.
+        22 => {
+            for floor in [0u32, 512] {
+                let t = foliage.Turf.rolling(foliage.TurfDesc { floor }, foliage.RollDesc {})
+                let _ = foliage.Grass.new(f, t, foliage.GrassDesc { fine: floor > 0 })
+            }
+        }
+        // Every drawn look and every camera there is; `tools/test/webgl2.mjs` puts each look on all that the parts above have made.
+        23 => {
+            let k = kit.Kit.open(kit.KitDesc { title: "lab" })
+            for n in told("looks").lines() {
+                k.draw_as(n)
+                for i in 0..20u32 { if !k.wears(n) { let _ = k.begin() } }
+                assert k.wears(n)
+            }
+        }
+        _ => {}
+    }
+}
+/// What stands in a file.
+fn told(file: str) -> str needs { plat.Plat } {
+    let t = plat.Plat.file_open(file)
+    let b: Vec<u8> = Vec.filled(std.num.max(plat.Plat.file_size(t), 0).to_u64(), 0u8)
+    let _ = plat.Plat.file_read(t, mut b)
+    std.text.from_utf8_slice(b) ?? ""
+}
+/// How many parts there are.
+const PARTS: u32 = 24
+/// Opens part `k`, and answers whether there is another.
+@export("lab_open") pub fn web_open(k: u32) -> u32 {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        let f = gfx.Frame.new()
+        part(k, mut f)
+    }
+    if k + 1 < PARTS { 1 } else { 0 }
+}

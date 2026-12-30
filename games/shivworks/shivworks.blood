@@ -1,0 +1,2469 @@
+/// SHIVWORKS // ZERO-TO-FIVE (Bones HDR PBR Edition)
+/// Hyper-realistic 60 FPS native macOS Metal + WebGPU close-quarters self-defense simulator.
+/// Features 45k-70k triangle `look real` human actors, dual-hand IK first-person arms,
+/// GPU WGSL physiological tunnel-vision & impact shader, spatial 3D sound, and all 7 ShivWorks stages.
+namespace shivworks
+
+pub const PLAYER_RECIPE: str = "look real\nbody age=32 sex=male build=athletic height=1.79 heads=7.3 crown=0.8\nface shape=oval real=1 age=0.25 stubble=0.35\nhair crop color=#382921\nshirt of=wool color=#2c2a28 trim=#1c1b1a low=0.96 sleeves=0.96 ease=0.011 front=zip collar=collar pockets=chest rib=0.056 hang=0.04\nwear jeans color=#18202c\nwear work_boots color=#16181c\nhands of=leather color=#262422"
+
+const EYE: math.Vec3 = math.Vec3 { x: 0.0, y: 1.67, z: -0.08 }
+
+/// Fullscreen GPU WGSL PS5 AgX-inspired filmic post-processing & physiology shader:
+/// Adaptive 5-tap micro-contrast clarity (tapered on shadows/speculars for zero ringing halos),
+/// ultra-selective 8-tap 35mm cinema lens halation (strictly clipped emissives > 0.955 so lit skin never glows),
+/// restrained cool-slate night split-toning, AgX-inspired highlight desaturation toward creamy warm ivory
+/// with C1 shoulder roll-off, lifted cool nocturnal slate shadow toe (no crushed RGB(0,0,0) alley voids),
+/// high-frequency film grain, plus live BPM tunnel vision, heartbeat micro-pulse, and chromatic trauma shock.
+const PHYSIOLOGY_WGSL: str = """
+fn effect(uv: vec2f, color: vec3f) -> vec3f {
+  let px = 1.0 / vec2f(textureDimensions(src));
+  let off = uv - vec2f(0.5, 0.5);
+  let d = length(off);
+  let tv = params.x;
+  let trauma = params.y;
+  let grounded = params.z;
+  let pulse = params.w;
+
+  // 1. Subtle chromatic shock at screen edges during blunt head trauma or high adrenaline
+  let ca = (trauma * 0.0085 + tv * 0.0018) * smoothstep(0.18, 0.68, d);
+  let r_ch = src_at(clamp(uv + off * ca, vec2f(0.001), vec2f(0.999))).r;
+  let b_ch = src_at(clamp(uv - off * ca, vec2f(0.001), vec2f(0.999))).b;
+  var base = select(color, vec3f(r_ch, color.g, b_ch), ca > 0.0003);
+
+  // 2. Silhouette-safe adaptive 5-tap micro-contrast clarity (suppressed across depth silhouette edges
+  //    so TAA keeps jacket/trousers/pistol edges razor-smooth with zero re-sharpened stair-stepping)
+  let uv_r = clamp(uv + vec2f(px.x, 0.0), vec2f(0.001), vec2f(0.999));
+  let uv_l = clamp(uv - vec2f(px.x, 0.0), vec2f(0.001), vec2f(0.999));
+  let uv_d = clamp(uv + vec2f(0.0, px.y), vec2f(0.001), vec2f(0.999));
+  let uv_u = clamp(uv - vec2f(0.0, px.y), vec2f(0.001), vec2f(0.999));
+  let n_avg = (src_at(uv_r) + src_at(uv_l) + src_at(uv_d) + src_at(uv_u)) * 0.25;
+  let z0 = depth_at(uv);
+  let dz = max(
+    max(abs(depth_at(uv_r) - z0), abs(depth_at(uv_l) - z0)),
+    max(abs(depth_at(uv_d) - z0), abs(depth_at(uv_u) - z0))
+  );
+  let sil_guard = 1.0 - smoothstep(0.025, 0.10, dz / max(z0, 0.25));
+  let lum0 = luma(base);
+  let clarity_mask = smoothstep(0.03, 0.16, lum0) * (1.0 - smoothstep(0.58, 0.84, lum0)) * sil_guard;
+  let detail = clamp(base - n_avg, vec3f(-0.032), vec3f(0.032));
+  base = max(base + detail * (0.09 * clarity_mask), vec3f(0.0));
+
+  // 3. Strictly emissive-only 8-tap 35mm cinema lens halation (peak > 0.985 so lit skin & canopy signs NEVER bloom orange)
+  let h1 = px * vec2f(3.0, 1.9);
+  let h2 = px * vec2f(6.0, 3.6);
+  let s_a = src_at(clamp(uv + vec2f(h1.x, 0.0), vec2f(0.001), vec2f(0.999)));
+  let s_b = src_at(clamp(uv - vec2f(h1.x, 0.0), vec2f(0.001), vec2f(0.999)));
+  let s_c = src_at(clamp(uv + vec2f(0.0, h1.y), vec2f(0.001), vec2f(0.999)));
+  let s_d = src_at(clamp(uv - vec2f(0.0, h1.y), vec2f(0.001), vec2f(0.999)));
+  let s_e = src_at(clamp(uv + vec2f(h2.x, h2.y), vec2f(0.001), vec2f(0.999)));
+  let s_f = src_at(clamp(uv - vec2f(h2.x, h2.y), vec2f(0.001), vec2f(0.999)));
+  let s_g = src_at(clamp(uv + vec2f(h2.x, -h2.y), vec2f(0.001), vec2f(0.999)));
+  let s_h = src_at(clamp(uv - vec2f(h2.x, -h2.y), vec2f(0.001), vec2f(0.999)));
+  let halo_near = (
+    s_a * smoothstep(0.985, 1.0, max(s_a.r, max(s_a.g, s_a.b))) +
+    s_b * smoothstep(0.985, 1.0, max(s_b.r, max(s_b.g, s_b.b))) +
+    s_c * smoothstep(0.985, 1.0, max(s_c.r, max(s_c.g, s_c.b))) +
+    s_d * smoothstep(0.985, 1.0, max(s_d.r, max(s_d.g, s_d.b)))
+  ) * 0.25;
+  let halo_far = (
+    s_e * smoothstep(0.985, 1.0, max(s_e.r, max(s_e.g, s_e.b))) +
+    s_f * smoothstep(0.985, 1.0, max(s_f.r, max(s_f.g, s_f.b))) +
+    s_g * smoothstep(0.985, 1.0, max(s_g.r, max(s_g.g, s_g.b))) +
+    s_h * smoothstep(0.985, 1.0, max(s_h.r, max(s_h.g, s_h.b)))
+  ) * 0.25;
+  let halation = halo_near * 0.68 + halo_far * 0.32;
+  let halo_guard = 1.0 - smoothstep(0.84, 0.99, lum0) * 0.55;
+  base = base + halation * vec3f(0.024, 0.011, 0.005) * halo_guard;
+
+  // 4. Restrained nocturnal split-toning: cool obsidian-slate shadows, subtle warm mid-highlights
+  //    (tapers off above 0.76 so sodium floors and lit skin never push into neon orange/peach)
+  let lum = luma(base);
+  let sh_w = 1.0 - smoothstep(0.03, 0.34, lum);
+  let hi_w = smoothstep(0.32, 0.72, lum) * (1.0 - smoothstep(0.74, 0.94, lum));
+  base = base * mix(vec3f(1.0), vec3f(0.90, 0.96, 1.10), sh_w * 0.48);
+  base = base * mix(vec3f(1.0), vec3f(1.035, 1.005, 0.955), hi_w * 0.34);
+
+  // 5. AgX-inspired highlight desaturation, C1 shoulder roll-off, and lifted nocturnal shadow toe
+  let peak = max(base.r, max(base.g, base.b));
+  let y_pre = luma(base);
+  let agx_energy = max(y_pre, peak);
+
+  // Subtle AgX chroma-inset crosstalk in upper range so saturated orange/yellow/peach softens smoothly
+  let inset = vec3f(
+    base.r * 0.86 + base.g * 0.10 + base.b * 0.04,
+    base.r * 0.06 + base.g * 0.88 + base.b * 0.06,
+    base.r * 0.03 + base.g * 0.09 + base.b * 0.88
+  );
+  let inset_w = smoothstep(0.56, 0.96, agx_energy) * 0.52;
+  base = mix(base, inset, inset_w);
+
+  // Gentle midtone filmic S-curve without crushing shadow blacks
+  let bc = clamp(base, vec3f(0.0), vec3f(1.0));
+  let s_curve = bc * bc * (3.0 - 2.0 * bc);
+  base = mix(bc, s_curve, 0.16) + max(base - vec3f(1.0), vec3f(0.0));
+
+  // Smooth C1 highlight shoulder compression (starts at 0.72, approaches 0.98 smoothly)
+  let hi_lum = luma(base);
+  let hi_excess = max(0.0, hi_lum - 0.72);
+  let rolled_lum = 0.72 + hi_excess / (1.0 + hi_excess * 3.6);
+  let shoulder = rolled_lum / max(hi_lum, 1e-4);
+  base = base * select(1.0, shoulder, hi_lum > 0.72);
+
+  // AgX highlight path-to-achromatic: desaturate hot highlights toward creamy warm ivory
+  let post_lum = luma(base);
+  let post_peak = max(base.r, max(base.g, base.b));
+  let ivory = vec3f(1.0, 0.978, 0.942) * max(post_lum, post_peak * 0.92);
+  let desat_lum = smoothstep(0.66, 0.96, post_lum) * 0.64;
+  let desat_peak = smoothstep(0.80, 1.00, post_peak) * 0.30;
+  base = mix(base, ivory, clamp(desat_lum + desat_peak, 0.0, 0.86));
+
+  // Anchor low-end shadow blacks into crisp filmic obsidian without lifting dark alleys to dusty charcoal
+  // while keeping midtone faces, weapons, and HUD crisp and legible.
+  let toe_pull = 1.0 - smoothstep(0.008, 0.24, post_lum);
+  base = base * (1.0 - 0.58 * toe_pull);
+  let toe_floor = vec3f(0.0012, 0.0016, 0.0028);
+  base = toe_floor + clamp(base, vec3f(0.0), vec3f(1.0)) * (vec3f(1.0) - toe_floor);
+
+  // 6. Subtle high-frequency 35mm film grain + live BPM tunnel vision, grounded desat & crimson impact trauma
+  let g_seed = uv * look.size.xy + vec2f(pulse * 19.7, tv * 31.3);
+  let grain = (noise(g_seed) - 0.5) * 0.008 * (0.45 + 0.55 * smoothstep(0.02, 0.25, post_lum) * (1.0 - smoothstep(0.75, 0.98, post_lum)));
+  let grained = max(base + vec3f(grain), vec3f(0.0));
+
+  let base_vig = smoothstep(0.40, 0.90, d) * 0.12;
+  let edge = smoothstep(0.30 - tv * 0.06 - pulse * 0.020, 0.74 - tv * 0.18, d);
+  let grey = vec3f(luma(grained));
+  var out = mix(grained, grey * 0.76, tv * 0.54 * edge);
+  out = out * (1.0 - base_vig - (tv * 0.68 + pulse * 0.12) * edge);
+  let red_edge = smoothstep(0.32, 0.74, d);
+  let crimson_pulse = clamp(trauma * 0.55 + tv * pulse * 0.16, 0.0, 0.62);
+  out = mix(out, vec3f(0.46, 0.03, 0.04), crimson_pulse * red_edge);
+  out = mix(out, grey * 0.90, 0.16 * edge * grounded);
+  return clamp(out, vec3f(0.0), vec3f(1.0));
+}
+"""
+
+/// Moonlit urban overcast cloud deck + volumetric night haze & subtle Seattle drizzle profile.
+priv fn urban_night_weather(base: sky.Weather, rainy: bool) -> sky.Weather {
+    sky.Weather {
+        low: sky.CloudLayer { cover: 0.62, form: 0.35, base: 1050.0, height: 950.0, density: 0.78, seed: 19 }
+        high: sky.Cirrus { cover: 0.45, density: 0.68, seed: 11 }
+        haze: if rainy { 3.8 } else { 3.0 }
+        fog: if rainy { 0.0088 } else { 0.0074 }
+        fog_falloff: 0.020
+        fog_color: math.Vec3.new(0.34, 0.46, 0.66)
+        rain: if rainy { 0.30 } else { 0.0 }
+        black: 0.0
+        ..base
+    }
+}
+
+/// Applies PS5 night-urban wet-SSR, micro contact shadows, GTAO, atmospheric overcast blue-slate skyglow,
+/// and filmic HDR post-processing optics cleanly after `wear` or level loading.
+priv fn apply_ps5_optics(mut k: kit.Kit, rainy: bool) {
+    // Restrained nocturnal overcast hemisphere fill so distant skyline silhouettes separate
+    // cleanly without casting overly saturated royal-blue bounce onto dark sleeves or gloves.
+    k.env.zenith = math.Vec3.new(0.058, 0.076, 0.108)
+    k.env.horizon = math.Vec3.new(0.108, 0.134, 0.178)
+    k.env.fog_hues = true
+    k.env.fog_near = math.Vec3.new(0.34, 0.44, 0.60)
+    k.env.fog_far = math.Vec3.new(0.22, 0.32, 0.48)
+    if !k.air.is_empty() {
+        k.air[0].desc.moon_light = math.Vec3.new(0.24, 0.27, 0.34)
+        k.air[0].desc.air_far = 1600.0
+    }
+    // Pair calibrated wet-puddle / car-clearcoat SSR with crisp grounding contact shadows + full-res GTAO,
+    // viewmodel-safe background bokeh DoF (engine near-guard locks FP hands < 0.90 m razor-sharp),
+    // clean low-sharpen TAA silhouettes, and subtle optical practical bloom halation.
+    k.env.mirror = if rainy { 0.90 } else { 0.84 }
+    k.env.contact = 0.55
+    k.env.roofs = 0.92
+    k.frame.post.taa = true
+    k.frame.post.lens = 0.010
+    k.frame.post.focus = 3.2
+    k.frame.post.ao = 1.0
+    k.frame.post.ao_radius = 0.55
+    k.frame.post.ao_step = 1
+    k.frame.post.contrast = 1.11
+    k.frame.post.saturation = 0.98
+    k.frame.post.highlights = 0.56
+    k.frame.post.shadows = 0.65
+    k.frame.post.bloom = 0.022
+    k.frame.post.bloom_spread = 0.42
+    k.frame.post.grain = 0.010
+    k.frame.post.sharpen = 0.03
+    k.frame.post.vignette = 0.14
+    k.frame.post.aperture = 0.0
+    // Gentle outdoor rain wetness (0.24) during active rain: roof-aware `bones_wet` keeps covered
+    // canopies/garages dry, protects living skin from chrome gloss, avoids auto-puddles (< 0.32),
+    // and adds realistic water-film clearcoat & damp sheen on exposed jackets, vehicles, and walls.
+    k.air_now = .Some(kit.Air {
+        weather: urban_night_weather(k.desc.weather.clone(), rainy)
+        wet: if rainy { 0.14 } else { 0.0 }
+    })
+}
+
+/// Realistic urban character recipes (`look real` with `real=1` eye scale, `crown=0.8` skull,
+/// weathered skin/shader stubble, hip-length textured leather/wool zipped jackets, and cold-night beanies).
+fn contact_recipe(id: u64) -> str {
+    match id {
+        0 => "look real\nbody age=33 sex=male build=average height=1.78 heads=7.3 crown=0.8\nface shape=oval real=1 age=0.35 stubble=0.50 brow=1.14 jaw=1.06 odd=0.18\nhair crop color=#3a2a1e\nshirt of=wool color=#273240 trim=#1d2530 low=0.96 front=buttons collar=collar pockets=chest hang=0.85\nwear jeans color=#1d2532\nwear trainers color=#1e1f24"
+        1 => "look real\nbody age=36 sex=male build=athletic height=1.80 heads=7.3 crown=0.8\nface shape=square real=1 age=0.48 stubble=0.72 brow=1.28 jaw=1.14 corners=-0.30 odd=0.22\nhair side color=#241c16\nshirt of=leather color=#221d1b trim=#181413 low=0.96 front=zip collar=collar pockets=chest metal=#7c8590 rib=0.04 hang=0.85\nwear jeans color=#1a1e28\nwear work_boots color=#181514"
+        2 => "look real\nbody age=32 sex=male build=strong height=1.82 heads=7.3 crown=0.8\nface shape=broad real=1 age=0.48 stubble=0.76 brow=1.30 jaw=1.16 corners=-0.34 odd=0.24\nheadwear kind=beanie color=#171a20\nshirt of=leather color=#1c2028 trim=#14171d low=0.96 front=zip collar=collar pockets=chest metal=#808a96 rib=0.04 hang=0.85\nwear jeans color=#171b22\nwear work_boots color=#16161a"
+        3 => "look real\nbody age=38 sex=male build=heavy height=1.86 heads=7.3 crown=0.8\nface shape=square real=1 age=0.55 stubble=0.80 brow=1.32 jaw=1.20 corners=-0.35 odd=0.25\nheadwear kind=beanie color=#1c1f25\nshirt of=wool color=#222730 trim=#181c23 low=0.96 front=zip collar=collar pockets=both rib=0.04 hang=0.86\nwear jeans color=#16191f\nwear work_boots color=#141418"
+        4 => "look real\nbody age=30 sex=male build=slim height=1.79 heads=7.3 crown=0.8\nface shape=long real=1 age=0.40 stubble=0.65 brow=1.22 jaw=1.06 corners=-0.28 odd=0.20\nhair crop color=#181616\nshirt of=leather color=#1a1e26 trim=#13161c low=0.96 front=zip collar=collar pockets=chest metal=#78808a rib=0.04 hang=0.85\nwear jeans color=#161920\nwear trainers color=#15171b"
+        _ => "look real\nbody age=35 sex=male build=strong height=1.84 heads=7.3 crown=0.8\nface shape=broad real=1 age=0.52 stubble=0.82 brow=1.34 jaw=1.18 corners=-0.36 odd=0.26\nheadwear kind=beanie color=#16191f\nshirt of=leather color=#1b1f26 trim=#14171d low=0.96 sleeves=1.0 ease=0.008 front=zip collar=collar pockets=chest metal=#848e9a rib=0.07 hang=0.10\nhands of=leather color=#1c2129\nwear jeans color=#181b21\nwear work_boots color=#141417"
+    }
+}
+
+pub struct LiveActor {
+    pub joints: Option<Articulation> = .None
+    pub combat_slot: i32 = -1
+    pub actor: cast.Actor
+    pub clips: CombatClips = CombatClips {}
+    pub mocap_mode: str = ""
+    pub adopted: bool = false
+    pub recipe_id: u64
+    pub last_stance: str = ""
+}
+
+pub struct Game {
+    pub k: kit.Kit
+    pub level: kit.Level
+    pub hero: kit.Hero
+    pub fp_arms: kit.Actor
+    pub rules: Rules
+    pub actors: Vec<LiveActor> = []
+    pub moves: MoveLibrary = MoveLibrary {}
+    pub combat: Option<CombatWorld> = .None
+    pub player_slot: u64 = 0
+    pub pbr_cache: HumanPbrCache = HumanPbrCache {}
+    pub dropped_blade: DroppedBlade = DroppedBlade {}
+    pub phys_fx: u32 = 0
+    pub l_hand_cur: math.Vec3 = math.Vec3 { x: -0.26, y: -0.48, z: -0.35 }
+    pub r_hand_cur: math.Vec3 = math.Vec3 { x: 0.26, y: -0.48, z: -0.35 }
+    pub hand_recoil_l: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub hand_recoil_r: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub hand_recoil_vl: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub hand_recoil_vr: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub pending_blind: bool = false
+    pub pending_stage: Option<u64> = .None
+    pub stage_loaded_once: bool = false
+    pub ended_shown: bool = false
+    pub best_grades: Vec<str> = []
+    pub best_scores: Vec<u64> = []
+    pub total_runs: u64 = 0
+    pub side_view: bool = false
+    pub side_active: bool = false
+    pub player_view: seq.View = seq.View {}
+    pub show_doctrine: bool = false
+    pub clash_audio_cd: f32 = 0.0
+    pub cam_hands: CamHandsEngine = CamHandsEngine.new()
+    pub cam_out: CamHandOutput = CamHandOutput {}
+    pub cam_active_posture: Option<Posture> = .None
+    pub cam_override_t: f32 = 0.0
+}
+
+pub fn init() -> Game needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    // Bespoke ShivWorks documentary theme: Ready-or-Not / TLOU2 minimalist frosted obsidian glass,
+    // Bone White typography, razor-thin Concrete Slate borders, and restrained Alert Crimson accents.
+    let sw_theme = ui.Theme {
+        name: "ShivWorks"
+        bg: ui.rgb(0x0b0c0e)
+        bg2: ui.rgb(0x14161a)
+        surface: ui.rgba(0x090b0f, 0.72)
+        raised: ui.rgb(0x181a20)
+        well: ui.rgba(0x060709, 0.65)
+        border: ui.rgba(0x3a414c, 0.38)
+        text: ui.rgb(0xf2efea)
+        dim: ui.rgb(0xbcc3cc)
+        accent: ui.rgb(0xd92626)
+        accent2: ui.rgb(0x991b1b)
+        on_accent: ui.rgb(0xfaf8f5)
+        good: ui.rgb(0x6d9e82)
+        warn: ui.rgb(0xd49a3a)
+        bad: ui.rgb(0xc83232)
+        shadow: ui.rgba(0x020305, 0.28)
+        shadow_blur: 14.0
+        shadow_drop: 4.0
+        radius: 2.0
+        border_width: 1.0
+        cut: false
+        button: .Flat
+        ornament: .None
+        upper: true
+        letters: "stencil"
+        stuff: .Plain
+        motion: .Step
+        place: .Left
+        mark: ui.rgb(0xf5f3ef)
+        edge: ui.rgb(0x08080a)
+        title_outline: 3.5
+        title_drop: 5.0
+    }
+    let k = kit.Kit.open(kit.KitDesc {
+        title: "SHIVWORKS // ZERO-TO-FIVE"
+        tagline: "SEVEN SCENARIOS  ·  GET HOME"
+        assets: "games/shivworks/assets"
+        theme: sw_theme.text()
+        letters: "stencil"
+        camera: "first"
+        look: "moonlit"
+        weather: urban_night_weather(sky.Weather.NIGHT, true)
+        taa: true
+        more: ["Choose scenario", "Camera + Hands: OFF"]
+        more_paused: ["Choose scenario", "Camera + Hands: OFF"]
+        song: .Some(mixer.SongDesc { mood: .Tense, key: 2, seed: 41 })
+    })
+    // Bind authentic ShivWorks controls
+    k.bind("run", "Sprint", app.KEY_LSHIFT, kit.PAD_L1)
+    k.bind("default", "Guard", app.KEY_SPACE, kit.PAD_A)
+    k.bind("fence", "Fence", app.KEY_F, kit.PAD_Y)
+    k.bind("frame", "Frame", app.KEY_G, kit.PAD_X)
+    k.bind("disrupt", "Disrupt", app.KEY_X, kit.PAD_B)
+    k.bind("oc", "OC", app.KEY_C, kit.PAD_R1)
+    k.bind("retention", "Retention", app.KEY_R, kit.PAD_R2)
+    k.bind("exit", "Exit", app.KEY_T, kit.PAD_L2)
+    k.bind("v_calm", "Calm", app.KEY_1, ui.PAD_UP)
+    k.bind("v_firm", "Firm", app.KEY_2, ui.PAD_RIGHT)
+    k.bind("v_loud", "Loud", app.KEY_3, ui.PAD_DOWN)
+    k.bind("next_stage", "Next Stage", app.KEY_TAB, kit.PAD_START)
+    k.bind("prev_stage", "Prev Stage", app.KEY_B, kit.PAD_BACK)
+    k.bind("scan_l", "Scan Left", app.KEY_Q, ui.PAD_LEFT)
+    k.bind("scan_r", "Scan Right", app.KEY_E, ui.PAD_NONE)
+    k.bind("blind_drill", "Blind drill", app.KEY_M, ui.PAD_NONE)
+    k.bind("doctrine", "Controls", app.KEY_H, ui.PAD_NONE)
+    k.bind("cam_hands", "Camera + Hands", app.KEY_K, ui.PAD_NONE)
+    k.bind("cam_recenter", "Recenter Cam", app.KEY_Y, ui.PAD_NONE)
+    k.ready()
+    // 1024x1024 lamp shadow maps (4x sharper spotlight shadows across all 7 stages).
+    k.frame.set_lamp_size(1024)
+
+    k.bind("side", "Side view", app.KEY_V, ui.PAD_NONE)
+
+    // Synthesized 3D spatial foley sounds
+    k.sound("step", "soft footstep on asphalt")
+    k.sound("hit_heavy", "heavy dull thud")
+    k.sound("hit_block", "muffled low thump")
+    k.sound("blade_draw", "sharp metallic clang")
+    k.sound("blade_drop", "sharp metallic clang")
+    k.sound("blade_hit", "sharp metallic hit")
+    k.sound("barrier_slam", "heavy dull thud")
+    k.sound("bullet_impact", "short sharp hit")
+    k.sound("oc_spray", "steam spray hiss")
+    k.sound("r2_shot", "loud sharp gunshot")
+    k.sound("disrupt", "short sharp hit")
+    k.sound("standup", "footstep on gravel")
+    k.sound("verbal", "short click")
+    k.sound("win", "soft chime")
+    k.sound("lose", "deep heavy thud")
+
+    // GPU particle effects
+    k.effect("oc_mist", "dense orange mist spray cloud")
+    k.effect("muzzle", "bright hot yellow sparks burst")
+
+    let phys_fx = k.frame.add_effect(PHYSIOLOGY_WGSL, false)
+    let pbr_cache = HumanPbrCache {}
+    let l = kit.Level.open(k, "urban")
+    // Install dry rain-shelter boxes AFTER Level.open (which populates `k.air`) so rain NEVER
+    // falls inside the roofed gas station canopy (P01), brick underpass vault (P04), or garage (P03).
+    if !k.air.is_empty() {
+        k.air[0].dry = [
+            sky.FogBox { centre: math.Vec3.new(0.4, 2.5, 0.2), size: math.Vec3.new(11.6, 5.8, 11.4) }
+            sky.FogBox { centre: math.Vec3.new(0.0, 2.8, -36.5), size: math.Vec3.new(11.4, 6.8, 13.0) }
+            sky.FogBox { centre: math.Vec3.new(68.0, 1.9, -2.0), size: math.Vec3.new(18.0, 3.8, 18.0) }
+        ]
+    }
+    // Apply PS5 wet-SSR, micro contact shadows, GTAO, cloud deck & filmic post after Level.open
+    // so urban.scene's sky/sun defaults do not override our HDR optics on the initial frame.
+    apply_ps5_optics(mut k, true)
+    let h = kit.Hero.new(mut k, mut l.world, anim.HumanDesc {}, math.Vec3.new(0.2, 0.0, 5.2), 0.0)
+    let player_adopted = adopt_character_file(k, "player_defender.glb", "player", 1.79, 99)
+    if player_adopted is .Some(model) {
+        pbr_cache.enhance_adopted(mut model, "player_defender.glb")
+        h.look = kit.Actor.dress(mut k.batch, move model)
+    } else {
+        let player = try cast.build("player", PLAYER_RECIPE, cast.Options { seed: 99 })
+        if player is .Ok(model) {
+            pbr_cache.enhance(mut model)
+            h.look = kit.Actor.dress(mut k.batch, move model)
+        }
+    }
+    h.hidden = true
+    h.walk = 2.6
+    h.run = 5.4
+
+    // First-person 3D arms with dark cold-night tactical gloves & matching slate jacket sleeves
+    // (native Bones finger kinematics give exact open-palm Fence, closed-fist Default Guard,
+    // OC canister grip, and Retention #2 pistol grip across all 6 combative postures).
+    let fp_built = try cast.build(
+        "fp_arms",
+        PLAYER_RECIPE,
+        cast.Options { seed: 99, without: ["face", "hair", "jeans", "work_boots"] },
+    )
+    let fp_arms = if fp_built is .Ok(m) {
+        pbr_cache.enhance(mut m)
+        let a = kit.Actor.dress(mut k.batch, move m)
+        let w_fp = anim.Walker {}
+        w_fp.tick(a.rig, anim.Move { forward: 0.0 }, DT, mut a.pose, mut a.world) { _, _ => 0.0 }
+        a
+    } else {
+        k.actor("ranger", cast.Options { without: ["face", "hair", "cowl", "cloak", "pack"] })
+    }
+    fp_arms.hold(0.25, 0.25)
+    fp_arms.settle(math.Vec3.ZERO, 0.0)
+
+    let rules = Rules {}
+    rules.load_stage(0)
+    let buf: [u8; 256] = [0u8; 256]
+    let n = plat.Plat.store_get("shivworks_career_v1", mut buf)
+    let (best_scores, total_runs) = if n > 0 {
+        let raw = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+        decode_career(raw)
+    } else {
+        let empty: Vec<u64> = []
+        for _i in 0..STAGE_COUNT { empty.push(0) }
+        (empty, 0u64)
+    }
+    let best_grades: Vec<str> = []
+    for i in 0..STAGE_COUNT {
+        best_grades.push(grade_for_score(best_scores[i]))
+    }
+
+    let moves = MoveLibrary.load(k)
+    Game { k, level: l, hero: h, fp_arms, rules, moves, pbr_cache, phys_fx, best_grades, best_scores, total_runs }
+}
+
+/// Builds adopted `.glb` (43k+ tri) or procedural `look real` 3D actors for the active stage's contacts,
+/// retargets real human combat mocap clips onto every fighter, and tunes documentary HDR post optics.
+fn Game.rebuild_stage_actors(mut g: Game) needs { rhi.Host, plat.Plat } {
+    g.side_view = false
+    g.side_active = false
+    g.show_doctrine = false
+    g.dropped_blade.clear(mut g.level.world)
+    g.update_hands(true)
+    g.actors = []
+    let sp = stage_spec(g.rules.stage_idx)
+    if sky.Look.named(sp.sky_look) is .Some(lk) {
+        lk.wet = 0.0
+        g.k.wear(lk)
+    }
+    let rainy = g.rules.stage_idx != 2
+    apply_ps5_optics(mut g.k, rainy)
+    let cw = CombatWorld.new(g.rules.barriers, sp.origin)
+    let p_slot: u64 = 0
+    let p_added = try cw.add_fighter(g.hero.look.rig, g.rules.body.kg)
+    if p_added is .Ok(ps) {
+        p_slot = ps
+    }
+    for i in 0..g.rules.contacts.len() {
+        let rid = g.rules.contacts[i].recipe_id
+        let adopted_flag = false
+        let built_opt: Option<cast.Cast> = .None
+        if stage_character_file(g.rules.stage_idx, rid) is .Some(spec) {
+            if adopt_character_file(g.k, spec.0, "contact_${g.rules.stage_idx}_${i}", spec.1, (rid + 17).to_u32()) is .Some(ac) {
+                g.pbr_cache.enhance_adopted(mut ac, spec.0)
+                // Preserve matte distressed nubuck/suede sheen (`0.08`) & zero clearcoat on `civ_leather.glb`
+                // after shared `HumanPbrCache.enhance_adopted` runs.
+                if spec.0.lower().contains("civ_leather.glb") {
+                    for mdl in mut ac.models {
+                        for mi in 0..mdl.materials.len() {
+                            let mnm = mdl.material_name(mi).lower()
+                            if mnm.contains("suit") || mnm.contains("casualsuit") {
+                                let mk = mdl.materials[mi]
+                                mk.sheen = 0.08
+                                mk.clearcoat = 0.0
+                                mdl.materials[mi] = mk
+                            }
+                        }
+                    }
+                }
+                built_opt = .Some(ac)
+                adopted_flag = true
+            }
+        }
+        let built = match built_opt {
+            .Some(ac) => ac
+            .None => {
+                let text = contact_recipe(rid)
+                let proc_c = cast.build("contact_${g.rules.stage_idx}_${i}", text, cast.Options { seed: (rid + 17).to_u32() }) catch {
+                    cast.Bad { .. } => continue
+                }
+                g.pbr_cache.enhance(mut proc_c)
+                proc_c
+            }
+        }
+        let clips = g.moves.retarget(built.rig)
+        let a = cast.Actor.new(mut g.k.batch, move built)
+        let c_pos = g.rules.contacts[i].pos
+        let c_yaw = g.rules.contacts[i].yaw
+        a.walker.at = c_pos
+        a.walker.yaw = c_yaw
+        // Settle initial idle stance immediately so contacts never appear in an A-pose on Title or frame 1.
+        follow_body(mut a, c_pos, c_yaw, anim.Style.of(.Neutral), sp.player_spawn.add(math.Vec3.new(0.0, 1.6, 0.0)), anim.Face.of(.Neutral), false)
+        let c_slot: i32 = match try cw.add_fighter(a.cast.rig, g.rules.contacts[i].body.kg) {
+            .Ok(s) => s.to_i32()
+            .Err(_) => -1
+        }
+        g.actors.push(LiveActor { actor: move a, clips, adopted: adopted_flag, combat_slot: c_slot, recipe_id: rid })
+    }
+    g.combat = .Some(cw)
+    g.player_slot = p_slot
+}
+
+fn Game.enter_stage(mut g: Game, idx: u64) needs { rhi.Host, plat.Plat } {
+    g.rules.load_stage(idx)
+    let sp = stage_spec(g.rules.stage_idx)
+    g.hero.place(mut g.level.world, sp.player_spawn, sp.player_yaw)
+    g.k.rig.face(sp.player_yaw, -0.02)
+    g.rebuild_stage_actors()
+    g.ended_shown = false
+    g.stage_loaded_once = true
+}
+
+fn Game.enter_blind_drill(mut g: Game) needs { rhi.Host, plat.Plat } {
+    g.rules.load_blind_drill()
+    let sp = stage_spec(g.rules.stage_idx)
+    g.hero.place(mut g.level.world, sp.player_spawn, sp.player_yaw)
+    g.k.rig.face(sp.player_yaw, -0.02)
+    g.rebuild_stage_actors()
+    g.ended_shown = false
+    g.stage_loaded_once = true
+}
+
+priv fn follow_body(mut actor: cast.Actor, c_pos: math.Vec3, c_yaw: f32, style: anim.Style, look_pt: math.Vec3, face: anim.Face, clinch: bool) {
+    actor.walker.follow(actor.cast.rig, c_pos, c_yaw, style, DT, mut actor.pose, mut actor.world) { _, _ => 0.0 }
+    actor.layer(DT) { _, _ => 0.0 }
+    if clinch {
+        // Active close-quarters collar-tie & lead-hand grapple reach with natural elbow bend (zero shoulder distortion)
+        anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 0, math.Vec3.new(-0.24, 1.32, -0.44), .None, 0.76)
+        anim.hand_to(actor.cast.rig, mut actor.pose, mut actor.world, 1, math.Vec3.new(0.24, 1.36, -0.46), .None, 0.76)
+    }
+    actor.finish(cast.Act { go: anim.Move { forward: 0.0, style }, look: .Some(look_pt), face }, DT)
+}
+
+fn Game.sync_cam_menu_labels(mut g: Game) {
+    let lbl = if g.cam_hands.is_enabled() { "Camera + Hands: ON" } else { "Camera + Hands: OFF" }
+    if g.k.desc.more.len() > 1 { g.k.desc.more[1] = lbl.clone() }
+    if g.k.desc.more_paused.len() > 1 { g.k.desc.more_paused[1] = lbl }
+}
+
+fn Game.toggle_cam_hands(mut g: Game) needs { plat.Plat } {
+    if g.cam_hands.is_enabled() {
+        g.cam_hands.set_enabled(false)
+        let _ = plat.Plat.cam_open(0)
+        g.cam_out = CamHandOutput {}
+        g.cam_active_posture = .None
+        g.sync_cam_menu_labels()
+        g.rules.alert = "CAMERA + HANDS OFF"
+        g.rules.alert_t = 1.6
+        return
+    }
+    if g.k.app.headless || plat.Plat.headless() != 0 {
+        g.rules.alert = "CAMERA + HANDS UNAVAILABLE IN HEADLESS MODE"
+        g.rules.alert_t = 1.8
+        return
+    }
+    let st = plat.Plat.cam_open(1)
+    g.cam_hands.set_enabled(true)
+    g.cam_active_posture = .None
+    g.sync_cam_menu_labels()
+    g.rules.alert = if st < 0 {
+        "CAMERA UNAVAILABLE — Allow Camera access in macOS Privacy settings"
+    } else {
+        "CAMERA + HANDS ON — Hold neutral briefly to calibrate ([Y] Recenter)"
+    }
+    g.rules.alert_t = 2.8
+}
+
+fn Game.step(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    if g.pending_blind {
+        g.pending_blind = false
+        g.pending_stage = .None
+        g.enter_blind_drill()
+    } else if !g.stage_loaded_once || g.k.ticks == 1 || g.pending_stage is .Some(_) {
+        let target_idx = g.pending_stage ?? g.rules.stage_idx
+        g.pending_stage = .None
+        g.enter_stage(target_idx)
+    }
+
+    if g.k.actions.pressed("cam_hands") {
+        g.toggle_cam_hands()
+    }
+    if g.k.actions.pressed("cam_recenter") && g.cam_hands.is_enabled() {
+        g.cam_hands.recenter()
+        g.rules.alert = "CAMERA + HANDS RECENTERED"
+        g.rules.alert_t = 1.4
+    }
+
+    if g.k.actions.pressed("side") && !g.rules.blind_drill {
+        g.side_view = !g.side_view
+        g.show_doctrine = false
+    }
+    if g.k.actions.pressed("doctrine") {
+        g.show_doctrine = !g.show_doctrine
+    }
+    if g.k.actions.pressed("blind_drill") {
+        g.enter_blind_drill()
+        return
+    }
+
+    // Instant stage switching across the 7-stage ShivWorks curriculum
+    if g.k.actions.pressed("next_stage") {
+        let next = (g.rules.stage_idx + 1) % STAGE_COUNT
+        g.enter_stage(next)
+        return
+    }
+    if g.k.actions.pressed("prev_stage") {
+        let prev = if g.rules.stage_idx == 0 { STAGE_COUNT - 1 } else { g.rules.stage_idx - 1 }
+        g.enter_stage(prev)
+        return
+    }
+
+    // Poll Apple Vision laptop Camera + Hands engine (never opens webcam in headless renders)
+    g.cam_override_t = (g.cam_override_t - DT).max(0.0)
+    if g.cam_hands.is_enabled() && !g.k.app.headless && plat.Plat.headless() == 0 {
+        let raw_cam: [f32; 40] = [0.0; 40]
+        let _ = plat.Plat.cam_read(mut raw_cam)
+        g.cam_out = g.cam_hands.step(raw_cam, DT, g.rules.posture)
+        if g.cam_out.active && (g.cam_out.yaw_delta.abs() > 0.0001 || g.cam_out.pitch_delta.abs() > 0.0001) {
+            let cur_yaw = g.k.rig.heading()
+            let cur_pitch = g.k.rig.view.forward().y.clamp(-1.0, 1.0).asin()
+            let new_yaw = cur_yaw + g.cam_out.yaw_delta
+            let new_pitch = (cur_pitch + g.cam_out.pitch_delta).clamp(g.k.rig.desc.pitch_min, g.k.rig.desc.pitch_max)
+            g.k.rig.face(new_yaw, new_pitch)
+        }
+    } else {
+        g.cam_out = CamHandOutput {}
+    }
+
+    // Quick 360° head-scan turns (Q / E) alongside mouse look
+    if g.k.actions.pressed("scan_l") {
+        g.k.rig.face(g.k.rig.heading() + 0.52, -0.02)
+    }
+    if g.k.actions.pressed("scan_r") {
+        g.k.rig.face(g.k.rig.heading() - 0.52, -0.02)
+    }
+
+    // Movement (frozen when grounded, heavily restricted when clinched; keyboard WASD takes priority over torso lean)
+    let move_in = g.k.move_world()
+    if g.cam_out.active && move_in.length_sq() < 0.01 && (g.cam_out.move_right.abs() > 0.01 || g.cam_out.move_fwd.abs() > 0.01) {
+        let h_cam = g.k.rig.heading()
+        let lean_v = seq.heading(h_cam, 0.0).scale(g.cam_out.move_fwd).add(math.Vec3.new(h_cam.cos(), 0.0, -(h_cam.sin())).scale(g.cam_out.move_right))
+        let l_len = lean_v.length()
+        move_in = if l_len > 1.0 { lean_v.scale(1.0 / l_len) } else { lean_v }
+    }
+    let sp = stage_spec(g.rules.stage_idx)
+    let raw_move = if g.rules.grounded {
+        math.Vec3.ZERO
+    } else if g.rules.clinched {
+        move_in.scale(0.28)
+    } else {
+        move_in
+    }
+    let capacity = g.rules.body.mobility()
+    g.hero.walk = 2.6 * capacity
+    g.hero.run = 5.4 * capacity
+    g.hero.yaw = g.k.rig.heading()
+    if g.rules.grounded {
+        let expand = g.rules.motion.rising && g.rules.motion.low <= 0.20
+        g.hero.body.step(mut g.level.world, phys.Walk { crouch: !expand })
+        g.rules.motion.blocked = expand && g.hero.body.crouching
+    } else {
+        g.hero.step(mut g.level.world, raw_move, g.k.actions.held("run") && !g.rules.clinched, false, false)
+    }
+
+    // Keep player inside active stage zone bounds
+    let p = g.hero.body.pos
+    let cx = p.x.clamp(sp.origin.x - sp.half_w, sp.origin.x + sp.half_w)
+    let cz = p.z.clamp(sp.origin.z - sp.half_d, sp.origin.z + sp.half_d)
+    if cx != p.x || cz != p.z {
+        g.hero.place(mut g.level.world, math.Vec3.new(cx, 0.0, cz), g.hero.yaw)
+    }
+
+    let feet = g.hero.body.pos
+    g.level.step(mut g.k, feet)
+    if !g.rules.grounded {
+        g.hero.track(mut g.k, "footprint")
+    }
+    if g.hero.steps() && !g.rules.grounded {
+        g.k.hear_at("step", feet)
+    }
+    if g.dropped_blade.check_clang(g.level.world) is .Some(clang_at) {
+        g.k.hear_at("blade_drop", clang_at)
+    }
+    // Momentum transfer from sprinting/staggering fighters into movable urban props (trash cans, drums, cones, crates)
+    if !g.rules.grounded {
+        let p_vel = g.hero.body.vel
+        if shove_dynamic_props(mut g.level.world, feet, p_vel, g.rules.body.kg, g.hero.body.body) is .Some(prop_at) {
+            g.k.hear_at("barrier_slam", prop_at)
+        }
+    }
+    for c in g.rules.contacts {
+        if c.body.velocity.length() > 0.85 {
+            if shove_dynamic_props(mut g.level.world, c.pos, c.body.velocity, c.body.kg, g.hero.body.body) is .Some(prop_at) {
+                g.k.hear_at("barrier_slam", prop_at)
+            }
+        }
+    }
+
+    // Handle ShivWorks tactical commands (keyboard + intuitive laptop mouse/trackpad + Apple Vision Camera + Hands)
+    let ev = FrameEvents {}
+    let manual_posture = false
+    if g.k.actions.pressed("v_calm") { g.rules.verbal_cmd(.Calm, mut ev) }
+    if g.k.actions.pressed("v_firm") { g.rules.verbal_cmd(.Firm, mut ev) }
+    if g.k.actions.pressed("v_loud") { g.rules.verbal_cmd(.Loud, mut ev) }
+    if g.k.actions.pressed("fence") { g.rules.set_fence(); manual_posture = true }
+    if g.k.actions.pressed("default") { g.rules.set_default(); manual_posture = true }
+    if g.k.actions.pressed("frame") { g.rules.frame_or_shrimp(mut ev); manual_posture = true }
+    if g.k.actions.pressed("disrupt") {
+        g.rules.disrupt_or_standup(mut ev)
+        manual_posture = true
+    }
+    if g.k.actions.pressed("oc") { g.rules.deploy_oc(mut ev); manual_posture = true }
+    if g.k.actions.pressed("retention") { g.rules.ifwa_retention(mut ev); manual_posture = true }
+    if g.k.actions.pressed("exit") { let _ = g.rules.try_break_contact(mut ev) }
+
+    // Intuitive laptop trackpad/mouse combat clicks (live gameplay only, never headless scripts)
+    if !g.k.app.headless && !g.k.writing() && !g.show_doctrine && !g.k.aside {
+        if g.k.app.input.button_pressed.len() > 3 && g.k.app.input.button_pressed[3] {
+            g.rules.set_default()
+            manual_posture = true
+        } else if g.k.app.input.button_pressed.len() > 1 && g.k.app.input.button_pressed[1] {
+            if g.rules.posture is .Retention2 {
+                g.rules.ifwa_retention(mut ev)
+            } else if g.rules.posture is .OcReady {
+                g.rules.deploy_oc(mut ev)
+            } else if g.rules.grounded && g.rules.clearance >= STAND_SPACE {
+                g.rules.disrupt_or_standup(mut ev)
+            } else if g.rules.grounded || g.rules.clinched || g.rules.nearest_dist() <= 2.1 {
+                g.rules.frame_or_shrimp(mut ev)
+            } else {
+                g.rules.set_fence()
+                g.rules.verbal_cmd(.Firm, mut ev)
+            }
+            manual_posture = true
+        }
+    }
+    if manual_posture {
+        g.cam_override_t = 1.2
+    }
+
+    // Apply Camera + Hands postures & one-shot tactical triggers when live and not manually overridden
+    if g.cam_out.active {
+        if g.cam_override_t <= 0.0 {
+            if g.cam_out.want_posture is .Some(wp) {
+                let changed = match g.cam_active_posture {
+                    .Some(prev) => prev != wp
+                    .None => true
+                }
+                match wp {
+                    .Fence => {
+                        if !(g.rules.posture is .Fence) { g.rules.set_fence() }
+                    }
+                    .DefaultGuard => {
+                        if !(g.rules.posture is .DefaultGuard) { g.rules.set_default() }
+                    }
+                    .Frame2on1 => {
+                        if changed { g.rules.frame_or_shrimp(mut ev) }
+                    }
+                    .OcReady => {
+                        if changed && !(g.rules.posture is .OcReady) && g.rules.oc_left > 0 && !g.rules.motion.busy() {
+                            g.rules.posture = .OcReady
+                            g.rules.alert = "OC READY — Press thumb down to spray!"
+                            g.rules.alert_t = 1.6
+                        }
+                    }
+                    .Retention2 => {
+                        if changed && !(g.rules.posture is .Retention2) {
+                            let lethal_ok = g.rules.metrics.lethal_confirmed
+                            if !lethal_ok {
+                                if g.rules.active_threat() is .Some(ti) {
+                                    let ct = g.rules.contacts[ti]
+                                    lethal_ok = ct.blade_visible || (ct.phase is .BladeDrawn | .BladeThrust | .GroundMount)
+                                }
+                            }
+                            if lethal_ok {
+                                g.rules.ifwa_retention(mut ev)
+                            } else {
+                                g.rules.alert = "NO LETHAL CUE — Hold pistol draw (or press [R])"
+                                g.rules.alert_t = 1.6
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                g.cam_active_posture = .Some(wp)
+            } else {
+                g.cam_active_posture = .None
+            }
+        }
+        if g.cam_out.trigger_disrupt { g.rules.disrupt_or_standup(mut ev) }
+        if g.cam_out.trigger_oc { g.rules.deploy_oc(mut ev) }
+        if g.cam_out.trigger_fire && (g.rules.posture is .Retention2) { g.rules.ifwa_retention(mut ev) }
+    }
+
+    // Detect lateral arcing vs. panicked straight-back exit in front of hands
+    let fwd = math.Vec3.new(-g.hero.yaw.sin(), 0.0, -g.hero.yaw.cos())
+    let right = math.Vec3.new(g.hero.yaw.cos(), 0.0, -g.hero.yaw.sin())
+    let strafing = raw_move.dot(right).abs() > 0.35 && raw_move.dot(fwd).abs() < 0.85
+    let retreating_straight = raw_move.dot(fwd) < -0.55 && raw_move.dot(right).abs() < 0.35
+
+    // Advance pure ShivWorks simulation & merge frame events
+    let sim_ev = g.rules.tick(feet, g.hero.yaw, strafing, retreating_straight)
+    g.update_hands(false)
+    g.handle_events(ev)
+    g.handle_events(sim_ev)
+
+    // Also enforce true 3D level occlusion (`level.hides`) for contact spotting!
+    let eye_now = feet.add(math.Vec3.new(0.0, g.rules.motion.eye_height(), 0.0))
+    for i in 0..g.rules.contacts.len() {
+        let head_p = g.rules.contacts[i].pos.add(math.Vec3.new(0.0, 1.55, 0.0))
+        if g.level.hides("sight", eye_now, head_p) && (g.rules.time - g.rules.contacts[i].last_seen_t) > 2.5 {
+            g.rules.contacts[i].spotted = false
+        }
+    }
+
+    // Tick 45k-tri articulated 3D contacts (gaze TargetGlance, stances, combat clips, facial expressions!)
+    let n = if g.actors.len() < g.rules.contacts.len() { g.actors.len() } else { g.rules.contacts.len() }
+    for i in 0..n {
+        let mv = g.rules.contacts[i].pending_move.clone()
+        let st = g.rules.contacts[i].pending_stance.clone()
+        let c_pos = g.rules.contacts[i].pos
+        let c_yaw = g.rules.contacts[i].yaw
+        let c_phase = g.rules.contacts[i].phase
+        let c_phase_t = g.rules.contacts[i].phase_t
+        let c_arch = g.rules.contacts[i].archetype
+        let body = g.rules.contacts[i].body
+
+        // Drive real retargeted human fighting mocap clips (`fight_idle.glb` + `muay_thai_combo.glb`)
+        // including range-aware Muay Thai kick vs. boxing combo vs. clinch knee before `CombatWorld`
+        // solves continuous 19-segment `.Dynamic` active-ragdoll physics!
+        let c_dist = c_pos.distance(feet)
+        let want_mocap = select_combat_mocap(c_phase, g.rules.contacts[i].blade_visible, c_dist)
+        if want_mocap != g.actors[i].mocap_mode {
+            g.actors[i].mocap_mode = want_mocap.clone()
+            if want_mocap.is_empty() {
+                g.actors[i].actor.stop()
+            } else if want_mocap == "fight_idle" {
+                if g.actors[i].clips.fight_idle is .Some(mc) {
+                    g.actors[i].actor.play_clip(mc.clone(), false)
+                }
+            } else if want_mocap == "jab_cross" {
+                if g.actors[i].clips.jab_cross is .Some(mc) {
+                    g.actors[i].actor.play_clip(mc.clone(), false)
+                }
+            } else if want_mocap == "kick_strike" {
+                if g.actors[i].clips.kick_strike is .Some(mc) {
+                    g.actors[i].actor.play_clip(mc.clone(), false)
+                }
+            } else if want_mocap == "clinch_knee" {
+                if g.actors[i].clips.clinch_knee is .Some(mc) {
+                    g.actors[i].actor.play_clip(mc.clone(), false)
+                }
+            } else if want_mocap == "weave_slip" {
+                if g.actors[i].clips.weave_slip is .Some(mc) {
+                    g.actors[i].actor.play_clip(mc.clone(), false)
+                }
+            }
+        }
+        let mocap_active = !g.actors[i].mocap_mode.is_empty() && !g.actors[i].actor.doing().is_empty()
+
+        // Trigger one-shot built-in Bones combat / social clips when not driven by mocap
+        if !mv.is_empty() {
+            let upper = !(mv == "death_front" || mv == "fall")
+            if !mocap_active && (mv != "death_front" || (g.actors[i].joints is .None && g.actors[i].combat_slot < 0)) {
+                let _ = try g.actors[i].actor.play(mv, upper)
+            }
+            g.rules.contacts[i].pending_move = ""
+        }
+        // Trigger persistent stances ("belt" for EWO waistband check, "hip" for blading)
+        if !st.is_empty() && st != g.actors[i].last_stance {
+            let _ = try g.actors[i].actor.stance(st.clone())
+            g.actors[i].last_stance = st
+            g.rules.contacts[i].pending_stance = ""
+        }
+
+
+        // Compute realistic gaze point: TargetGlance visibly snaps head/eyes left & right!
+        let look_pt = if c_phase is .TargetGlance {
+            let side = (c_phase_t * 4.8).sin() * 4.5
+            let perp = math.Vec3.new(-c_yaw.cos(), 0.0, c_yaw.sin())
+            c_pos.add(math.Vec3.new(0.0, 1.65, 0.0)).add(perp.scale(side))
+        } else {
+            feet.add(math.Vec3.new(0.0, g.rules.motion.eye_height(), 0.0))
+        }
+
+        // Body language style & facial expression per ShivWorks phase:
+        // Real MUC predators approach upright and conversational (.Neutral) rather than hunched (.Sneaky).
+        let mood: anim.Mood = match c_phase {
+            .Complying | .Approaching | .Interviewing | .TargetGlance | .WaistCheck => .Neutral
+            .Disrupted | .Retreating => .Scared
+            _ => .Angry
+        }
+        let style = anim.Style.of(mood)
+        if c_phase is .BladingLoad {
+            style.crouch = 0.12
+            style.grip = 0.95
+            style.slump = 0.08
+        } else if c_phase is .ClinchGrapple | .LungeClinch {
+            style.grip = 0.90
+        } else if c_phase is .GroundMount && g.rules.grounded {
+            let mount_k = g.rules.motion.low.clamp(0.0, 1.0)
+            style.crouch = 0.34 * mount_k
+            style.slump = 12.0 * mount_k
+            style.width = 1.0 + 0.25 * mount_k
+        } else if c_phase is .Disrupted {
+            style.stagger = 0.40
+            style.crouch = 0.06
+        }
+        let aggressive = c_phase is .BladeDrawn | .BladeThrust | .TelegraphStrike | .LungeClinch | .ClinchGrapple | .GroundMount
+        let speaking = g.rules.contacts[i].line_timer > 0.0 && !g.rules.contacts[i].last_line.is_empty()
+        let base_face = contact_base_face(c_phase, c_arch)
+        let face = base_face.blinking((i + 1).to_u32(), g.rules.time)
+        if aggressive {
+            // Preserve fierce clenched-jaw scowl without negative SMILE pout, mouth gap, or wide jaw opening.
+            face.w[anim.SMILE] = 0.0
+            face.w[anim.PRESS] = 0.0
+            face.w[anim.JAW] = 0.0
+            face.w[anim.SNEER] = face.w[anim.SNEER].min(0.04)
+        } else if speaking {
+            // Subtle speaking tension without wide toothless gape on MPFB2 heads.
+            face.w[anim.JAW] = face.w[anim.JAW].min(0.06)
+            face.w[anim.SNEER] = face.w[anim.SNEER].min(0.06)
+        }
+        style.limp = body.leg_r - body.leg_l
+        style.stride = (style.stride * body.mobility()).max(0.3)
+        style.slump = (style.slump + 8.0 * body.trunk).min(20.0)
+        style.crouch = (style.crouch + (-body.margin(c_yaw)).clamp(0.0, 0.10)).min(0.36)
+        // Clamp finger grip on adopted MPFB2 game_engine civilians so fingertips never hyper-curl
+        if g.actors[i].adopted && g.rules.stage_idx != 2 {
+            style.grip = style.grip.min(0.18)
+        }
+        let clinching = !mocap_active && (c_phase is .ClinchGrapple | .LungeClinch)
+        follow_body(mut g.actors[i].actor, c_pos, c_yaw, style, look_pt, face, clinching)
+        apply_combat_kinematics(mut g.actors[i].actor, g.rules.contacts[i], g.rules.motion.low, mocap_active)
+    }
+
+    // Solve player's full 19-segment skeleton + all active contacts together in ONE shared CombatWorld
+    g.prepare_player_pose()
+    if g.combat.take() is .Some(cw) {
+        let p_place = anim.Xf { p: g.hero.body.pos, q: math.Quat.from_rotation_y(g.hero.yaw) }
+        if g.player_slot < cw.fighters.len() {
+            let p_mode: BodyMode = if g.rules.motion.falling {
+                .Falling
+            } else if g.rules.grounded {
+                .ActiveGrounded
+            } else {
+                .ActiveStand
+            }
+            cw.fighters[g.player_slot].mode = p_mode
+            cw.fighters[g.player_slot].foot_grip = surface_traction(g.rules.stage_idx, feet)
+            if cw.fighters[g.player_slot].ready && g.rules.body.events != cw.fighters[g.player_slot].seen_events {
+                cw.fighters[g.player_slot].seen_events = g.rules.body.events
+                cw.fighters[g.player_slot].apply_impulse(mut cw.world, g.rules.body.last, g.rules.body.pulse, false)
+            }
+            let p_tone = (g.rules.body.hold_strength() * (0.45 + 0.55 * (g.rules.stamina / 100.0))).clamp(0.25, 1.0)
+            cw.fighters[g.player_slot].before(mut cw.world, g.hero.look.rig, g.hero.look.pose, p_place, g.rules.body, p_tone)
+        }
+
+        let lock_target: i32 = -1
+        for i in 0..n {
+            let cs = g.actors[i].combat_slot
+            if cs < 0 || cs.to_u64() >= cw.fighters.len() { continue }
+            let slot = cs.to_u64()
+            let c_down = g.rules.contacts[i].phase is .Incapacitated
+            if !c_down && check_biomechanical_knockdown(g.rules.contacts[i], cw.fighters[slot].head_bric) {
+                g.rules.contacts[i].phase = .Incapacitated
+                g.rules.contacts[i].phase_t = 0.0
+                g.rules.contacts[i].weapon_controlled = false
+                g.rules.clinched = false
+                g.actors[i].actor.stop()
+                g.k.hear_at("hit_heavy", g.rules.contacts[i].pos)
+                g.rules.alert = "KNOCKDOWN — Threat lost structural stability!"
+                g.rules.alert_t = 2.0
+                g.rules.log.push("Biomechanical knockdown on ${g.rules.contacts[i].name}")
+                c_down = true
+            }
+            if c_down {
+                cw.fighters[slot].mode = .Incapacitated
+            } else if !(cw.fighters[slot].mode is .Incapacitated) {
+                cw.fighters[slot].mode = .ActiveStand
+            }
+            cw.fighters[slot].foot_grip = surface_traction(g.rules.stage_idx, g.rules.contacts[i].pos)
+            if cw.fighters[slot].ready && g.rules.contacts[i].body.events != cw.fighters[slot].seen_events {
+                cw.fighters[slot].seen_events = g.rules.contacts[i].body.events
+                cw.fighters[slot].apply_impulse(mut cw.world, g.rules.contacts[i].body.last, g.rules.contacts[i].body.pulse, c_down)
+            }
+            let c_tone = (g.rules.contacts[i].body.hold_strength() * (if g.rules.contacts[i].phase is .Disrupted { 0.42 } else { 0.92 })).clamp(0.20, 1.0)
+            cw.fighters[slot].before(mut cw.world, g.actors[i].actor.cast.rig, g.actors[i].actor.pose, g.actors[i].actor.at(), g.rules.contacts[i].body, c_tone)
+
+            // Engage real physical 2-on-1 wrist lock when defender controls or frames an active close contact
+            if !c_down && lock_target < 0 {
+                let d_c = g.rules.contacts[i].pos.distance(feet)
+                if g.rules.contacts[i].weapon_controlled || ((g.rules.posture is .Frame2on1) && d_c <= 1.65) {
+                    lock_target = cs
+                }
+            }
+        }
+
+        if lock_target >= 0 && g.player_slot < cw.fighters.len() {
+            cw.engage_wrist_lock(g.player_slot, lock_target.to_u64(), g.rules.body.hold_strength())
+            cw.fighters[g.player_slot].react_t = cw.fighters[g.player_slot].react_t.max(0.50)
+            cw.fighters[lock_target.to_u64()].react_t = cw.fighters[lock_target.to_u64()].react_t.max(0.50)
+        } else {
+            cw.release_wrist_lock()
+        }
+
+        cw.step()
+
+        // Physical 2-on-1 wrist lock break feedback: if excess torque/separation snaps the lock, lose weapon control!
+        if cw.lock.broken {
+            for i in 0..n {
+                if g.actors[i].combat_slot == cw.lock.attacker_slot.to_i32() && g.rules.contacts[i].weapon_controlled {
+                    g.rules.contacts[i].weapon_controlled = false
+                    g.rules.alert = "2-ON-1 GRIP STRIPPED"
+                    g.rules.alert_t = 1.4
+                    g.k.rig.shake.trauma = g.k.rig.shake.trauma.max(0.24)
+                }
+            }
+            cw.lock.broken = false
+        }
+
+        // Apply solver-driven environmental landings & swept fighter-vs-fighter limb collisions
+        g.clash_audio_cd = (g.clash_audio_cd - DT).max(0.0)
+        for imp in cw.impacts {
+            if imp.is_env {
+                for i in 0..n {
+                    if g.actors[i].combat_slot == imp.victim_slot.to_i32() {
+                        let _ = g.rules.contacts[i].body.record(imp.zone, imp.impulse, 0.008)
+                        if imp.zone is .Trunk && imp.impulse >= 6.0 {
+                            let vc = compute_viscous_criterion(imp.impulse / 18.0, imp.impulse, g.rules.contacts[i].body.kg)
+                            if vc > 0.25 {
+                                let _ = g.rules.contacts[i].body.record(.Trunk, imp.impulse * vc, 0.010)
+                            }
+                        }
+                    }
+                }
+            } else if imp.victim_slot == g.player_slot.to_u32() && imp.impulse >= 2.6 {
+                g.k.rig.shake.trauma = g.k.rig.shake.trauma.max((imp.impulse * 0.025).clamp(0.06, 0.28))
+                let kick_k = (imp.impulse * 0.09).clamp(0.22, 0.85)
+                g.kick_hands(
+                    math.Vec3.new(0.16 * kick_k, -0.18 * kick_k, 0.68 * kick_k),
+                    math.Vec3.new(-0.18 * kick_k, -0.16 * kick_k, 0.72 * kick_k),
+                )
+                if imp.zone is .Trunk && imp.impulse >= 5.5 {
+                    let vc = compute_viscous_criterion(imp.impulse / 16.0, imp.impulse, g.rules.body.kg)
+                    if vc > 0.20 {
+                        g.rules.balance = (g.rules.balance - vc * 4.5).max(0.0)
+                    }
+                }
+                if g.clash_audio_cd <= 0.0 {
+                    g.k.hear("hit_block")
+                    g.clash_audio_cd = 0.28
+                }
+            }
+        }
+
+        // Read back simulated 19-segment player skeleton + Capture Point / SIMBICON / BrIC telemetry
+        if g.player_slot < cw.fighters.len() {
+            let p_blend: f32 = if g.rules.grounded {
+                0.52
+            } else if g.rules.posture is .Frame2on1 {
+                0.26
+            } else {
+                0.82
+            }
+            let p_pose = g.hero.look.pose.clone()
+            let _ = cw.fighters[g.player_slot].after(cw.world, g.hero.look.rig, p_place, mut p_pose, p_blend)
+            g.hero.look.pose = p_pose
+            anim.to_world(g.hero.look.rig, g.hero.look.pose, mut g.hero.look.world)
+            // Swept CombatWorld physical strike/guard interception feedback
+            let pc = cw.player_contact
+            if pc.peak_impulse >= 3.2 {
+                if pc.guard_intercepted && !pc.head_struck {
+                    let g_zone: Region = if pc.from_left { .LeftArm } else { .RightArm }
+                    let _ = g.rules.body.record(g_zone, pc.peak_impulse * 0.45, 0.008)
+                } else if pc.head_struck {
+                    let _ = g.rules.body.record(.Head, pc.peak_impulse * 0.65, 0.012)
+                }
+            }
+            // Pratt (2006) Capture Point + Yin (2007) SIMBICON stability scaled by wet/oil pavement traction
+            let p_grip = surface_traction(g.rules.stage_idx, feet)
+            let (p_com, p_vel_com) = cw.fighters[g.player_slot].center_of_mass(cw.world)
+            let p_fl = cw.fighters[g.player_slot].at[cw.fighters[g.player_slot].foot_l_idx].p
+            let p_fr = cw.fighters[g.player_slot].at[cw.fighters[g.player_slot].foot_r_idx].p
+            let p_bal = compute_capture_balance(p_com, p_vel_com, p_fl, p_fr, p_grip)
+            cw.fighters[g.player_slot].balance_ctrl = p_bal
+            if !g.rules.grounded && p_bal.overflow_m > 0.06 && cw.fighters[g.player_slot].react_t > 0.0 {
+                let slip_mult: f32 = if p_bal.slipping { 2.0 } else { 1.0 }
+                g.rules.balance = (g.rules.balance - p_bal.overflow_m * 16.0 * slip_mult * DT).max(0.0)
+            }
+            // Takhounts (2013) BrIC live cranial rotational shock from real head spin during clashes
+            let p_bric = cw.fighters[g.player_slot].head_bric
+            if p_bric > 0.35 && cw.fighters[g.player_slot].react_t > 0.0 {
+                g.k.rig.shake.trauma = g.k.rig.shake.trauma.max((p_bric * 0.45).clamp(0.12, 0.72))
+            }
+        }
+
+        // Read back simulated 19-segment contacts + SIMBICON Capture Point push recovery stepping
+        for i in 0..n {
+            let cs = g.actors[i].combat_slot
+            if cs < 0 || cs.to_u64() >= cw.fighters.len() { continue }
+            let slot = cs.to_u64()
+            let c_down = g.rules.contacts[i].phase is .Incapacitated
+            let c_pose = g.actors[i].actor.pose.clone()
+            let c_world = g.actors[i].actor.world.clone()
+            let c_skin = g.actors[i].actor.skin.clone()
+            let c_blend: f32 = if !c_down && (g.rules.contacts[i].phase is .ClinchGrapple) { 0.32 } else { 0.86 }
+            let solved = cw.fighters[slot].after(cw.world, g.actors[i].actor.cast.rig, g.actors[i].actor.at(), mut c_pose, c_blend)
+            anim.to_world(g.actors[i].actor.cast.rig, c_pose, mut c_world)
+            if !c_down && (g.rules.contacts[i].blade_visible || (g.rules.contacts[i].phase is .ClinchGrapple)) {
+                g.actors[i].actor.pose = c_pose
+                g.actors[i].actor.world = c_world
+                g.actors[i].actor.skin = c_skin
+                // Re-apply combat arm kinematics, flat-foot clinch base & closed-grip phalanges after
+                // physics blend so ragdoll drag never drops the blade arm or pulls clinch grips off-body.
+                apply_combat_kinematics(mut g.actors[i].actor, g.rules.contacts[i], g.rules.motion.low, false)
+            } else {
+                g.actors[i].actor.cast.rig.palette(c_world, mut c_skin)
+                g.actors[i].actor.pose = c_pose
+                g.actors[i].actor.world = c_world
+                g.actors[i].actor.skin = c_skin
+            }
+            if !c_down && cw.fighters[slot].react_t > 0.0 {
+                let c_grip = surface_traction(g.rules.stage_idx, g.rules.contacts[i].pos)
+                let (c_com, c_vel_com) = cw.fighters[slot].center_of_mass(cw.world)
+                let c_fl = cw.fighters[slot].at[cw.fighters[slot].foot_l_idx].p
+                let c_fr = cw.fighters[slot].at[cw.fighters[slot].foot_r_idx].p
+                let c_bal = compute_capture_balance(c_com, c_vel_com, c_fl, c_fr, c_grip)
+                cw.fighters[slot].balance_ctrl = c_bal
+                if c_bal.overflow_m > 0.12 {
+                    // Apply SIMBICON recovery step toward Capture Point (never stepping closer than MIN_BODY_SEP!)
+                    let step = c_bal.recovery_step.scale(0.05)
+                    let nx = (g.rules.contacts[i].pos.x + step.x).clamp(sp.origin.x - sp.half_w, sp.origin.x + sp.half_w)
+                    let nz = (g.rules.contacts[i].pos.z + step.z).clamp(sp.origin.z - sp.half_d, sp.origin.z + sp.half_d)
+                    let cur_d = math.Vec3.new(g.rules.contacts[i].pos.x - feet.x, 0.0, g.rules.contacts[i].pos.z - feet.z).length()
+                    let next_d = math.Vec3.new(nx - feet.x, 0.0, nz - feet.z).length()
+                    let respects_body = next_d >= MIN_BODY_SEP || next_d >= cur_d
+                    if respects_body && !hits_barrier(g.rules.barriers, nx, nz, 0.34) {
+                        g.rules.contacts[i].pos.x = nx
+                        g.rules.contacts[i].pos.z = nz
+                    }
+                }
+            }
+            if cw.fighters[slot].mode is .Falling | .Incapacitated {
+                g.actors[i].actor.walker.at = solved.p
+                g.actors[i].actor.walker.yaw = 2.0 * std.f32.atan2(solved.q.y, solved.q.w)
+                g.actors[i].actor.walker.go = anim.Move { forward: 0.0 }
+                g.actors[i].actor.walker.feet.reset()
+                if c_down {
+                    g.rules.contacts[i].pos = solved.p
+                    g.rules.contacts[i].yaw = g.actors[i].actor.walker.yaw
+                }
+            }
+        }
+        // Re-lock defender's `.Frame2on1` bicep grip + inside collar-tie + closed fists onto the
+        // attacker's finalized post-physics body so zero ragdoll drag leaves hands hovering.
+        g.refine_player_clinch_pose()
+        g.combat = .Some(cw)
+    }
+
+    // Dynamic music intensity & heartbeat haptics tied to live BPM
+    let stress01 = ((g.rules.heart_rate - 76.0) / 100.0).clamp(0.0, 1.0)
+    g.k.intensity(stress01)
+    if g.rules.heart_rate >= 130.0 {
+        g.k.shake("heartbeat", ((g.rules.heart_rate - 125.0) / 60.0).clamp(0.0, 0.7))
+    } else {
+        g.k.shake("heartbeat", 0.0)
+    }
+
+    // Report goals for automated playtester
+    g.k.agent.marker("exit", sp.exit_pos)
+    let survived = g.rules.outcome is .ResolvedCleanly | .DisengagedSafely | .ThreatStopped
+    g.k.agent.goal("survive", survived)
+
+    // Present 5-Pillar ShivWorks After-Action Review when scenario concludes
+    if !(g.rules.outcome is .InProgress) && !g.ended_shown {
+        g.ended_shown = true
+        let aar = g.rules.score_aar()
+        g.total_runs += 1
+        if new_best(g.rules, aar.total, g.best_scores[g.rules.stage_idx]) {
+            g.best_scores[g.rules.stage_idx] = aar.total
+            g.best_grades[g.rules.stage_idx] = aar.grade.clone()
+        }
+        let saved = encode_career(g.best_scores, g.total_runs)
+        let _ = plat.Plat.store_set("shivworks_career_v1", saved)
+        let next_idx = if survived { (g.rules.stage_idx + 1) % STAGE_COUNT } else { g.rules.stage_idx }
+        g.pending_stage = .Some(next_idx)
+        g.pending_blind = g.rules.blind_drill
+        let flag_val = if g.rules.metrics.unjustified { "<bad>NO LETHAL CUE</bad>" }
+            else if g.rules.metrics.weapon_fouled_once { "<warn>TIMING ERROR</warn>" }
+            else if g.rules.metrics.floating_index_misses > 0 { "<warn>FLOATED GUN</warn>" }
+            else if g.rules.metrics.panicked_exits >= 12 { "<warn>PANIC EXIT</warn>" }
+            else if g.rules.metrics.dual_monologues > 0 { "<warn>DUAL MONOLOGUE</warn>" }
+            else if g.rules.metrics.raised_temp_fast { "<warn>TEMP TOO HIGH</warn>" }
+            else if g.rules.metrics.post_scan_completed { "<good>360° CLEAN</good>" }
+            else { "NO FLAGS" }
+        let cap_note = if g.rules.metrics.unjustified { "  ·  Capped: unjustified force" } else { "" }
+        let grade_tag = if survived { "<good><b>GRADE ${aar.grade}</b></good>" } else { "<bad><b>GRADE ${aar.grade}</b></bad>" }
+        let legal_val = if aar.legal_score == 0 { "<bad>0/100</bad>" } else { "${aar.legal_score}/100" }
+        g.k.ended(
+            aar.headline,
+            "$grade_tag  (${aar.total}/100)$cap_note\n${aar.next_rep}",
+            survived,
+            [
+                ui.Score { label: "1. Distance & Arcs", value: "${aar.dist_score}/100" }
+                ui.Score { label: "2. Verbal & Contact", value: "${aar.muc_score}/100" }
+                ui.Score { label: "3. Cues & 360° Scan", value: "${aar.rec_score}/100" }
+                ui.Score { label: "4. Structure & Retention", value: "${aar.struct_score}/100" }
+                ui.Score { label: "5. Force Justification", value: legal_val }
+                ui.Score { label: "Key Finding", value: flag_val }
+                ui.Score { label: "Stress / Time", value: "${g.rules.metrics.peak_bpm.to_u64()} bpm · ${ui.clock(g.rules.time)}" }
+            ],
+        )
+    }
+}
+
+fn Game.handle_events(mut g: Game, ev: FrameEvents) {
+    if ev.contact_step { g.k.hear_at("step", ev.step_pos) }
+    if ev.verbal_shout { g.k.hear("verbal") }
+    if ev.blade_drawn {
+        g.k.hear_at("blade_draw", ev.event_pos)
+        g.k.rig.kick(-0.07)
+    }
+    if ev.blade_dropped {
+        let idx = ev.dropped_contact
+        if idx < g.actors.len() {
+            let palm_p = contact_blade_palm(g.actors[idx].actor)
+            let hand_q = g.actors[idx].actor.joint("grip_r").q
+            let away = g.actors[idx].actor.at().p.sub(g.hero.body.pos).normalize_or_zero()
+            let vel = math.Vec3.new(away.x * 1.4, 0.75, away.z * 1.4)
+            let spin = math.Vec3.new(7.5, 4.2, -5.8)
+            g.dropped_blade.spawn(mut g.level.world, palm_p, hand_q, vel, spin)
+        }
+    }
+    if ev.barrier_slam {
+        g.k.hear_at("barrier_slam", ev.event_pos)
+        g.k.rig.shake.trauma = g.k.rig.shake.trauma.max(0.28)
+        g.kick_hands(math.Vec3.new(0.18, -0.24, 0.65), math.Vec3.new(-0.18, -0.24, 0.65))
+    }
+    if ev.default_absorb {
+        g.k.hear("hit_block")
+        g.k.rig.shake.trauma = 0.35
+        g.k.shake("hit", 0.45)
+        // Heavy sucker-punch absorption drives gloved Default Guard forearms back with real weight
+        g.kick_hands(math.Vec3.new(0.26, -0.26, 1.18), math.Vec3.new(-0.32, -0.28, 1.24))
+    } else if ev.blunt_hit {
+        g.k.hear("hit_heavy")
+        g.k.rig.shake.trauma = 0.78
+        g.k.rig.kick(0.11)
+        g.k.shake("hit", 0.95)
+        g.kick_hands(math.Vec3.new(-0.34, -0.52, 0.76), math.Vec3.new(0.38, -0.48, 0.72))
+    }
+    if ev.blade_block {
+        g.k.hear("hit_block")
+        g.k.rig.shake.trauma = 0.25
+        // Sharp torsional forearm check on 2-on-1 wrist frame clash
+        g.kick_hands(math.Vec3.new(-0.28, 0.22, 0.88), math.Vec3.new(0.24, -0.18, 0.94))
+    }
+    if ev.blade_hit {
+        g.k.hear("blade_hit")
+        g.k.rig.shake.trauma = 0.92
+        g.k.rig.kick(0.14)
+        g.k.shake("hit", 1.0)
+        g.kick_hands(math.Vec3.new(-0.38, -0.56, 0.82), math.Vec3.new(0.42, -0.50, 0.78))
+    }
+    if ev.disrupted {
+        g.k.hear_at("disrupt", ev.event_pos)
+        g.k.rig.shake.trauma = 0.25
+        // Kinetic first-person palm-heel / elbow wedge shove burst with damped spring recovery
+        g.kick_hands(math.Vec3.new(0.36, 0.44, -1.68), math.Vec3.new(-0.32, 0.34, -1.42))
+    }
+    if ev.standup {
+        g.k.hear("standup")
+    }
+    if ev.landed {
+        g.k.rig.shake.trauma = 0.18
+        g.kick_hands(math.Vec3.new(-0.14, -0.32, 0.42), math.Vec3.new(0.14, -0.32, 0.42))
+    }
+    if ev.oc_fired {
+        g.k.hear("oc_spray")
+        g.kick_hands(math.Vec3.new(0.0, 0.04, 0.08), math.Vec3.new(0.0, 0.12, 0.26))
+        let spray_pos = g.player_view.eye.add(g.player_view.forward().scale(0.85)).add(g.player_view.right().scale(0.16))
+        let _ = g.k.burst_as("oc_mist", vfx.Place { pos: spray_pos, scale: 0.7 })
+    }
+    if ev.retention_fired {
+        g.k.hear("r2_shot")
+        g.k.rig.shake.trauma = 0.60
+        g.k.rig.kick(-0.06)
+        g.k.shake("shot", 0.9)
+        // Snappy Retention #2 pistol muzzle flip & rearward recoil on gripping right hand
+        g.kick_hands(math.Vec3.new(-0.06, 0.12, 0.18), math.Vec3.new(0.04, 0.62, 0.84))
+        let mpos = g.player_view.eye.add(g.player_view.forward().scale(0.65)).add(g.player_view.right().scale(0.18)).add(math.Vec3.new(0.0, -0.22, 0.0))
+        let _ = g.k.burst_as("muzzle", vfx.Place { pos: mpos, scale: 0.45 })
+        if trace_retention_shot(
+            g.level.world,
+            mpos,
+            g.player_view.forward(),
+            g.player_view.right(),
+            g.player_view.up(),
+            g.hero.body.body,
+            ev.floating_miss,
+        ) is .Some(hit) {
+            g.k.mark("bullet_hole", hit.pos, hit.nrm, g.rules.time * 2.1)
+            let _ = g.k.burst_as("muzzle", vfx.Place { pos: hit.pos.add(hit.nrm.scale(0.04)), scale: 0.22 })
+            g.k.hear_at("bullet_impact", hit.pos)
+        }
+    }
+    if ev.won { g.k.hear("win") }
+    if ev.lost { g.k.hear("lose") }
+}
+
+/// Draws 45k-tri human suspects (plus gleaming 3D knife in right grip when drawn)
+/// AND live dual-hand IK first-person arms, OC canister, and Retention #2 pectoral index!
+fn Game.draw_world_actors_and_fp(mut g: Game) needs { rhi.Host } {
+    let eye = g.k.view.eye
+
+    // Draw all 45k-tri `look real` human contacts
+    let n = if g.actors.len() < g.rules.contacts.len() { g.actors.len() } else { g.rules.contacts.len() }
+    for i in 0..n {
+        g.actors[i].actor.draw(mut g.k.batch, eye)
+        // Seat the gleaming 23 cm tactical steel blade inside the suspect's live right palm
+        // via pure biomechanical phalangeal grip solving (`solve_blade_grip_xform`).
+        if g.rules.contacts[i].blade_visible {
+            if g.level.model("knife.txt") is .Some(km) {
+                let blade_m = solve_blade_grip_xform(
+                    g.actors[i].actor.cast.rig,
+                    g.actors[i].actor.world,
+                    g.actors[i].actor.at().to_mat4(),
+                    g.rules.contacts[i].phase is .GroundMount,
+                )
+                g.k.batch.push(km, blade_m)
+            }
+        }
+    }
+
+    // Draw physically dropped steel blade tumbling/resting on the wet asphalt!
+    if g.dropped_blade.active && g.level.world.alive(g.dropped_blade.body) {
+        if g.level.model("knife.txt") is .Some(km) {
+            let m = g.level.world.transform(g.dropped_blade.body)
+            g.k.batch.push(km, m)
+        }
+    }
+
+    let external_cam = g.k.agent.view(g.player_view.camera()).eye.distance(g.player_view.eye) > 0.35
+    if g.side_active || external_cam {
+        if g.side_active {
+            g.k.frame.set_effect(g.phys_fx, true, math.Vec4.new(0.0, 0.0, 0.0, 0.0))
+        }
+        g.draw_player()
+        return
+    }
+
+    // Draw live dual-hand IK First-Person Arms & Defensive Tools
+    let t = g.rules.time
+    let tremor = ((g.rules.heart_rate - 120.0) / 70.0).clamp(0.0, 1.0)
+    let sway = math.Vec3.new(
+        (t * 2.1).sin() * 0.006 + (t * 27.0).sin() * tremor * 0.005,
+        (t * 2.8).cos() * 0.006 + (t * 31.0).cos() * tremor * 0.004,
+        0.0,
+    )
+
+    let (_, _, l_aim, r_aim, l_grip, r_grip) = hand_pose(g.rules.posture)
+    if g.cam_hands.is_enabled() && g.cam_out.active {
+        if g.cam_out.l_weight > 0.001 {
+            let la_mix = l_aim.lerp(g.cam_out.l_aim, g.cam_out.l_weight)
+            if la_mix.length_sq() > 1.0e-6 { l_aim = la_mix.normalize_or_zero() }
+            l_grip = l_grip + (g.cam_out.l_grip - l_grip) * g.cam_out.l_weight
+        }
+        if g.cam_out.r_weight > 0.001 {
+            let ra_mix = r_aim.lerp(g.cam_out.r_aim, g.cam_out.r_weight)
+            if ra_mix.length_sq() > 1.0e-6 { r_aim = ra_mix.normalize_or_zero() }
+            r_grip = r_grip + (g.cam_out.r_grip - r_grip) * g.cam_out.r_weight
+        }
+    }
+    let v = g.k.view
+    // Layer real active-ragdoll physical hand deflections from the player's 19-segment CombatBody!
+    let (dl_cam, dr_cam) = if g.combat is .Some(cw) && g.player_slot < cw.fighters.len() {
+        let inv_cam = v.rot.conjugate()
+        (
+            inv_cam.mul_vec3(cw.fighters[g.player_slot].hand_deflect_l).scale(0.55),
+            inv_cam.mul_vec3(cw.fighters[g.player_slot].hand_deflect_r).scale(0.55),
+        )
+    } else {
+        (math.Vec3.ZERO, math.Vec3.ZERO)
+    }
+    let l_reach = EYE.add(g.l_hand_cur).add(g.hand_recoil_l).add(dl_cam).add(sway)
+    let r_reach = EYE.add(g.r_hand_cur).add(g.hand_recoil_r).add(dr_cam).add(sway)
+    g.fp_arms.reach(0, l_reach, l_aim)
+    g.fp_arms.reach(1, r_reach, r_aim)
+    if g.rules.posture is .Retention2 {
+        // Authentic 15-bone high-tang combat pistol grip: straight indexed trigger finger along the
+        // right frame (curling smoothly onto the trigger shoe only during active shot recoil), high
+        // forward thumb along the left frame, and middle/ring/pinky locked solidly around the grip.
+        // `hold(-2.0, -2.0)` locks custom fingers & wrist with zero `wrists.tick` drift inside `settle()`.
+        shape_mma_hands(g.fp_arms.rig, mut g.fp_arms.pose, mut g.fp_arms.world, HandShape.Fence, HandShape.WeaponGrip)
+        if g.rules.muzzle_fx > 0.05 {
+            let pull = g.rules.muzzle_fx.clamp(0.0, 1.0)
+            let r_rig = g.fp_arms.rig
+            let hand_raw = r_rig.of(anim.HAND + anim.RIGHT)
+            if hand_raw >= 0 {
+                let hand_i = hand_raw.to_u64()
+                let idx_mcp = r_rig.digits[1][3]
+                let idx_pip = r_rig.digits[1][4]
+                let idx_dip = r_rig.digits[1][5]
+                let mid_mcp = r_rig.digits[1][6]
+                let mid_pip = r_rig.digits[1][7]
+                let mid_dip = r_rig.digits[1][8]
+                if idx_mcp >= 0 && mid_mcp >= 0 {
+                    let im = idx_mcp.to_u64()
+                    let mm = mid_mcp.to_u64()
+                    let target_m = r_rig.rest[im].q.mul(r_rig.rest[mm].q.conjugate().mul(g.fp_arms.pose[mm].q))
+                    g.fp_arms.pose[im].q = anim.mix_q(g.fp_arms.pose[im].q, anim.unit(target_m), pull * 0.42)
+                }
+                if idx_pip >= 0 && mid_pip >= 0 {
+                    let ip = idx_pip.to_u64()
+                    let mp = mid_pip.to_u64()
+                    let target_p = r_rig.rest[ip].q.mul(r_rig.rest[mp].q.conjugate().mul(g.fp_arms.pose[mp].q))
+                    g.fp_arms.pose[ip].q = anim.mix_q(g.fp_arms.pose[ip].q, anim.unit(target_p), pull * 0.65)
+                }
+                if idx_dip >= 0 && mid_dip >= 0 {
+                    let id = idx_dip.to_u64()
+                    let md = mid_dip.to_u64()
+                    let target_d = r_rig.rest[id].q.mul(r_rig.rest[md].q.conjugate().mul(g.fp_arms.pose[md].q))
+                    g.fp_arms.pose[id].q = anim.mix_q(g.fp_arms.pose[id].q, anim.unit(target_d), pull * 0.55)
+                }
+                anim.refresh(r_rig, g.fp_arms.pose, mut g.fp_arms.world, hand_i)
+            }
+        }
+        g.fp_arms.hold(-2.0, -2.0)
+    } else {
+        // Use Bones' native procedural finger kinematics (`anim.shape_hand`) for solid thumb-locked
+        // UFC boxing fists in DefaultGuard, open palms with visible thumbs in Fence, C-clamp Frame,
+        // and OC canister grip.
+        g.fp_arms.hold(l_grip, r_grip)
+    }
+    g.fp_arms.settle(math.Vec3.ZERO, 0.0)
+
+    let cam_m = math.Mat4.from_rotation_translation(v.rot, v.eye.add(v.rot.mul_vec3(sway)))
+    let fp_root = cam_m.mul(math.Mat4.from_translation(EYE.neg()))
+    g.fp_arms.show(mut g.k, fp_root)
+
+    // Lock 3D OC canister or Retention #2 pistol directly to the solved right gloved hand
+    // so the gloved fingers physically wrap the grip in lockstep with IK & recoil.
+    let r_hand_idx = g.fp_arms.rig.of(anim.HAND + anim.RIGHT)
+    if r_hand_idx >= 0 {
+        if g.rules.posture is .OcReady {
+            let hand_world = fp_root.mul(g.fp_arms.joint(anim.HAND + anim.RIGHT))
+            let unbind = math.Mat4.from_quat(
+                g.fp_arms.rig.stand[r_hand_idx.to_u64()].conjugate().mul(math.Quat.from_rotation_x(-std.f32.HALF_PI)),
+            )
+            // Fist-aligned frame at exact right wrist: -Z knuckles forward along r_aim, +Y thumb-up, +X right.
+            let fist_world = hand_world.mul(unbind)
+            if g.level.model("oc_can.txt") is .Some(m) {
+                let at = fist_world.mul(math.Mat4.from_translation(math.Vec3.new(-0.022, -0.018, -0.072)))
+                g.k.batch.push(m, at)
+            }
+        } else if g.rules.posture is .Retention2 {
+            if g.level.model("tool_r2.txt") is .Some(m) {
+                // Biomechanical high-tang combat grip anchored directly to solved 15-bone hand kinematics.
+                let at = solve_pistol_grip_xform(g.fp_arms.rig, g.fp_arms.world, fp_root)
+                g.k.batch.push(m, at)
+            }
+            // Strictly-local viewmodel bounce/rim light (`range = 0.72 m`, `shadow = false`)
+            // positioned above-left of the Retention #2 firing grip so the indexed trigger finger,
+            // gloved knuckles, and stippled polymer frame read crisply in dark alleys (`M05`)
+            // without touching the suspect's face (>= 1.15 m away) or brightening the room.
+            let vm_fill_pos = v.eye
+                .add(v.forward().scale(0.24))
+                .add(v.right().scale(0.04))
+                .add(v.up().scale(0.02))
+            g.k.light(gfx.Light {
+                pos: vm_fill_pos
+                range: 0.65
+                color: math.Vec3.new(0.95, 0.90, 0.84).scale(0.08)
+                shadow: false
+            })
+            if g.rules.muzzle_fx > 0.05 {
+                let mpos = v.eye.add(v.forward().scale(0.6)).add(v.right().scale(0.16))
+                g.k.light(gfx.Light { pos: mpos, range: 14.0, color: math.Vec3.new(1.0, 0.78, 0.40).scale(65.0 * g.rules.muzzle_fx), shadow: false })
+            }
+        }
+    }
+
+    // Keep first-person hands & close-up threats tack-sharp (no near-field DoF mush);
+    // subtle motion blur triggers only on acute impact trauma or falling.
+    g.k.frame.post.aperture = 0.0
+    g.k.frame.post.motion_blur = if g.rules.impact_flash > 0.08 || g.rules.motion.falling { 0.14 } else { 0.0 }
+
+    // Keep Tactical Recon filmic grading + micro-contrast active on every frame,
+    // layering live BPM Tunnel Vision, subtle high-BPM (>140) peripheral stress vignette,
+    // Trauma Chromatic Shock, and Heartbeat Pulse on top.
+    let bpm_hz = g.rules.heart_rate / 60.0
+    let beat_wave = (g.rules.time * bpm_hz * TWO_PI).sin().max(0.0)
+    let hi_bpm = ((g.rules.heart_rate - 140.0) / 38.0).clamp(0.0, 1.0)
+    let pulse = (beat_wave * beat_wave * ((g.rules.heart_rate - 115.0) / 65.0).clamp(0.0, 1.0)).max(hi_bpm * 0.22)
+    let tv_fx = g.rules.tunnel_vision.max(hi_bpm * 0.24)
+    let blade_or_head_alert = g.rules.alert_t > 0.0
+        && (g.rules.alert == "BLADE CONTACT · ${region_name(g.rules.body.last)}"
+            || g.rules.alert == "HEAD IMPACT · BALANCE COMPROMISED")
+    let trauma = g.rules.impact_flash.max(if blade_or_head_alert { 0.24 + 0.14 * pulse } else { 0.0 })
+    g.k.frame.set_effect(
+        g.phys_fx,
+        true,
+        math.Vec4.new(tv_fx, trauma, g.rules.motion.low, pulse),
+    )
+}
+
+priv fn readiness_rank(scores: [u64]) -> str {
+    let completed: u64 = 0
+    let sum: u64 = 0
+    for s in scores {
+        if s > 0 {
+            completed += 1
+            sum += s
+        }
+    }
+    if completed == 0 { "UNRANKED (0/7)" }
+    else {
+        let avg = sum / completed
+        if completed >= 7 && avg >= 85 { "SHIVWORKS OPERATOR ($completed/7 · AVG $avg)" }
+        else if completed >= 5 && avg >= 75 { "ECQC CAPABLE ($completed/7 · AVG $avg)" }
+        else if completed >= 3 { "STREET READY ($completed/7 · AVG $avg)" }
+        else { "MUC AWARE ($completed/7 · AVG $avg)" }
+    }
+}
+
+/// Native Title/Pause Curriculum Selector Page (all 7 ShivWorks stages + Blind Drill + Career Readiness Rank).
+fn Game.stage_menu(mut g: Game) needs { rhi.Host } {
+    let picked: Option<u64> = .None
+    let start_blind = false
+    let close = false
+    let rank = readiness_rank(g.best_scores)
+    let u = g.k.ui
+    // Darkened frosted-glass modal backdrop scrim so chooser floats cleanly over soft blurred 3D scene
+    u.canvas.push(0.0, 0.0, u.scale, 1.0)
+    u.canvas.rect(ui.Rect { x: 0.0, y: 0.0, w: u.w, h: u.h }, ui.Paint { fill: ui.rgba(0x050608, 0.72), blur: true })
+    u.canvas.pop()
+    u.panel("curriculum", ui.Area { anchor: .Center, pad: 20.0, gap: 6.0, w: .Px(580.0), max_w: u.w - 36.0 })
+    u.heading("Choose scenario")
+    u.small("Seven progressive 0-5 ft evolutions  ·  Pick any stage or Blind Drill")
+    u.open("curr_hdr", ui.Area { dir: .Row, gap: 8.0, w: .Grow(1.0), align: .Some(.Center) })
+    u.small("$rank    ·    ${g.total_runs} RUNS")
+    u.open("curr_best", ui.Area { w: .Grow(1.0), align: .Some(.End) })
+    u.small("BEST")
+    u.close()
+    u.close()
+    u.open("sr_blind", ui.Area { dir: .Row, gap: 8.0, w: .Grow(1.0), align: .Some(.Center) })
+    u.open("sn_blind", ui.Area { w: .Px(36.0), align: .Some(.Center) })
+    u.small("M")
+    u.close()
+    if u.button_as("Blind drill  /  Random scenario", ui.Button { icon: .Eye, w: .Grow(1.0) }) {
+        start_blind = true
+    }
+    u.open("sg_blind", ui.Area { w: .Px(40.0), align: .Some(.Center) })
+    u.small("—")
+    u.close()
+    u.close()
+    for i in 0..STAGE_COUNT {
+        let sp = stage_spec(i)
+        let gr = if g.best_scores[i] > 0 { g.best_grades[i].clone() } else { "—" }
+        u.open("sr_$i", ui.Area { dir: .Row, gap: 8.0, w: .Grow(1.0), align: .Some(.Center) })
+        u.open("sn_$i", ui.Area { w: .Px(36.0), align: .Some(.Center) })
+        u.small("0${i + 1}")
+        u.close()
+        if u.button_as(sp.title, ui.Button { w: .Grow(1.0) }) { picked = .Some(i) }
+        u.open("sg_$i", ui.Area { w: .Px(40.0), align: .Some(.Center) })
+        u.text(gr)
+        u.close()
+        u.close()
+    }
+    u.space(18.0)
+    u.open("sr_back", ui.Area { dir: .Row, gap: 8.0, w: .Grow(1.0), align: .Some(.Center) })
+    u.open("sn_back", ui.Area { w: .Px(36.0), align: .Some(.Center) })
+    u.small("Esc")
+    u.close()
+    if u.button_as("Back", ui.Button { w: .Grow(1.0) }) || u.back { close = true }
+    u.open("sg_back", ui.Area { w: .Px(40.0), align: .Some(.Center) })
+    u.small("")
+    u.close()
+    u.close()
+    u.close()
+    g.k.ui = u
+
+    if start_blind {
+        g.k.lay_aside(false)
+        g.pending_blind = true
+        g.k.start()
+    } else if picked is .Some(idx) {
+        g.k.lay_aside(false)
+        g.pending_blind = false
+        g.pending_stage = .Some(idx)
+        g.k.start()
+    } else if close {
+        g.k.lay_aside(false)
+    }
+}
+
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    if !g.k.begin() { return }
+    g.k.pads_page()
+    if g.k.picked is .Some(idx) {
+        if idx == 0 {
+            g.k.lay_aside(true)
+        } else if idx == 1 {
+            g.toggle_cam_hands()
+        }
+    } else if g.k.picked_paused is .Some(idx) {
+        if idx == 0 {
+            g.k.lay_aside(true)
+        } else if idx == 1 {
+            g.toggle_cam_hands()
+        }
+    }
+    if g.k.aside {
+        g.stage_menu()
+    }
+    if g.level.follow(mut g.k) {
+        g.enter_stage(g.rules.stage_idx)
+    }
+    if g.level.ready {
+        while g.k.tick() {
+            g.step()
+        }
+    }
+    // Lower camera smoothly to wet asphalt level (0.46 m) during Grounded Stage 6 / Takedown,
+    // stepping slightly back and pitching cleanly upward so overhead blade strikes stay inside frame.
+    g.hero.film(mut g.k, g.level.world)
+    if g.rules.motion.low > 0.0 {
+        let back = math.Vec3.new(g.hero.yaw.sin(), 0.0, g.hero.yaw.cos()).scale(0.24 * g.rules.motion.low)
+        g.k.view.eye = g.hero.body.pos.add(math.Vec3.new(0.0, g.rules.motion.eye_height(), 0.0)).add(back)
+        g.k.view.rot = g.k.view.rot.mul(math.Quat.from_rotation_x(0.66 * g.rules.motion.low))
+    }
+    let recoil = g.rules.body.recoil
+    let lean = recoil.scale(0.055 / recoil.length().max(1.0))
+    let hip_phys = if g.combat is .Some(cw) && g.player_slot < cw.fighters.len() && !g.rules.grounded {
+        cw.fighters[g.player_slot].hip_offset.scale(0.65)
+    } else {
+        math.Vec3.ZERO
+    }
+    g.k.view.eye = g.k.view.eye.add(math.Vec3.new(lean.x + hip_phys.x, -0.04 * g.rules.body.trunk + hip_phys.y, lean.z + hip_phys.z))
+    if !g.rules.grounded && g.k.playing() {
+        let spd = g.hero.body.vel.length()
+        let (stride_off, stride_roll) = stride_camera_offset(spd, g.rules.time, g.rules.posture, g.rules.heart_rate, recoil, g.hero.yaw)
+        g.k.view.eye = g.k.view.eye.add(stride_off)
+        let roll = limp_camera_roll(g.rules.body, spd, g.rules.time) + stride_roll
+        if roll.abs() > 0.0005 {
+            g.k.view.rot = g.k.view.rot.mul(math.Quat.from_rotation_z(roll))
+        }
+    }
+    g.player_view = g.k.view
+    g.side_active = g.side_view && g.k.playing() && !g.show_doctrine && g.place_side_camera()
+    // Keep TAA active with viewmodel-safe background bokeh DoF (engine near-guard locks
+    // first-person hands < 0.90 m 100% razor-sharp while softening distant background clutter).
+    g.k.frame.post.taa = true
+    if g.side_active {
+        g.k.frame.post.lens = 0.008
+        g.k.frame.post.focus = 3.2
+    } else {
+        let focus_d: f32 = 99.0
+        for c in g.rules.contacts {
+            if c.phase is .Incapacitated | .Retreating { continue }
+            let d3 = g.k.view.eye.distance(c.pos.add(math.Vec3.new(0.0, 1.45, 0.0)))
+            if d3 < focus_d { focus_d = d3 }
+        }
+        if focus_d >= 98.0 {
+            focus_d = g.rules.nearest_dist()
+        }
+        // Taper background DoF lens radius down in ultra-close ECQC (< 2.2 m, e.g. P05)
+        // to prevent foreground edge haloing around blade/hands while keeping cinematic mid-range bokeh.
+        let close_t = ((focus_d - 1.1) / 1.8).clamp(0.0, 1.0)
+        g.k.frame.post.lens = 0.004 + 0.005 * close_t
+        g.k.frame.post.focus = focus_d.clamp(1.25, 14.0)
+    }
+    if !g.k.drawing() { return }
+    g.level.draw(mut g.k)
+    g.draw_world_actors_and_fp()
+    if g.k.playing() {
+        g.hud_tactical()
+    }
+    // Two-stop matte left scrim (solid dark left column + smooth right fade) so Title & Debrief headers
+    // never wash out over canopy lights or pillars, and suppress gameplay keybind clutter on Title menu.
+    if (g.k.menu is .Title || g.k.menu is .Over) && !g.k.aside {
+        let u = g.k.ui
+        let solid_w = (u.w * 0.44).min(480.0)
+        let fade_w = (u.w * 0.28).min(320.0)
+        u.canvas.push(0.0, 0.0, u.scale, 1.0)
+        u.canvas.rect(
+            ui.Rect { x: 0.0, y: 0.0, w: solid_w, h: u.h },
+            ui.Paint { fill: ui.rgba(0x050609, 0.84) },
+        )
+        u.canvas.rect(
+            ui.Rect { x: solid_w, y: 0.0, w: fade_w, h: u.h },
+            ui.Paint {
+                fill: ui.rgba(0x050609, 0.84)
+                fill2: .Some(ui.rgba(0x050609, 0.0))
+                angle: 0.0
+            },
+        )
+        u.canvas.pop()
+        g.k.ui = u
+    }
+    if g.k.menu is .Title && !g.k.aside {
+        let saved = g.k.settings.bindings.clone()
+        g.k.settings.bindings = ui.Bindings {}
+        g.k.show()
+        g.k.settings.bindings = saved
+    } else { g.k.show() }
+}
+
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let g = init()
+        let saves: Vec<Game> = []
+        while !g.k.app.quit {
+            frame(mut g)
+            if agent.rewind(g.k.agent.wish(), mut g, mut saves) is .Some(now) {
+                g.k.keep(now.k)
+            }
+        }
+        if g.cam_hands.is_enabled() {
+            let _ = plat.Plat.cam_open(0)
+        }
+        0
+    }
+}
+
+@export("bones_start")
+pub fn web_start() -> u64 {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        std.hot.box_new(init())
+    }
+}
+
+@export("bones_frame")
+pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}
+
+/// Computes per-phase baseline facial expression weights for contacts.
+/// On `BladeDrawn`, `BladeThrust`, and `TargetGlance`, holds `brow_angry = 0.55` with relaxed
+/// `squint = 0.28` so eyes remain fiercely hooded yet visibly open for wet corneal catchlights.
+pub fn contact_base_face(phase: ContactPhase, arch: Archetype) -> anim.Face {
+    match phase {
+        .BladeDrawn | .BladeThrust => {
+            anim.Face.of(.Neutral)
+                .with(anim.BROW_ANGRY, 0.55)
+                .with(anim.SQUINT, 0.28)
+                .with(anim.FLARE, 0.85)
+                .with(anim.WIDE, 0.16)
+                .with(anim.SNEER, 0.04)
+                .with(anim.JAW, 0.0)
+                .with(anim.PRESS, 0.0)
+                .with(anim.SMILE, 0.0)
+        }
+        .TelegraphStrike | .LungeClinch | .ClinchGrapple | .GroundMount => {
+            anim.Face.of(.Neutral)
+                .with(anim.BROW_ANGRY, 0.85)
+                .with(anim.SQUINT, 0.45)
+                .with(anim.FLARE, 0.90)
+                .with(anim.WIDE, 0.18)
+                .with(anim.SNEER, 0.04)
+                .with(anim.JAW, 0.0)
+                .with(anim.PRESS, 0.0)
+                .with(anim.SMILE, 0.0)
+        }
+        .TargetGlance => {
+            if arch is .BenignTraveler {
+                anim.Face.of(.Neutral)
+            } else {
+                anim.Face.of(.Neutral)
+                    .with(anim.BROW_ANGRY, 0.55)
+                    .with(anim.SQUINT, 0.28)
+                    .with(anim.WIDE, 0.0)
+                    .with(anim.PRESS, 0.08)
+            }
+        }
+        .Approaching | .Interviewing | .WaistCheck | .BladingLoad => {
+            if arch is .BenignTraveler {
+                anim.Face.of(.Neutral)
+            } else {
+                // Grounded intense hooded predator squint (zero wide-eyed doll stare!).
+                anim.Face.of(.Neutral)
+                    .with(anim.BROW_ANGRY, 0.42)
+                    .with(anim.SQUINT, 0.36)
+                    .with(anim.WIDE, 0.0)
+                    .with(anim.PRESS, 0.08)
+            }
+        }
+        .Disrupted | .Retreating => {
+            anim.Face.named("fear:0.75+squint:0.35+jaw:0.25") ?? anim.Face.of(.Scared)
+        }
+        .Complying => anim.Face.of(.Neutral)
+        _ => anim.Face.of(.Angry)
+    }
+}
+
+/// Posterior view, so the left limb is on the player's left.
+pub fn hand_pose(posture: Posture) -> (math.Vec3, math.Vec3, math.Vec3, math.Vec3, f32, f32) {
+    let (l_tgt, r_tgt, l_aim, r_aim, l_grip, r_grip): (math.Vec3, math.Vec3, math.Vec3, math.Vec3, f32, f32) = match posture {
+        .Neutral => (
+            math.Vec3.new(-0.30, -0.54, -0.32),
+            math.Vec3.new(0.30, -0.54, -0.32),
+            math.Vec3.new(0.2, 0.1, -1.0),
+            math.Vec3.new(-0.2, 0.1, -1.0),
+            0.25f32, 0.25f32,
+        )
+        .Fence => (
+            // Staggered conversational ShivWorks Fence: widened cleanly to frame bottom captions
+            // while lead left hand stays slightly higher & forward and rear right hand sits relaxed.
+            math.Vec3.new(-0.220, -0.135, -0.46),
+            math.Vec3.new(0.245, -0.185, -0.40),
+            math.Vec3.new(0.22, 0.60, -0.76),
+            math.Vec3.new(-0.14, 0.46, -0.86),
+            0.28f32, 0.34f32,
+        )
+        .DefaultGuard => (
+            // Authentic asymmetric MMA / ShivWorks temple-cheekbone defensive shell:
+            // compact thumb-locked boxing fists guarding the cheekbones without bloated sleeves.
+            math.Vec3.new(-0.175, -0.095, -0.46),
+            math.Vec3.new(0.185, -0.125, -0.43),
+            math.Vec3.new(0.34, 0.46, -0.82),
+            math.Vec3.new(-0.24, 0.40, -0.88),
+            1.0f32, 1.0f32,
+        )
+        .Frame2on1 | .GroundedGuard => (
+            // Compact bent-elbow skeletal forearm wedge (left) + weapon-wrist clamp (right)
+            math.Vec3.new(-0.13, -0.16, -0.42),
+            math.Vec3.new(0.15, -0.18, -0.43),
+            math.Vec3.new(0.60, 0.18, -0.8),
+            math.Vec3.new(-0.35, 0.22, -0.9),
+            0.78f32, 0.78f32,
+        )
+        .OcReady => (
+            // Left hand fencing, right hand presenting OC canister forward
+            math.Vec3.new(-0.21, -0.19, -0.46),
+            math.Vec3.new(0.16, -0.14, -0.48),
+            math.Vec3.new(0.20, 0.34, -1.0),
+            math.Vec3.new(-0.08, 0.18, -1.0),
+            0.15f32, 0.82f32,
+        )
+        .Retention2 => (
+            // Authentic ECQC Thumb Pectoral Index (TPI): left support hand tucked tightly low-left /
+            // pectoral index COMPLETELY clear of the muzzle line while right gloved firing hand
+            // frames high-tang grip, left-side high thumb, right-side indexed trigger finger, and
+            // glowing 3-dot tritium sights cleanly downrange.
+            math.Vec3.new(-0.22, -0.14, -0.32),
+            math.Vec3.new(0.145, -0.108, -0.41),
+            math.Vec3.new(0.55, 0.35, -0.75),
+            math.Vec3.new(-0.08, 0.03, -1.0),
+            0.10f32, 1.0f32,
+        )
+    }
+
+    (l_tgt, r_tgt, l_aim, r_aim, l_grip, r_grip)
+}
+
+/// Injects a damped-spring 3D recoil impulse into the first-person gloved hands for blocks,
+/// impacts, shoves, and Retention #2 recoil so melee/ballistic exchanges carry real physical weight.
+fn Game.kick_hands(mut g: Game, l_imp: math.Vec3, r_imp: math.Vec3) {
+    g.hand_recoil_vl = g.hand_recoil_vl.add(l_imp)
+    g.hand_recoil_vr = g.hand_recoil_vr.add(r_imp)
+}
+
+// Interpolate once per fixed simulation tick, independent of display refresh.
+// In Retention2, dynamically applies ShivWorks Appropriate Extension:
+//   <= 5.5 ft (1.70 m): tight Thumb Pectoral Index (TPI)
+//   5.5–10 ft (1.70–3.05 m): Count 3 Appropriate Extension (lower visual cone)
+//   > 10 ft (> 3.05 m): Count 4 Full Sights Extension (support hand collected behind muzzle)
+fn Game.update_hands(mut g: Game, reset: bool) {
+    let (l_tgt, r_tgt, _, _, _, _) = hand_pose(g.rules.posture)
+    if g.rules.posture is .Retention2 {
+        let d = g.rules.nearest_dist()
+        if d > 1.70 {
+            let ext = ((d - 1.70) / 1.55).clamp(0.0, 1.0)
+            let l_ext = math.Vec3.new(-0.04, -0.11, -0.52)
+            let r_ext = math.Vec3.new(0.03, -0.10, -0.55)
+            l_tgt = l_tgt.lerp(l_ext, ext)
+            r_tgt = r_tgt.lerp(r_ext, ext)
+        }
+    }
+    if !reset && g.cam_hands.is_enabled() && g.cam_out.active {
+        if g.cam_out.l_weight > 0.001 {
+            l_tgt = l_tgt.lerp(g.cam_out.l_pos, g.cam_out.l_weight)
+        }
+        if g.cam_out.r_weight > 0.001 {
+            r_tgt = r_tgt.lerp(g.cam_out.r_pos, g.cam_out.r_weight)
+        }
+    }
+    let blend: f32 = if reset { 1.0 } else { 0.24 }
+    // Adjust the IK goals so held props follow the affected hand too.
+    l_tgt = l_tgt.add(math.Vec3.new(0.0, -0.13, 0.09).scale(g.rules.body.arm_l))
+    r_tgt = r_tgt.add(math.Vec3.new(0.0, -0.13, 0.09).scale(g.rules.body.arm_r))
+    g.l_hand_cur = g.l_hand_cur.lerp(l_tgt, blend)
+    g.r_hand_cur = g.r_hand_cur.lerp(r_tgt, blend)
+
+    if reset {
+        g.hand_recoil_l = math.Vec3.ZERO
+        g.hand_recoil_r = math.Vec3.ZERO
+        g.hand_recoil_vl = math.Vec3.ZERO
+        g.hand_recoil_vr = math.Vec3.ZERO
+    } else {
+        // Critically-damped spring integration for realistic MMA/wrestling forearm recoil & recovery
+        let k_sp: f32 = 165.0
+        let c_dp: f32 = 21.5
+        let al = g.hand_recoil_l.scale(-k_sp).sub(g.hand_recoil_vl.scale(c_dp))
+        let ar = g.hand_recoil_r.scale(-k_sp).sub(g.hand_recoil_vr.scale(c_dp))
+        g.hand_recoil_vl = g.hand_recoil_vl.add(al.scale(DT))
+        g.hand_recoil_vr = g.hand_recoil_vr.add(ar.scale(DT))
+        g.hand_recoil_l = g.hand_recoil_l.add(g.hand_recoil_vl.scale(DT))
+        g.hand_recoil_r = g.hand_recoil_r.add(g.hand_recoil_vr.scale(DT))
+        g.hand_recoil_l = math.Vec3.new(
+            g.hand_recoil_l.x.clamp(-0.08, 0.08),
+            g.hand_recoil_l.y.clamp(-0.07, 0.08),
+            g.hand_recoil_l.z.clamp(-0.14, 0.12),
+        )
+        g.hand_recoil_r = math.Vec3.new(
+            g.hand_recoil_r.x.clamp(-0.08, 0.08),
+            g.hand_recoil_r.y.clamp(-0.07, 0.08),
+            g.hand_recoil_r.z.clamp(-0.14, 0.12),
+        )
+    }
+}
+
+priv fn tactical_player_state(r: Rules) -> str {
+    if r.motion.falling { "Falling" }
+    else if r.motion.blocked { "No headroom" }
+    else if r.motion.rising { "Standing up" }
+    else if r.grounded { "Grounded" }
+    else if r.clinched { "In clinch" }
+    else { match r.posture {
+        .Neutral => "Neutral"
+        .Fence => "Fence"
+        .DefaultGuard => "Guard"
+        .Frame2on1 => "Frame"
+        .GroundedGuard => "Ground guard"
+        .OcReady => "OC ready"
+        .Retention2 => "TPI / Extension"
+    } }
+}
+
+priv fn tactical_health_color(v: f32) -> ui.Color {
+    if v < 35.0 { ui.rgb(0xc83232) } else if v < 65.0 { ui.rgb(0xd49a3a) } else { ui.rgb(0x6d9e82) }
+}
+
+/// Draws a sleek Ready-or-Not / TLOU2 translucent frosted-glass panel (`0x090b0f`) with razor-thin
+/// concrete-slate edge (`0x3a414c @ 0.35`), lighting up a subtle crimson indicator ONLY on critical threats.
+priv fn hud_glass_panel(mut u: ui.Ui, r: ui.Rect, alpha: f32, critical: bool) {
+    let edge = if critical { ui.rgba(0xc83232, 0.68) } else { ui.rgba(0x3a414c, 0.35) }
+    u.canvas.rect(
+        r,
+        ui.Paint {
+            fill: ui.rgba(0x090b0f, alpha)
+            border: 1.0
+            border_color: edge
+            radius: 2.0
+            blur: true
+        },
+    )
+    if critical {
+        // Subtle 6px alert corner accents only when actively critical/bleeding
+        let red = ui.rgba(0xd92626, 0.85)
+        let c: f32 = 6.0
+        u.canvas.line(r.x, r.y, r.x + c, r.y, 1.5, red, red)
+        u.canvas.line(r.x, r.y, r.x, r.y + c, 1.5, red, red)
+        u.canvas.line(r.x + r.w - c, r.y, r.x + r.w, r.y, 1.5, red, red)
+        u.canvas.line(r.x + r.w, r.y, r.x + r.w, r.y + c, 1.5, red, red)
+    }
+}
+
+/// Ultra-clean documentary metric row with crisp micro-typography and a sleek 5px thin status bar.
+priv fn hud_slim_bar(mut u: ui.Ui, x: f32, y: f32, w: f32, label: str, val_text: str, frac: f32, col: ui.Color, notch: f32) {
+    let lbl_st = ui.TextStyle { font: ui.SANS, size: 10.5, color: ui.rgba(0xc2c9d2, 0.88), align: .Left, upper: true }
+    let val_st = ui.TextStyle { font: ui.BOLD, size: 11.0, color: ui.rgb(0xf2efea), align: .Right }
+    u.canvas.text(label, x, y, lbl_st, w * 0.58)
+    u.canvas.text(val_text, x + w * 0.42, y - 0.5, val_st, w * 0.58)
+    let by = y + 14.0
+    let bh: f32 = 5.0
+    u.canvas.rect(
+        ui.Rect { x, y: by, w, h: bh },
+        ui.Paint { fill: ui.rgba(0x050609, 0.58), border: 0.6, border_color: ui.rgba(0x3a414c, 0.30), radius: 1.5 },
+    )
+    let f = frac.clamp(0.0, 1.0)
+    if f > 0.01 {
+        let fw = (w * f).max(2.0)
+        u.canvas.rect(
+            ui.Rect { x, y: by, w: fw, h: bh },
+            ui.Paint { fill: col, radius: 1.5 },
+        )
+    }
+    if notch > 0.0 && notch < 1.0 {
+        let tx = x + w * notch
+        u.canvas.line(tx, by - 1.0, tx, by + bh + 1.0, 1.8, ui.rgba(0xf2efea, 0.92), ui.rgba(0xf2efea, 0.92))
+    }
+}
+
+/// Ultra-sleek minimal Ready-or-Not / TLOU2 documentary tactical HUD:
+/// translucent 0.46 glass telemetry cards (196 px wide) with 5px thin bars and razor-thin slate edges,
+/// crisp translucent bottom caption strip (0.55), compact 54 px minimal radar (0.52),
+/// preserving 100% of Blind Drill privacy rules, SPACE notch, body map, and [H] Controls overlay.
+fn Game.hud_tactical(mut g: Game) {
+    let sp = stage_spec(g.rules.stage_idx)
+    let r = g.rules
+    let near = displayed_range(r)
+    let ft = near * FT_PER_M
+    let dist_col = if ft <= 5.5 { ui.rgb(0xc83232) } else if ft <= 10.5 { ui.rgb(0xd49a3a) } else { ui.rgb(0x6d9e82) }
+    let bpm = r.heart_rate.to_u64()
+    let exit_dist = math.Vec3.new(sp.exit_pos.x - r.player_pos.x, 0.0, sp.exit_pos.z - r.player_pos.z).length()
+    let exit_dir = exit_bearing_label(r.player_pos, r.player_yaw, sp.exit_pos)
+    let help = g.k.keys("doctrine")
+    let frame_key = g.k.keys("frame")
+    let rise = g.k.keys("disrupt")
+    let fence = g.k.keys("fence")
+    let guard = g.k.keys("default")
+    let leave = g.k.keys("exit")
+    let scan = "${g.k.keys("scan_l")} / ${g.k.keys("scan_r")}"
+    let voice = "${g.k.keys("v_calm")} ${g.k.keys("v_firm")} ${g.k.keys("v_loud")}"
+    let oc = g.k.keys("oc")
+    let retention = g.k.keys("retention")
+    let prev_stage = g.k.keys("prev_stage")
+    let next_stage = g.k.keys("next_stage")
+    let blind_drill = g.k.keys("blind_drill")
+    let side = g.k.keys("side")
+    let sprint = g.k.keys("run")
+    let cam_key = g.k.keys("cam_hands")
+    let recenter_key = g.k.keys("cam_recenter")
+    let u = g.k.ui
+
+    if g.side_active {
+        u.canvas.push(0.0, 0.0, u.scale, 1.0)
+        hud_glass_panel(mut u, ui.Rect { x: 28.0, y: 22.0, w: 210.0, h: 46.0 }, 0.48, false)
+        u.canvas.text("SIDE VIEW  ·  ${tactical_player_state(r)}", 36.0, 29.0, ui.TextStyle { font: ui.BOLD, size: 11.5, color: ui.rgb(0xf2efea), upper: true }, 194.0)
+        u.canvas.text("[$side] First person", 36.0, 46.0, ui.TextStyle { font: ui.SANS, size: 10.5, color: ui.rgb(0xbcc3cc) }, 194.0)
+        u.canvas.pop()
+        g.k.ui = u
+        return
+    }
+
+    let is_blade = r.alert == "BLADE CONTACT · ${region_name(r.body.last)}"
+    let is_head = r.alert == "HEAD IMPACT · BALANCE COMPROMISED"
+    let is_guard = r.alert == "GUARD CONTACT · ${region_name(r.body.last)}"
+    let hit = is_blade || is_guard || is_head
+    let critical_hit = (is_blade || is_head) && r.alert_t > 0.0
+    let critical_vitals = critical_hit || r.integrity < 35.0 || r.consciousness < 35.0
+    let blade_close = false
+    for c in r.contacts {
+        if c.spotted && c.blade_visible && !(c.phase is .Incapacitated | .Retreating) {
+            if c.pos.sub(r.player_pos).length() <= 2.2 { blade_close = true }
+        }
+    }
+
+    // Draw sleek translucent glass HUD cards directly on canvas
+    u.canvas.push(0.0, 0.0, u.scale, 1.0)
+
+    // 1. Top-Left Telemetry Card (264 px wide, 0.46 translucent glass — single-line stage titles, zero wrap collision)
+    let tl_w: f32 = 264.0
+    let card_w: f32 = 196.0
+    let pad: f32 = 9.0
+    let tl_inner_w = tl_w - pad * 2.0
+    let inner_w = card_w - pad * 2.0
+    let tl_x: f32 = 28.0
+    let tl_y: f32 = 22.0
+    let title_str = if r.blind_drill { "BLIND DRILL" } else { sp.title }
+    let title_st = ui.TextStyle { font: ui.BOLD, size: 10.5, color: ui.rgb(0xf2efea), upper: true }
+    let title_m = u.canvas.measure(title_str, title_st, tl_inner_w)
+    let title_h = title_m.1.max(13.0)
+    let dist_y = tl_y + 7.0 + title_h + 4.5
+    let tl_h: f32 = (dist_y - tl_y) + (if near >= 0.0 { 62.0 } else { 55.0 })
+    hud_glass_panel(mut u, ui.Rect { x: tl_x, y: tl_y, w: tl_w, h: tl_h }, 0.46, critical_hit || blade_close)
+    u.canvas.text(title_str, tl_x + pad, tl_y + 7.0, title_st, tl_inner_w)
+    let cy_tl = dist_y
+    if near >= 0.0 {
+        hud_slim_bar(mut u, tl_x + pad, cy_tl, tl_inner_w, "DISTANCE", "${fmt_ft(near)} ft", (ft / 25.0).clamp(0.06, 1.0), dist_col, -1.0)
+        cy_tl += 24.0
+    } else {
+        u.canvas.text("NO CONTACT IN SIGHT", tl_x + pad, cy_tl + 2.0, ui.TextStyle { font: ui.SANS, size: 10.5, color: ui.rgba(0xbcc3cc, 0.85) }, tl_inner_w)
+        cy_tl += 17.0
+    }
+    let bpm_col = if bpm >= 150 { ui.rgb(0xe05252) } else if bpm >= 120 { ui.rgb(0xd49a3a) } else { ui.rgb(0xc6cdd6) }
+    u.canvas.text(tactical_player_state(r), tl_x + pad, cy_tl, ui.TextStyle { font: ui.BOLD, size: 11.0, color: ui.rgb(0xf2efea) }, tl_inner_w * 0.65)
+    u.canvas.text("$bpm BPM", tl_x + pad + tl_inner_w * 0.50, cy_tl, ui.TextStyle { font: ui.BOLD, size: 10.5, color: bpm_col, align: .Right }, tl_inner_w * 0.50)
+    u.canvas.text("EXIT  ${fmt_ft(exit_dist)} ft  $exit_dir", tl_x + pad, cy_tl + 16.0, ui.TextStyle { font: ui.SANS, size: 10.5, color: ui.rgba(0xd2dae4, 0.92) }, tl_inner_w)
+
+    // 2. Ultra-Compact Top-Center Stage & Compass Pill
+    let mode = if r.blind_drill { "BLIND" } else { "${r.stage_idx + 1} / $STAGE_COUNT" }
+    let comp_txt = "$mode   ·   ${heading_compass(r.player_yaw)}"
+    let footstep_txt = ""
+    for c in r.contacts {
+        if !c.spotted && c.speed > 0.35 && !(c.phase is .Incapacitated) && c.pos.sub(r.player_pos).length() <= 9.0 {
+            footstep_txt = "FOOTSTEPS · ${exit_bearing_label(r.player_pos, r.player_yaw, c.pos)}"
+            break
+        }
+    }
+    let tc_st = ui.TextStyle { font: ui.BOLD, size: 11.5, color: ui.rgb(0xf2efea), align: .Center }
+    let tc_m = u.canvas.measure(comp_txt, tc_st, 0.0)
+    let tc_w = (tc_m.0 + 26.0).max(if footstep_txt.is_empty() { 118.0 } else { 156.0 })
+    let tc_h: f32 = if footstep_txt.is_empty() { 26.0 } else { 42.0 }
+    let tc_x = (u.w - tc_w) * 0.5
+    hud_glass_panel(mut u, ui.Rect { x: tc_x, y: 22.0, w: tc_w, h: tc_h }, 0.46, false)
+    u.canvas.text(comp_txt, tc_x + 4.0, 28.0, tc_st, tc_w - 8.0)
+    if !footstep_txt.is_empty() {
+        u.canvas.text(footstep_txt, tc_x + 4.0, 44.0, ui.TextStyle { font: ui.SANS, size: 10.0, color: ui.rgb(0xd49a3a), align: .Center }, tc_w - 8.0)
+    }
+
+    // 2b. Compact Camera + Hands live telemetry pill beneath compass (only visible when enabled)
+    if g.cam_hands.is_enabled() {
+        let cam_y = 22.0 + tc_h + 5.0
+        let lr_tag = "${if g.cam_out.left_tracked { "L" } else { "·" }}${if g.cam_out.right_tracked { "R" } else { "·" }}"
+        let cam_txt = "CAM  ·  ${g.cam_out.gesture_label}  [$lr_tag]"
+        let cam_col = match g.cam_out.status {
+            .Live => if g.cam_out.left_tracked || g.cam_out.right_tracked { ui.rgb(0x6d9e82) } else { ui.rgb(0xd49a3a) }
+            .Starting => ui.rgb(0xd49a3a)
+            .Unavailable => ui.rgb(0xe05252)
+            .Off => ui.rgb(0x94a3b8)
+        }
+        let cam_st = ui.TextStyle { font: ui.BOLD, size: 9.8, color: cam_col, align: .Center, upper: true }
+        let cam_m = u.canvas.measure(cam_txt, cam_st, 0.0)
+        let cam_w = (cam_m.0 + 28.0).clamp(156.0, 296.0)
+        let cam_x = (u.w - cam_w) * 0.5
+        hud_glass_panel(mut u, ui.Rect { x: cam_x, y: cam_y, w: cam_w, h: 21.0 }, 0.50, g.cam_out.status is .Unavailable)
+        u.canvas.circle(cam_x + 10.0, cam_y + 10.5, 3.0, ui.Paint { fill: cam_col })
+        u.canvas.text(cam_txt, cam_x + 14.0, cam_y + 4.5, cam_st, cam_w - 20.0)
+    }
+
+    // 3. Slim Top-Right Vitals Card (196 px wide, sleek 5px status bars)
+    let tr_x = u.w - card_w - 28.0
+    let tr_y: f32 = 22.0
+    let show_space = r.grounded || r.clinched
+    let tr_h: f32 = 14.0 + 23.0 * 3.0
+    if show_space { tr_h += 24.0 }
+    if r.body.events > 0 { tr_h += 31.0 }
+    hud_glass_panel(mut u, ui.Rect { x: tr_x, y: tr_y, w: card_w, h: tr_h }, 0.46, critical_vitals)
+    let cy_tr = tr_y + 8.0
+    hud_slim_bar(mut u, tr_x + pad, cy_tr, inner_w, "FOCUS", "${r.consciousness.to_u64()}%", r.consciousness / 100.0, tactical_health_color(r.consciousness), -1.0)
+    cy_tr += 23.0
+    hud_slim_bar(mut u, tr_x + pad, cy_tr, inner_w, "ENDURANCE", "${r.integrity.to_u64()}%", r.integrity / 100.0, tactical_health_color(r.integrity), -1.0)
+    cy_tr += 23.0
+    hud_slim_bar(mut u, tr_x + pad, cy_tr, inner_w, "BALANCE", "${r.balance.to_u64()}%", r.balance / 100.0, tactical_health_color(r.balance), -1.0)
+    cy_tr += 23.0
+    if show_space {
+        let pct_i = (r.clearance * 100.0).to_u64()
+        let space_txt = if r.motion.rising { "STANDING UP" }
+            else if r.grounded && !r.motion.busy() && r.clearance >= STAND_SPACE { "$pct_i% READY" }
+            else if r.grounded { "$pct_i% / 58%" }
+            else { "$pct_i% / 78%" }
+        let sp_col = if r.clearance >= STAND_SPACE { ui.rgb(0x6d9e82) } else { ui.rgb(0xd49a3a) }
+        let sp_notch = if r.motion.rising { -1.0 } else if r.grounded { STAND_SPACE } else { 0.78 }
+        hud_slim_bar(mut u, tr_x + pad, cy_tr, inner_w, "SPACE", space_txt, r.clearance, sp_col, sp_notch)
+        cy_tr += 24.0
+    }
+    if r.body.events > 0 {
+        if hit && r.alert_t > 0.0 {
+            let hcol = if is_blade || is_head { ui.rgb(0xe84848) } else { ui.rgb(0xd49a3a) }
+            u.canvas.text(r.alert, tr_x + pad, cy_tr + 1.0, ui.TextStyle { font: ui.BOLD, size: 10.5, color: hcol }, inner_w)
+        } else {
+            u.canvas.text("LAST · ${region_name(r.body.last)}", tr_x + pad, cy_tr + 1.0, ui.TextStyle { font: ui.SANS, size: 10.5, color: ui.rgba(0xbcc3cc, 0.88), upper: true }, inner_w)
+        }
+        u.canvas.text(
+            "MOB ${(r.body.mobility() * 100.0).to_u64()}%  ·  GRIP ${(r.body.hold_strength() * 100.0).to_u64()}%",
+            tr_x + pad,
+            cy_tr + 15.0,
+            ui.TextStyle { font: ui.SANS, size: 10.0, color: ui.rgba(0xa8b1bc, 0.86) },
+            inner_w,
+        )
+    }
+
+    // 4. Crisp Translucent Bottom Caption & Single-Line Control Strip (alpha 0.55)
+    let max_bc_w = (u.w - 340.0).min(560.0).max(220.0)
+    let cur_by = u.h - 20.0
+    if !g.show_doctrine {
+        let prompt = if r.motion.busy() { "${tactical_player_state(r)}  ·  [$help] Controls" }
+            else if r.grounded && r.clearance < STAND_SPACE { "[$frame_key] Make space  ·  ${(100.0 * r.clearance).to_u64()}%  ·  Stand at 58%" }
+            else if r.grounded && r.action_cd > 0.0 { "Space ready  ·  Finishing move" }
+            else if r.grounded { "[$rise] Stand up  ·  Space ready  ·  [$help] Controls" }
+            else if r.clinched { "[$frame_key] Frame  ·  [$rise] Disrupt  ·  [$help] Controls" }
+            else if r.metrics.stood_up || r.metrics.lethal_confirmed { "[$scan] Scan  ·  [$leave] Exit  ·  [$help] Controls" }
+            else { "[$voice] Voice  ·  [$fence] Fence  ·  [$guard] Guard  ·  [$help] Controls" }
+        let pr_st = ui.TextStyle { font: ui.SANS, size: 10.5, color: ui.rgba(0xc8cfd8, 0.92), align: .Center }
+        let pr_m = u.canvas.measure(prompt, pr_st, 0.0)
+        let pr_w = (pr_m.0 + 20.0).clamp(170.0, max_bc_w)
+        let pr_h: f32 = 19.0
+        cur_by -= pr_h
+        hud_glass_panel(mut u, ui.Rect { x: (u.w - pr_w) * 0.5, y: cur_by, w: pr_w, h: pr_h }, 0.48, false)
+        u.canvas.text(prompt, (u.w - pr_w) * 0.5 + 6.0, cur_by + 3.5, pr_st, pr_w - 12.0)
+        cur_by -= 3.0
+    }
+
+    let caption_txt = ""
+    let caption_col = ui.rgb(0xf2efea)
+    for c in r.contacts {
+        if c.line_timer > 0.0 && !c.last_line.is_empty() {
+            let speaker = if r.contacts.len() > 1 {
+                let dir = exit_bearing_label(r.player_pos, r.player_yaw, c.pos)
+                "$dir: "
+            } else { "" }
+            caption_txt = "$speaker\"${c.last_line}\""
+            break
+        }
+    }
+    if caption_txt.is_empty() && r.player_line_t > 0.0 && !r.player_line.is_empty() {
+        caption_txt = "You: ${r.player_line}"
+        caption_col = ui.rgb(0xd4dce6)
+    }
+    if caption_txt.is_empty() && r.alert_t > 0.0 && !r.alert.is_empty() && !r.motion.busy() && !hit {
+        caption_txt = r.alert.clone()
+        caption_col = ui.rgb(0xf5d69b)
+    }
+    if !caption_txt.is_empty() {
+        let cap_st = ui.TextStyle { font: ui.SANS, size: 12.0, color: caption_col, align: .Center }
+        let cap_m = u.canvas.measure(caption_txt, cap_st, max_bc_w - 20.0)
+        let cap_w = (cap_m.0 + 22.0).clamp(170.0, max_bc_w)
+        let cap_h = (cap_m.1 + 8.0).max(21.0)
+        cur_by -= cap_h
+        hud_glass_panel(mut u, ui.Rect { x: (u.w - cap_w) * 0.5, y: cur_by, w: cap_w, h: cap_h }, 0.55, false)
+        u.canvas.text(caption_txt, (u.w - cap_w) * 0.5 + 8.0, cur_by + 4.0, cap_st, cap_w - 16.0)
+    }
+
+    draw_compact_radar(mut u, r, blade_close || critical_hit)
+    if !g.show_doctrine { draw_compact_body_map(mut u, r.body) }
+    u.canvas.pop()
+
+    if g.show_doctrine {
+        let ctrl_w = (u.w * 0.44).min(448.0)
+        let ctrl_dy = (tl_y + tl_h + 8.0).max(118.0)
+        u.panel("doctrine_card", ui.Area { anchor: .TopLeft, dx: 28.0, dy: ctrl_dy, pad: 10.0, gap: 4.5, w: .Px(ctrl_w) })
+        u.heading("Controls")
+        u.small("Live drill  ·  [$help] Close  ·  [Esc] Pause")
+        u.open("ctrl_cols", ui.Area { dir: .Row, gap: 14.0, w: .Grow(1.0), align: .Some(.Start) })
+        u.open("ctrl_left", ui.Area { gap: 2.5, w: .Grow(1.0) })
+        tactical_control_row(mut u, "WASD", "Move", 82.0)
+        tactical_control_row(mut u, sprint, "Sprint", 82.0)
+        tactical_control_row(mut u, scan, "Scan 360°", 82.0)
+        tactical_control_row(mut u, voice, "Voice (1-3)", 82.0)
+        tactical_control_row(mut u, fence, "Verbal fence", 82.0)
+        tactical_control_row(mut u, guard, "Default guard", 82.0)
+        tactical_control_row(mut u, frame_key, "Frame / 2-on-1", 82.0)
+        tactical_control_row(mut u, "LMB / RMB", "Action / Guard", 82.0)
+        u.close()
+        u.open("ctrl_right", ui.Area { gap: 2.5, w: .Grow(1.0) })
+        tactical_control_row(mut u, rise, "Disrupt / Get-Up", 78.0)
+        tactical_control_row(mut u, oc, "OC spray (${r.oc_left})", 78.0)
+        tactical_control_row(mut u, retention, "Draw / Index", 78.0)
+        tactical_control_row(mut u, leave, "Break contact", 78.0)
+        tactical_control_row(mut u, "$prev_stage / $next_stage", "Change stage", 78.0)
+        tactical_control_row(mut u, "$cam_key / $recenter_key", "Cam+Hands / Center", 78.0)
+        tactical_control_row(mut u, blind_drill, "Blind drill", 78.0)
+        tactical_control_row(mut u, if !r.blind_drill { side } else { "Esc" }, if !r.blind_drill { "Side view" } else { "Pause menu" }, 78.0)
+        u.close()
+        u.close()
+        u.close()
+    }
+    g.k.ui = u
+}
+
+/// Ultra-minimal 54 px translucent obsidian glass 5ft / 10ft / 21ft ShivWorks spatial radar,
+/// tucked cleanly into the bottom-right corner clear of the right first-person hand.
+priv fn draw_compact_radar(mut u: ui.Ui, r: Rules, critical: bool) {
+    let rad: f32 = 54.0
+    let cx = u.w - rad - 30.0
+    let cy = u.h - rad - 50.0
+    let max_m: f32 = 7.62 // 25 ft radar radius
+    let scale = rad / max_m
+
+    let rim = if critical { ui.rgba(0xc83232, 0.65) } else { ui.rgba(0x3a414c, 0.42) }
+    u.canvas.circle(
+        cx, cy, rad,
+        ui.Paint {
+            fill: ui.rgba(0x090b0f, 0.52)
+            border: 1.0
+            border_color: rim
+            blur: true
+        },
+    )
+
+    // 5 ft ECQC (1.524m), 10 ft Action/Reaction (3.048m), 21 ft Tueller (6.40m) distance rings
+    u.canvas.arc(cx, cy, 1.524 * scale, 1.0, 0.0, TWO_PI, ui.rgba(0xc83232, 0.64), ui.rgba(0xc83232, 0.64), false)
+    u.canvas.arc(cx, cy, 3.048 * scale, 0.9, 0.0, TWO_PI, ui.rgba(0xd49a3a, 0.44), ui.rgba(0xd49a3a, 0.44), false)
+    u.canvas.arc(cx, cy, 6.40 * scale, 0.75, 0.0, TWO_PI, ui.rgba(0x94a3b8, 0.24), ui.rgba(0x94a3b8, 0.24), false)
+
+    // Live FOV cone (narrows dynamically with BPM Tunnel Vision)
+    let half_fov = (56.0 - r.tunnel_vision * 24.0) * 0.017453292
+    let fl = rad * 0.94
+    let fl_x = cx - half_fov.sin() * fl
+    let fl_y = cy - half_fov.cos() * fl
+    let fr_x = cx + half_fov.sin() * fl
+    let fr_y = cy - half_fov.cos() * fl
+    u.canvas.polygon([cx, cy, fl_x, fl_y, fr_x, fr_y], ui.Paint { fill: ui.rgba(0xf2efea, 0.07) })
+    u.canvas.line(cx, cy, fl_x, fl_y, 0.85, ui.rgba(0xf2efea, 0.32), ui.rgba(0xf2efea, 0.08))
+    u.canvas.line(cx, cy, fr_x, fr_y, 0.85, ui.rgba(0xf2efea, 0.32), ui.rgba(0xf2efea, 0.08))
+
+    let sy = r.player_yaw.sin()
+    let cy_p = r.player_yaw.cos()
+
+    for b in r.barriers {
+        let dx = b.cx - r.player_pos.x
+        let dz = b.cz - r.player_pos.z
+        let rx = (dx * cy_p - dz * sy) * scale
+        let ry = (dx * sy + dz * cy_p) * scale
+        if (rx * rx + ry * ry).sqrt() < rad - 5.0 {
+            let sz = (b.hw.min(b.hd) * scale).clamp(2.0, 7.2)
+            u.canvas.rect(
+                ui.Rect { x: cx + rx - sz, y: cy + ry - sz, w: sz * 2.0, h: sz * 2.0 },
+                ui.Paint { fill: ui.rgba(0x94a3b8, 0.34), radius: 1.5 },
+            )
+        }
+    }
+
+    // Exit corridor muted emerald beacon
+    let sp = stage_spec(r.stage_idx)
+    let edx = sp.exit_pos.x - r.player_pos.x
+    let edz = sp.exit_pos.z - r.player_pos.z
+    let erx = (edx * cy_p - edz * sy) * scale
+    let ery = (edx * sy + edz * cy_p) * scale
+    let ed_len = (erx * erx + ery * ery).sqrt()
+    let (ex_pt, ey_pt) = if ed_len > rad - 5.0 {
+        let k = (rad - 5.0) / ed_len
+        (cx + erx * k, cy + ery * k)
+    } else {
+        (cx + erx, cy + ery)
+    }
+    u.canvas.circle(ex_pt, ey_pt, 3.6, ui.Paint { fill: ui.rgba(0x6d9e82, 0.90), border: 0.9, border_color: ui.rgba(0xf2efea, 0.72) })
+
+    for c in r.contacts {
+        let dx = c.pos.x - r.player_pos.x
+        let dz = c.pos.z - r.player_pos.z
+        let rx = (dx * cy_p - dz * sy) * scale
+        let ry = (dx * sy + dz * cy_p) * scale
+        let rlen = (rx * rx + ry * ry).sqrt()
+        let (px, py) = if rlen > rad - 5.0 {
+            let k = (rad - 5.0) / rlen
+            (cx + rx * k, cy + ry * k)
+        } else {
+            (cx + rx, cy + ry)
+        }
+        if c.spotted {
+            let col = if c.phase is .Incapacitated | .Retreating | .Complying {
+                ui.rgba(0x6d9e82, 0.92)
+            } else if c.blade_visible || (c.phase is .BladeDrawn | .BladeThrust | .GroundMount | .TelegraphStrike) {
+                ui.rgba(0xd93838, 0.98)
+            } else if c.phase is .TargetGlance | .BladingLoad | .WaistCheck | .ClinchGrapple {
+                ui.rgba(0xd49a3a, 0.96)
+            } else {
+                ui.rgba(0xc8d0cc, 0.90)
+            }
+            u.canvas.circle(px, py, 3.4, ui.Paint { fill: col })
+        } else if !r.blind_drill && c.speed > 0.35 && !(c.phase is .Incapacitated) {
+            let bear = std.f32.atan2(ry, rx)
+            let a = 0.50 + 0.35 * ((r.time * 4.0).sin().abs())
+            u.canvas.arc(cx, cy, rad - 2.6, 2.6, bear - 0.42, bear + 0.42, ui.rgba(0xfbbf24, a), ui.rgba(0xfbbf24, a), false)
+        }
+    }
+
+    // Center player chevron
+    u.canvas.polygon([cx, cy - 5.0, cx - 3.4, cy + 3.6, cx + 3.4, cy + 3.6], ui.Paint { fill: ui.rgba(0xf2efea, 0.96) })
+
+    // Sleek translucent ring legend tucked neatly beneath radar
+    let pill_w = rad * 2.0 + 2.0
+    let pill_x = cx - pill_w * 0.5
+    let pill_y = cy + rad + 4.0
+    u.canvas.rect(
+        ui.Rect { x: pill_x, y: pill_y, w: pill_w, h: 17.0 },
+        ui.Paint { fill: ui.rgba(0x090b0f, 0.48), border: 1.0, border_color: ui.rgba(0x3a414c, 0.35), radius: 2.0, blur: true },
+    )
+    let third = pill_w / 3.0
+    u.canvas.text("5 ft", pill_x, pill_y + 2.5, ui.TextStyle { size: 10.0, color: ui.rgb(0xe87b7b), align: .Center }, third)
+    u.canvas.text("10 ft", pill_x + third, pill_y + 2.5, ui.TextStyle { size: 10.0, color: ui.rgb(0xe8be6b), align: .Center }, third)
+    u.canvas.text("21 ft", pill_x + third * 2.0, pill_y + 2.5, ui.TextStyle { size: 10.0, color: ui.rgb(0xcbd5e1), align: .Center }, third)
+}
+
+priv fn draw_compact_body_map(mut u: ui.Ui, b: Body) {
+    if b.events == 0 || u.w < 780.0 || u.h < 520.0 { return }
+    let bx: f32 = 28.0
+    let bw: f32 = 144.0
+    let bh: f32 = 104.0
+    let by = u.h - bh - 22.0
+    let critical = b.load(b.last) > 0.55
+    hud_glass_panel(mut u, ui.Rect { x: bx, y: by, w: bw, h: bh }, 0.48, critical)
+
+    // Header row matching top telemetry cards (uppercase micro-bold + active zone tag + steel hairline divider)
+    let hdr_st = ui.TextStyle { font: ui.BOLD, size: 9.2, color: ui.rgba(0xc8cfd8, 0.88), align: .Left, upper: true }
+    let last_col = tactical_load_color(b.load(b.last))
+    let tag_st = ui.TextStyle { font: ui.BOLD, size: 9.0, color: last_col, align: .Right, upper: true }
+    u.canvas.text("BODY LOAD", bx + 8.0, by + 5.5, hdr_st, 68.0)
+    u.canvas.text(region_name(b.last), bx + 66.0, by + 5.5, tag_st, bw - 74.0)
+    let div_col = ui.rgba(0x3a414c, 0.38)
+    u.canvas.line(bx + 7.0, by + 19.0, bx + bw - 7.0, by + 19.0, 0.75, div_col, div_col)
+
+    // Restrained muted-slate anatomical silhouette (left column)
+    let sx = bx + 26.0
+    let sy = by + 23.0
+    let rim = ui.rgba(0x8894a4, 0.34)
+    u.canvas.circle(sx, sy + 7.5, 4.4, ui.Paint { fill: tactical_silhouette_color(b.head), border: 0.75, border_color: rim })
+    u.canvas.polygon(
+        [sx - 7.5, sy + 14.5, sx + 7.5, sy + 14.5, sx + 5.8, sy + 28.5, sx + 6.4, sy + 36.0, sx - 6.4, sy + 36.0, sx - 5.8, sy + 28.5],
+        ui.Paint { fill: tactical_silhouette_color(b.trunk), border: 0.75, border_color: rim },
+    )
+    let lr_st = ui.TextStyle { font: ui.SANS, size: 8.0, color: ui.rgba(0x8a95a5, 0.70), align: .Center }
+    for d in [-1.0f32, 1.0f32] {
+        let arm = tactical_silhouette_color(if d < 0.0 { b.arm_l } else { b.arm_r })
+        let leg = tactical_silhouette_color(if d < 0.0 { b.leg_l } else { b.leg_r })
+        u.canvas.line(sx + d * 10.5, sy + 16.0, sx + d * 12.2, sy + 27.5, 3.4, arm, arm)
+        u.canvas.line(sx + d * 12.2, sy + 28.2, sx + d * 13.4, sy + 40.0, 2.8, arm, arm)
+        u.canvas.line(sx + d * 3.4, sy + 38.0, sx + d * 4.5, sy + 52.0, 3.8, leg, leg)
+        u.canvas.line(sx + d * 4.5, sy + 52.8, sx + d * 5.2, sy + 66.5, 3.0, leg, leg)
+        u.canvas.text(if d < 0.0 { "L" } else { "R" }, sx + d * 11.5 - 4.0, sy + 66.0, lr_st, 8.0)
+    }
+
+    // Refined crimson/amber regional telemetry micro-bars (right column)
+    let rx = bx + 52.0
+    let bar_x = rx + 20.0
+    let bar_w = bx + bw - bar_x - 8.0
+    let rows: [(str, f32); 6] = [
+        ("HD", b.head),
+        ("TR", b.trunk),
+        ("LA", b.arm_l),
+        ("RA", b.arm_r),
+        ("LL", b.leg_l),
+        ("RL", b.leg_r),
+    ]
+    for i in 0..6u64 {
+        let ry = by + 23.5 + i.to_f32() * 12.4
+        let val = rows[i].1.clamp(0.0, 1.0)
+        let col = tactical_load_color(val)
+        let lbl_col = if val > 0.0 { col } else { ui.rgba(0x9aa4b2, 0.78) }
+        u.canvas.text(rows[i].0, rx, ry, ui.TextStyle { font: ui.BOLD, size: 8.6, color: lbl_col, align: .Left, upper: true }, 18.0)
+        let track_y = ry + 3.2
+        u.canvas.rect(
+            ui.Rect { x: bar_x, y: track_y, w: bar_w, h: 3.6 },
+            ui.Paint { fill: ui.rgba(0x050609, 0.62), border: 0.55, border_color: ui.rgba(0x3a414c, 0.34), radius: 1.0 },
+        )
+        if val > 0.01 {
+            let fw = (bar_w * val).max(3.0)
+            u.canvas.rect(
+                ui.Rect { x: bar_x, y: track_y, w: fw, h: 3.6 },
+                ui.Paint { fill: col, radius: 1.0 },
+            )
+        }
+    }
+}
+
+priv fn tactical_silhouette_color(value: f32) -> ui.Color {
+    if value > 0.55 { ui.rgba(0xc83232, 0.84) } else if value > 0.0 { ui.rgba(0xc88d36, 0.76) } else { ui.rgba(0x4a5565, 0.52) }
+}
+
+priv fn tactical_load_color(value: f32) -> ui.Color {
+    if value > 0.55 { ui.rgb(0xc83232) } else if value > 0.0 { ui.rgb(0xc88d36) } else { ui.rgba(0x647080, 0.78) }
+}
+
+priv fn tactical_control_row(mut u: ui.Ui, key: str, label: str, key_w: f32) {
+    u.open("line_$label", ui.Area { dir: .Row, gap: 6.0, align: .Some(.Center) })
+    u.open("key_$label", ui.Area { w: .Px(key_w) })
+    u.text("<b>[$key]</b>")
+    u.close()
+    u.small(label)
+    u.close()
+}

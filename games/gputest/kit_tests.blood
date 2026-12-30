@@ -1,0 +1,149 @@
+namespace gputest
+
+test "the kit's hero, its hand and the camera move evenly between the ticks" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let k = kit.Kit.open(kit.KitDesc { title: "t", camera: "side distance 12 height 2 window_x 0 window_y 0 lead 0", sky: false, mouse_look: false, pause_away: false })
+        let w = phys.World.new()
+        let _ = w.add(phys.BodyDesc { shape: w.box(math.Vec3.new(400.0, 1.0, 8.0)), kind: .Static, pos: math.Vec3.new(0.0, -0.5, 0.0) })
+        let h = kit.Hero.new(mut k, mut w, anim.HumanDesc {}, math.Vec3.ZERO, 0.0)
+        k.start()
+        // As in a window, though none is open, on a screen of about 143 Hz.
+        k.app.headless = false
+        k.app.live = true
+        let (own, eye): (Vec<f32>, Vec<f32>) = ([], [])
+        let (at, from, still, slid) = (math.Vec3.ZERO, math.Vec3.ZERO, 0u32, 0.0f32)
+        let (start, next): (f64, f64) = (0.0, 0.0)
+        while k.app.time < 3.0 {
+            assert k.begin()
+            while k.tick() {
+                h.step(mut w, math.Vec3.X, false, false, true)
+                w.step()
+            }
+            k.follow([h.subject(k.alpha())]) { _, _, _ => .None }
+            h.draw(mut k)
+            let me = h.stand(k.alpha()).w_axis.truncate()
+            if k.app.time > 2.0 {
+                if start == 0.0 {
+                    start = k.app.time
+                    at = me
+                    from = k.view.eye
+                } else if k.app.time - start > 0.004 {
+                    let dt = (k.app.time - start).to_f32()
+                    own.push(me.distance(at) / dt)
+                    eye.push(k.view.eye.distance(from) / dt)
+                    if me == at { still += 1 }
+                    // The hand swings with the body, never by a jump.
+                    slid = slid.max(h.grip(k.alpha()).w_axis.truncate().distance(me))
+                    start = k.app.time
+                    at = me
+                    from = k.view.eye
+                }
+            }
+            next = std.f64.max(next + 7.0, plat.Plat.now_ms())
+            while plat.Plat.now_ms() < next {}
+        }
+        let ((a0, a1), (b0, b1)) = (spread(own), spread(eye))
+        app.log("kit: ${own.len()} steps, own $a0..$a1, eye $b0..$b1, still $still, at ${h.body.pos.x} after ${k.ticks} ticks, playing ${k.playing()}, hand $slid")
+        assert own.len() > 40 && still == 0
+        assert a0 > 0.9 && a1 < 1.1
+        assert b0 > 0.9 && b1 < 1.1
+        assert slid < 1.6
+        k.show()
+        assert rhi.take_error() == ""
+    }
+}
+/// All triangles that the kit has on the graphics card.
+fn triangles(k: kit.Kit) -> u64 {
+    let n: u64 = 0
+    for i in 0..k.batch.part_count() {
+        let p = k.batch.part_info(i)
+        if p.vertices.id != 0 { n += p.index_count.to_u64() / 3 }
+    }
+    n
+}
+fn picture(mut k: kit.Kit) needs { rhi.Host, plat.Plat } {
+    assert k.begin()
+    while k.tick() {}
+    k.show()
+}
+test "somebody who comes while the game runs stands there at once, and is made whole over the next pictures" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let desc = kit.KitDesc { title: "t", sky: false, mouse_look: false, pause_away: false }
+        // The same two in a run without a window, where nothing waits.
+        let q = kit.Kit.open(desc.clone())
+        let bare = triangles(q)
+        let all = [q.actor(n, cast.Options {}) for n in ["witch", "ranger"]]
+        let whole = triangles(q) - bare
+        let k = kit.Kit.open(desc)
+        k.app.headless = false
+        k.app.live = true
+        k.start()
+        // Before the first picture the whole person comes too.
+        let had = triangles(k)
+        let _ = k.actor("ranger", cast.Options {})
+        let one = triangles(k) - had
+        for _i in 0..3u32 { picture(mut k) }
+        had = triangles(k)
+        let late = [k.actor(n, cast.Options { height: 1.71 }) for n in ["witch", "ranger"]]
+        let first = triangles(k) - had
+        app.log("people: $whole triangles, of which $first at once; before the first picture $one")
+        assert first > 0 && first * 2 < whole && one * 2 > whole / 2
+        // Rules see no difference: joints and what a lying body rests on.
+        for i in 0..2u64 { assert late[i].rig.names == all[i].rig.names && late[i].rig.pads.len() == all[i].rig.pads.len() && late[i].rig.pads.len() > 0 }
+        let pictures: u32 = 0
+        // Nobody is without a body in any picture, also not in the one after the whole shape has taken the place of the first.
+        let bare: u32 = 0
+        while triangles(k) - had < whole && pictures < 2000 {
+            assert k.begin()
+            while k.tick() {}
+            for i in 0..2u64 { late[i].show(mut k, math.Mat4.from_translation(math.Vec3.new(i.to_f32() - 0.5, 0.0, -2.0))) }
+            for v in k.views() {
+                let c = k.open_view(v)
+                // What was made since the last picture has been handed to the graphics card by now.
+                if triangles(k) - had < first { bare += 1 }
+                k.cast_shadows(mut c)
+                k.solids(mut c)
+                k.clear_things(mut c)
+                k.close_scene(mut c)
+            }
+            pictures += 1
+        }
+        assert bare == 0
+        // Two witnesses that it was not done in one go, and that it is done.
+        assert pictures >= 2 && triangles(k) - had == whole
+        for _i in 0..3u32 { picture(mut k) }
+        assert triangles(k) - had == whole
+        assert rhi.take_error() == ""
+    }
+}
+test "somebody taken away before being whole leaves the number to the next one" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let desc = kit.KitDesc { title: "t", sky: false, mouse_look: false, pause_away: false }
+        let q = kit.Kit.open(desc.clone())
+        let bare = triangles(q)
+        let _ = q.actor("witch", cast.Options {})
+        let whole = triangles(q) - bare
+        let k = kit.Kit.open(desc)
+        k.app.headless = false
+        k.app.live = true
+        k.start()
+        for _i in 0..3u32 { picture(mut k) }
+        // The near model of the first is under way when the number goes to a box, and then to somebody else.
+        let at = k.actor("ranger", cast.Options {}).dressed[0].models[0]
+        k.batch.remove(at)
+        let had = triangles(k)
+        let box = k.batch.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        assert box == at
+        k.batch.remove(box)
+        let witch = k.actor("witch", cast.Options {})
+        assert witch.dressed[0].models[0] == at && triangles(k) - had < whole
+        let pictures: u32 = 0
+        while triangles(k) - had != whole && pictures < 600 {
+            picture(mut k)
+            pictures += 1
+        }
+        for _i in 0..3u32 { picture(mut k) }
+        assert triangles(k) - had == whole
+        assert rhi.take_error() == ""
+    }
+}

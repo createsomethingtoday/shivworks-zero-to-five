@@ -1,0 +1,343 @@
+namespace sprite
+
+// What is wrong with pixel art, found by counting: colours outside the palette, lonely points, pictures of the wrong size, points of two sizes on one screen, places between points.
+
+/// One finding: what, where in the picture, and what to do about it.
+pub struct Fault {
+    pub what: str
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub advice: str = ""
+}
+/// `12, 7: one point of #7a7c90 alone. Give it #56586a as around it, or a second point beside it`
+pub fn Fault.text(f: Fault) -> str { "${f.x}, ${f.y}: ${f.what}${if f.advice.is_empty() { "" } else { ". ${f.advice}" }}" }
+/// What to look for. Without a palette only colours that differ hardly from another one count as slips.
+pub struct Craft {
+    pub palette: Option<Palette> = Option.None
+    /// The size of one picture of the sheet, 0 for any.
+    pub w: i32 = 0
+    pub h: i32 = 0
+    /// How far a colour may lie from one of the palette, in steps of 255: 0 for a drawing, 2 for a picture of the screen.
+    pub near: i32 = 0
+    /// Lonely points may be meant, such as stars and eyes: up to this many in a hundred full ones are not told.
+    pub lonely: f32 = 0.4
+}
+fn apart(a: u32, b: u32) -> i32 { std.num.max(std.num.max(((a >> 16 & 255).to_i32() - (b >> 16 & 255).to_i32()).abs(), ((a >> 8 & 255).to_i32() - (b >> 8 & 255).to_i32()).abs()), ((a & 255).to_i32() - (b & 255).to_i32()).abs()) }
+fn Palette.allows(p: Palette, c: u32, near: i32) -> bool {
+    if p.has(c) { return true }
+    if near > 0 {
+        if p.colors.is_empty() { return apart(p.nearest(c), c) <= near }
+        for q in p.colors { if apart(q, c) <= near { return true } }
+    }
+    false
+}
+/// Looks at a drawing, one point a pixel. A sheet is looked at as a whole; `w` and `h` of `c` say how it is cut.
+pub fn Art.faults(a: Art, c: Craft) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    if c.w > 0 && c.h > 0 && (a.w % c.w != 0 || a.h % c.h != 0) {
+        out.push(Fault { what: "${a.w} x ${a.h} pixels hold no whole number of pictures of ${c.w} x ${c.h}", advice: "Make it ${std.num.max((a.w + c.w / 2) / c.w, 1) * c.w} x ${std.num.max((a.h + c.h / 2) / c.h, 1) * c.h}, or name the size it is drawn in" })
+    }
+    let k = a.enlarged()
+    if k > 1 {
+        out.push(Fault { what: "every point is $k x $k pixels: the picture was saved enlarged", advice: "Save it at one pixel a point (${a.w / k} x ${a.h / k}); the camera enlarges it" })
+        return out
+    }
+    a.colour_faults(c, 1, mut out)
+    a.lonely_faults(c, 1, mut out)
+    let (half, at): (u32, (i32, i32)) = (0, (0, 0))
+    for y in 0..a.h { for x in 0..a.w {
+        let v = a.px[((y * a.w + x) * 4 + 3).to_u64()]
+        if v > 0 && v < 255 {
+            if half == 0 { at = (x, y) }
+            half += 1
+        }
+    } }
+    if half > 0 { out.push(Fault { what: "$half ${if half == 1 { "point is" } else { "points are" }} half clear", x: at.0, y: at.1, advice: "Pixel art is clear or solid: `Art.to_palette` makes it so; mix with a pattern where it should look thin" }) }
+    out
+}
+/// The largest number by which width and height divide and every square of which has one colour, up to 16. 1 for a picture of one colour.
+fn Art.enlarged(a: Art) -> i32 {
+    if a.colors().len() < 2 { return 1 }
+    let k: i32 = 16
+    while k > 1 {
+        let same = a.w % k == 0 && a.h % k == 0 && a.w > k && a.h > k
+        for y in 0..a.h {
+            if !same { break }
+            for x in 0..a.w { if a.word(x, y) != a.word(x - x % k, y - y % k) {
+                same = false
+                break
+            } }
+        }
+        if same { return k }
+        k -= 1
+    }
+    1
+}
+/// All four bytes of a pixel as one number.
+fn Art.word(a: Art, x: i32, y: i32) -> u32 {
+    let i = ((y * a.w + x) * 4).to_u64()
+    a.hex_at(i) | a.px[i + 3].to_u32() << 24
+}
+fn Art.colour_faults(a: Art, c: Craft, point: i32, mut out: Vec<Fault>) {
+    let all = a.colors()
+    let wrong: Vec<(u32, u32, u32)> = []
+    let total: u32 = 0
+    for q in all { total += q.1 }
+    if c.palette is .Some(p) {
+        let (n, much): (u32, u32) = (0, 0)
+        for q in all { if !p.allows(q.0, c.near) {
+            n += 1
+            much += q.1
+            wrong.push((q.0, q.1, p.nearest(q.0)))
+        } }
+        if n > 12 {
+            let at = a.first(wrong[0].0)
+            out.push(Fault { what: "$n colours outside the palette ${p.name}, ${much * 100 / std.num.max(total, 1)} of 100 points", x: at.0 * point, y: at.1 * point, advice: "Light, fog, tints or half clear things mix new colours. For a drawing: `Art.to_palette`. For the whole screen: the effect `palette`, last in the list" })
+            return
+        }
+        if p.most > 0 && all.len() > p.most.to_u64() { out.push(Fault { what: "${all.len()} colours, ${p.name} has ${p.most} to a picture", advice: "Let ramps share their darkest and lightest colours" }) }
+    } else {
+        // A colour that a few points have and that hardly differs from a frequent one slipped in.
+        for i in 0..std.num.min(all.len(), 256) {
+            if all[i].1 * 200 > total && all[i].1 > 12 { continue }
+            for j in 0..i { if all[j].1 >= all[i].1 * 8 && apart(all[i].0, all[j].0) > 0 && Eye.of(all[i].0).far(Eye.of(all[j].0)) < 0.035 {
+                wrong.push((all[i].0, all[i].1, all[j].0))
+                break
+            } }
+            if wrong.len() > 12 { break }
+        }
+        if wrong.len() > 12 { return }
+    }
+    for w in wrong {
+        let at = a.first(w.0)
+        out.push(Fault { what: "${hex_text(w.0)} ${if c.palette is .Some(p) { "is not in the palette ${p.name}" } else { "is almost ${hex_text(w.2)}, a slip" }}, ${w.1} ${if w.1 == 1 { "point" } else { "points" }}", x: at.0 * point, y: at.1 * point, advice: "Take ${hex_text(w.2)}" })
+    }
+}
+/// The first place of a colour.
+fn Art.first(a: Art, c: u32) -> (i32, i32) {
+    for y in 0..a.h { for x in 0..a.w { if a.full(x, y) && a.hex_at(((y * a.w + x) * 4).to_u64()) == c { return (x, y) } } }
+    (0, 0)
+}
+fn Art.lonely_faults(a: Art, c: Craft, point: i32, mut out: Vec<Fault>) {
+    let (n, full): (u32, u32) = (0, 0)
+    let some: Vec<(i32, i32)> = []
+    for y in 0..a.h { for x in 0..a.w {
+        if !a.full(x, y) { continue }
+        full += 1
+        // A pattern of two colours is no noise: there the neighbours at the corners are alike.
+        if a.lonely(x, y) {
+            n += 1
+            if some.len() < 4 { some.push((x, y)) }
+        }
+    } }
+    if n == 0 || n.to_f32() <= full.to_f32() * c.lonely / 100.0 && n > 3 { return }
+    if n <= 3 && c.lonely > 0.0 && full > 750 { return }
+    if n <= 4 {
+        for p in some { out.push(Fault { what: "one point of ${hex_text(a.hex_at(((p.1 * a.w + p.0) * 4).to_u64()))} alone", x: p.0 * point, y: p.1 * point, advice: "Give it ${hex_text(a.around(p.0, p.1))} as around it, or a second point beside it; leave it if it is an eye or a gleam" }) }
+        return
+    }
+    let where_ = std.text.join(["${p.0 * point}, ${p.1 * point}" for p in some], "; ")
+    out.push(Fault { what: "$n lonely points in $full, noise instead of clusters (first $where_)", x: some[0].0 * point, y: some[0].1 * point, advice: "`Art.settle` gives each the colour around it; paint eyes and gleams afterwards" })
+}
+
+/// How a square of the screen is divided into points: their size, and where the first one begins.
+@derive(Copy, Eq) struct Grid { size: i32 = 0, x: i32 = 0, y: i32 = 0 }
+const BLOCK: i32 = 64
+/// Looks at a picture of the screen, on which each point of the art covers several pixels: finds their size, then places with another size or between the points, then the
+/// colours and lonely points. `near` of `c` should be 2, for screens round. Returns the size of a point as well, 0 when there is none.
+pub fn Art.screen_faults(a: Art, c: Craft) -> (i32, Vec<Fault>) {
+    let out: Vec<Fault> = []
+    let (across, down) = ((a.w + BLOCK - 1) / BLOCK, (a.h + BLOCK - 1) / BLOCK)
+    let list: Vec<Grid> = []
+    let steps: Vec<Steps> = []
+    for j in 0..down { for i in 0..across { steps.push(a.steps(i * BLOCK, j * BLOCK, std.num.max(c.near, 2))) } }
+    for s in steps { list.push(s.grid()) }
+    // The size most squares have; of those the place most have.
+    let main = Grid {}
+    let best: u32 = 0
+    for g in list {
+        if g.size < 2 { continue }
+        let n: u32 = 0
+        for o in list { if o.size == g.size { n += if o == g { 3 } else { 2 } } }
+        if n > best {
+            best = n
+            main = g
+        }
+    }
+    if main.size == 0 { return (0, [Fault { what: "no points larger than one pixel", advice: "Draw small and enlarge by a whole number: `Camera.pixel`, and `min_w`, `min_h` for the size of the world" }]) }
+    // A square with points of both kinds belongs to the other kind beside it.
+    let first = list.clone()
+    for k in 0..list.len() {
+        let g = first[k]
+        if g.size == 0 || g == main { continue }
+        let (x, y) = (k.to_i32() % across, k.to_i32() / across)
+        for j in std.num.max(y - 1, 0)..std.num.min(y + 2, down) { for i in std.num.max(x - 1, 0)..std.num.min(x + 2, across) {
+            let o = first[(j * across + i).to_u64()]
+            if o.size > list[k].size && o != main && steps[k].both(main, o) { list[k] = o }
+        } }
+    }
+    // Neighbours with the same fault are one finding.
+    let told: Vec<bool> = Vec.filled(list.len(), false)
+    for at in 0..list.len() {
+        let g = list[at]
+        if told[at] || g.size == 0 || g == main { continue }
+        let (open, x0, y0, x1, y1): (Vec<u64>, i32, i32, i32, i32) = ([at], across, down, 0, 0)
+        told[at] = true
+        while !open.is_empty() {
+            let k = open.pop() ?? 0
+            let (x, y) = (k.to_i32() % across, k.to_i32() / across)
+            x0 = std.num.min(x0, x)
+            y0 = std.num.min(y0, y)
+            x1 = std.num.max(x1, x)
+            y1 = std.num.max(y1, y)
+            for q in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+                let (i, j) = (x + q.0, y + q.1)
+                if i < 0 || j < 0 || i >= across || j >= down { continue }
+                let n = (j * across + i).to_u64()
+                if !told[n] && list[n] == g {
+                    told[n] = true
+                    open.push(n)
+                }
+            }
+        }
+        let where_ = "in ${std.num.min((x1 - x0 + 1) * BLOCK, a.w - x0 * BLOCK)} x ${std.num.min((y1 - y0 + 1) * BLOCK, a.h - y0 * BLOCK)} pixels from here"
+        if g.size == main.size {
+            out.push(Fault { what: "points begin ${wrapped(g.x - main.x, g.size)}, ${wrapped(g.y - main.y, g.size)} pixels beside the others, $where_", x: x0 * BLOCK, y: y0 * BLOCK, advice: "Round the place to whole points, or draw with `Camera.pixel` and without `glide`" })
+        } else if g.size == 1 {
+            out.push(Fault { what: "finer than the points of ${main.size} pixels, $where_", x: x0 * BLOCK, y: y0 * BLOCK, advice: "Turned or smoothly enlarged art, or letters from another font: draw it in the same small picture, turn in few steps, and write with pixel letters" })
+        } else {
+            out.push(Fault { what: "points of ${g.size} pixels where the others have ${main.size}, $where_", x: x0 * BLOCK, y: y0 * BLOCK, advice: "Draw it anew at the size it is shown, with `sx` and `sy` 1" })
+        }
+    }
+    // From here on one pixel a point.
+    let small = Art.new((a.w - main.x) / main.size, (a.h - main.y) / main.size)
+    for y in 0..small.h { for x in 0..small.w { small.dot(x, y, a.word(main.x + x * main.size + main.size / 2, main.y + y * main.size + main.size / 2) & 0xffffff) } }
+    small.merge(std.num.max(c.near, 1))
+    small.colour_faults(c, main.size, mut out)
+    small.lonely_faults(c, main.size, mut out)
+    (main.size, out)
+}
+/// Gives colours that differ by no more than `near` the most frequent of them: a screen is dithered by one step so that skies show no bands.
+fn Art.merge(mut a: Art, near: i32) {
+    let all = a.colors()
+    if all.len() > 4096 { return }
+    let (kept, to): (Vec<u32>, Map<u32, u32>) = ([], Map.new())
+    for q in all {
+        let into = q.0
+        for k in kept { if apart(k, q.0) <= near {
+            into = k
+            break
+        } }
+        if into == q.0 { kept.push(q.0) } else { to.insert(q.0, into) }
+    }
+    if to.len() == 0 { return }
+    for y in 0..a.h { for x in 0..a.w { if a.full(x, y) { if to.get_cloned(a.color_at(x, y)) is .Some(c) { a.dot(x, y, c) } } } }
+}
+fn wrapped(d: i32, n: i32) -> i32 { (d % n + n) % n }
+/// How many changes of colour lie before each column and before each row of a square.
+struct Steps { cols: Vec<u32>, rows: Vec<u32>, across: u32 = 0, down: u32 = 0, x: i32, y: i32 }
+fn Art.steps(a: Art, x0: i32, y0: i32, near: i32) -> Steps {
+    let s = Steps { cols: Vec.filled(BLOCK.to_u64(), 0u32), rows: Vec.filled(BLOCK.to_u64(), 0u32), x: x0, y: y0 }
+    for y in y0..std.num.min(y0 + BLOCK, a.h) { for x in x0..std.num.min(x0 + BLOCK, a.w) {
+        let c = a.word(x, y)
+        if x > 0 && apart(c, a.word(x - 1, y)) > near {
+            s.cols[(x - x0).to_u64()] += 1
+            s.across += 1
+        }
+        if y > 0 && apart(c, a.word(x, y - 1)) > near {
+            s.rows[(y - y0).to_u64()] += 1
+            s.down += 1
+        }
+    } }
+    s
+}
+/// The largest size at whose multiples nearly all changes of colour lie. 0 where hardly anything changes.
+fn Steps.grid(s: Steps) -> Grid {
+    if s.across < 24 || s.down < 24 { return Grid {} }
+    let k: i32 = 16
+    while k > 1 {
+        let (h, v): ([u32; 16], [u32; 16]) = ([0; 16], [0; 16])
+        for i in 0..BLOCK {
+            h[((s.x + i) % k).to_u64()] += s.cols[i.to_u64()]
+            v[((s.y + i) % k).to_u64()] += s.rows[i.to_u64()]
+        }
+        let (p, q): (u64, u64) = (0, 0)
+        for i in 1..k.to_u64() {
+            if h[i] > h[p] { p = i }
+            if v[i] > v[q] { q = i }
+        }
+        if h[p] * 100 > s.across * 93 && v[q] * 100 > s.down * 93 { return Grid { size: k, x: p.to_i32(), y: q.to_i32() } }
+        k -= 1
+    }
+    Grid { size: 1 }
+}
+/// Whether all changes lie on one of two grids: the square is where two of them meet.
+fn Steps.both(s: Steps, p: Grid, q: Grid) -> bool {
+    let (h, v): (u32, u32) = (0, 0)
+    for i in 0..BLOCK {
+        let (x, y) = (s.x + i, s.y + i)
+        if x % p.size == p.x || x % q.size == q.x { h += s.cols[i.to_u64()] }
+        if y % p.size == p.y || y % q.size == q.y { v += s.rows[i.to_u64()] }
+    }
+    h * 100 > s.across * 93 && v * 100 > s.down * 93
+}
+/// Looks at what was put into the batch in this frame, before it is drawn: pictures enlarged or shrunk among others that are not, places between points where nothing rounds them,
+/// and with a palette tints that leave it. For a line in a game while it is made: `for f in b.faults(sprite.Craft {}) { … }`.
+pub fn Batch.faults(mut b: Batch, c: Craft) -> Vec<Fault> {
+    let out: Vec<Fault> = []
+    let n = b.count()
+    b.sort(n, true, 0)
+    let whole_: u64 = 0
+    let list: Vec<(f32, f32, f32, f32, f32, bool)> = []
+    for i in 0..n {
+        let (w, way) = b.sorted_out(i)
+        if way != 0 { continue }
+        let f = [std.f32.from_bits(v) for v in w]
+        let (tw, th) = (((w[9] & 0xffff).to_f32() - (w[8] & 0xffff).to_f32()).abs(), ((w[9] >> 16).to_f32() - (w[8] >> 16).to_f32()).abs())
+        if tw < 1.0 || th < 1.0 { continue }
+        let (x, y) = (f[0] - f[2], f[1] - f[3])
+        // Bars and boxes are one white point; soft glows are meant to be soft.
+        let plain = tw <= 1.0 && th <= 1.0
+        if tw == 32.0 && th == 32.0 && b.is_soft(w[8]) { continue }
+        list.push((x, y, if plain { 0.0 } else { f[2] * 2.0 / tw }, if plain { 0.0 } else { f[3] * 2.0 / th }, if f[5] != 0.0 { 1.0 } else { 0.0 }, plain && ((f[2] * 2.0).round() != f[2] * 2.0 || (f[3] * 2.0).round() != f[3] * 2.0)))
+        if !plain && (f[2] * 2.0 / tw - 1.0).abs() < 0.001 && (f[3] * 2.0 / th - 1.0).abs() < 0.001 { whole_ += 1 }
+        if c.palette is .Some(p) {
+            let t = (w[6] & 255) << 16 | (w[6] & 0xff00) | w[6] >> 16 & 255
+            if t != 0xffffff && !p.allows(t, 0) && out.len() < 12 { out.push(Fault { what: "tint ${hex_text(t)} is not in the palette ${p.name}", x: x.to_i32(), y: y.to_i32(), advice: if plain { "Take ${hex_text(p.nearest(t))}" } else { "Paint the picture in another ramp instead of tinting it" } }) }
+        }
+    }
+    let (sizes, between, slanted): (u32, u32, u32) = (0, 0, 0)
+    for s in list {
+        let (x, y) = (s.0.round().to_i32(), s.1.round().to_i32())
+        if s.2 > 0.0 && ((s.2 - 1.0).abs() > 0.001 || (s.3 - 1.0).abs() > 0.001) && whole_ > 0 {
+            sizes += 1
+            if sizes < 5 { out.push(Fault { what: "a picture shown ${times(s.2)} x ${times(s.3)} times as large as it is drawn, among $whole_ that are not", x, y, advice: "Draw it at the size it is shown and put it with `sx`, `sy` 1" }) }
+        }
+        if s.4 > 0.0 && (b.view.glide || !b.view.pixel) {
+            slanted += 1
+            if slanted < 3 { out.push(Fault { what: "a turned picture: its points lie aslant among upright ones", x, y, advice: "Paint it in the few directions it needs, or draw with `Camera.pixel` and without `glide`" }) }
+        }
+        if !b.view.pixel && !b.view.glide && s.4 == 0.0 && ((s.0 - s.0.round()).abs() > 0.01 || (s.1 - s.1.round()).abs() > 0.01) || s.5 {
+            between += 1
+            if between < 5 { out.push(Fault { what: "it begins between two points, at ${times(s.0)}, ${times(s.1)}", x, y, advice: if s.5 { "Give the box whole numbers for place and size" } else { "Round `x` and `y`, or draw with `Camera.pixel`" } }) }
+        }
+    }
+    if sizes > 4 { out.push(Fault { what: "${sizes - 4} more pictures are enlarged or shrunk" }) }
+    if between > 4 { out.push(Fault { what: "${between - 4} more begin between two points" }) }
+    out
+}
+fn Batch.is_soft(b: Batch, corner: u32) -> bool {
+    let c = b.sheet.cells[SOFT.to_u64()]
+    corner == c.x.to_u32() | c.y.to_u32() << 16 || corner == (c.x + c.w).to_u32() | c.y.to_u32() << 16
+}
+fn times(v: f32) -> str {
+    let n = (v.abs() * 100.0).round().to_u32()
+    "${if v < 0.0 && n > 0 { "-" } else { "" }}${n / 100}${if n % 100 == 0 { "" } else if n % 10 == 0 { ".${n % 100 / 10}" } else { ".${if n % 100 < 10 { "0" } else { "" }}${n % 100}" }}"
+}
+/// A palette from words: a name of `palette`, colours such as `#14261e,#3c6446`, or nothing.
+pub fn palette_of(words: str) -> Option<Palette> {
+    if palette(words) is .Some(p) { return .Some(p) }
+    let p = Palette { name: "of ${words.split(",").len()} colours" }
+    for w in words.split(",") { if hex_of(w.trim()) is .Some(c) { p.add([c]) } else { return .None } }
+    .Some(p)
+}

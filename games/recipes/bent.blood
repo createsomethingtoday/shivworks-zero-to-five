@@ -1,0 +1,28 @@
+/// A picture that bends where its pins move it
+namespace recipes
+
+/// Places in pixels of the picture, 100 x 120; moves in hundredths of its height.
+const PINS: str = """
+picture flag tall=90 at=6,118
+pin foot 6 112
+pin pole 6 10
+pin low 6 58
+pin mid 50 34 on=pole stiff=0.12
+pin tip 94 34 on=mid stiff=0.08
+move wave 1.6 loop: 0 mid up 3 tip down 1; 0.4 tip up 4; 0.8 mid down 3 tip up 1; 1.2 tip down 4; 1.6 mid up 3 tip down 1
+"""
+pub struct Pennant { pub kind: puppet.Puppet, pub me: puppet.Player }
+/// Once, with your picture and the `sheet` of the game's `sprite.Batch`.
+pub fn Pennant.new(mut sheet: sprite.Sheet, move picture: sprite.Art) -> Pennant fails { puppet.Bad } {
+    let kind = puppet.bent(move picture, PINS)?
+    if !kind.pack(mut sheet) { fail puppet.Bad { why: "the sheet is full" } }
+    let me = puppet.Player.new(kind)
+    let _ = me.play(kind, "wave", 0.0)
+    Pennant { me, kind }
+}
+/// Every tick. `held` is where somebody pulls at the tip, in the world.
+pub fn Pennant.tick(mut f: Pennant, held: Option<(f32, f32)>) {
+    if held is .Some(h) { f.me.put(f.kind, "tip", h.0, h.1, 1.0) }
+    f.me.tick(f.kind, 1.0 / 60.0)
+}
+// Change the picture and the pins: one where it stands, one where it bends, one where a limb starts, one at each end. A picture from a file: `let flag = art.Png.ask(k.path("flag.png"))` once, and every frame `if flag.take() is .Some(a) { … Pennant.new(mut b.sheet, a) }`. Text in `flag.txt` with `flag.png` beside it: `tools/bones puppet show flag.txt` paints a strip of each move. In every picture, between `begin` and `draw` of the batch: `f.me.draw(f.kind, mut batch)`. `f.me.x`, `y`, `angle` and `left` move the whole.

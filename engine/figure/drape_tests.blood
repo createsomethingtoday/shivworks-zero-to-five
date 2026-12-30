@@ -1,0 +1,146 @@
+/// Nothing may come through cloth, whatever the character does: `pokes.blood` measures, here are the limits.
+namespace cast
+
+/// The part a rule is about and what lies below it are held by `cloth_tests`, move by move and more strictly.
+fn held_there(over: str, by: str) -> bool { is_in(HANGING, over) && one_of(by, if over == "cloak" { BELOW_CLOAK } else { BELOW_SKIRT }) }
+/// Fails when anything comes through deeper than its limit, and says all it saw: `part` 0 on foot, 1 and 2 one half of the moves each.
+fn clean(name: str, part: u64) needs { std.sys.Stdio } fails { Bad } {
+    let c = make(name, Options { whole: true })?
+    let p = Probe.new(c.models[1], c.rig.names, c.surfaces(1), rules(c.parts))
+    p.close_solids(c.models[1], c.rig.names, c.height, false)
+    let all = Ledger {}
+    let laps: Vec<str> = if part == 0 { [] } else { c.rig.names.clone() }
+    let names = if part == 0 { [w.0.clone() for w in WAYS] } else { anim.move_names() }
+    for n in 0..names.len() {
+        if part > 0 && n % 2 + 1 != part { continue }
+        let a = Actor.on(c, [])
+        if part > 0 {
+            for _i in 0..30u32 { a.tick(Act {}, 1.0 / 60.0) { _x, _z => 0.0 } }
+            a.play(names[n], false)?
+        }
+        for i in 0..(if part > 0 { 110u32 } else { 200 }) {
+            // On foot: two seconds one way, then sharply the other.
+            let go = if part > 0 { anim.Move { forward: 0.0 } } else { anim.Move { forward: WAYS[n].1, turn: if i < 110 { WAYS[n].2 } else { -WAYS[n].2 } } }
+            a.tick(Act { go }, 1.0 / 60.0) { _x, _z => 0.0 }
+            if (part > 0 && i % 8 == 0) || (part == 0 && i >= 40 && i % 8 == 0) { p.note(c.models[1], a.skin, laps, name, names[n], mut all) }
+        }
+    }
+    let l = Ledger {}
+    for r in all.rows {
+        let w = r.0.split(" ")
+        if !held_there(w[1].split(",")[0], w[2]) { l.rows.push(r.clone()) }
+    }
+    l.close(DRAPE, DRAPE_WANTED, "mm through")?
+}
+/// Millimetres.
+const DRAPE_WANTED: f32 = 5.0
+const DRAPE: [(str, str); 44] = [
+    ("explorer arms, coat", "sit_down 6 sit 13")
+    ("explorer boots, trousers", "get_up_front 13 get_up_back 16 roll 17")
+    ("explorer gear, coat", "climb 38 punch 14 block 39 shiver 33 cheer 13 guard 27 run_and_turn 8 roll 38 cower 38")
+    ("fox arms, vest", "walk 7 roll 17")
+    ("fox belts, vest", "get_up_front 10 roll 15")
+    ("giant arms, pouch", "get_up_front 29")
+    ("giant arms, torso", "get_up_front 32")
+    ("giant arms, vest", "crouch 25 sit 34 throw 18 sprint 12 walk_and_turn 38 roll 16 dodge 9 shrug 8 nod 9 shake_head 9")
+    ("giant belts, torso", "fall 6 climb 6 sit_down 41 stand_up 96 punch 6 get_up_front 84 swim 7 jab 9 throw 10 get_up_back 84 cheer 10 dance_disco 9 dance_twist 8 pick_up 38 salute 7 walk_and_turn 7 run_and_turn 11 roll 84 cower 58")
+    ("giant belts, vest", "sit_down 73 stand_up 73 get_up_front 56 death 8 get_up_back 37 pick_up 48 sprint 21 run_and_turn 32 roll 36 push 56 crawl 48 cower 68")
+    ("giant vest, torso", "crouch 53 climb 79 sit_down 100 stand_up 103 kick 51 get_up_front 125 jump 17 land 52 sit 82 death 78 get_up_back 125 pick_up 88 run 14 sprint 60 run_and_turn 60 roll 104 push 97 crawl 90 kneel 61 cower 85")
+    ("keeper arms, coat", "sit_down 7 pick_up 7 roll 15")
+    ("keeper boots, trousers", "get_up_front 13 death 10 get_up_back 17 pick_up 14 roll 28 cower 14")
+    ("keeper coat, shirt", "death 14 crawl 17")
+    ("keeper gear, coat", "jump 8 roll 36")
+    ("keeper shirt, trousers", "stand_up 18 get_up_front 10")
+    ("knight arms, sword", "dance_disco 9 run 7")
+    ("knight cuirass, shirt", "fall 8 crouch 8 climb 8 sit_down 8 stand_up 8 punch 8 kick 8 hit 8 death_front 8 get_up_front 26 dance_step 8 dance_bounce 8 bow 8 talk 8 block 8 shiver 8 jump 8 land 8 turn_l 8 swim 8 sit 8 wave 8 jab 8 throw 8 death 8 get_up_back 26 cheer 8 dance_disco 8 dance_twist 8 pick_up 8 salute 8 guard 8 roll 40 dodge 32 push 36 carry 28 crawl 34 ride 37 kneel 29 point 31 clap 42 shrug 28 think 42 beckon 41 nod 28 shake_head 28 laugh 36 cower 29")
+    ("knight cuirass, tunic", "get_up_front 26 death 8 pick_up 8 roll 27 push 32 crawl 25 kneel 22 cower 52")
+    ("knight gear, cuirass", "death_front 8 get_up_front 26")
+    ("knight gear, plates", "get_up_back 11")
+    ("knight gear, shirt", "death_front 7 get_up_front 6 dance_step 7 talk 8 dance_twist 8")
+    ("knight gear, trousers", "get_up_back 9")
+    ("knight gear, tunic", "death_front 8")
+    ("knight plates, boots", "crouch 26 climb 15 stand_up 9 death_front 18 get_up_front 30 dance_step 8 dance_bounce 15 jump 16 land 21 turn_l 6 swim 6 death 7 get_up_back 11 cheer 11 dance_disco 10 pick_up 26 run 12 sprint 14 walk_and_turn 21 run_and_turn 20 roll 6 dodge 12 push 19 crawl 12 kneel 8 cower 25")
+    ("knight plates, plates", "crouch 52 climb 63 sit_down 21 stand_up 42 kick 6 death_front 57 get_up_front 71 jump 8 land 31 swim 13 sit 21 death 64 get_up_back 75 pick_up 71 run 15 sprint 35 run_and_turn 39 roll 82 dodge 8 push 57 crawl 70 kneel 71 cower 77")
+    ("knight plates, trousers", "crouch 14 climb 14 sit_down 9 stand_up 14 death_front 14 get_up_front 14 land 13 sit 9 death 14 get_up_back 15 pick_up 14 sprint 14 run_and_turn 14 roll 30 push 30 crawl 30 kneel 30 cower 30")
+    ("knight tunic, plates", "sit_down 8 stand_up 8 death_front 8 get_up_front 12 get_up_back 19")
+    ("ranger armpits, shirt", "punch 6 get_up_front 18 block 9 sit 17 roll 30 push 6 cower 6")
+    ("ranger arms, trousers", "sit 8")
+    ("ranger arms, tunic", "sit_down 9 stand_up 12 sit 7")
+    ("ranger boots, trousers", "get_up_front 13 get_up_back 17 pick_up 11 roll 15")
+    ("ranger gear, tunic", "climb 7 shiver 6 swim 7 dance_disco 6 crawl 7 clap 6")
+    ("ranger neck, shirt", "death_front 8 block 6 jab 6 throw 8 dodge 6")
+    ("ranger sleeves, shirt", "punch 10 kick 7 get_up_front 21 block 6 shiver 7 jab 7 salute 14 guard 7 push 7 think 20 cower 8")
+    ("witch arms, robe", "crouch 11 sit 19 roll 122")
+    ("witch gear, robe", "bow 8 walk 8 point 9")
+    ("explorer neck, coat", "roll 18 think 20")
+    ("fox vest, shirt", "roll 32")
+    ("giant gear, torso", "roll 60")
+    ("keeper arms, pouch", "roll 18")
+    ("knight arms, tunic", "roll 20")
+    ("knight tunic, shirt", "roll 32")
+    ("witch robe, shirt", "roll 29")
+]
+/// A test that takes the hollow of a trouser leg for open air says "clean" to anything in there.
+test "the middle of a leg is inside the trousers" {
+    for name in ["ranger", "knight", "keeper"] {
+        let c = make(name, Options { whole: true })?
+        let p = Probe.of(c, 1)
+        for s in ["l", "r"] {
+            let (hip, knee) = (c.rig.world[c.rig.find("thigh_${s}").to_u64()].p, c.rig.world[c.rig.find("shin_${s}").to_u64()].p)
+            for k in [0.35f32, 0.6, 0.9] {
+                let at = hip.mix(knee, k)
+                if !p.around(c.models[1], "boots", at).contains("trousers") { fail Bad { why: "${name}: ${k} down the thigh ${s} counts as outside the trousers" } }
+            }
+        }
+        let between = c.rig.world[c.rig.find("shin_l").to_u64()].p.mix(c.rig.world[c.rig.find("shin_r").to_u64()].p, 0.5)
+        if p.around(c.models[1], "boots", between).contains("trousers") { fail Bad { why: "${name}: the air between the knees counts as trousers" } }
+    }
+}
+test "ranger stays under the clothes on foot" { provide { std.sys.Host } { clean("ranger", 0)? } }
+test "ranger stays under the clothes in moves" { provide { std.sys.Host } { clean("ranger", 1)? } }
+test "ranger stays under the clothes in more moves" { provide { std.sys.Host } { clean("ranger", 2)? } }
+test "knight stays under the clothes on foot" { provide { std.sys.Host } { clean("knight", 0)? } }
+test "knight stays under the clothes in moves" { provide { std.sys.Host } { clean("knight", 1)? } }
+test "knight stays under the clothes in more moves" { provide { std.sys.Host } { clean("knight", 2)? } }
+test "witch stays under the clothes on foot" { provide { std.sys.Host } { clean("witch", 0)? } }
+test "witch stays under the clothes in moves" { provide { std.sys.Host } { clean("witch", 1)? } }
+test "witch stays under the clothes in more moves" { provide { std.sys.Host } { clean("witch", 2)? } }
+test "keeper stays under the clothes on foot" { provide { std.sys.Host } { clean("keeper", 0)? } }
+test "keeper stays under the clothes in moves" { provide { std.sys.Host } { clean("keeper", 1)? } }
+test "keeper stays under the clothes in more moves" { provide { std.sys.Host } { clean("keeper", 2)? } }
+test "explorer stays under the clothes on foot" { provide { std.sys.Host } { clean("explorer", 0)? } }
+test "explorer stays under the clothes in moves" { provide { std.sys.Host } { clean("explorer", 1)? } }
+test "explorer stays under the clothes in more moves" { provide { std.sys.Host } { clean("explorer", 2)? } }
+test "fox stays under the clothes on foot" { provide { std.sys.Host } { clean("fox", 0)? } }
+test "fox stays under the clothes in moves" { provide { std.sys.Host } { clean("fox", 1)? } }
+test "fox stays under the clothes in more moves" { provide { std.sys.Host } { clean("fox", 2)? } }
+test "giant stays under the clothes on foot" { provide { std.sys.Host } { clean("giant", 0)? } }
+test "giant stays under the clothes in moves" { provide { std.sys.Host } { clean("giant", 1)? } }
+test "giant stays under the clothes in more moves" { provide { std.sys.Host } { clean("giant", 2)? } }
+test "cloth comes to rest" {
+    for name in ["ranger", "knight", "witch", "explorer", "keeper"] {
+        let a = Actor.on(make(name, Options {})?, [])
+        for i in 0..90u32 { a.tick(Act { go: anim.Move { forward: 4.2, turn: if i < 60 { 3.0 } else { -3.0 } } }, 1.0 / 60.0) { _x, _z => 0.0 } }
+        for _i in 0..240u32 { a.tick(Act {}, 1.0 / 60.0) { _x, _z => 0.0 } }
+        let (one, two) = (a.world.clone(), a.world.clone())
+        for _i in 0..240u32 {
+            a.tick(Act {}, 1.0 / 60.0) { _x, _z => 0.0 }
+            // A tremble is a change of speed from one step to the next. The body itself, breathing and shifting its weight, has up to 0.6 mm.
+            for n in ["hand_l", "hand_r", "fore_r", "arm_r", "chest"] { let j = a.cast.rig.find(n).to_u64()
+                let shake = a.world[j].p.sub(one[j].p.scale(2.0)).add(two[j].p).length()
+                if shake > 0.0007 { dbg("${name} ${n} ${shake*1000.0} at ${_i}") } }
+            for d in a.cast.drapes { for j in d.h.first.to_u64()..(d.h.first + d.h.cols * d.h.rows).to_u64() {
+                let shake = a.world[j].p.sub(one[j].p.scale(2.0)).add(two[j].p).length()
+                if shake > 0.0015 { fail Bad { why: "${name}: joint ${a.cast.rig.names[j]} trembles by ${shake * 1000.0} mm" } }
+            } }
+            for d in a.cast.dangles { for k in 0..d.long.len() {
+                let j = d.first.to_u64() + k
+                let tip = v3(0.0, -d.long[k], 0.0)
+                let shake = a.world[j].point(tip).sub(one[j].point(tip).scale(2.0)).add(two[j].point(tip)).length()
+                if shake > 0.0015 { fail Bad { why: "${name}: ${a.cast.rig.names[j]} trembles by ${shake * 1000.0} mm" } }
+            } }
+            two = one.clone()
+            one = a.world.clone()
+        }
+    }
+}

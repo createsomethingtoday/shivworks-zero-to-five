@@ -1,0 +1,345 @@
+/// Fixed-tick body model. See BIOMECHANICS.md for the distinction between
+/// anthropometry, scenario events and dimensionless game tuning.
+namespace shivworks
+
+@derive(Copy, Eq)
+pub enum Region { Head, Trunk, LeftArm, RightArm, LeftLeg, RightLeg }
+
+/// de Leva (1996), adult male reference, paired segments counted once per side.
+pub fn fraction(z: Region) -> f32 {
+    match z {
+        .Head => 0.0694
+        .Trunk => 0.4346
+        .LeftArm | .RightArm => 0.0271 + 0.0162 + 0.0061
+        .LeftLeg | .RightLeg => 0.1416 + 0.0433 + 0.0137
+    }
+}
+
+pub fn region_name(z: Region) -> str {
+    match z {
+        .Head => "HEAD"
+        .Trunk => "TORSO"
+        .LeftArm => "LEFT ARM"
+        .RightArm => "RIGHT ARM"
+        .LeftLeg => "LEFT LEG"
+        .RightLeg => "RIGHT LEG"
+    }
+}
+
+@derive(Copy)
+pub struct Body {
+    pub kg: f32 = 73.0
+    pub leg_m: f32 = 0.8625
+    pub head: f32 = 0.0
+    pub trunk: f32 = 0.0
+    pub arm_l: f32 = 0.0
+    pub arm_r: f32 = 0.0
+    pub leg_l: f32 = 0.0
+    pub leg_r: f32 = 0.0
+    pub last: Region = .Trunk
+    pub events: u64 = 0
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub recoil: math.Vec3 = math.Vec3.ZERO
+    pub pulse: math.Vec3 = math.Vec3.ZERO
+}
+
+pub fn build_body(recipe: u64) -> Body {
+    let (kg, height): (f32, f32) = match recipe {
+        0 => (75.0, 1.78)
+        1 => (81.0, 1.80)
+        2 => (88.0, 1.82)
+        3 => (99.0, 1.86)
+        4 => (69.0, 1.79)
+        _ => (90.0, 1.84)
+    }
+    Body { kg, leg_m: height * (0.8625 / 1.741) }
+}
+
+pub fn Body.load(b: Body, z: Region) -> f32 {
+    match z {
+        .Head => b.head
+        .Trunk => b.trunk
+        .LeftArm => b.arm_l
+        .RightArm => b.arm_r
+        .LeftLeg => b.leg_l
+        .RightLeg => b.leg_r
+    }
+}
+
+pub fn Body.mobility(b: Body) -> f32 {
+    1.0 - 0.35 * b.leg_l.max(b.leg_r) - 0.12 * b.trunk - 0.10 * b.head
+}
+
+pub fn Body.hold_strength(b: Body) -> f32 {
+    1.0 - 0.35 * b.arm_l.max(b.arm_r) - 0.15 * b.trunk
+}
+
+/// The fast response fades. Local impairment lasts until the next encounter.
+pub fn Body.advance(mut b: Body) {
+    b.velocity = b.velocity.scale(1.0 - 3.2 * DT)
+    b.recoil = b.recoil.scale(1.0 - 8.0 * DT)
+}
+
+pub fn Body.receive(mut b: Body, z: Region, impulse: math.Vec3, load_scale: f32) -> f32 {
+    let j = impulse.length()
+    if j < 0.0001 { return 0.0 }
+    let dv = impulse.scale(1.0 / b.kg.max(1.0))
+    b.velocity = b.velocity.add(dv)
+    b.recoil = b.recoil.add(dv)
+    b.pulse = impulse
+    b.events += 1
+    return b.record(z, j, load_scale)
+}
+
+/// Surface contacts have already changed momentum in phys.World. Record
+/// their load without feeding the impulse back into the solver.
+pub fn Body.record(mut b: Body, z: Region, j: f32, load_scale: f32) -> f32 {
+    b.last = z
+    // Segment participation plus a coupled portion of the rest of the body.
+    // J^2/(2m) sets the scale; the conversion to game load is synthetic.
+    let mass = b.kg * (0.20 + 0.80 * fraction(z))
+    let energy = j * j / (2.0 * mass.max(1.0))
+    let dose = (energy * load_scale).max(0.0)
+    let amount = dose / (1.0 + dose)
+    let v = b.load(z)
+    let next = (v + (1.0 - v) * amount).min(1.0)
+    match z {
+        .Head => b.head = next
+        .Trunk => b.trunk = next
+        .LeftArm => b.arm_l = next
+        .RightArm => b.arm_r = next
+        .LeftLeg => b.leg_l = next
+        .RightLeg => b.leg_r = next
+    }
+    amount
+}
+
+/// Surface traction zones matching the rendered rain puddles and oil slicks
+/// in `urban.scene`. Low-traction oil/water patches reduce balance margin when
+/// taking strikes or driving in a clinch.
+@derive(Copy)
+pub struct SlickZone {
+    pub cx: f32
+    pub cz: f32
+    pub radius: f32
+    pub grip: f32
+}
+
+pub fn stage_slicks(idx: u64) -> Vec<SlickZone> {
+    match idx {
+        0 => [
+            SlickZone { cx: 0.6, cz: 1.8, radius: 1.7, grip: 0.78 }
+            SlickZone { cx: -0.8, cz: -2.2, radius: 1.0, grip: 0.58 }
+        ]
+        1 => [SlickZone { cx: 33.0, cz: 1.2, radius: 1.8, grip: 0.78 }]
+        2 => [
+            SlickZone { cx: 67.8, cz: 0.5, radius: 1.5, grip: 0.80 }
+            SlickZone { cx: 64.2, cz: -4.6, radius: 1.1, grip: 0.56 }
+        ]
+        3 => [
+            SlickZone { cx: 0.0, cz: -36.0, radius: 2.1, grip: 0.74 }
+            SlickZone { cx: 0.6, cz: -42.0, radius: 1.9, grip: 0.74 }
+        ]
+        4 => [
+            SlickZone { cx: 34.0, cz: -37.2, radius: 1.9, grip: 0.78 }
+            SlickZone { cx: 31.4, cz: -40.0, radius: 0.95, grip: 0.58 }
+        ]
+        5 => [
+            SlickZone { cx: 68.0, cz: -35.6, radius: 2.3, grip: 0.72 }
+            SlickZone { cx: 65.4, cz: -38.5, radius: 1.15, grip: 0.56 }
+        ]
+        _ => [
+            SlickZone { cx: 33.8, cz: -75.6, radius: 2.2, grip: 0.76 }
+            SlickZone { cx: 36.8, cz: -71.8, radius: 1.7, grip: 0.80 }
+        ]
+    }
+}
+
+pub fn surface_traction(idx: u64, pos: math.Vec3) -> f32 {
+    let best: f32 = 1.0
+    for s in stage_slicks(idx) {
+        let dx = pos.x - s.cx
+        let dz = pos.z - s.cz
+        if dx * dx + dz * dz <= s.radius * s.radius {
+            best = best.min(s.grip)
+        }
+    }
+    best
+}
+
+/// Hof's extrapolated COM for a centred stance. Only the perturbation enters
+/// here, never commanded walking velocity. Negative means a recovery step.
+pub fn Body.margin(b: Body, yaw: f32) -> f32 {
+    let delta = b.velocity.scale((b.leg_m / 9.81).sqrt())
+    let lateral = delta.x * yaw.cos() - delta.z * yaw.sin()
+    let fore = delta.x * yaw.sin() + delta.z * yaw.cos()
+    let side = if lateral < 0.0 { b.leg_l } else { b.leg_r }
+    (0.18 - 0.05 * side - lateral.abs()).min(0.13 - fore.abs())
+}
+
+/// Apply an impulse to a specific anatomical region on contact `i` and transfer
+/// a mass-ratio Newtonian reaction impulse back into the player's stance recoil.
+priv fn push_contact(mut r: Rules, i: u64, offset: math.Vec3, zone: Region, strength: f32, weight: f32) {
+    let dir = offset.normalize_or_zero()
+    let impulse = dir.scale(strength * r.body.hold_strength())
+    let _ = r.contacts[i].body.receive(zone, impulse, weight)
+    // Newton's 3rd law reciprocal reaction scaled by mass ratio (heavier target pushes back harder).
+    let target_kg = r.contacts[i].body.kg.max(1.0)
+    let player_kg = r.body.kg.max(1.0)
+    let share = (target_kg / (player_kg + target_kg)) * 0.42
+    let back = impulse.scale(-share / player_kg)
+    r.body.velocity = r.body.velocity.add(back)
+    r.body.recoil = r.body.recoil.add(back)
+}
+
+/// Stop the normal component at solid surfaces, retaining tangential motion.
+/// High-speed impacts against concrete pillars, walls, or vehicles record
+/// trunk barrier-slam load without injecting spurious extra impulse events.
+priv fn drift_contact(mut r: Rules, i: u64, sp: StageSpec, mut ev: FrameEvents) {
+    let v = r.contacts[i].body.velocity
+    let p = r.contacts[i].pos
+    let x = (p.x + v.x * DT).clamp(sp.origin.x - sp.half_w, sp.origin.x + sp.half_w)
+    let z = (p.z + v.z * DT).clamp(sp.origin.z - sp.half_d, sp.origin.z + sp.half_d)
+    let slam_v: f32 = 0.0
+    if hits_barrier(r.barriers, x, p.z, 0.34) {
+        slam_v = slam_v.max(v.x.abs())
+        v.x = 0.0
+    } else {
+        p.x = x
+    }
+    if hits_barrier(r.barriers, p.x, z, 0.34) {
+        slam_v = slam_v.max(v.z.abs())
+        v.z = 0.0
+    } else {
+        p.z = z
+    }
+    if slam_v > 0.75 {
+        let j_wall = r.contacts[i].body.kg * slam_v * 0.65
+        let _ = r.contacts[i].body.record(.Trunk, j_wall, 0.012)
+        // Rebound pulse into the 19-segment active ragdoll so the contact visibly whips off cover
+        r.contacts[i].body.last = .Trunk
+        r.contacts[i].body.pulse = math.Vec3.new(-v.x * 24.0, 8.0, -v.z * 24.0)
+        r.contacts[i].body.events += 1
+        r.contacts[i].disruption = (r.contacts[i].disruption + 0.35).min(1.0)
+        if !(r.contacts[i].phase is .Incapacitated | .Complying | .Retreating) {
+            r.contacts[i].phase = .Disrupted
+            r.contacts[i].phase_t = 0.0
+        }
+        r.clearance = (r.clearance + 0.22).min(1.0)
+        r.metrics.used_cover = true
+        r.alert = "BARRIER SLAM — Threat driven into cover!"
+        r.alert_t = 1.6
+        r.log.push("Drove contact into solid barrier (${(slam_v * 3.28).to_u64()} ft/s impact)")
+        ev.barrier_slam = true
+        ev.event_pos = p
+    }
+    r.contacts[i].pos = p
+    r.contacts[i].body.velocity = v
+    r.contacts[i].body.advance()
+}
+
+/// Evaluates whether cumulative biomechanical trauma (Takhounts BrIC cranial rotation,
+/// combined trunk/leg postural collapse, or barrier-slam shock) causes a contact to
+/// lose upright support and collapse into a full 19-segment grounded ragdoll.
+pub fn check_biomechanical_knockdown(c: ContactState, head_bric: f32) -> bool {
+    if c.phase is .Incapacitated | .Complying | .Retreating {
+        return false
+    }
+    if head_bric >= 0.62 || c.body.head >= 0.72 {
+        return true
+    }
+    if c.body.trunk >= 0.68 && c.body.mobility() <= 0.62 {
+        return true
+    }
+    c.disruption >= 0.95 && c.body.trunk >= 0.45
+}
+
+/// Selects the appropriate retargeted human mocap clip for an active contact based on
+/// combat phase, weapon status, and range to the defender.
+pub fn select_combat_mocap(phase: ContactPhase, blade_visible: bool, dist_m: f32) -> str {
+    match phase {
+        .BladingLoad | .BladeDrawn => "fight_idle"
+        .TelegraphStrike => if !blade_visible && dist_m >= 1.45 && dist_m <= 2.65 { "kick_strike" } else { "jab_cross" }
+        .LungeClinch | .ClinchGrapple => "fight_idle"
+        .Disrupted => "weave_slip"
+        _ => ""
+    }
+}
+
+/// The scenario supplies the event timing. Resolve its horizontal normal in
+/// the player's local frame and approximate the closing speed of the action.
+priv fn incoming(r: Rules, i: u64) -> (math.Vec3, bool, bool) {
+    let offset = r.contacts[i].pos.sub(r.player_pos)
+    let n = math.Vec3.new(offset.x, 0.0, offset.z).normalize_or_zero()
+    let front = -n.x * r.player_yaw.sin() - n.z * r.player_yaw.cos()
+    let left = n.x * r.player_yaw.cos() - n.z * r.player_yaw.sin() <= 0.0
+    let approach = r.travel.dot(n) + r.contacts[i].speed
+    let speed = (5.0 + approach * 0.55).clamp(1.0, 7.0)
+    let coupled = 0.11 * r.contacts[i].body.kg
+    let reduced = coupled * r.body.kg / (coupled + r.body.kg)
+    (n.scale(-speed * reduced), front > 0.35, left)
+}
+
+priv fn apply_blunt_impact(mut r: Rules, i: u64, mut ev: FrameEvents) {
+    let (j, front, left) = incoming(r, i)
+    let guard = front && (r.posture is .DefaultGuard)
+    let braced = front && (r.posture is .Fence | .Frame2on1 | .GroundedGuard)
+    let zone: Region = if guard || braced {
+        if left { .LeftArm } else { .RightArm }
+    } else { .Head }
+    let absorbed: f32 = if guard { 0.40 } else if braced { 0.20 } else { 0.0 }
+    let impulse = j.scale(1.0 - absorbed * r.body.hold_strength())
+    let load = r.body.receive(zone, impulse, 0.013)
+    if load == 0.0 { return }
+    r.impact_flash = (load * 2.0).min(0.9)
+    ev.blunt_hit = true
+    let transfer: f32 = if guard { 0.32 } else if braced { 0.62 } else { 1.0 }
+    // Combine linear impact load with Takhounts (2013) rotational jaw/head shock approximation
+    // (unprotected off-center strikes impart strong cranial yaw/roll; Default Position absorbs it).
+    let rot_spin = if zone is .Head {
+        math.Vec3.new(j.length() * 0.85, j.length() * 2.1, j.length() * 1.1)
+    } else {
+        math.Vec3.new(j.length() * 0.25, j.length() * 0.35, j.length() * 0.20)
+    }
+    let bric = compute_bric(rot_spin)
+    let bric_bonus = if zone is .Head { (bric * 14.0).clamp(0.0, 22.0) } else { 0.0 }
+    r.consciousness = (r.consciousness - 100.0 * transfer * load - bric_bonus).max(0.0)
+    let over = if r.grounded { 0.0 } else { (-r.body.margin(r.player_yaw)).max(0.0) }
+    let grip = surface_traction(r.stage_idx, r.player_pos)
+    let slip_pen = (1.0 - grip) * 32.0
+    r.balance = (r.balance - load * 55.0 - over * 100.0 - slip_pen * load - bric_bonus * 0.45).max(0.0)
+    if guard {
+        r.metrics.default_absorbs += 1
+        ev.default_absorb = true
+        r.alert = "GUARD CONTACT · ${region_name(zone)}"
+        r.alert_t = 1.6
+    } else if !braced {
+        r.metrics.unprotected_hits += 1
+        r.alert = "HEAD IMPACT · BALANCE COMPROMISED"
+        r.alert_t = 1.8
+    }
+}
+
+priv fn apply_blade_impact(mut r: Rules, i: u64, mut ev: FrameEvents) {
+    let (j, front, left) = incoming(r, i)
+    if front && (r.contacts[i].weapon_controlled || (r.posture is .Frame2on1)) {
+        r.metrics.two_on_one_blocks += 1
+        r.stamina = (r.stamina - 6.0).max(0.0)
+        r.contacts[i].weapon_controlled = false
+        ev.blade_block = true
+        r.alert = "2-ON-1 DEFLECTED BLADE"
+        r.alert_t = 1.6
+        return
+    }
+    let zone: Region = if front && (r.posture is .Fence | .DefaultGuard) {
+        if left { .LeftArm } else { .RightArm }
+    } else { .Trunk }
+    let load = r.body.receive(zone, j.scale(0.65), 0.09)
+    if load == 0.0 { return }
+    r.integrity = (r.integrity - 100.0 * load).max(0.0)
+    r.impact_flash = (2.5 * load).min(1.0)
+    r.metrics.blade_hits += 1
+    ev.blade_hit = true
+    r.alert = "BLADE CONTACT · ${region_name(zone)}"
+    r.alert_t = 2.0
+}

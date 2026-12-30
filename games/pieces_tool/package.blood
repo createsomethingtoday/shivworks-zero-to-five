@@ -1,0 +1,11 @@
+/// `pieces_tool`: the program behind `tools/bones pieces`: checks a set, draws its pieces with their sides named, draws and proves what is built from it, and lets one build on it.
+Package {
+    name: "pieces_tool"
+    entry: "pieces_tool.main"
+    caps: [.Scheduler, .Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "pieces" }, Dep { name: "seed" }, Dep { name: "kit", caps: [.Scheduler] }, Dep { name: "nav", caps: [.Scheduler] }, Dep { name: "model", caps: [.Scheduler] }, Dep { name: "par", caps: [.Scheduler] }
+        Dep { name: "app" }, Dep { name: "geo" }, Dep { name: "gfx" }, Dep { name: "ui" }, Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bones_start", "bones_frame"] }
+}

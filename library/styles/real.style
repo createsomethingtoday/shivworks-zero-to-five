@@ -1,0 +1,11 @@
+style real version=1
+about Things as a shop sells them: true materials, quiet colours, crisp edges.
+for 3d
+
+# colours by their role; `paint` that names no colour takes main
+ground=#a9aeb2 paper=#ece8df ink=#1f2022 main=#c8ccd0 second=#4f5a63 accent=#b5532f light=#f4f1ea dark=#26282b
+contrast=7
+
+# models: narrow edges, a little wear, the strong colours of materials taken back; round shapes with sides by their size
+normals=smooth bevel=0.45 rough=(0.12,1) pattern=1
+worn=(0.8,1) tone=(0.85,0.72) within=0.0004

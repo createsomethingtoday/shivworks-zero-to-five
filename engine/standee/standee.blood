@@ -1,0 +1,333 @@
+namespace standee
+
+/// Pictures of one figure in one pose: one, or half a round of sides from the front to the back, of which the others are mirrored.
+@derive(Copy) struct Pic { x: f32, y: f32, w: f32, h: f32, left: f32, top: f32, page: f32 }
+/// A figure that was added: which pictures it has. Keep it and give it to `Standees.put` for everybody who looks so.
+pub struct Kin {
+    /// Clips for a `sprite.Actor`. The `cell` of a pose is the number of its first side.
+    pub look: sprite.Look = sprite.Look {}
+    /// 0: one picture for all sides. 1: a profile that looks to the right and is mirrored. 4 and 8: so many sides.
+    pub sides: u32 = 1
+    /// Height in points, for a size in metres.
+    pub tall: f32 = 32.0
+}
+/// One that stands in the world in this frame.
+@derive(Copy) pub struct Standee {
+    /// The middle of its feet.
+    pub at: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Radians; 0 looks along -z, as everywhere.
+    pub turn: f32 = 0.0
+    /// Metres from the feet to the top of the head. All figures of a scene look best with points of one size: then give each its `tall` times the same number.
+    pub high: f32 = 1.8
+    /// 0 is lit by the scene, 1 shows its own colours in the dark too, more shines.
+    pub glow: f32 = 0.0
+    /// 0 to 1: turns white, for hits.
+    pub flash: f32 = 0.0
+    pub tint: ui.Color = ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+}
+const PAGE: u32 = 1024
+const GAP: u32 = 4
+const LEVELS: u32 = 3
+/// Numbers of one that stands: twelve.
+const ONE: u64 = 12
+
+/// Pictures of pixel art that stand in the world: turned to the eye about their feet, hard points, lit point by point, with shadows. All of them are one draw call for the
+/// picture and one for each view of the shadows, so hundreds cost what one does.
+///
+/// ```
+/// let stand = standee.Standees.new(k.frame)
+/// let guard = stand.doll(sprite.Doll { coat: sprite.ramp(0xa03840, 5) }, 8)
+/// actor.play("walk")
+/// actor.tick(guard.look, dt)
+/// stand.put(guard, actor.pose(guard.look), standee.Standee { at, turn })        // every frame
+/// ```
+/// In a game with `kit`: `k.doll(…)`, `k.stand(…)`.
+pub struct Standees {
+    pics: Vec<Pic> = []
+    /// Rows of pictures on the pages, as high as their first.
+    x: u32 = GAP
+    y: u32 = GAP
+    row: u32 = 0
+    pages: Vec<Page> = []
+    /// Pages on the card, and whether the list of pictures is there.
+    sent: u64 = 0
+    fresh: bool = true
+    ones: Vec<f32> = []
+    count: u32 = 0
+    top: f32 = 0.0
+    middle: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    radius: f32 = 0.0
+    room: u64 = 0
+    known: u64 = 0
+    layout: rhi.Layout
+    dark: rhi.Layout
+    shape: rhi.Pipeline
+    lit: rhi.Pipeline
+    cast: rhi.Pipeline
+    group: rhi.Group = rhi.Group {}
+    shade: rhi.Group = rhi.Group {}
+    pic_buf: rhi.Buffer = rhi.Buffer {}
+    one_buf: rhi.Buffer = rhi.Buffer {}
+    inks: rhi.Texture = rhi.Texture {}
+    forms: rhi.Texture = rhi.Texture {}
+}
+/// Colours, and which way each point looks, three levels of each one behind the other.
+struct Page { ink: Vec<u8>, form: Vec<u8>, dirty: bool = true }
+pub fn Standees.new(f: gfx.Frame) -> Standees needs { rhi.Host } { Standees.with(f, gfx.PRELUDE) }
+/// With shading of your own, as `gfx.Batch.extend` takes it: WGSL that stands in for `gfx.PRELUDE` and declares all that it does, without a group of its own.
+pub fn Standees.with(f: gfx.Frame, prelude: str) -> Standees needs { rhi.Host } {
+    let layout = rhi.layout([rhi.Slot.read(0, rhi.VERTEX), rhi.Slot.read(1, rhi.VERTEX), rhi.Slot.texture(2, rhi.FRAGMENT, .D2Array), rhi.Slot.texture(3, rhi.FRAGMENT, .D2Array)])
+    let dark = rhi.layout([rhi.Slot.read(0, rhi.VERTEX), rhi.Slot.read(1, rhi.VERTEX), rhi.Slot.texture(2, rhi.FRAGMENT, .D2Array)])
+    let (s, k) = (rhi.shader("$prelude$PLACE$DRAW"), rhi.shader("${gfx.SHADOW_PRELUDE}$PLACE$CAST"))
+    Standees {
+        layout, dark
+        shape: rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, fs_entry: "fs_shape", layouts: [f.layout, layout], cull: .None, depth_format: gfx.DEPTH, samples: gfx.SAMPLES, alpha_to_coverage: true, targets: [rhi.Target { format: gfx.HDR, mask: 0 }] })
+        lit: rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, layouts: [f.layout, layout], cull: .None, depth_format: gfx.DEPTH, depth_write: false, depth_cmp: .Equal, samples: gfx.SAMPLES, targets: [rhi.Target { format: gfx.HDR }] })
+        cast: rhi.pipeline(rhi.PipelineDesc { vs: k, fs: k, layouts: [f.cast_layout, dark], cull: .None, depth_format: gfx.DEPTH, depth_cmp: .Less, depth_bias: 2, depth_slope: 2.0 })
+    }
+}
+/// Adds one picture that stands on the middle of its lower edge and returns its number. `glow`: colours that shine by themselves, such as eyes and lamps.
+pub fn Standees.add(mut s: Standees, a: sprite.Art, glow: [u32]) -> u32 { s.add_from(a, a.w.to_f32() * 0.5, a.h.to_f32(), glow) }
+/// The same standing on a point of the picture.
+pub fn Standees.add_from(mut s: Standees, a: sprite.Art, foot_x: f32, foot_y: f32, glow: [u32]) -> u32 {
+    let n = s.pics.len().to_u32()
+    s.fresh = true
+    // Clear edges stay out.
+    let (x0, y0, x1, y1) = (a.w, a.h, -1i32, -1i32)
+    for y in 0..a.h { for x in 0..a.w { if a.full(x, y) {
+        x0 = std.num.min(x0, x)
+        y0 = std.num.min(y0, y)
+        x1 = std.num.max(x1, x)
+        y1 = std.num.max(y1, y)
+    } } }
+    if x1 < 0 || (x1 - x0 + 1).to_u32() + GAP * 2 > PAGE || (y1 - y0 + 1).to_u32() + GAP * 2 > PAGE {
+        s.pics.push(Pic { x: 0.0, y: 0.0, w: 0.0, h: 0.0, left: 0.0, top: 0.0, page: 0.0 })
+        return n
+    }
+    let (w, h) = ((x1 - x0 + 1).to_u32(), (y1 - y0 + 1).to_u32())
+    // At multiples of four, so that the smaller levels mix no neighbours.
+    let (wide, high) = ((w + GAP * 2 - 1) / GAP * GAP + GAP, (h + GAP * 2 - 1) / GAP * GAP + GAP)
+    if s.x + wide > PAGE {
+        s.x = GAP
+        s.y += s.row
+        s.row = 0
+    }
+    if s.pages.is_empty() || s.y + high > PAGE {
+        s.pages.push(Page { ink: Vec.filled((PAGE * PAGE * 4).to_u64(), 0u8), form: Vec.filled((PAGE * PAGE * 4).to_u64(), 0u8) })
+        s.x = GAP
+        s.y = GAP
+        s.row = 0
+    }
+    let page = s.pages.len() - 1
+    let shape = form_of(a, x0, y0, w.to_i32(), h.to_i32(), glow)
+    for y in 0..h { for x in 0..w {
+        let (from, to) = ((((y0.to_u32() + y) * a.w.to_u32() + x0.to_u32() + x) * 4).to_u64(), (((s.y + y) * PAGE + s.x + x) * 4).to_u64())
+        for k in 0..4u64 {
+            s.pages[page].ink[to + k] = a.px[from + k]
+            s.pages[page].form[to + k] = shape[((y * w + x) * 4).to_u64() + k]
+        }
+    } }
+    s.pages[page].bleed(s.x, s.y, w, h)
+    s.pages[page].dirty = true
+    s.pics.push(Pic { x: s.x.to_f32(), y: s.y.to_f32(), w: w.to_f32(), h: h.to_f32(), left: x0.to_f32() - foot_x, top: foot_y - y0.to_f32(), page: page.to_f32() })
+    s.x += wide
+    s.row = std.num.max(s.row, high)
+    n
+}
+/// Clear points beside full ones take their colour but stay clear, or edges would grow dark when they mix.
+fn Page.bleed(mut p: Page, x0: u32, y0: u32, w: u32, h: u32) {
+    for y in y0 - 1..y0 + h + 1 { for x in x0 - 1..x0 + w + 1 {
+        let at = ((y * PAGE + x) * 4).to_u64()
+        if p.ink[at + 3] > 0 { continue }
+        for q in [at - 4, at + 4, at - (PAGE * 4).to_u64(), at + (PAGE * 4).to_u64()] { if p.ink[q + 3] > 0 {
+            for k in 0..3u64 { p.ink[at + k] = p.ink[q + k] }
+            break
+        } }
+    } }
+}
+/// Which way each point looks, as if the figure were rounded towards its edges: from how full its surroundings are to either side.
+fn form_of(a: sprite.Art, x0: i32, y0: i32, w: i32, h: i32, glow: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    let r = std.num.clamp(std.num.min(w, h) / 6, 1, 4)
+    for y in 0..h { for x in 0..w {
+        let (sx, sy) = (0i32, 0i32)
+        for j in -r..=r { for i in -r..=r { if !a.full(x0 + x + i, y0 + y + j) {
+            sx += i
+            sy -= j
+        } } }
+        // All of one half empty is an edge that looks half sideways.
+        let most = (r * (r + 1) / 2 * (2 * r + 1)).to_f32()
+        let (nx, ny) = ((sx.to_f32() / most * 0.75).clamp(-0.75, 0.75), (sy.to_f32() / most * 0.60 + 0.12).clamp(-0.6, 0.7))
+        out.push((nx * 127.0 + 127.5).to_u8())
+        out.push((ny * 127.0 + 127.5).to_u8())
+        let here = a.color_at(x0 + x, y0 + y)
+        out.push(if glow.any({ g => g == here }) { 255 } else { 0 })
+        out.push(255)
+    } }
+    out
+}
+/// Adds a doll with all its movements. `sides`: 8 or 4 for a figure one walks round, 1 for a profile.
+pub fn Standees.doll(mut s: Standees, d: sprite.Doll, sides: u32) -> Kin { s.doll_with(d, sides, sprite.MOVES, []) }
+/// The same with movements of your own in the form of `sprite.MOVES`, and with colours that glow.
+pub fn Standees.doll_with(mut s: Standees, d: sprite.Doll, sides: u32, text: str, glow: [u32]) -> Kin {
+    let (w, h) = d.size()
+    let kin = Kin { sides: if sides == 1 { 1 } else if sides <= 4 { 4 } else { 8 }, tall: d.tall.to_f32(), look: sprite.Look { w: w.to_f32(), h: h.to_f32() } }
+    for m in sprite.moves_in(text) {
+        let cells: Vec<u32> = []
+        let list: Vec<Vec<sprite.Art>> = []
+        // From the front to the back; the other half is their mirror image.
+        if kin.sides == 1 { list.push(d.pictures(text, m.name, 2)) } else { for k in 0..=kin.sides / 2 { list.push(d.pictures(text, m.name, k * 8 / kin.sides)) } }
+        for i in 0..list[0].len() { for k in 0..list.len() {
+            let n = s.add_from(list[k][i], w.to_f32() * 0.5, h.to_f32() - 1.0, glow)
+            if k == 0 { cells.push(n) }
+        } }
+        kin.look.add(m.name, cells, m.fps, m.rounds)
+        let last = kin.look.clips.len() - 1
+        kin.look.clips[last].cues = m.cues.clone()
+    }
+    kin
+}
+/// Adds pictures drawn elsewhere as one clip `name`: `sides` 0 never turns round, 1 is a profile that looks to the right; `tall` is the height of the figure in points.
+pub fn Standees.clip(mut s: Standees, name: str, list: [sprite.Art], fps: f32, sides: u32, glow: [u32]) -> Kin {
+    let kin = Kin { sides: std.num.min(sides, 1), tall: if list.is_empty() { 1.0 } else { list[0].h.to_f32() } }
+    if list.len() > 0 { kin.look = sprite.Look { w: list[0].w.to_f32(), h: list[0].h.to_f32() } }
+    let cells: Vec<u32> = [s.add(a, glow) for a in list]
+    kin.look.add(name, cells, fps, 0)
+    kin
+}
+/// The number of the pose that a clip shows `t` seconds after its start, for those that only repeat it; an `Actor` can do more.
+pub fn Kin.pose(k: Kin, clip: str, t: f32) -> u32 {
+    let .Some(i) = k.look.find(clip) else { return 0 }
+    let c = k.look.clips[i]
+    let long = k.look.length(clip)
+    if long <= 0.0 || c.poses.is_empty() { return 0 }
+    let left = if c.rounds > 0 { t.clamp(0.0, long * c.rounds.to_f32() - 0.001) } else { t.max(0.0) }
+    left -= (left / long).floor() * long
+    for p in c.poses {
+        left -= k.look.poses[p.to_u64()].seconds / c.speed.max(0.001)
+        if left < 0.0 { return p }
+    }
+    c.poses[c.poses.len() - 1]
+}
+/// Lets one stand in this frame. `pose` is `actor.pose(kin.look)`.
+pub fn Standees.put(mut s: Standees, k: Kin, pose: u32, o: Standee) {
+    let .Some(p) = k.look.poses.get_view(pose.to_u64()) else { return }
+    let sides: f32 = if k.sides < 2 { k.sides.to_f32() } else { (k.sides / 2 + 1).to_f32() }
+    let t = [linear(o.tint.r), linear(o.tint.g), linear(o.tint.b), o.flash.clamp(0.0, 1.0)]
+    for v in [o.at.x, o.at.y, o.at.z, o.high / k.tall.max(1.0), o.turn, p.cell.to_f32(), sides, o.glow.clamp(0.0, 100.0), t[0], t[1], t[2], t[3]] { s.ones.push(v) }
+}
+fn linear(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) } }
+/// How many stand in the picture, after `upload`.
+pub fn Standees.len(s: Standees) -> u64 { s.count.to_u64() }
+/// How high the highest of them reaches.
+pub fn Standees.top(s: Standees) -> f32 { s.top }
+/// How far from `eye` the farthest may stand.
+pub fn Standees.far(s: Standees, eye: math.Vec3) -> f32 { s.middle.distance(eye) + s.radius }
+/// Sends what `put` gave to the card and begins anew. Once a frame, before the shadows.
+pub fn Standees.upload(mut s: Standees) needs { rhi.Host } {
+    s.count = (s.ones.len() / ONE).to_u32()
+    if s.count == 0 { return }
+    let (lo, hi) = (math.Vec3.splat(1.0e9), math.Vec3.splat(-1.0e9))
+    s.top = -1.0e9
+    for i in 0..s.count.to_u64() {
+        let p = math.Vec3.new(s.ones[i * ONE], s.ones[i * ONE + 1], s.ones[i * ONE + 2])
+        lo = lo.min(p)
+        hi = hi.max(p)
+        s.top = s.top.max(p.y + s.ones[i * ONE + 3] * 120.0)
+    }
+    s.middle = lo.add(hi).scale(0.5)
+    s.radius = hi.sub(lo).length() * 0.5
+    let anew = s.group.id == 0
+    if s.pages.len() > s.sent || s.inks.id == 0 {
+        for t in [s.inks, s.forms] { if t.id != 0 { rhi.destroy_texture(t) } }
+        let n = std.num.max(s.pages.len(), 1)
+        let desc = rhi.TextureDesc { w: PAGE, h: PAGE, layers: n.to_u32(), mips: LEVELS, format: rhi.Format.RGBA8_SRGB, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST }
+        s.inks = rhi.texture(desc)
+        s.forms = rhi.texture(rhi.TextureDesc { mips: 1, format: rhi.Format.RGBA8, ..desc })
+        s.sent = n
+        for p in mut s.pages { p.dirty = true }
+        anew = true
+    }
+    for i in 0..s.pages.len() { if s.pages[i].dirty {
+        s.pages[i].dirty = false
+        let level: Vec<u8> = []
+        rhi.write_texture(s.inks, rhi.Region { w: PAGE, h: PAGE, z: i.to_u32() }, PAGE * 4, s.pages[i].ink)
+        rhi.write_texture(s.forms, rhi.Region { w: PAGE, h: PAGE, z: i.to_u32() }, PAGE * 4, s.pages[i].form)
+        for m in 1..LEVELS {
+            level = if m == 1 { halved(s.pages[i].ink, PAGE) } else { halved(level, PAGE >> m - 1) }
+            rhi.write_texture(s.inks, rhi.Region { w: PAGE >> m, h: PAGE >> m, z: i.to_u32(), mip: m }, (PAGE >> m) * 4, level)
+        }
+    } }
+    if s.fresh {
+        s.fresh = false
+        let all: Vec<f32> = Vec.with_capacity(s.pics.len() * 8)
+        for p in s.pics { for v in [p.x, p.y, p.w, p.h, p.left, p.top, p.page, 0.0f32] { all.push(v) } }
+        if s.pics.len() > s.known {
+            if s.pic_buf.id != 0 { rhi.destroy_buffer(s.pic_buf) }
+            s.known = std.num.max(s.pics.len(), s.known * 2)
+            s.pic_buf = rhi.buffer(s.known * 32, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+            anew = true
+        }
+        rhi.write_f32(s.pic_buf, 0, all)
+    }
+    if s.count.to_u64() > s.room {
+        if s.one_buf.id != 0 { rhi.destroy_buffer(s.one_buf) }
+        s.room = std.num.max(std.num.max(s.count.to_u64(), s.room * 2), 64)
+        s.one_buf = rhi.buffer(s.room * ONE * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        anew = true
+    }
+    rhi.write_f32(s.one_buf, 0, s.ones)
+    if anew {
+        for g in [s.group, s.shade] { if g.id != 0 { rhi.destroy_group(g) } }
+        s.group = rhi.group(s.layout, [rhi.Bind.buffer(0, s.pic_buf), rhi.Bind.buffer(1, s.one_buf), rhi.Bind.view(2, whole(s.inks)), rhi.Bind.view(3, whole(s.forms))])
+        s.shade = rhi.group(s.dark, [rhi.Bind.buffer(0, s.pic_buf), rhi.Bind.buffer(1, s.one_buf), rhi.Bind.view(2, whole(s.inks))])
+    }
+    s.ones.clear()
+}
+/// Nobody stands until the next `upload`.
+pub fn Standees.clear(mut s: Standees) {
+    s.ones.clear()
+    s.count = 0
+}
+/// All layers, also when there is only one.
+fn whole(t: rhi.Texture) -> rhi.View needs { rhi.Host } { rhi.view(t, rhi.ViewDesc { dim: .D2Array }) }
+/// A picture half as large. Colours count by how much is there; and light is halved, not numbers.
+fn halved(px: [u8], side: u32) -> Vec<u8> {
+    let half = side / 2
+    let out: Vec<u8> = Vec.filled((half * half * 4).to_u64(), 0u8)
+    for y in 0..half { for x in 0..half {
+        let at = ((y * 2 * side + x * 2) * 4).to_u64()
+        let four = [at, at + 4, at + (side * 4).to_u64(), at + (side * 4).to_u64() + 4]
+        let (a, to) = (0u32, ((y * half + x) * 4).to_u64())
+        for q in four { a += px[q + 3].to_u32() }
+        for k in 0..3u64 {
+            let (sum, n) = (0.0f32, 0.0f32)
+            for q in four {
+                let v = px[q + k].to_f32()
+                let w = if a > 0 { px[q + 3].to_f32() } else { 1.0 }
+                sum += v * v * w
+                n += w
+            }
+            out[to + k] = ((sum / n.max(1.0)).sqrt() + 0.5).to_u8()
+        }
+        out[to + 3] = ((a + 2) / 4).to_u8()
+    } }
+    out
+}
+/// Into a shadow view, after `Frame.begin_shadow`.
+pub fn Standees.cast(s: Standees, mut c: rhi.Cmd) {
+    if s.count == 0 { return }
+    c.pipeline(s.cast)
+    c.group(1, s.shade)
+    c.draw(6, s.count)
+}
+/// Inside the opaque pass.
+pub fn Standees.draw(s: Standees, mut c: rhi.Cmd) {
+    if s.count == 0 { return }
+    c.pipeline(s.shape)
+    gfx.twin(mut c, s.shape) { rhi.Twin { wgsl: "$PLACE$DRAW$LABEL", desc: rhi.PipelineDesc { vs: rhi.Shader {}, fs_entry: "known_fs", layouts: [s.layout], cull: .None } } }
+    c.group(1, s.group)
+    c.draw(6, s.count)
+    c.pipeline(s.lit)
+    c.draw(6, s.count)
+}

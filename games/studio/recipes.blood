@@ -1,0 +1,84 @@
+namespace studio
+
+/// `recipes FILE ASSETS`: reads the recipes that a game holds as text, each after a line `\u{1}KIND`, and says of each that has a mistake `NUMBER<tab>what is wrong`, with the words that exist.
+/// ASSETS is the folder of the game's files: what a model uses, and the art style it names, is looked for there and in `library/`. A model that is a file there comes as `model NAME`.
+/// Nothing is drawn. Which texts of a game are recipes, tools/agent/recipes.mjs decides.
+fn recipes(a: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let blocks = words()
+    let parts = read(a[1]).split("\u{1}")
+    let bad = false
+    // The first is what stands before the first mark: nothing.
+    for i in 1..parts.len() {
+        let end = parts[i].find("\n") ?? parts[i].len()
+        let text = parts[i][std.num.min(end + 1, parts[i].len())..parts[i].len()].clone()
+        let kind = parts[i][0..end].clone()
+        let why = if kind.starts_with("model") { model_fault(text, kind[5..kind.len()].trim(), a[2]) } else { fault_in(kind, text, blocks) }
+        if why.is_empty() { continue }
+        bad = true
+        // A level, a style and a model name all their faults at once, one a line: a row for each, so that each is told at its own line.
+        if kind == "level" || kind == "style" || kind.starts_with("model") {
+            for l in why.trim().split("\n") { say("${i - 1}\t$l") }
+        } else {
+            say("${i - 1}\t${why.trim().replace("\n", "; ")}")
+        }
+    }
+    if bad { 1 } else { 0 }
+}
+/// What is wrong with the recipe of a model, with all that it uses. `name` is its path from `folder`, or nothing for one that stands in the source of the game.
+fn model_fault(text: str, name: str, folder: str) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let top = home()
+    let files = model.collect(name, model.Words {}, []) { n => if n == name { model.File.of(n, text) } else { model.File { name: n.clone(), bytes: asset(top, folder, n) } } }
+    let styles = [model.File { name: n.clone(), bytes: asset(top, folder, n) } for n in model.style_files(files)]
+    let _ = try { model.build_files(name, files, "", model.choice_of(styles)?)? } catch { model.Bad { text: why } => {
+        // The game may hand such a file over itself, made in code. Then only the recipe's own lines can be read.
+        if !name.is_empty() || !why.contains("there is no file") { return why }
+        let _ = model.parse_recipe(text) catch { model.Bad { text: own } => return own }
+        return ""
+    } }
+    ""
+}
+/// What is wrong with a recipe of a kind, or nothing.
+fn fault_in(kind: str, text: str, blocks: scene.Schemas) -> str needs { std.tasks.Tasks } {
+    match kind {
+        "terrain" => {
+            let _ = terrain.Recipe.parse(text) catch { terrain.Bad { why } => return why }
+        }
+        "scene" => return scene.problems_text(scene.parse(text, blocks).problems)
+        "effect" => return vfx.parse(text).errors
+        "sound" => match mixer.Recipe.parse(text) {
+            .Ok(_) => {}
+            .Err(why) => return why
+        }
+        "material" => {
+            let _ = mat.compile(text, [], 1) catch { b => return b.text() }
+        }
+        "person" => {
+            let _ = cast.from_text("person", text, cast.Options {}) catch { cast.Bad { why } => return why }
+        }
+        "actor" => {
+            let _ = cast.recipe(text) catch { cast.Bad { why } => return why }
+        }
+        "puppet" => {
+            let _ = puppet.figure(text) catch { puppet.Bad { why } => return why }
+        }
+        "move" => {
+            let _ = anim.Recipe.parse(text) catch { anim.Bad { why } => return why }
+        }
+        // Read, not built: whether a level can be made of its rules, or a town of its pieces, shows when the game makes one.
+        "level" => {
+            let _ = gen.parse(text.replace("\r", "")) catch { gen.Bad { text: why } => return why }
+        }
+        "pieces" => {
+            let _ = pieces.Set.parse(text) catch { pieces.Bad { text: why } => return why }
+        }
+        "style" => {
+            let _ = style.parse(text) catch { style.Bad { text: why } => return why }
+        }
+        // Words, not recipes: a sound and an effect come out of any, so only what was not understood tells.
+        "sound words" => return mixer.Sfx.doubt(text)
+        "effect words" => if vfx.preset(text).is_none() { return lost(vfx.Effect.describe(text).unknown) }
+        _ => return "studio reads no recipes of the kind $kind"
+    }
+    ""
+}
+fn lost(words: Vec<str>) -> str { if words.is_empty() { "" } else { "not understood: ${std.text.join(words, ", ")}" } }

@@ -1,0 +1,89 @@
+namespace phys
+
+// How the passes of one tick are planned and shared out among threads. What a unit does stands elsewhere: contacts in `contact`, joints in `solve_joints`.
+
+@derive(Copy, Eq) enum Op { Speed, WarmJoints, Warm, Joints, Contacts, Move, LooseJoints, Loose, Bounce }
+/// A step every thread helps with: units `lo..hi`, taken `grain` at a time. The next stage starts when all are done.
+@derive(Copy) struct Stage { op: Op, lo: u32, hi: u32, grain: u32 }
+/// Looks at a counter before a helper goes home for the rest of the tick, some tenths of a millisecond. A twenty-fifth of that was too few: where the cores have two caches, the
+/// first units of a tick can take longer than that, for what they read was last written on the other side. Then most helpers left, and the first thread did the rest of the tick.
+const PATIENCE: u32 = 500000
+
+struct Work { h: f32, inv_h: f32 }
+/// Plays all passes of a tick. `edges`: where each colour of contact blocks begins.
+fn Solver.run(mut s: Solver, mut x: Cells, run: JointRun, joints: [Joint], edges: [u32], sub: u32, h: f32) needs { std.tasks.Tasks } {
+    // The plan every thread follows.
+    s.stages.clear()
+    let (bodies, blocks) = (s.slots.len().to_u32(), s.lanes.len())
+    for _i in 0..sub {
+        s.stages.push(Stage { op: .Speed, lo: 1, hi: bodies, grain: 64 })
+        plan(mut s.stages, .WarmJoints, run.start, run.units, 4)
+        plan(mut s.stages, .Warm, edges, blocks, 8)
+        plan(mut s.stages, .Joints, run.start, run.units, 4)
+        plan(mut s.stages, .Contacts, edges, blocks, 8)
+        s.stages.push(Stage { op: .Move, lo: 1, hi: bodies, grain: 64 })
+        plan(mut s.stages, .LooseJoints, run.start, run.units, 4)
+        plan(mut s.stages, .Loose, edges, blocks, 8)
+    }
+    plan(mut s.stages, .Bounce, edges, blocks, 8)
+    let work = Work { h, inv_h: 1.0 / h }
+    let hands = std.num.min(par.hands(), 1 + (blocks + run.live.len() * 2 + (s.slots.len() - 1) / 8) / 24)
+    x.next = Vec.zeroed_atomic_u32(s.stages.len() * hands)
+    x.done = Vec.zeroed_atomic_u32(s.stages.len())
+    par.crew(hands) { me => s.work_through(x, work, run, joints, me, hands) }
+}
+/// Adds one stage per colour, and one single unit for what fits no colour.
+fn plan(mut out: Vec<Stage>, op: Op, edges: [u32], total: u64, grain: u32) {
+    for k in 0..edges.len() - 1 { if edges[k + 1] > edges[k] { out.push(Stage { op, lo: edges[k], hi: edges[k + 1], grain }) } }
+    let last = edges[edges.len() - 1]
+    let n = total.to_u32()
+    if n > last { out.push(Stage { op, lo: last, hi: n, grain: n - last }) }
+}
+
+/// Takes units off each stage in turn: first the share of hand `me`, which is the same in every pass, so that its blocks and bodies are still in the memory next to
+/// its core; then what the others have not begun. A thread waits only for units another has already begun, so any number of threads will do.
+fn Solver.work_through(s: Solver, x: Cells, k: Work, run: JointRun, joints: [Joint], me: u64, hands: u64) {
+    let next = x.next.view_of()
+    let done = x.done.view_of()
+    for i in 0..s.stages.len() {
+        let g = s.stages[i]
+        let units = (g.hi - g.lo + g.grain - 1) / g.grain
+        // Each share counts in a row of its own, so that no two threads write to one line of memory.
+        let shares = std.num.min(hands, units.to_u64())
+        let did: u32 = 0
+        for z in 0..shares {
+            let one = (me + z) % shares
+            let from = (units.to_u64() * one / shares).to_u32()
+            let many = (units.to_u64() * (one + 1) / shares).to_u32() - from
+            let at = one * s.stages.len() + i
+            // Only looking leaves the line where it is.
+            while next[at].load(.Relaxed) < many {
+                let u = next[at].fetch_add(1, .Relaxed)
+                if u >= many { break }
+                let lo = g.lo + (from + u) * g.grain
+                s.unit(x, g.op, lo.to_u64(), std.num.min(lo + g.grain, g.hi).to_u64(), k, run, joints)
+                did += 1
+            }
+        }
+        if did > 0 { let _ = done[i].fetch_add(did, .AcqRel) }
+        // The others are nearly done, unless the machine took one off its core. Then helpers go home and free theirs; the first
+        // thread stays and waits.
+        let spins: u32 = 0
+        while done[i].load(.Acquire) < units {
+            if me > 0 {
+                spins += 1
+                if spins > PATIENCE { return }
+            }
+        }
+    }
+}
+fn Solver.unit(s: Solver, x: Cells, op: Op, lo: u64, hi: u64, k: Work, run: JointRun, joints: [Joint]) {
+    match op {
+        .Speed => for i in lo..hi { gain_speed(s.slots[i], x.st, k.h) }
+        .Move => for i in lo..hi { move_on(s.slots[i], x.st, k.h) }
+        .Warm => for i in lo..hi { contacts_warm(s.data[i * BLOCK..(i + 1) * BLOCK], s.lanes[i], x.st, x.imp, i * WORDS) }
+        .Contacts | .Loose => for i in lo..hi { contacts_solve(s.data[i * BLOCK..(i + 1) * BLOCK], s.lanes[i], x.st, x.imp, i * WORDS, op is .Contacts, k.inv_h) }
+        .Bounce => for i in lo..hi { contacts_bounce(s.data[i * BLOCK..(i + 1) * BLOCK], s.lanes[i], x.st, x.imp, i * WORDS) }
+        .WarmJoints | .Joints | .LooseJoints => for i in lo..hi { run.pass(i, op, joints, x.st, k.h) }
+    }
+}

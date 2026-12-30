@@ -1,0 +1,48 @@
+/// The proof of a finding: a fresh game, started for it, shows it once more.
+namespace players
+
+/// Learns what the keys do. When the game breaks meanwhile: why, and what was pressed last.
+pub fn study(l: record.Launch, name: str) -> Result<pilot.Model, (str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } {
+    let g = l.start(name) catch { pilot.Gone { why } => return .Err((why, "")) }
+    defer record.Game.end(move g)
+    let names: Vec<(str, u64)> = []
+    let r = try {
+        // A game names its keys in its first tick.
+        let _ = g.need("step 1 none")?
+        names = pilot.State.read(g.need("state")?).controls
+        pilot.learn({ q => try { g.ask(q)? } }, l.w.to_f64(), l.h.to_f64())?
+    }
+    match move r {
+        .Ok(m) => .Ok(m)
+        .Err(e) => .Err((e.why.clone(), pressed(g.pressed, names)))
+    }
+}
+/// The names of the keys that a request presses.
+fn pressed(request: str, names: [(str, u64)]) -> str {
+    let out: Vec<str> = []
+    for w in request.split(" ") {
+        if !w.starts_with("1:") { continue }
+        let code = std.num.parse_u64(w.split(":")[1]) ?? 0
+        for n in names { if n.1 == code && !out.contains(n.0) { out.push(n.0.clone()) } }
+    }
+    std.text.join(out, " and ")
+}
+/// Plays the inputs in a fresh game, and says whether they show it again.
+pub fn prove(l: record.Launch, f: tester.Finding, name: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } {
+    if f.line == tester.TRIAL { return if study(l, name) is .Err(e) { tester.crash_name(e.0) == f.seen.what } else { false } }
+    try { again(l, f, name)? } catch { pilot.Gone { why } => f.seen.fault == .Crash && tester.crash_name(why) == f.seen.what }
+}
+fn again(l: record.Launch, f: tester.Finding, name: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } fails { pilot.Gone } {
+    let g = begin(l, f.line, name)?
+    defer record.Game.end(move g)
+    tester.again({ q => try { g.ask(q)? } }, f)?
+}
+/// Plays a kept round in a fresh game. How many marks were met before the first that was not.
+pub fn retrace(l: record.Launch, t: tester.Track, name: str) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } fails { pilot.Gone } {
+    let g = begin(l, t.line, name)?
+    defer record.Game.end(move g)
+    tester.retrace({ q => try { g.ask(q)? } }, t)?
+}
+test "the key that broke a game has a name" {
+    assert pressed("step 6 none  1:8:0:0 1:44:0:0", [("map", 8), ("jump", 44), ("run", 225)]) == "map and jump" && pressed("step 6 none", [("map", 8)]).is_empty()
+}

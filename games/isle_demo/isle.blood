@@ -1,0 +1,191 @@
+/// One seed, one whole island. The order is the design: the plan, land to fit it, then each maker asks the chart for its place and claims it. Plain data, no picture.
+namespace isle_demo
+
+/// A slab of stone or wood: middle, half size, turn. Drawn and solid.
+@derive(Copy) pub struct Slab { pub pos: math.Vec3, pub half: math.Vec3, pub yaw: f32 = 0.0, pub lean: f32 = 0.0, pub wood: bool = false }
+pub fn Slab.turn(s: Slab) -> math.Quat { math.Quat.from_rotation_y(s.yaw).mul(math.Quat.from_rotation_x(s.lean)) }
+pub fn Slab.mat(s: Slab) -> math.Mat4 { math.Mat4.from_rotation_translation(s.turn(), s.pos) }
+
+pub struct Isle {
+    pub plan: Plan
+    pub map: terrain.Map
+    /// The land as one sees it. `map` has a pit where the crypt is, and `lid` lies over that.
+    pub shown: geo.Heights
+    pub lid: geo.Mesh
+    pub chart: worlds.Chart
+    pub town: town.Town
+    pub crypt: Crypt
+    pub slabs: Vec<Slab> = []
+    /// From the crypt and from the beach to the village.
+    pub roads: Vec<worlds.Road> = []
+    /// Where the hero comes ashore.
+    pub start: math.Vec3
+    pub goal: math.Vec3
+    pub village: math.Vec3
+    pub wild: foliage.Wild
+    pub woods: foliage.Scatter
+    /// What could not be had, in words.
+    pub left_out: Vec<str> = []
+    /// How many plans it took.
+    pub tries: u32 = 1
+}
+
+/// Makes the island of a seed. When a plan fails the next branch of the same seed is tried, so a game always gets one, and `left_out` says what went wrong before.
+pub fn Isle.new(root: seed.Seed, form: Option<Form>) -> Isle needs { std.tasks.Tasks } fails { worlds.Refused } { Isle.made(root, form, 12)? }
+/// The same with no more than `most` plans.
+pub fn Isle.made(root: seed.Seed, form: Option<Form>, most: u32) -> Isle needs { std.tasks.Tasks } fails { worlds.Refused } {
+    let said: Vec<str> = []
+    for k in 0..most {
+        let i = Isle.once(root.of("try", k.to_u64()), form) catch { worlds.Refused { why } => {
+            said.push("plan ${k + 1}: $why")
+            continue
+        } }
+        i.tries = k + 1
+        for w in i.left_out { said.push(w.clone()) }
+        i.left_out = said
+        return move i
+    }
+    fail worlds.Refused { why: std.text.join(said, "; ") }
+}
+/// One plan, one island, or why not.
+pub fn Isle.once(root: seed.Seed, form: Option<Form>) -> Isle needs { std.tasks.Tasks } fails { worlds.Refused } {
+    let left_out: Vec<str> = []
+    let plan = Plan.new(root, form) catch { terrain.Bad { why } => fail worlds.Refused { why } }
+    let map = terrain.build(plan.land) catch { terrain.Bad { why } => fail worlds.Refused { why } }
+    for w in map.left_out { left_out.push(w.clone()) }
+    let c = worlds.Chart.of(map, 4.0)
+
+    // The village beside the river, near where the plan has made it level.
+    let v = c.find(worlds.Wish { radius: 46.0, relief: 14.0, height: worlds.Span { lo: 2.5 }, sea: worlds.Span { lo: 14.0 }, river: worlds.Span { lo: 4.0 }, toward: .Some((plan.village.x, plan.village.z)) })?
+    c.claim("village", v.pos.x, v.pos.z, 58.0)?
+    let words = town.Recipe { name: "village", x: v.pos.x, z: v.pos.z, seed: root.of("village", 0).small(), trees: 24, ..town.Town.describe("timber village with a chapel, an inn and a smithy, 14 houses") }
+    let homes = c.town(words, map.heights)?
+    homes.terrace(mut map.heights)
+    c.look(map.heights)
+    for l in homes.check(.Some(map.heights.clone())) { left_out.push("village: $l") }
+    for l in homes.left_out { left_out.push(l.why.clone()) }
+
+    // The crypt under a slope away from it, and a ruin over that.
+    let (crypt, back, faces) = dig(root, plan, mut c, mut map.heights, mut homes)?
+    let reach = crypt.wider(RIM)
+    c.close(reach)
+    c.look(map.heights)
+
+    // The beach, a walk away from the village.
+    let b = c.find_by(worlds.Wish { radius: 7.0, relief: 3.2, height: worlds.Span { lo: 0.4, hi: 3.2 }, sea: worlds.Span { hi: 12.0 }, river: worlds.Span { lo: 14.0 }, lake: worlds.Span { lo: 12.0 }, far: [("village", 30.0), ("crypt", 30.0)], toward: .Some((plan.beach.x, plan.beach.z)) }) { p => -0.03 * (flat(p.pos, v.pos) - 170.0).abs() }?
+    c.claim("beach", b.pos.x, b.pos.z, 7.0)?
+
+    let head = crypt.gate.add(crypt.out.scale(PATH))
+    head.y = map.heights.height(head.x, head.z)
+    let desc = worlds.RoadDesc { grade: 0.3, bridge: 40.0 }
+    let up = c.road("crypt road", head, "village", desc)?
+    let down = c.road("beach road", b.pos, "village", desc)?
+    c.pave(mut map, geo.DIRT)
+    // The bed of the road took some of the ground before the gate with it.
+    crypt.porch.apply(mut map.heights)
+    let start = v3(b.pos.x, map.heights.height(b.pos.x, b.pos.z), b.pos.z)
+
+    // All that is seen is done; now the pit, and the lid over it.
+    let shown = map.heights.clone()
+    (town.Edit.Pad { x: crypt.pit.x, z: crypt.pit.z, half_x: crypt.pit.hx, half_z: crypt.pit.hz, yaw: crypt.pit.yaw, y: crypt.floor_y() - 0.5, blend: 1.6 }).apply(mut map.heights)
+    let slabs: Vec<Slab> = []
+    graves(mut slabs, shown, back, faces, crypt.hole, root.of("graves", 0).dice())
+    let roads: Vec<worlds.Road> = [up, down]
+    for r in roads { for q in r.bridges { slabs.push(deck(q)) } }
+    let lid = worlds.lid(shown, reach, [crypt.hole], 0.3)
+
+    // Plants last: they ask the chart, and nobody asks them.
+    let wild = foliage.Wild.describe("green island forest with oaks, birches and pines", foliage.Site { size: SIZE, sea: 0.0, x: v.pos.x, z: v.pos.z, reach: 160.0, seed: root.of("plants", 0).small() })
+    wild.water(shown, map.damp())
+    wild.plan.seed = root.of("plants", 1).small()
+    keep_clear(mut wild.plan, c, reach, crypt)
+    let wrong = wild.plan.problem(shown)
+    if wrong != "" { fail worlds.Refused { why: "plants: $wrong" } }
+    let woods = foliage.Scatter.new(wild.plan.clone(), shown)
+    let goal = crypt.at.transform_point3(crypt.d.goal.pos)
+    let village = v3(v.pos.x, shown.height(v.pos.x, v.pos.z), v.pos.z)
+    Isle { plan, map: move map, shown: move shown, lid: move lid, chart: move c, town: move homes, crypt: move crypt, slabs: move slabs, roads, start, goal, village, wild: move wild, woods: move woods, left_out }
+}
+/// Looks for a hill that is dry, high enough for a floor over the sea, and neither too steep nor too flat for the gate; then the next best one. Digs the crypt
+/// in and sets a ruin over it, a little uphill, on a level spot no larger than itself. Gives back where the ruin stands and which way it faces.
+fn dig(root: seed.Seed, plan: Plan, mut c: worlds.Chart, mut g: geo.Heights, mut homes: town.Town) -> (Crypt, math.Vec3, f32) fails { worlds.Refused } {
+    let wide = crypt_size(root)
+    let tried: Vec<math.Vec3> = []
+    let why = ""
+    for _k in 0..5u32 {
+        let at = c.find_by(worlds.Wish { radius: wide + 4.0, relief: 14.0, height: worlds.Span { lo: 9.0 }, water: worlds.Span { lo: 8.0 }, far: [("village", 40.0)], toward: .Some((plan.crypt.x, plan.crypt.z)) }) { p => p.relief.min(8.0) * 1.5 - (if tried.any({ t => flat(t, p.pos) < 24.0 }) { 1000.0 } else { 0.0 }) }?.pos
+        if tried.any({ t => flat(t, at) < 24.0 }) { break }
+        tried.push(at)
+        let slope = g.normal(at.x, at.z)
+        let low = v3(slope.x, 0.0, slope.z).normalize_or_zero()
+        let (back, faces) = (at.sub(low.scale(5.0)), std.f32.atan2(low.x, low.z))
+        back.y = g.height(back.x, back.z)
+        let land = geo.Heights { h: g.h.clone(), ground: [], ..g }
+        (town.Edit.Pad { x: back.x, z: back.z, half_x: 4.6, half_z: 7.2, yaw: faces, y: back.y - 0.05, blend: 6.0 }).apply(mut land)
+        let crypt = bury(root, at, mut land) catch { worlds.Refused { why: w } => {
+            why = w
+            continue
+        } }
+        c.claim("crypt", at.x, at.z, wide + 4.0)?
+        g.h = move land.h
+        homes.join(town.House { kind: "chapel", style: "stone", ruined: 0.6, seed: root.of("ruin", 0).small() % 1000 + 1, width: 8.0, depth: 13.0 }.build(), back, faces)
+        return (move crypt, back, faces)
+    }
+    fail worlds.Refused { why }
+}
+/// No tree on a road, a street, a house, the beach or a high mountain; open banks, else woods hide the river from everywhere.
+fn keep_clear(mut p: foliage.Planting, c: worlds.Chart, crypt: town.Plot, way: Crypt) {
+    for k in 0..p.rules.len() { if p.kinds[p.rules[k].species[0].species.to_u64()].trunk > 0.1 {
+        p.rules[k].patch = 110.0
+        p.rules[k].bare = 0.5
+        // A tree line: a wood on the tip of a steep mountain looks like a hat.
+        p.rules[k].height_max = 80.0
+    } }
+    for k in c.claims { if k.name != "crypt" { p.clearings.push(foliage.Clearing { x: k.x, z: k.z, radius: k.radius + 3.0 }) } }
+    p.clearings.push(foliage.Clearing { x: crypt.x, z: crypt.z, radius: crypt.hx.min(crypt.hz) * 0.8 })
+    // Nothing grows in the gate or before it, and no root hangs into a stair.
+    p.clearings.push(foliage.Clearing { x: way.hole.x, z: way.hole.z, radius: way.hole.hx.max(way.hole.hz) + 2.5 })
+    p.clearings.push(foliage.Clearing { x: way.gate.x + way.out.x * 3.0, z: way.gate.z + way.out.z * 3.0, radius: 5.0 })
+    for r in c.roads { p.paths.push(foliage.Path { points: [(q.x, q.z) for q in r.points], width: r.width + 1.6 }) }
+    for r in c.rivers { for k in 0..r.points.len() / 4 { let q = r.points[k * 4]; p.clearings.push(foliage.Clearing { x: q.x, z: q.z, radius: q.width * 0.5 + 9.0 }) } }
+}
+fn deck(b: worlds.Bridge) -> Slab {
+    let d = b.b.sub(b.a)
+    Slab { pos: b.a.add(b.b).scale(0.5).sub(v3(0.0, 0.18, 0.0)), half: v3(b.width * 0.5, 0.2, flat(b.a, b.b) * 0.5 + 1.2), yaw: std.f32.atan2(d.x, d.z), wood: true }
+}
+
+/// Stones in crooked rows on both sides of the ruin.
+fn graves(mut out: Vec<Slab>, g: geo.Heights, ruin: math.Vec3, yaw: f32, hole: town.Plot, dice: seed.Dice) {
+    let (d, q) = (dice, math.Quat.from_rotation_y(yaw))
+    for row in 0..5u32 { for side in [-1.0f32, 1.0] { for k in 0..2u32 {
+        let p = ruin.add(q.mul_vec3(v3(side * (7.0 + k.to_f32() * 2.4 + d.span(-0.4, 0.4)), 0.0, row.to_f32() * 2.9 - 6.5 + d.span(-0.5, 0.5))))
+        if d.chance(0.3) || (town.Plot { hx: hole.hx + 2.5, hz: hole.hz + 2.5, ..hole }).holds(p.x, p.z) { continue }
+        let tall = d.span(0.35, 0.6)
+        out.push(Slab { pos: v3(p.x, g.height(p.x, p.z) + tall - 0.15, p.z), half: v3(d.span(0.26, 0.38), tall, 0.08), yaw: yaw + d.span(-0.2, 0.2), lean: d.span(-0.22, 0.22) })
+    } } }
+}
+
+/// Everything about the island as one number, to compare machines with.
+pub fn Isle.hash(i: Isle) -> u64 {
+    let s = Sum {}
+    s.fs(i.map.heights.h)
+    s.fs(i.shown.h)
+    for g in i.map.heights.ground { s.u(g.to_u64()) }
+    for r in i.map.water.rivers { for p in r.points { for x in [p.x, p.y, p.z, p.width] { s.f(x) } } }
+    for q in i.town.solids { for p in [q.pos, q.half] { s.v(p) } }
+    for t in i.crypt.d.tiles { for v in t { s.u(v.to_u64()) } }
+    for q in i.slabs { for p in [q.pos, q.half] { s.v(p) } }
+    s.fs(i.lid.pos)
+    for r in i.chart.roads { for p in r.points { s.v(p) } }
+    for w in i.chart.who { s.u(w.to_u64()) }
+    for p in i.woods.plants { s.v(p.pos) }
+    s.h
+}
+@derive(Copy) struct Sum { h: u64 = 0xcbf29ce484222325 }
+@overflow(wrap) fn Sum.u(mut s: Sum, x: u64) {
+    s.h = (s.h ^ x) * 0x100000001b3
+    s.h = s.h ^ (s.h >> 29)
+}
+fn Sum.f(mut s: Sum, x: f32) { s.u(x.to_bits().to_u64()) }
+fn Sum.fs(mut s: Sum, v: [f32]) { for x in v { s.f(x) } }
+fn Sum.v(mut s: Sum, p: math.Vec3) { for x in [p.x, p.y, p.z] { s.f(x) } }

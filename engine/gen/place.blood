@@ -1,0 +1,123 @@
+/// Things in cells: what stands where, how far from what.
+namespace gen
+
+/// The cells that a line `in=` means: rooms by role or name, and kinds by name.
+fn Maker.inside(m: Maker, into: Vec<str>) -> Vec<bool> {
+    let l: view Level = m.lv
+    let out: Vec<bool> = Vec.filled(l.cells.len(), into.is_empty())
+    if into.is_empty() { return out }
+    for q in l.rooms { if into.contains(q.role) || into.contains(q.name) { for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { if l.has(x, y) { out[(y * l.w + x).to_u64()] = true } } } } }
+    for k in m.r.kinds { if into.contains(k.name) { for i in 0..out.len() { if l.cells[i] == k.letter { out[i] = true } } } }
+    out
+}
+fn Maker.put_spot(mut m: Maker, role: str, name: str, x: i32, y: i32) {
+    let room = m.lv.room_at(x, y)
+    let id: str = if room >= 0 {
+        // Rooms of one role are counted, so that the name stays when another room changes.
+        let n: u32 = 0
+        for i in 0..=room.to_u64() { if m.lv.rooms[i].role == m.lv.rooms[room.to_u64()].role { n += 1 } }
+        "${m.lv.rooms[room.to_u64()].role}/$n/$name"
+    } else { name.clone() }
+    let same: u32 = 1
+    for s in m.lv.spots { if s.id == id || s.id.starts_with("$id/") { same += 1 } }
+    if same > 1 { id = "$id/$same" }
+    m.lv.spots.push(Spot { id: id.clone(), role: role.clone(), name: name.clone(), x, y, room, seed: m.root.of(id, 0) })
+}
+/// A slice of a line `place`: first the distances, then the cells that would do, then a choice of them. True while there is more.
+fn Maker.place(mut m: Maker, p: Place) -> bool {
+    if m.measure(p.tests) { return true }
+    let d = m.s.of("place", p.line.to_u64()).dice()
+    if !d.chance(p.chance.to_f32() / 65536.0) { return false }
+    let want = p.count.draw(mut d)
+    if m.slice == 0 {
+        // One thing alone in the first or the last room is what stands at the start or the goal.
+        if p.into.len() == 1 && p.on.is_empty() && p.count.hi == 1 && p.tests.is_empty() && want > 0 {
+            for n in m.plan.nodes {
+                if n.role != p.into[0] && n.name != p.into[0] || !(n.role == "start" || n.role == "goal" && p.role != "foe") || m.lv.spots.any({ s => (s.x, s.y) == n.at }) { continue }
+                m.put_spot(p.role, p.name, n.at.0, n.at.1)
+                return false
+            }
+        }
+        m.spots = m.would_do(p)
+        m.slice = 1
+        return true
+    }
+    let (l, spots): (view Level, Vec<(i32, i32)>) = (m.lv, m.spots.clone())
+    if p.on == "jump_arc" && want > 0 {
+        // A trail along all of the way, not a handful at one jump.
+        let n = spots.len()
+        spots = [spots[(i * n / want.to_u64() + n * d.below(1000).to_u64() / 1000 / want.to_u64()) % n] for i in 0..(if n == 0 { 0 } else { want.to_u64() })]
+        let rest = m.spots.clone()
+        d.shuffle(mut rest)
+        for c in rest { spots.push(c) }
+    } else { d.shuffle(mut spots) }
+    // Every thing that stands shuts the cells round it for the next ones of its line.
+    let shut: Vec<bool> = Vec.filled(l.cells.len(), false)
+    for s in l.spots { if l.has(s.x, s.y) { shut[(s.y * l.w + s.x).to_u64()] = true } }
+    let narrow = if p.role == "foe" && !m.r.side { l.narrows() } else { [] }
+    let mine: Vec<(i32, i32)> = []
+    // A foe in a pass one cell wide would have to be beaten: it stands there only when no other cell is left.
+    for tight in [false, true] {
+        for c in spots {
+            if mine.len() >= want.to_u64() { break }
+            let k = (c.1 * l.w + c.0).to_u64()
+            if shut[k] || !tight && !narrow.is_empty() && narrow[k] { continue }
+            mine.push(c)
+            for y in std.num.max(c.1 - p.apart + 1, 0)..std.num.min(c.1 + p.apart, l.h) { for x in std.num.max(c.0 - p.apart + 1, 0)..std.num.min(c.0 + p.apart, l.w) { shut[(y * l.w + x).to_u64()] = true } }
+            shut[k] = true
+        }
+    }
+    for c in mine { m.put_spot(p.role, p.name, c.0, c.1) }
+    // Without its room there is nothing to miss: `chance=` or `if=` left that out, or its own line has said so.
+    let there = p.into.is_empty() || m.lv.rooms.any { q => p.into.contains(q.role) || p.into.contains(q.name) }
+    if there && mine.len() < p.count.lo.to_u64() { m.lacks(p.line, "place ${p.name}: only ${mine.len()} of $want found a place; ask for fewer${if p.apart > 1 { ", for apart=${std.num.max(p.apart / 2, 1)}" } else { "" }}${if p.tests.is_empty() { "" } else { ", or for less with near=, away= and from=" }}") }
+    m.slice = 0
+    false
+}
+/// All cells where a thing of a line may stand.
+fn Maker.would_do(m: Maker, p: Place) -> Vec<(i32, i32)> {
+    let (l, inside, spots): (view Level, Vec<bool>, Vec<(i32, i32)>) = (m.lv, m.inside(p.into), [])
+    let feet: Vec<i32> = if l.side { Vec.filled(l.cells.len(), 0i32) } else { l.steps([l.start]) }
+    if p.on == "jump_arc" { return [c for c in m.arcs if inside[(c.1 * l.w + c.0).to_u64()] && m.passes(p.tests, (c.1 * l.w + c.0).to_u64())] }
+    let mark: u8 = if p.on.len() == 1 && m.r.kind(p.on.byte(0)) is .None { p.on.byte(0) } else { 0 }
+    if mark != 0 { for q in m.marks { let k = (q.y * l.w + q.x).to_u64(); if q.letter == mark && inside[k] && m.passes(p.tests, k) && feet[k] >= 0 { spots.push((q.x, q.y)) } }; return spots }
+    let letter: u8 = if p.on.len() == 1 { p.on.byte(0) } else { 0 }
+    // From the side `ground` means on it, even where a kind has that name.
+    for k in m.r.kinds { if k.name == p.on && !(l.side && p.on == "ground") { letter = k.letter } }
+    if l.side {
+        // On the ground, with level ground round it when asked; a foe where one can jump over it.
+        for y in 1..l.h - 1 {
+            let run: Vec<i32> = []
+            for x in 0..=l.w {
+                if x < l.w && l.open(x, y) && l.means(l.at(x, y + 1)) & (SOLID | TOP) != 0 { run.push(x); continue }
+                if run.len() >= std.num.max(p.flat, 1).to_u64() { for i in run {
+                    let k = (y * l.w + i).to_u64()
+                    if !inside[k] || letter != 0 && l.at(i, y) != letter || !m.passes(p.tests, k) || (i, y) == l.start || (i, y) == l.goal { continue }
+                    if p.role == "foe" && (l.means(l.at(i, y - 1)) | l.means(l.at(i, y - 2))) & SOLID != 0 { continue }
+                    spots.push((i, y))
+                } }
+                run.clear()
+            }
+        }
+        return spots
+    }
+    let (wall, foe, wide) = (p.on == "wall", p.role == "foe" && m.g.closed, l.w.to_u64())
+    for k in 0..l.cells.len() {
+        let c = l.cells[k]
+        if wall {
+            // In a wall above a cell where one can stand.
+            if k + wide >= l.cells.len() || l.means(c) & SOLID == 0 || feet[k + wide] < 0 || !inside[k + wide] || l.means(l.cells[k + wide]) & DOOR != 0 { continue }
+        } else if feet[k] < 0 || !inside[k] || letter != 0 && c != letter || foe && m.g.way[k] || l.means(c) & DOOR != 0 { continue }
+        let at = (k.to_i32() % l.w, k.to_i32() / l.w)
+        if m.passes(p.tests, k) && (wall || at != l.start && at != l.goal) { spots.push(at) }
+    }
+    spots
+}
+/// Keys that no line places lie in the middle of the room that their lock names.
+fn Maker.keys(mut m: Maker) {
+    for q in m.r.plan.clone() {
+        if !(q.what is .Lock) || q.key.is_empty() || !m.lv.when(q.when) || m.lv.spots.any({ s => s.name == q.key }) || !m.lv.doors.any({ d => d.key == q.key }) { continue }
+        let taken: Vec<(i32, i32)> = [(s.x, s.y) for s in m.lv.spots]
+        for n in m.plan.nodes.clone() { if n.role == q.behind || n.name == q.behind { if !taken.contains(n.at) { m.put_spot("item", q.key, n.at.0, n.at.1) } else { m.put_spot("item", q.key, n.at.0 + 1, n.at.1) }; break } }
+    }
+}

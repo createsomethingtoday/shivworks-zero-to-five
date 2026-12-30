@@ -1,0 +1,42 @@
+namespace seed
+
+/// Chance as a row of numbers that a seed decides (SplitMix64). Part of the game's state where it lives on: save `s`.
+@derive(Copy, Eq) pub struct Dice { pub s: u64 }
+/// 64 random bits.
+@overflow(wrap) pub fn Dice.bits(mut d: Dice) -> u64 {
+    d.s += 0x9E3779B97F4A7C15u64
+    stir(d.s)
+}
+/// A whole number from 0 up to but not including `n`; 0 when `n` is 0.
+pub fn Dice.below(mut d: Dice, n: u32) -> u32 { (((d.bits() >> 32) * n.to_u64()) >> 32).to_u32() }
+/// A place in a list of `len`: 0 up to but not including it; 0 when it is empty. For lists below 4 billion.
+pub fn Dice.index(mut d: Dice, len: u64) -> u64 { ((d.bits() >> 32) * len) >> 32 }
+/// A whole number from `a` to `b`, both of them included, in either order.
+pub fn Dice.between(mut d: Dice, a: i32, b: i32) -> i32 {
+    let lo = std.num.min(a, b)
+    let n = (std.num.max(a, b).to_i64() - lo.to_i64() + 1).to_u64()
+    (lo.to_i64() + (((d.bits() >> 32) * n) >> 32).to_i64()).to_i32()
+}
+/// Yes in a share `p` of all cases: never at 0, always at 1. Steps of 1/65536, compared as whole numbers.
+pub fn Dice.chance(mut d: Dice, p: f32) -> bool { d.below(65536) < (p.clamp(0.0, 1.0) * 65536.0 + 0.5).to_u32() }
+/// An index into `weights`, likelier where the weight is larger, never where it is 0. 0 when all of them are 0.
+pub fn Dice.pick(mut d: Dice, weights: [u32]) -> u64 {
+    let all: u64 = 0
+    for w in weights { all += w.to_u64() }
+    let x = d.bits() % std.num.max(all, 1)
+    for k in 0..weights.len() {
+        let w = weights[k].to_u64()
+        if x < w { return k }
+        x -= w
+    }
+    0
+}
+/// Puts a list into a new order, each as likely as any other.
+pub fn Dice.shuffle<T>(mut d: Dice, mut list: Vec<T>) {
+    let n = list.len()
+    for k in 0..n { list.swap(k, k + d.index(n - k)) }
+}
+/// 0 up to but not including 1, in steps of 1/16777216. For looks; what decides something is better a whole number.
+pub fn Dice.unit(mut d: Dice) -> f32 { (d.bits() >> 40).to_f32() / 16777216.0 }
+/// `lo` up to `hi`.
+pub fn Dice.span(mut d: Dice, lo: f32, hi: f32) -> f32 { lo + (hi - lo) * d.unit() }

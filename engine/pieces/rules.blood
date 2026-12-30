@@ -1,0 +1,81 @@
+/// The set turned into masks once: which tiles may meet which, and which answer to what the plan asks for.
+namespace pieces
+
+/// One bit for each tile of a set.
+@derive(Copy, Eq) pub struct Mask { a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0 }
+pub fn Mask.has(m: Mask, i: u64) -> bool { ((if i < 128 { if i < 64 { m.a } else { m.b } } else if i < 192 { m.c } else { m.d }) >> (i % 64)) & 1 == 1 }
+pub fn Mask.with(m: Mask, i: u64) -> Mask {
+    let x = 1u64 << (i % 64)
+    if i < 64 { Mask { a: m.a | x, ..m } } else if i < 128 { Mask { b: m.b | x, ..m } } else if i < 192 { Mask { c: m.c | x, ..m } } else { Mask { d: m.d | x, ..m } }
+}
+pub fn Mask.both(m: Mask, o: Mask) -> Mask { Mask { a: m.a & o.a, b: m.b & o.b, c: m.c & o.c, d: m.d & o.d } }
+pub fn Mask.join(m: Mask, o: Mask) -> Mask { Mask { a: m.a | o.a, b: m.b | o.b, c: m.c | o.c, d: m.d | o.d } }
+pub fn Mask.but(m: Mask, o: Mask) -> Mask { Mask { a: m.a & (o.a ^ std.u64.MAX), b: m.b & (o.b ^ std.u64.MAX), c: m.c & (o.c ^ std.u64.MAX), d: m.d & (o.d ^ std.u64.MAX) } }
+pub fn Mask.meets(m: Mask, o: Mask) -> bool { (m.a & o.a) | (m.b & o.b) | (m.c & o.c) | (m.d & o.d) != 0 }
+pub fn Mask.empty(m: Mask) -> bool { m.a | m.b | m.c | m.d == 0 }
+pub fn Mask.count(m: Mask) -> u32 { (m.a.popcount() + m.b.popcount() + m.c.popcount() + m.d.popcount()).to_u32() }
+/// The tiles of a mask, lowest first.
+pub fn Mask.list(m: Mask) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (k, w) in [(0u32, m.a), (64u32, m.b), (128u32, m.c), (192u32, m.d)] {
+        let x = w
+        while x != 0 {
+            out.push((k + ((x ^ (x - 1)) >> 1).popcount().to_u32()).to_u8())
+            x = x & (x - 1)
+        }
+    }
+    out
+}
+pub struct Rules {
+    /// [side * words + word]: tiles that show the word there, and tiles whose side there may meet it.
+    pub has: Vec<Mask> = []
+    pub meets: Vec<Mask> = []
+    /// For each tile: what may lie on it, and what it may lie on.
+    pub over: Vec<Mask> = []
+    pub under: Vec<Mask> = []
+    /// Tiles that may stand in storey 0.
+    pub low: Mask = Mask {}
+    /// Tiles with nothing on them, and the upper storeys of tall pieces.
+    pub bare: Mask = Mask {}
+    pub upper: Mask = Mask {}
+    /// [role * 81 + pattern]: the lowest storeys of the pieces for a role whose sides are open, shut or joined in this way.
+    pub fit: Vec<Mask> = []
+    /// For each kin: its own tiles and those without one.
+    pub kin: Vec<Mask> = []
+    /// For each word of the picks: tiles that must not be there without it.
+    pub cond: Vec<Mask> = []
+}
+fn kind_number(k: Kind) -> u64 { match k { .Shut => 0, .Open => 1, .Joins => 2 } }
+/// Four kinds as one number, side 0 first.
+pub fn pattern(k: [Kind; 4]) -> u64 { kind_number(k[0]) + kind_number(k[1]) * 3 + kind_number(k[2]) * 9 + kind_number(k[3]) * 27 }
+fn Rules.new(s: Set) -> Rules {
+    let (n, words) = (s.tiles.len(), s.sides.len())
+    let r = Rules { has: Vec.filled(4 * words, Mask {}), meets: Vec.filled(4 * words, Mask {}), over: Vec.filled(n, Mask {}), under: Vec.filled(n, Mask {}), fit: Vec.filled(ROLES.len() * 81, Mask {}), kin: Vec.filled(s.kins.len(), Mask {}) }
+    for p in s.picks { for _w in p.words { r.cond.push(Mask {}) } }
+    let fits: Vec<bool> = [s.meet((i / words).to_u8(), (i % words).to_u8()) for i in 0..words * words]
+    for i in 0..n {
+        let t = s.tiles[i]
+        for k in 0..4u64 {
+            let w = t.sides[k].to_u64()
+            r.has[k * words + w] = r.has[k * words + w].with(i)
+            for o in 0..words { if fits[o * words + w] { r.meets[k * words + o] = r.meets[k * words + o].with(i) } }
+        }
+        for j in 0..n { if s.stands(i, j) {
+            r.over[i] = r.over[i].with(j)
+            r.under[j] = r.under[j].with(i)
+        } }
+        if (t.on >> GROUND.to_u32()) & 1 == 1 { r.low = r.low.with(i) }
+        if t.top == AIR { r.bare = r.bare.with(i) }
+        if t.storey > 0 { r.upper = r.upper.with(i) }
+        let own: u8 = if i == 0 { 0 } else { s.pieces[t.piece.to_u64()].kin }
+        for k in 0..s.kins.len() { if own == 0 || own.to_u64() == k { r.kin[k] = r.kin[k].with(i) } }
+        if i == 0 { continue }
+        let p = s.pieces[t.piece.to_u64()]
+        if p.cond >= 0 { r.cond[p.cond.to_u64()] = r.cond[p.cond.to_u64()].with(i) }
+        if t.storey == 0 {
+            let at = p.role.to_u64() * 81 + pattern([s.sides[t.sides[0].to_u64()].kind, s.sides[t.sides[1].to_u64()].kind, s.sides[t.sides[2].to_u64()].kind, s.sides[t.sides[3].to_u64()].kind])
+            r.fit[at] = r.fit[at].with(i)
+        }
+    }
+    r
+}

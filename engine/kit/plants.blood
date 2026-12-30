@@ -1,0 +1,323 @@
+/// The `plants` blocks of a scene: trees, bushes and flowers of `foliage`, planted by rule where the ground is free.
+namespace kit
+
+/// What grows in a scene, in one forest: many kinds cost the graphics card little more than one.
+pub struct Grove {
+    pub forest: foliage.Forest
+    pub scatter: foliage.Scatter
+    /// The kinds it was grown from. Growing is the slow part, so planting anew keeps them.
+    key: str
+    /// The top of its highest ground, the middle of the land and metres from there to its farthest corner.
+    top: f32 = 0.0
+    middle: math.Vec3 = math.Vec3.ZERO
+    wide: f32 = 0.0
+}
+/// Kinds and rules of all `plants` blocks of a scene, before anything grows.
+struct Sowing {
+    recipes: Vec<foliage.Recipe> = []
+    plan: foliage.Planting = foliage.Planting { kinds: [], rules: [] }
+    /// Whether the trunks of each rule stop people and things.
+    solid: Vec<bool> = []
+    key: str = ""
+    wrong: Vec<str> = []
+}
+/// Metres between somebody who starts here, or a thing that physics carries, and the nearest plant.
+const ELBOW: f32 = 2.2
+/// Trunks thinner than this many metres in radius bend instead of stopping anybody.
+const TWIG: f32 = 0.045
+
+/// `oak 2, birch, fern 0.5` as names with their shares.
+fn kinds_in(text: str) -> Vec<(str, f32)> {
+    let out: Vec<(str, f32)> = []
+    for part in text.split(",") {
+        let w = [x.clone() for x in part.trim().split(" ") if !x.is_empty()]
+        if w.is_empty() { continue }
+        let n = if w.len() > 1 { (std.num.parse_f64(w[1]) catch { std.Malformed => -1.0 }).to_f32() } else { 1.0 }
+        out.push((w[0].clone(), if w.len() > 2 { -1.0 } else { n }))
+    }
+    out
+}
+fn season_of(word: view str) -> foliage.Season { match word { "spring" => .Spring, "autumn" => .Autumn, "winter" => .Winter, _ => .Summer } }
+
+/// The season of plants that name none: that of the look which the scene, or else the game, puts on.
+fn season_in(f: scene.Flat, games: str) -> str {
+    let look = games.clone()
+    for i in f.items { if i.block("sky") is .Some(b) { if b.has("look") && b.raw("look") != "none" { look = b.raw("look").to_owned() } } }
+    match look { "autumn" => "autumn", "winter" | "snowfall" => "winter", "spring" => "spring", _ => "summer" }
+}
+
+/// Everything that the scene wants planted, on ground `size` metres wide. `apart`: a word for each kind that was made, so that two blocks share it.
+fn sowing(f: scene.Flat, s: scene.Schemas, size: f32, trails: [Trail], usual: view str = "summer") -> Sowing {
+    let (o, apart): (Sowing, Vec<str>) = (Sowing {}, [])
+    let seed: u32 = 1
+    for i in f.items { for b in i.blocks {
+        if b.word != "plants" { continue }
+        let at = i.pos()
+        let (whole, reach) = (i.block("terrain").is_some(), s.num(b, "reach"))
+        let round: Vec<foliage.Clearing> = if whole { [] } else { [foliage.Clearing { x: at.x, z: at.z, radius: reach }] }
+        let (tall, thick) = (s.num(b, "size"), s.num(b, "thick"))
+        seed = seed * 31 % 1000003 + s.num(b, "seed").to_u32()
+        if s.num(b, "clear") > 0.0 { o.plan.clearings.push(foliage.Clearing { x: at.x, z: at.z, radius: s.num(b, "clear") }) }
+        let (kinds, say) = (kinds_in(b.raw("kinds")), b.raw("say"))
+        if kinds.is_empty() && say.trim().is_empty() { o.wrong.push("${i.name}: plants need kinds or say: plants kinds=\"oak 2, birch, fern\"") }
+        let shares: Vec<foliage.Share> = []
+        let named = s.value(b, "season")
+        let when: view str = if b.has("season") { named } else { usual }
+        for q in kinds {
+            let .Some(r) = foliage.preset(q.0) else {
+                o.wrong.push("${i.name}: no plant is called ${q.0}; there are ${std.text.join([p.clone() for p in foliage.PRESETS], ", ")}")
+                continue
+            }
+            if q.1 <= 0.0 {
+                o.wrong.push("${i.name}: after ${q.0} comes how often it stands there, such as ${q.0} 2")
+                continue
+            }
+            // A few of its kind that differ, for what is large enough to tell apart.
+            let more: u32 = if r.height > 2.5 { 2 } else { 1 }
+            for n in 0..more {
+                let name = "${q.0} $when $n"
+                let one: u32 = NONE
+                for k in 0..apart.len() { if apart[k] == name { one = k.to_u32() } }
+                if one == NONE {
+                    if o.recipes.len() >= 32 {
+                        o.wrong.push("${i.name}: a scene has room for 32 kinds of plants, and ${q.0} comes after them")
+                        continue
+                    }
+                    one = o.recipes.len().to_u32()
+                    apart.push(name)
+                    o.recipes.push(r.in_season(season_of(when)).sibling(n))
+                }
+                shares.push(foliage.Share { species: one, weight: q.1 / more.to_f32() })
+            }
+        }
+        let rules: Vec<foliage.Rule> = []
+        if !shares.is_empty() {
+            let wide = s.num(b, "spacing")
+            let bank = s.value(b, "shore") == "yes"
+            rules.push(foliage.Rule {
+                species: shares, spacing: wide, density: thick, slope_max: s.num(b, "slope") * std.f32.PI / 180.0, patch: (wide * 6.0).clamp(8.0, 200.0), bare: s.num(b, "bare")
+                scale_min: tall * 0.75, scale_max: tall * 1.25, clear: (wide * 0.35).clamp(0.2, 3.0), verge: (wide * 0.2).clamp(0.2, 1.2), damp_min: if bank { 0.55 } else { -1.0 }, damp_max: if bank { 1.13 } else { 0.93 }, only: round.clone()
+            })
+        }
+        if !say.trim().is_empty() {
+            let w = foliage.Wild.describe(say, foliage.Site { size, x: at.x, z: at.z, reach: if whole { size * 0.71 } else { reach }, seed: 1 })
+            if w.plan.rules.is_empty() { o.wrong.push("${i.name}: nothing grows on \"$say\"") }
+            let (first, before) = (o.recipes.len().to_u32(), (o.plan.rules.len() + rules.len()).to_i32())
+            if first.to_u64() + w.recipes.len() > 32 || before.to_u64() + w.plan.rules.len() > 15 { o.wrong.push("${i.name}: \"$say\" brings more than a scene has room for (32 kinds, 15 rules): use fewer plants blocks") } else {
+                for n in 0..w.recipes.len() {
+                    apart.push("${i.name} $say $n")
+                    o.recipes.push(w.recipes[n].clone())
+                }
+                for r in w.plan.rules {
+                    let q = r.clone()
+                    for x in mut q.species { x.species += first }
+                    if q.near >= 0 { q.near += before }
+                    q.density *= thick
+                    q.scale_min = (q.scale_min * tall).max(0.1)
+                    q.scale_max = (q.scale_max * tall).min(2.5)
+                    if !whole { q.only = round.clone() }
+                    rules.push(move q)
+                }
+            }
+        }
+        for r in rules {
+            if o.plan.rules.len() >= 15 {
+                o.wrong.push("${i.name}: a scene has room for 15 rules of planting, and this one comes after them")
+                break
+            }
+            o.plan.rules.push(r.clone())
+            o.solid.push(s.value(b, "solid") == "yes")
+        }
+    } }
+    o.key = std.text.join(apart, ", ")
+    o.plan.seed = seed
+    o.plan.kinds = [r.kind() for r in o.recipes]
+    for t in trails { o.plan.paths.push(foliage.Path { points: [(t.a.x, t.a.z), (t.b.x, t.b.z)], width: t.width }) }
+    // Whoever starts here, and what physics carries away, stands free: later it may be anywhere, and an edit must not plant a wood round it.
+    for i in f.items { if i.block("spawn").is_some() || i.block("npc").is_some() || i.block("vehicle").is_some() || i.block("body").is_some() { o.plan.clearings.push(foliage.Clearing { x: i.pos().x, z: i.pos().z, radius: ELBOW }) } }
+    o
+}
+/// How damp the ground is at each sample: 1 at the water's edge, above it standing water, 0 a few metres off.
+fn damp_of(g: geo.Heights, basins: [Basin]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(g.h.len(), 0.0f32)
+    for b in basins { for j in 0..g.n { for i in 0..g.n {
+        let (x, z) = ((g.origin_x + i.to_f32() * g.cell - b.at.x).abs() - b.half.x, (g.origin_z + j.to_f32() * g.cell - b.at.z).abs() - b.half.y)
+        let off = x.max(0.0).hypot(z.max(0.0))
+        if off > 6.0 { continue }
+        let k = (j * g.n + i).to_u64()
+        let up = g.h[k] - b.at.y
+        out[k] = out[k].max(if up < 0.0 && off == 0.0 { 1.0 - up * 0.5 } else { (1.0 - up.abs() / 1.6).min(1.0 - off / 6.0) })
+    } } }
+    out
+}
+/// Whether something that stays where it is touches a round post from `low` to `high` metres above `at`, `r` thick; a ball where that is less than its width.
+fn Level.takes_room(l: Level, at: math.Vec3, low: f32, high: f32, r: f32) -> bool {
+    let half = ((high - low) * 0.5 - r).max(0.01)
+    let post = phys.Convex { core: phys.Core.Capsule, h: math.Vec3.new(0.0, half, 0.0), r }
+    !l.world.overlap(post, at.add(math.Vec3.new(0.0, (low + high) * 0.5, 0.0)), math.Quat.IDENTITY, phys.Filter { movers: false, skip: l.ground_body }).is_empty()
+}
+/// Whether something stands where this plant would: in the way of its stem, or of the crown of a tree.
+fn Level.in_the_way(l: Level, p: foliage.Plant.Spot, k: foliage.Kind) -> bool {
+    let (high, r) = (k.height * p.scale, (k.trunk * p.scale + 0.12).clamp(0.12, 1.5))
+    if l.takes_room(p.pos, 0.05, (high * 0.5).clamp(r * 2.0 + 0.1, 3.0), r) { return true }
+    // Not under a roof either: a room is empty, and what stands in it would look out at the windows.
+    if l.world.ray(p.pos.add(math.Vec3.new(0.0, 0.3, 0.0)), math.Vec3.Y, 30.0, phys.Filter { movers: false, skip: l.ground_body }).is_some() { return true }
+    // Boughs that brush a wall look right, those that come in at the window do not.
+    high > 2.5 && l.takes_room(p.pos, high * 0.3, high * 0.9, (k.reach * p.scale * 0.6).clamp(0.2, high * 0.28))
+}
+/// Plants what the scene's `plants` blocks say, once everything else stands; true when walls to walk round came or went.
+fn Level.plant(mut l: Level, mut k: Kit, f: scene.Flat, moved: bool) -> bool needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let key = ""
+    for i in f.items { for b in i.blocks { if b.word == "plants" {
+        for x in b.args { key.push("${x.key}=${x.value} ") }
+        key.push("${scene.vec3_text(i.pos())} ${i.block("terrain").is_some()};")
+    } } }
+    let usual = season_in(f, k.desc.look)
+    if !key.is_empty() { key.push(usual) }
+    if key == l.plants_key && (!moved || key.is_empty() && k.woods.is_empty()) { return false }
+    l.plants_key = key.clone()
+    let had = !l.trunks.is_empty()
+    for b in l.trunks { l.world.remove(b) }
+    l.trunks.clear()
+    if l.grove_shape != NONE { l.places.show_shape(l.grove_shape, false) }
+    l.grove_shape = NONE
+    if had { l.world.refresh() }
+    let ground = l.ground.clone()
+    let .Some(g) = ground else {
+        if !key.is_empty() { app.mistake("level: plants need a ground: put a terrain block into the scene") }
+        k.woods.clear()
+        return had
+    }
+    if key.is_empty() {
+        k.woods.clear()
+        return had
+    }
+    let t0 = plat.Plat.now_ms()
+    let q = sowing(f, l.schemas, l.land.size, l.ways, usual)
+    for w in q.wrong { app.log("level: $w") }
+    if q.plan.rules.is_empty() {
+        k.woods.clear()
+        return had
+    }
+    q.plan.damp = damp_of(g, l.wets)
+    let wrong = q.plan.problem(g)
+    if !wrong.is_empty() {
+        app.mistake("level: plants: $wrong")
+        k.woods.clear()
+        return had
+    }
+    let s = foliage.Scatter.new(q.plan.clone(), g)
+    let off = [p.id for p in s.plants if l.in_the_way(p, q.plan.kinds[p.species.to_u64()])]
+    for id in off { let _ = s.remove(id) }
+    if k.woods.is_empty() || k.woods[0].key != q.key { k.woods = [Grove { forest: foliage.Forest.new(k.frame, q.recipes, foliage.ForestDesc { spare: 64 }), scatter: move s, key: q.key.clone() }] } else { k.woods[0].scatter = move s }
+    let w = std.mem.take(mut k.woods)
+    w[0].forest.place(mut w[0].scatter)
+    let high = -std.f32.INFINITY
+    for h in g.h { high = high.max(h) }
+    w[0].top = high + w[0].forest.tallest()
+    w[0].wide = l.land.size * 0.71
+    w[0].middle = l.land.at
+    // Trunks stop people, cars and whoever finds a way.
+    let posts = geo.Mesh { name: "trunks" }
+    for p in w[0].scatter.plants {
+        let d = q.plan.kinds[p.species.to_u64()]
+        let r = d.trunk * p.scale
+        if p.scale <= 0.0 || r < TWIG || p.id >> 28 >= q.solid.len().to_u32() || !q.solid[(p.id >> 28).to_u64()] { continue }
+        // Rounded, so that hundreds of trees share a few shapes.
+        let (wide, tall) = ((r * 25.0).ceil() / 25.0, (d.height * p.scale * 0.8).clamp(1.0, 12.0).round())
+        l.trunks.push(l.world.add(phys.BodyDesc { shape: l.world.capsule(wide, tall.max(wide * 2.0 + 0.1)), kind: .Static, pos: p.pos.add(math.Vec3.new(0.0, tall * 0.5, 0.0)) }))
+        let b = geo.box(math.Vec3.new(wide * 1.8, 2.4, wide * 1.8))
+        for v in 0..b.vertex_count() {
+            b.pos[v * 3] += p.pos.x
+            b.pos[v * 3 + 1] += p.pos.y + 0.9
+            b.pos[v * 3 + 2] += p.pos.z
+        }
+        posts = fused(move posts, b)
+    }
+    if !posts.idx.is_empty() {
+        l.grove_shape = l.places.add(posts, math.Mat4.IDENTITY)
+        l.world.refresh()
+    }
+    app.log("level: ${w[0].scatter.plants.len()} plants of ${q.recipes.len()} kinds, ${l.trunks.len()} trunks, ${off.len()} places taken, ${plat.Plat.now_ms() - t0} ms")
+    k.woods = move w
+    had || !l.trunks.is_empty()
+}
+/// The plants of a `Level` in the shadow view `v`: for games that open their shadow passes themselves, beside `k.cast`.
+pub fn Kit.cast_plants(k: Kit, mut c: rhi.Cmd, v: u32) { if held.woods() { for w in k.woods { if v < gfx.CASCADES { w.forest.cast(mut c, v) } } } }
+/// Chooses what is drawn of them in this view, before its shadows.
+fn Kit.cull_plants(mut k: Kit, mut c: rhi.Cmd) needs { rhi.Host } {
+    let (fine, shade) = (k.quality.pick([0.8, 0.8, 0.8, 1.1]), k.quality.pick([0.4, 0.6, 1.0, 1.0]))
+    for w in mut k.woods {
+        w.forest.refine(fine, shade)
+        w.forest.compute(k.frame, mut c)
+    }
+}
+
+fn planted(text: str) -> (scene.Flat, scene.Schemas) {
+    let s = schemas()
+    let d = scene.parse(text, s)
+    (d.flatten(s), s)
+}
+test "plants of a scene: kinds are shared, a circle stays a circle, and what is wrong is said" {
+    let (f, s) = planted("""
+entity ground
+  terrain size=80
+  plants kinds="oak 2, birch" spacing=6
+entity grove at=10,0,10
+  plants kinds="oak, fern 3, tulip, reeds x" reach=8
+entity start at=0,0,0
+  spawn
+""")
+    let q = sowing(f, s, 80.0, [Trail { a: math.Vec3.new(-40.0, 0.0, 0.0), b: math.Vec3.new(40.0, 0.0, 0.0), width: 3.0 }])
+    assert q.recipes.len() == 5 && q.plan.rules.len() == 2 && q.plan.rules[0].only.is_empty() && q.plan.rules[1].only[0].radius == 8.0
+    assert q.plan.rules[1].species[0].species == q.plan.rules[0].species[0].species
+    assert q.wrong.len() == 2 && q.wrong[0].contains("tulip") && q.wrong[0].contains("oak") && q.wrong[1].contains("reeds 2")
+    let g = Land { on: true, size: 80.0 }.map()
+    q.plan.damp = damp_of(g, [Basin { at: math.Vec3.new(-20.0, 0.0, -20.0), half: math.Vec2.new(6.0, 6.0), depth: 1.0 }])
+    provide { std.tasks.PoolTasks } {
+        let w = foliage.Scatter.new(q.plan.clone(), g)
+        assert w.plants.len() > 60
+        let ferns: u64 = 0
+        for p in w.plants {
+            assert p.pos.z.abs() > 1.5 && p.pos.x.hypot(p.pos.z) > ELBOW - 0.01
+            if p.id >> 28 == 1 {
+                ferns += 1
+                assert (p.pos.x - 10.0).hypot(p.pos.z - 10.0) <= 8.01
+            }
+        }
+        assert ferns > 2
+    }
+}
+test "plants have the season of the look, unless they name one" {
+    for (look, own, season) in [("fair", "", "summer"), ("autumn", "", "autumn"), ("winter", "", "winter"), ("snowfall", "", "winter"), ("winter", " season=summer", "summer"), ("none", "", "autumn")] {
+        let (f, s) = planted("entity air\n  sky look=$look\nentity ground\n  terrain size=120\n  plants kinds=oak$own\n")
+        assert sowing(f, s, 120.0, [], season_in(f, "autumn")).key.contains(season)
+    }
+}
+test "words plant a whole wood, and its undergrowth stays near its trees" {
+    let (f, s) = planted("""
+entity ground
+  terrain size=120
+  plants kinds="cherry" spacing=20
+  plants say="autumn birch forest" thick=0.5
+""")
+    let q = sowing(f, s, 120.0, [])
+    assert q.wrong.is_empty() && q.plan.rules.len() > 5 && q.plan.rules[0].species[0].species == 0
+    for i in 1..q.plan.rules.len() {
+        assert q.plan.rules[i].species[0].species >= 2 && q.plan.rules[i].density <= 0.5
+        assert q.plan.rules[i].near == -1 || q.plan.rules[i].near >= 1 && q.plan.rules[i].near < i.to_i32()
+    }
+    assert q.plan.problem(Land { on: true, size: 120.0 }.map()).is_empty()
+}
+test "no plant stands in a house, and a tree keeps its crown out of the wall" {
+    let l = Level { world: phys.World.new(), schemas: schemas(), file: scene.Watch.new(""), path: "", places: nav.World.new(), crowd: nav.Crowd.new(), search: nav.Search.new() }
+    let _ = l.world.add(phys.BodyDesc { shape: l.world.box(math.Vec3.new(6.0, 5.0, 6.0)), kind: .Static, pos: math.Vec3.new(0.0, 2.5, 0.0) })
+    l.world.refresh()
+    let _ = l.world.add(phys.BodyDesc { shape: l.world.box(math.Vec3.new(6.0, 0.2, 6.0)), kind: .Static, pos: math.Vec3.new(30.0, 5.0, 0.0) })
+    l.world.refresh()
+    let (oak, fern) = (foliage.oak().kind(), foliage.fern().kind())
+    for (x, tree, small) in [(0.0f32, true, true), (3.6, true, false), (5.0, true, false), (12.0, false, false), (30.0, true, true)] {
+        let p = foliage.Plant.Spot { id: 0, species: 0, pos: math.Vec3.new(x, 0.0, 0.0), yaw: 0.0, scale: 1.0 }
+        assert l.in_the_way(p, oak) == tree && l.in_the_way(p, fern) == small
+    }
+}

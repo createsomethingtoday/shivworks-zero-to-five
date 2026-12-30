@@ -1,0 +1,15 @@
+style watercolour version=1
+about Washes on white paper: pigment pools and dries to darker rims, wet places run into each other, strong colours stay firm.
+for 3d
+needs shader
+
+ground=#f4efe4 paper=#fdf8ee ink=#4a4238 main=#c8513a second=#4f7f9c accent=#e2a03a light=#fffdf6 dark=#5a5f86
+normals=smooth pattern=0
+
+# in a running game
+own pools=1 0 2 how unevenly the pigment lies
+own firm=1 0 1 how much strong colours, skin and hair are kept from fading into the paper
+own bleed=1 0 1 how far wet places run into their neighbours
+own edge=1 0 2 how dark a wash dries at its rim
+own wander=1 0 3 how far the hand strays from the edge of things
+game shader=watercolour calm=80 warm=#fffaf0 cool=#989fd6 relief=0.35 sheet=0.5 grain=1 nights=0.4 air=1

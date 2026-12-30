@@ -1,0 +1,13 @@
+style old-rpg version=1
+about The light of early role playing games: every triangle one tone, sixteen steps of colour, no sun and no shadow on anything.
+for 3d
+needs shader
+
+ground=#7f9a5a paper=#e8dcc0 ink=#1c1a24 main=#b8452e second=#3f5f9a accent=#e0b04a light=#fff2d0 dark=#23202e
+normals=flat pattern=0.4 steps=8 line=0
+
+# in a running game
+own levels=16 2 64 steps of each colour
+own veil=70 5 2000 metres at which the fog has closed
+own flat=0.85 0 1 how flat each triangle is
+game shader=old-rpg calm=2 cell=3 air=1

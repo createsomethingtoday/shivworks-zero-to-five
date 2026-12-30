@@ -1,0 +1,27 @@
+about Weathered Seattle 2 AM urban running-bond masonry brick with recessed mortar, per-brick kiln variation, multi-octave macro soot, vertical damp seepage streaks, and pale lime efflorescence
+size = 3.2
+depth = 0.018
+b = brick(14, 42, gap=0.14, shift=0.5, round=0.06, bevel=0.08, wobble=0.035, vary=0.06)
+grain = fbm(36, octaves=5)
+micro = fbm(96, octaves=3)
+pits = smooth(noise(110), 0.64, 0.84)
+sandy = fbm(84, octaves=3)
+macro_soot = smooth(fbm(1.6, octaves=5), 0.36, 0.78)
+mid_grime = smooth(fbm(4.2, octaves=4), 0.38, 0.78)
+streak_hi = leaks(10, length=0.72, width=0.34, amount=0.68)
+streak_lo = smooth(fbm(3.4, y=0.75, octaves=4), 0.44, 0.78)
+damp_streak = clamp(streak_hi * 0.65 + streak_lo * 0.55)
+efflor_patch = smooth(fbm(2.4, octaves=4), 0.52, 0.82) * smooth(fbm(7.2, octaves=3), 0.38, 0.76)
+efflor = efflor_patch * (1 - macro_soot * 0.55)
+brick_mask = smooth(b.height, 0.06, 0.48)
+mortar_mask = 1 - brick_mask
+height = clamp(mix(0.20 + sandy * 0.16, 0.70 + rand(b.id) * 0.14 + grain * 0.12 - pits * 0.18, b.height))
+clay = vary(ramp(b.id, #3a1f1a, #542a21, #643326, #47251f, #6e3a2b, #321b17), rand(b.id), 0.06, 0.18, 0.24)
+face = clay * (0.64 + grain * 0.48 + micro * 0.14) * (1 - pits * 0.34)
+mortar_raw = #665e54 * (0.58 + sandy * 0.52)
+mortar_col = mix(mortar_raw, #9e968a, efflor * 0.62)
+wall_raw = mix(mortar_col, face, brick_mask)
+wall_soot = mix(wall_raw, #171414, macro_soot * 0.46 + mid_grime * 0.24)
+wall_damp = mix(wall_soot, #1b1615, damp_streak * 0.38)
+color = mix(wall_damp, #9a9286, efflor * (0.16 + mortar_mask * 0.38))
+rough = clamp(0.86 + grain * 0.08 + efflor * 0.06 - damp_streak * 0.24 - macro_soot * 0.04)

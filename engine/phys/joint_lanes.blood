@@ -1,0 +1,464 @@
+namespace phys
+
+// Four joints are solved side by side, as contacts are. A block holds what does not change within a tick: field f of lane l is at f * 4 + l.
+// Every kind of joint is a choice of the same rows, so a lane that lacks a row of its neighbours has zeros there and feels nothing.
+const G_IMA: u64 = 0
+const G_IMB: u64 = 1
+const G_IA: u64 = 2
+const G_IB: u64 = 8
+/// Pivots from the centres of mass, from centre to centre, and both frames, in the world as the tick begins.
+const G_RA: u64 = 14
+const G_RB: u64 = 17
+const G_APART: u64 = 20
+const G_FA: u64 = 23
+const G_FB: u64 = 27
+/// 1 where only the distance counts, where the point is held, where every turn is held.
+const G_FAR: u64 = 31
+const G_POINT: u64 = 32
+const G_STIFF: u64 = 33
+/// What turns a difference in spin into a push, for joints that hold every turn.
+const G_MASS: u64 = 34
+const G_CONE: u64 = 40
+const G_CONED: u64 = 41
+/// Six axes: along X, Y, Z, then about them.
+const G_AXIS: u64 = 42
+const X_LOCK: u64 = 0
+const X_STOP: u64 = 1
+const X_LO: u64 = 2
+const X_HI: u64 = 3
+/// The drive's pull per unit off target, its own speed, mass scale, push scale and most push.
+const X_RATE: u64 = 4
+const X_PACE: u64 = 5
+const X_MASS: u64 = 6
+const X_KEEP: u64 = 7
+const X_MOST: u64 = 8
+const X_SIZE: u64 = 9
+/// Both inverse inertias together: what a unit of twist changes in the spin of one body against the other.
+const G_BOTH: u64 = 96
+const G_BLOCK: u64 = 408
+
+// Which rows a joint has. Three bits an axis.
+const R_DRIVE: u32 = 1
+const R_LOCK: u32 = 2
+const R_STOP: u32 = 4
+const R_SLIDES: u32 = 0x1ff
+const R_TURNS: u32 = 0x3fe00
+const R_CONE: u32 = 0x40000
+const R_STIFF: u32 = 0x80000
+const R_POINT: u32 = 0x100000
+const R_FAR: u32 = 0x200000
+
+/// `at`: the joint of each lane, or `NONE`. `has`: the rows of each, `rows`: every row that one of them has.
+@derive(Copy) struct JointLanes { a: [u32; 4], b: [u32; 4], wa: u32, wb: u32, at: [u32; 4], has: [u32; 4], rows: u32 }
+const JOINT_LANES0: JointLanes = JointLanes { a: [0; 4], b: [0; 4], wa: 0, wb: 0, at: [0xffffffff; 4], has: [0; 4], rows: 0 }
+
+// Shared words of a block, two floats each: the pushes of `Joint.j` in lanes of four, then what they did in all when the bodies last
+// moved: the push along, and the spin it took from A and gave to B. Nothing moves until the next small step begins, so it starts with that.
+const J_BLOCK: u64 = 70
+/// 1 once the sums are there.
+const J_READY: u64 = 50
+const J_SUM: u64 = 52
+
+fn axis_rows(k: u32, lo: f32, hi: f32, d: Drive) -> u32 { ((if d.mode is .Off { 0u32 } else { R_DRIVE }) | (if lo == hi { R_LOCK } else if lo < hi { R_STOP } else { 0 })) << (k * 3) }
+fn joint_rows(d: JointDesc) -> u32 {
+    if d.distance { return R_FAR | axis_rows(0, d.lin_lo.x, d.lin_hi.x, d.drives[0]) }
+    let r = if same3(d.ang_lo, V0) && same3(d.ang_hi, V0) { R_STIFF } else {
+        axis_rows(3, d.ang_lo.x, d.ang_hi.x, d.drives[3]) | axis_rows(4, d.ang_lo.y, d.ang_hi.y, d.drives[4]) | axis_rows(5, d.ang_lo.z, d.ang_hi.z, d.drives[5]) | (if d.cone >= 0.0 { R_CONE } else { 0 })
+    }
+    if same3(d.lin_lo, V0) && same3(d.lin_hi, V0) { return r | R_POINT }
+    r | axis_rows(0, d.lin_lo.x, d.lin_hi.x, d.drives[0]) | axis_rows(1, d.lin_lo.y, d.lin_hi.y, d.drives[1]) | axis_rows(2, d.lin_lo.z, d.lin_hi.z, d.drives[2])
+}
+
+/// A body as a joint's table needs it.
+@derive(Copy) struct JointEnd { im: f32, ii: Sym, x: math.Vec3, q: math.Quat }
+/// Writes joint `j` between `a` and `b`, which has the rows `r`, into lane `l` of block data `d`.
+fn fill_joint(mut d: [f32], l: u64, j: Joint, r: u32, a: JointEnd, b: JointEnd, h: f32) {
+    assert d.len() == G_BLOCK && l < 4
+    d[G_IMA * 4 + l] = a.im
+    d[G_IMB * 4 + l] = b.im
+    put_sym(mut d, G_IA, l, a.ii)
+    put_sym(mut d, G_IB, l, b.ii)
+    put3(mut d, G_RA, l, qv(a.q, j.pa))
+    put3(mut d, G_RB, l, qv(b.q, j.pb))
+    put3(mut d, G_APART, l, b.x.sub(a.x))
+    for (f, q) in [(G_FA, qq(a.q, j.qa)), (G_FB, qq(b.q, j.qb))] {
+        put3(mut d, f, l, v3(q.x, q.y, q.z))
+        d[(f + 3) * 4 + l] = q.w
+    }
+    d[G_FAR * 4 + l] = if r & R_FAR != 0 { 1.0 } else { 0.0 }
+    d[G_POINT * 4 + l] = if r & R_POINT != 0 { 1.0 } else { 0.0 }
+    d[G_STIFF * 4 + l] = if r & R_STIFF != 0 { 1.0 } else { 0.0 }
+    let both = sadd(a.ii, b.ii)
+    put_sym(mut d, G_BOTH, l, both)
+    if r & R_STIFF != 0 { put_sym(mut d, G_MASS, l, sinv(both)) }
+    d[G_CONE * 4 + l] = j.d.cone
+    d[G_CONED * 4 + l] = if r & R_CONE != 0 { 1.0 } else { 0.0 }
+    for k in 0..6u64 {
+        let x = r >> (k.to_u32() * 3)
+        if x & 7 == 0 { continue }
+        let o = (G_AXIS + k * X_SIZE) * 4 + l
+        let lo = if k < 3 { [j.d.lin_lo.x, j.d.lin_lo.y, j.d.lin_lo.z][k] } else { [j.d.ang_lo.x, j.d.ang_lo.y, j.d.ang_lo.z][k - 3] }
+        let hi = if k < 3 { [j.d.lin_hi.x, j.d.lin_hi.y, j.d.lin_hi.z][k] } else { [j.d.ang_hi.x, j.d.ang_hi.y, j.d.ang_hi.z][k - 3] }
+        d[o + X_LOCK * 4] = if x & R_LOCK != 0 { 1.0 } else { 0.0 }
+        d[o + X_STOP * 4] = if x & R_STOP != 0 { 1.0 } else { 0.0 }
+        d[o + X_LO * 4] = lo
+        d[o + X_HI * 4] = hi
+        if x & R_DRIVE == 0 { continue }
+        let v = j.d.drives[k]
+        let s = if v.mode is .Speed { Soft { bias: 0.0, mass: 1.0, keep: 0.0 } } else { soft(v.hertz, v.damping, h) }
+        d[o + X_RATE * 4] = s.bias
+        d[o + X_PACE * 4] = if v.mode is .Speed { -v.target } else { -s.bias * v.target }
+        d[o + X_MASS * 4] = s.mass
+        d[o + X_KEEP * 4] = s.keep
+        d[o + X_MOST * 4] = v.most * h
+    }
+}
+/// Which pushes belong to the rows `r`, a bit each. The others are forgotten, or a motor switched off would push on.
+fn joint_pushes(r: u32) -> u32 {
+    let out: u32 = 0
+    for k in 0..6u32 {
+        let x = r >> (k * 3)
+        if x & R_LOCK != 0 { out |= 1u32 << k }
+        if x & R_STOP != 0 { out |= 3u32 << (J_LIM.to_u32() + k * 2) }
+        if x & R_DRIVE != 0 { out |= 1u32 << (J_DRV.to_u32() + k) }
+    }
+    if r & R_POINT != 0 { out |= 7u32 << J_LIN.to_u32() }
+    if r & R_STIFF != 0 { out |= 7u32 << J_ANG.to_u32() }
+    if r & R_CONE != 0 { out |= 1u32 << J_CONE.to_u32() }
+    out
+}
+
+/// Four rotations.
+@derive(Copy) struct W4 { v: W3, w: simd<f32, 4> }
+@inline(always) fn w_qq(a: W4, b: W4) -> W4 { W4 { v: w_add(w_mad(w_scale(b.v, a.w), a.v, b.w), w_cross(a.v, b.v)), w: a.w * b.w - w_dot(a.v, b.v) } }
+@inline(always) fn w_qv(q: W4, v: W3) -> W3 {
+    let t = w_cross(q.v, v)
+    t = w_add(t, t)
+    w_add(w_mad(v, t, q.w), w_cross(q.v, t))
+}
+@inline(always) fn w_axes(q: W4) -> (W3, W3, W3) {
+    let (x2, y2, z2) = (q.v.x + q.v.x, q.v.y + q.v.y, q.v.z + q.v.z)
+    let (xx, yy, zz) = (q.v.x * x2, q.v.y * y2, q.v.z * z2)
+    let (xy, xz, yz) = (q.v.x * y2, q.v.x * z2, q.v.y * z2)
+    let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2)
+    let one = splat(1.0)
+    (W3 { x: one - yy - zz, y: xy + wz, z: xz - wy }, W3 { x: xy - wz, y: one - xx - zz, z: yz + wx }, W3 { x: xz + wy, y: yz - wx, z: one - xx - yy })
+}
+@inline(always) fn w_if(m: simd<bool, 4>, a: W3, b: W3) -> W3 { W3 { x: std.simd.f32x4.select(m, a.x, b.x), y: std.simd.f32x4.select(m, a.y, b.y), z: std.simd.f32x4.select(m, a.z, b.z) } }
+/// How a small turn `q` changes the frame or lever.
+@inline(always) fn w_turn(q: W3) -> W4 { W4 { v: q, w: std.simd.f32x4.sqrt(f4max(splat(1.0) - w_dot(q, q), splat(0.0))) } }
+/// `1 / x`, and 0 where `x` is not above 0.
+@inline(always) fn w_inv(x: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(x > splat(0.0), splat(1.0) / f4max(x, splat(1.0e-30)), splat(0.0)) }
+/// The angle of the point (`x`, `y`), for `x` from 0 up: right to 2e-7. The polynomial is our own fit, for up to 22.5 degrees.
+fn w_atan2(y: simd<f32, 4>, x: simd<f32, 4>) -> simd<f32, 4> {
+    let a = f4max(y, splat(0.0) - y)
+    let steep = a > x
+    let (n, m) = (std.simd.f32x4.select(steep, x, a), std.simd.f32x4.select(steep, a, x))
+    let far = n > m * splat(0.41421356)
+    let t = std.simd.f32x4.select(far, n - m, n) / f4max(std.simd.f32x4.select(far, n + m, m), splat(1.0e-30))
+    let z = t * t
+    let p = t + t * z * (splat(-0.33332756) + z * (splat(0.19971864) + z * (splat(-0.13824291) + z * splat(0.07902078))))
+    p = std.simd.f32x4.select(far, p + splat(0.78539816), p)
+    p = std.simd.f32x4.select(steep, splat(1.5707963) - p, p)
+    std.simd.f32x4.select(y < splat(0.0), splat(0.0) - p, p)
+}
+
+/// What all rows of a pass share.
+@derive(Copy) struct Pass { warm: bool, bias: bool, inv_h: simd<f32, 4>, pull: simd<f32, 4>, mass: simd<f32, 4>, keep: simd<f32, 4> }
+/// The rows of axis `k`: drive, lock, both stops. `c`: where it stands, `cd`: how fast that grows, `m`: what a unit push adds to `cd`. Gives the push to add, and what all of them are together then.
+fn axis_pass(d: [f32], imp: [Atomic<u64>], p: Pass, k: u64, rows: u32, c: simd<f32, 4>, cd: simd<f32, 4>, m: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    assert d.len() == G_BLOCK && imp.len() == J_BLOCK && k < 6
+    let main = (if k < 3 { J_LIN + k } else { J_ANG + k - 3 }) * 2
+    let (lo, hi, drive) = ((J_LIM + k * 2) * 2, (J_LIM + k * 2 + 1) * 2, (J_DRV + k) * 2)
+    let zero = splat(0.0)
+    let sum = zero
+    if p.warm {
+        if rows & R_DRIVE != 0 { sum = load_push(imp, drive) }
+        if rows & R_LOCK != 0 { sum = sum + load_push(imp, main) * load(d, (G_AXIS + k * X_SIZE + X_LOCK) * 4) }
+        if rows & R_STOP != 0 { sum = sum + load_push(imp, lo) - load_push(imp, hi) }
+        return (sum, sum)
+    }
+    let all = zero
+    let f = (G_AXIS + k * X_SIZE) * 4
+    let inv = w_inv(m)
+    let v = cd
+    if rows & R_DRIVE != 0 {
+        let old = load_push(imp, drive)
+        let most = load(d, f + X_MOST * 4)
+        let next = old - load(d, f + X_MASS * 4) * inv * (v + load(d, f + X_RATE * 4) * c + load(d, f + X_PACE * 4)) - load(d, f + X_KEEP * 4) * old
+        next = f4max(zero - most, f4min(most, next))
+        save_push(imp, drive, next)
+        sum = next - old
+        all = next
+        v = v + sum * m
+    }
+    if rows & R_LOCK != 0 {
+        let old = load_push(imp, main)
+        let on = load(d, f + X_LOCK * 4)
+        let next = if p.bias {
+            let b = f4max(splat(-4.0), f4min(splat(4.0), p.pull * (c - load(d, f + X_LO * 4))))
+            old - on * (p.mass * inv * (v + b) + p.keep * old)
+        } else { old - on * inv * v }
+        save_push(imp, main, next)
+        sum = sum + (next - old)
+        all = all + next * load(d, f + X_LOCK * 4)
+        v = v + (next - old) * m
+    }
+    if rows & R_STOP != 0 {
+        let on = load(d, f + X_STOP * 4)
+        let was = load_push(imp, lo)
+        let now = stop_push(p, was, on * inv, v, c - load(d, f + X_LO * 4))
+        save_push(imp, lo, now)
+        sum = sum + (now - was)
+        v = v + (now - was) * m
+        let past = load_push(imp, hi)
+        let next = stop_push(p, past, on * inv, zero - v, load(d, f + X_HI * 4) - c)
+        save_push(imp, hi, next)
+        sum = sum - (next - past)
+        all = all + now - next
+    }
+    (sum, all)
+}
+/// The push that keeps `c` at or above zero, while it grows at `v`.
+@inline(always) fn stop_push(p: Pass, old: simd<f32, 4>, inv: simd<f32, 4>, v: simd<f32, 4>, c: simd<f32, 4>) -> simd<f32, 4> {
+    let zero = splat(0.0)
+    let open = c > zero
+    if !p.bias { return f4max(old - inv * (v + std.simd.f32x4.select(open, c * p.inv_h, zero)), zero) }
+    let b = std.simd.f32x4.select(open, c * p.inv_h, f4max(p.pull * c, splat(-4.0)))
+    f4max(old - std.simd.f32x4.select(open, splat(1.0), p.mass) * inv * (v + b) - std.simd.f32x4.select(open, zero, p.keep) * old, zero)
+}
+
+/// Words `j` and on of four bodies, as in `pair_of` but with one look at the bounds for each body.
+@derive(Copy) struct W6 { a: W3, b: W3 }
+@inline(always) fn words_of(a: [Atomic<u64>], b: [Atomic<u64>], c: [Atomic<u64>], d: [Atomic<u64>], j: u64) -> W6 {
+    let (x, yz, w) = (word_pair(a, b, c, d, j), word_pair(a, b, c, d, j + 1), word_pair(a, b, c, d, j + 2))
+    W6 { a: W3 { x: x.0, y: x.1, z: yz.0 }, b: W3 { x: yz.1, y: w.0, z: w.1 } }
+}
+@inline(always) fn word_pair(a: [Atomic<u64>], b: [Atomic<u64>], c: [Atomic<u64>], d: [Atomic<u64>], j: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let (e, f, g, h) = (a[j].load(.Relaxed), b[j].load(.Relaxed), c[j].load(.Relaxed), d[j].load(.Relaxed))
+    (std.simd.f32x4.from_array([low(e), low(f), low(g), low(h)]), std.simd.f32x4.from_array([high(e), high(f), high(g), high(h)]))
+}
+@inline(always) fn body_words(st: [Atomic<u64>], id: u32) -> [Atomic<u64>] { st[id.to_u64() * STATE..id.to_u64() * STATE + STATE] }
+/// The last pushes at once, where their sums are ready.
+fn joints_again(d: [f32], q: JointLanes, st: [Atomic<u64>], imp: [Atomic<u64>]) {
+    assert d.len() == G_BLOCK && imp.len() == J_BLOCK
+    let (a0, a1, a2, a3) = (body_words(st, q.a[0]), body_words(st, q.a[1]), body_words(st, q.a[2]), body_words(st, q.a[3]))
+    let (b0, b1, b2, b3) = (body_words(st, q.b[0]), body_words(st, q.b[1]), body_words(st, q.b[2]), body_words(st, q.b[3]))
+    let (ma, mb) = (words_of(a0, a1, a2, a3, 0), words_of(b0, b1, b2, b3, 0))
+    let (va, wa, vb, wb) = (ma.a, ma.b, mb.a, mb.b)
+    let i = load_push3(imp, J_SUM)
+    save_speed(st, q.a, q.wa, w_mad(va, i, splat(0.0) - load(d, G_IMA * 4)), w_sub(wa, load_push3(imp, J_SUM + 6)))
+    save_speed(st, q.b, q.wb, w_mad(vb, i, load(d, G_IMB * 4)), w_add(wb, load_push3(imp, J_SUM + 12)))
+}
+@inline(always) fn load_push3(imp: [Atomic<u64>], o: u64) -> W3 { W3 { x: load_push(imp, o), y: load_push(imp, o + 2), z: load_push(imp, o + 4) } }
+@inline(always) fn save_push3(imp: [Atomic<u64>], o: u64, v: W3) {
+    save_push(imp, o, v.x)
+    save_push(imp, o + 2, v.y)
+    save_push(imp, o + 4, v.z)
+}
+/// One pass over block `q`, whose shared words are `imp`. Without `bias` it takes out the speed that pulling together gave; `warm` applies the last pushes at once.
+fn joints_pass(d: [f32], q: JointLanes, st: [Atomic<u64>], imp: [Atomic<u64>], op: Op, h: f32, hard: Soft) {
+    assert d.len() == G_BLOCK && imp.len() == J_BLOCK
+    if op is .WarmJoints && imp[J_READY].load(.Relaxed) != 0 {
+        joints_again(d, q, st, imp)
+        return
+    }
+    let p = Pass { warm: op is .WarmJoints, bias: op is .Joints, inv_h: splat(1.0 / h), pull: splat(hard.bias), mass: splat(hard.mass), keep: splat(hard.keep) }
+    let zero = splat(0.0)
+    let none = W3 { x: zero, y: zero, z: zero }
+    // All pushes together: along, and turning each body.
+    let (all, turn_a, turn_b) = (none, none, none)
+    let (a0, a1, a2, a3) = (body_words(st, q.a[0]), body_words(st, q.a[1]), body_words(st, q.a[2]), body_words(st, q.a[3]))
+    let (b0, b1, b2, b3) = (body_words(st, q.b[0]), body_words(st, q.b[1]), body_words(st, q.b[2]), body_words(st, q.b[3]))
+    let (ma, mb, sa, sb) = (words_of(a0, a1, a2, a3, 0), words_of(b0, b1, b2, b3, 0), words_of(a0, a1, a2, a3, 3), words_of(b0, b1, b2, b3, 3))
+    let (va, wa, vb, wb, da, ta, db, tb) = (ma.a, ma.b, mb.a, mb.b, sa.a, sa.b, sb.a, sb.b)
+    let (ua, ub) = (w_turn(ta), w_turn(tb))
+    let (ra, rb) = (w_qv(ua, load3(d, G_RA)), w_qv(ub, load3(d, G_RB)))
+    let gap = w_sub(w_add(w_add(load3(d, G_APART), w_sub(db, da)), rb), ra)
+    let (ima, imb) = (load(d, G_IMA * 4), load(d, G_IMB * 4))
+    let fa = W4 { v: none, w: zero }
+    let (x, y, z) = (none, none, none)
+    if q.rows & (R_TURNS | R_SLIDES | R_STIFF | R_CONE) != 0 {
+        fa = w_qq(ua, W4 { v: load3(d, G_FA), w: load(d, (G_FA + 3) * 4) })
+        let (x0, y0, z0) = w_axes(fa)
+        x = x0
+        y = y0
+        z = z0
+    }
+    // Turning.
+    if q.rows & (R_TURNS | R_STIFF | R_CONE) != 0 {
+        let fb = w_qq(ub, W4 { v: load3(d, G_FB), w: load(d, (G_FB + 3) * 4) })
+        let rel = w_qq(W4 { v: w_sub(none, fa.v), w: fa.w }, fb)
+        // The shorter way round.
+        let s = std.simd.f32x4.select(rel.w < zero, splat(-1.0), splat(1.0))
+        rel = W4 { v: w_scale(rel.v, s), w: rel.w * s }
+        // Twists only change how B spins against A, so the rows here work on that alone; the bodies get the sum at the end.
+        let (spin, given) = (w_sub(wb, wa), none)
+        if q.rows & R_STIFF != 0 {
+            let old = load_push3(imp, J_ANG * 2)
+            let on = load(d, G_STIFF * 4)
+            let i = w_scale(old, on)
+            if !p.warm {
+                let v = spin
+                if p.bias {
+                    let c = w_scale(rel.v, splat(2.0) * p.pull)
+                    v = w_add(v, w_mad(w_mad(w_scale(x, c.x), y, c.y), z, c.z))
+                }
+                i = w_scale(w_sym(d, G_MASS, v), zero - on * (if p.bias { p.mass } else { splat(1.0) }))
+                if p.bias { i = w_mad(i, old, zero - on * p.keep) }
+                let next = w_add(old, i)
+                save_push3(imp, J_ANG * 2, next)
+                turn_a = w_scale(next, on)
+            }
+            given = i
+            if q.rows & (R_TURNS | R_CONE) != 0 { spin = w_add(spin, w_sym(d, G_BOTH, i)) }
+        }
+        if q.rows & (R_TURNS | R_CONE) != 0 {
+            // Twist about X, then the swing's Y and Z parts and its size.
+            let l = std.simd.f32x4.sqrt(rel.v.x * rel.v.x + rel.w * rel.w)
+            let up = l < splat(1.0e-6)
+            let inv = splat(1.0) / f4max(l, splat(1.0e-6))
+            let (tx, tw) = (std.simd.f32x4.select(up, zero, rel.v.x * inv), std.simd.f32x4.select(up, splat(1.0), rel.w * inv))
+            let (sy, sz) = (rel.v.y * tw - rel.v.z * tx, rel.v.z * tw + rel.v.y * tx)
+            let k = std.simd.f32x4.sqrt(sy * sy + sz * sz)
+            let ik = splat(1.0) / f4max(k, splat(1.0e-6))
+            let (twist, size, e) = (zero, zero, zero)
+            if !p.warm {
+                if q.rows & (7 << 9) != 0 { twist = splat(2.0) * w_atan2(tx, tw) }
+                // Without `bias` a lock does not ask where it stands.
+                if q.rows & (if p.bias { (63 << 12) | R_CONE } else { (45 << 12) | R_CONE }) != 0 {
+                    size = splat(2.0) * w_atan2(k, l)
+                    e = std.simd.f32x4.select(k < splat(1.0e-6), splat(2.0), size * ik)
+                }
+            }
+            if q.rows & (7 << 9) != 0 {
+                let (xb, _, _) = w_axes(fb)
+                let t = w_scale(w_add(x, xb), splat(1.0) / f4max(splat(1.0) + w_dot(x, xb), splat(0.2)))
+                let g = w_sym(d, G_BOTH, t)
+                let (i, sum) = axis_pass(d, imp, p, 3, q.rows >> 9, twist, w_dot(t, spin), w_dot(t, g))
+                spin = w_mad(spin, g, i)
+                given = w_mad(given, t, i)
+                turn_a = w_mad(turn_a, t, sum)
+            }
+            if q.rows & (7 << 12) != 0 {
+                let g = w_sym(d, G_BOTH, y)
+                let (i, sum) = axis_pass(d, imp, p, 4, q.rows >> 12, sy * e, w_dot(y, spin), w_dot(y, g))
+                spin = w_mad(spin, g, i)
+                given = w_mad(given, y, i)
+                turn_a = w_mad(turn_a, y, sum)
+            }
+            if q.rows & (7 << 15) != 0 {
+                let g = w_sym(d, G_BOTH, z)
+                let (i, sum) = axis_pass(d, imp, p, 5, q.rows >> 15, sz * e, w_dot(z, spin), w_dot(z, g))
+                spin = w_mad(spin, g, i)
+                given = w_mad(given, z, i)
+                turn_a = w_mad(turn_a, z, sum)
+            }
+            if q.rows & R_CONE != 0 {
+                // Without a swing there is no way back to push.
+                let on = std.simd.f32x4.select(k > splat(5.0e-5), load(d, G_CONED * 4), zero)
+                let r = zero - ik
+                let u = w_mad(w_scale(y, sy * r), z, sz * r)
+                let g = w_sym(d, G_BOTH, u)
+                let old = load_push(imp, J_CONE * 2)
+                let i = old * on
+                if !p.warm {
+                    let next = stop_push(p, old, on * w_inv(w_dot(u, g)), w_dot(u, spin), load(d, G_CONE * 4) - size)
+                    next = std.simd.f32x4.select(on > zero, next, old)
+                    save_push(imp, J_CONE * 2, next)
+                    turn_a = w_mad(turn_a, u, next * on)
+                    i = next - old
+                }
+                given = w_mad(given, u, i)
+            }
+        }
+        wa = w_sub(wa, w_sym(d, G_IA, given))
+        wb = w_add(wb, w_sym(d, G_IB, given))
+    }
+    turn_b = turn_a
+    // Sliding.
+    if q.rows & R_POINT != 0 {
+        let old = load_push3(imp, J_LIN * 2)
+        let on = load(d, G_POINT * 4)
+        let i = w_scale(old, on)
+        if !p.warm {
+            let v = w_sub(w_add(vb, w_cross(wb, rb)), w_add(va, w_cross(wa, ra)))
+            if p.bias {
+                let pull = w_scale(gap, p.pull)
+                // No faster together than 4 metres per second.
+                let l = w_dot(pull, pull)
+                if std.simd.boolx4.any(l > splat(16.0)) { pull = w_scale(pull, splat(4.0) / std.simd.f32x4.sqrt(f4max(l, splat(16.0)))) }
+                v = w_add(v, pull)
+            }
+            i = w_scale(point_push(d, ima, imb, ra, rb, v), zero - on * (if p.bias { p.mass } else { splat(1.0) }))
+            if p.bias { i = w_mad(i, old, zero - on * p.keep) }
+            let next = w_add(old, i)
+            save_push3(imp, J_LIN * 2, next)
+            next = w_scale(next, on)
+            all = next
+            turn_a = w_add(turn_a, w_cross(ra, next))
+            turn_b = w_add(turn_b, w_cross(rb, next))
+        }
+        va = w_mad(va, i, zero - ima)
+        vb = w_mad(vb, i, imb)
+        wa = w_sub(wa, w_sym(d, G_IA, w_cross(ra, i)))
+        wb = w_add(wb, w_sym(d, G_IB, w_cross(rb, i)))
+    }
+    if q.rows & R_SLIDES != 0 {
+        let ga = w_add(ra, gap)
+        let c = w_dot(gap, x)
+        if q.rows & R_FAR != 0 {
+            // Only the distance counts: the axis is the way from pivot to pivot.
+            let l = std.simd.f32x4.sqrt(w_dot(gap, gap))
+            let far = load(d, G_FAR * 4) > zero
+            let u = w_if(l > splat(1.0e-6), w_scale(gap, splat(1.0) / f4max(l, splat(1.0e-6))), W3 { x: zero, y: splat(1.0), z: zero })
+            x = w_if(far, u, x)
+            c = std.simd.f32x4.select(far, l, c)
+        }
+        for k in 0..3u64 {
+            let r = q.rows >> (k.to_u32() * 3)
+            if r & 7 == 0 { continue }
+            let u = if k == 0 { x } else if k == 1 { y } else { z }
+            if k > 0 { c = w_dot(gap, u) }
+            let (xa, xb) = (w_cross(ga, u), w_cross(rb, u))
+            let (sa, sb) = (w_sym(d, G_IA, xa), w_sym(d, G_IB, xb))
+            let (i, sum) = axis_pass(d, imp, p, k, r, c, w_dot(u, w_sub(vb, va)) + w_dot(xb, wb) - w_dot(xa, wa), ima + imb + w_dot(xa, sa) + w_dot(xb, sb))
+            va = w_mad(va, u, zero - i * ima)
+            vb = w_mad(vb, u, i * imb)
+            wa = w_mad(wa, sa, zero - i)
+            wb = w_mad(wb, sb, i)
+            all = w_mad(all, u, sum)
+            turn_a = w_mad(turn_a, xa, sum)
+            turn_b = w_mad(turn_b, xb, sum)
+        }
+    }
+    save_speed(st, q.a, q.wa, va, wa)
+    save_speed(st, q.b, q.wb, vb, wb)
+    if op is .LooseJoints {
+        save_push3(imp, J_SUM, all)
+        save_push3(imp, J_SUM + 6, w_sym(d, G_IA, turn_a))
+        save_push3(imp, J_SUM + 12, w_sym(d, G_IB, turn_b))
+        imp[J_READY].store(1, .Relaxed)
+    }
+}
+/// The push at the pivots that changes their speed against each other by `v`.
+@inline(always) fn point_push(d: [f32], ima: simd<f32, 4>, imb: simd<f32, 4>, ra: W3, rb: W3, v: W3) -> W3 {
+    let im = ima + imb
+    let (a, b) = (w_lever(d, G_IA, ra), w_lever(d, G_IB, rb))
+    let (xx, yy, zz) = (im + a.0.x + b.0.x, im + a.0.y + b.0.y, im + a.0.z + b.0.z)
+    let (xy, xz, yz) = (a.1.x + b.1.x, a.1.y + b.1.y, a.1.z + b.1.z)
+    let (cx, cy, cz) = (yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - xz * yy)
+    let det = xx * cx + xy * cy + xz * cz
+    let k = w_inv(det)
+    let (dy, dz, ez) = (xx * zz - xz * xz, xy * xz - xx * yz, xx * yy - xy * xy)
+    W3 { x: (cx * v.x + cy * v.y + cz * v.z) * k, y: (cy * v.x + dy * v.y + dz * v.z) * k, z: (cz * v.x + dz * v.y + ez * v.z) * k }
+}
+/// How much a unit push at lever `r` turns the point there: the diagonal, then XY, XZ, YZ.
+@inline(always) fn w_lever(d: [f32], f: u64, r: W3) -> (W3, W3) {
+    let (xx, yy, zz) = (load(d, f * 4), load(d, f * 4 + 4), load(d, f * 4 + 8))
+    let (xy, xz, yz) = (load(d, f * 4 + 12), load(d, f * 4 + 16), load(d, f * 4 + 20))
+    let a = W3 { x: xy * r.z - xz * r.y, y: yy * r.z - yz * r.y, z: yz * r.z - zz * r.y }
+    let b = W3 { x: xz * r.x - xx * r.z, y: yz * r.x - xy * r.z, z: zz * r.x - xz * r.z }
+    let c = W3 { x: xx * r.y - xy * r.x, y: xy * r.y - yy * r.x, z: xz * r.y - yz * r.x }
+    (W3 { x: r.z * a.y - r.y * a.z, y: r.x * b.z - r.z * b.x, z: r.y * c.x - r.x * c.y }, W3 { x: r.z * b.y - r.y * b.z, y: r.z * c.y - r.y * c.z, z: r.x * c.z - r.z * c.x })
+}

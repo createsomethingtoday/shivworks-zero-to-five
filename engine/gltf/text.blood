@@ -1,0 +1,186 @@
+namespace gltf
+
+/// Walks a text file word by word without copying it.
+@derive(Copy) struct Words { at: u64 = 0 }
+/// The next word on this line, or `.None` at its end.
+fn Words.word(mut w: Words, b: [u8]) -> Option<(u64, u64)> {
+    while w.at < b.len() && (b[w.at] == ' ' || b[w.at] == '\t' || b[w.at] == '\r') { w.at += 1 }
+    let from = w.at
+    while w.at < b.len() && b[w.at] > ' ' { w.at += 1 }
+    if w.at == from { .None } else { .Some((from, w.at)) }
+}
+fn Words.skip_line(mut w: Words, b: [u8]) {
+    while w.at < b.len() && b[w.at] != '\n' { w.at += 1 }
+    if w.at < b.len() { w.at += 1 }
+}
+/// The rest of the line, trimmed: names may hold spaces.
+fn Words.rest(mut w: Words, b: [u8]) -> str {
+    let from = w.at
+    while w.at < b.len() && b[w.at] != '\n' { w.at += 1 }
+    std.text.from_utf8_lossy(b[from..w.at]).trim()
+}
+/// The next number on this line, or `fallback`. Always finite.
+fn Words.number(mut w: Words, b: [u8], fallback: f32) -> f32 {
+    let .Some(s) = w.word(b) else { return fallback }
+    let f = std.num.parse_f32_bytes(b[s.0..s.1]) ?? fallback
+    if f.is_finite() { f } else { fallback }
+}
+/// The next word on this or a later line.
+fn Words.token(mut w: Words, b: [u8]) -> (u64, u64) {
+    loop {
+        if w.word(b) is .Some(s) { return s }
+        if w.at >= b.len() { return (w.at, w.at) }
+        w.skip_line(b)
+    }
+}
+
+/// Where else to look for `file`, which `model` names from its own folder and which is not there: the folders that people and programs
+/// put pictures in, from the model's folder on, the likeliest first. Only FBX files ask for this; for others the list is empty.
+pub fn other_places(model: str, file: str) -> Vec<str> {
+    if !std.text.ascii_lower_str(model).ends_with(".fbx") { return [] }
+    let name = std.path.file_name(file) ?? file
+    let own = std.path.file_name(model) ?? model
+    let out: Vec<str> = []
+    if name != file { out.push(name.clone()) }
+    for f in ["textures", "Textures", "${own[0..own.len() - 4]}.fbm", "tex", "maps", "images", "../textures", "../Textures"] { if "$f/$name" != file { out.push("$f/$name") } }
+    out
+}
+
+/// Reads any model file by the ending of `name`: glb, gltf, fbx, obj, stl, ply, or bvh for moves alone. Names in it, and what is said about it, are one line each.
+pub fn read_any(name: str, bytes: [u8], o: Options) -> Import fails { Error } { one_lined(read_kind(name, bytes, o, []) catch { e => fail Error { message: one_line(e.message) } }) }
+fn one_lined(move r: Import) -> Import {
+    r.model.name = one_line(r.model.name)
+    for g in mut r.model.meshes {
+        g.name = one_line(g.name)
+        for s in mut g.morphs { s.name = one_line(s.name) }
+    }
+    for n in mut r.model.nodes { n.name = one_line(n.name) }
+    for c in mut r.model.clips { c.name = one_line(c.name) }
+    for l in mut r.lights { l.name = one_line(l.name) }
+    for c in mut r.cameras { c.name = one_line(c.name) }
+    for w in mut r.warnings { w = one_line(w) }
+    r
+}
+/// `read_any` with pictures decoded beforehand, see `read_with`. Only a glb or gltf has such (`coded`); every other file is read as ever.
+pub fn read_any_with(name: str, bytes: [u8], o: Options, move ready: Vec<Decoded>) -> Import fails { Error } { one_lined(read_kind(name, bytes, o, move ready) catch { e => fail Error { message: one_line(e.message) } }) }
+/// `s` with a "?" for each control character: a line break in a name must not forge a line of a log or a report.
+fn one_line(s: str) -> str {
+    let bad = false
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 || s.byte(i) == 0xC2 { bad = true } }
+    if !bad { return s.clone() }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        // The controls from U+0080 to U+009F are two bytes long.
+        let wide = c == 0xC2 && i + 1 < s.len() && s.byte(i + 1) < 0xA0
+        out.push(if c < 32 || c == 127 || wide { '?' } else { c })
+        i += if wide { 2 } else { 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn read_kind(name: str, bytes: [u8], o: Options, move ready: Vec<Decoded>) -> Import fails { Error } {
+    arrived(name, bytes)?
+    let n = std.text.ascii_lower_str(name)
+    if n.ends_with(".glb") || n.ends_with(".gltf") { return read_with(bytes, o, move ready)? }
+    if n.ends_with(".obj") {
+        if !held.obj() { fail Error { message: held.missing("OBJ models") } }
+        return read_obj(bytes, o)?
+    }
+    if n.ends_with(".stl") { return read_stl(bytes, o)? }
+    if n.ends_with(".ply") {
+        if !held.ply() { fail Error { message: held.missing("PLY models") } }
+        return read_ply(bytes, o)?
+    }
+    if n.ends_with(".fbx") {
+        if !held.fbx() { fail Error { message: held.missing("FBX models") } }
+        return fbx.read(bytes, o)?
+    }
+    if n.ends_with(".bvh") { return if held.takes() { read_bvh(bytes, o)? } else { fail Error { message: "this build holds no motion capture (.bvh): only a game's own code takes it, by `learn_file` or `recorded`, and none did when the game was built" } } }
+    fail Error { message: "\"$name\" is not a model Bones can read; use .glb, .gltf, .fbx, .obj, .stl or .ply, or .bvh for motion capture" }
+}
+/// Files that never came whole: empty ones, and the notes that Git LFS leaves in place of large files.
+fn arrived(name: str, bytes: [u8]) fails { Error } {
+    if bytes.len() == 0 { fail Error { message: "\"$name\" is empty; fetch or export it again" } }
+    if bytes.len() >= 24 && bytes[0..24] == b"version https://git-lfs." { fail Error { message: "\"$name\" is only a note of Git LFS that says where the real file lies; fetch it with `git lfs pull`, or export it again" } }
+}
+/// Why a model shows nothing, as a sentence without its subject, or "" when it has something to show. A file of moves alone is a good
+/// file, so reading one is no error; whoever wants to see it asks this.
+pub fn unseen(m: geo.Model) -> str {
+    for g in m.meshes { if g.idx.len() > 0 { return "" } }
+    "holds no polygons, so there is nothing to see: only ${m.nodes.len()} nodes, ${m.skeletons.len()} skeletons and ${m.clips.len()} takes. Export it again with its meshes, or as polygons if it was made of curves"
+}
+/// Whether a name out of a file stays in the neighbourhood of that file: no place counted from the root, no drive, no other machine, and at
+/// most two folders up. A file may come from a stranger, and whoever reads it opens what it names.
+fn near(name: str) -> bool {
+    let w = name.replace("\\", "/")
+    let up: u32 = 0
+    for p in w.split("/") { if p == ".." { up += 1 } }
+    !w.is_empty() && !w.starts_with("/") && !w.contains(":") && up <= 2
+}
+/// The files `name` refers to: read them, then pass them to `read_any` as `Options.files`. For an OBJ this is its `.mtl`;
+/// pass that to `mtl_depends` for the textures.
+pub fn depends_any(name: str, bytes: [u8]) -> Vec<str> fails { Error } {
+    arrived(name, bytes)?
+    let n = std.text.ascii_lower_str(name)
+    let all = if n.ends_with(".glb") || n.ends_with(".gltf") { depends(bytes)? } else if n.ends_with(".obj") && held.obj() { mentions(bytes, ["mtllib"]) } else if n.ends_with(".mtl") && held.obj() { mtl_depends(bytes) } else if n.ends_with(".fbx") && held.fbx() { fbx.depends(bytes)? } else { [] }
+    [w.clone() for w in all if near(w)]
+}
+/// What follows any of `keys` at the start of a line, once each.
+priv fn mentions(b: [u8], keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let w = Words {}
+    while w.at < b.len() {
+        if w.word(b) is .Some(s) {
+            let key = std.text.from_utf8_lossy(b[s.0..s.1])
+            if listed(keys, key) {
+                let name = file_of(w.rest(b))
+                if !name.is_empty() && !out.contains(name) { out.push(name) }
+            }
+        }
+        w.skip_line(b)
+    }
+    out
+}
+
+/// Every triangle mesh of a model in world space, nodes applied. Skins stay in their bind pose.
+pub fn baked(m: geo.Model) -> Vec<geo.Mesh> {
+    if m.nodes.len() == 0 { return m.meshes.clone() }
+    let out: Vec<geo.Mesh> = []
+    let world: Vec<math.Mat4> = []
+    for n in m.nodes {
+        let l = n.local.to_mat4()
+        let w = if n.parent < 0 { l } else { world[n.parent.to_u64()].mul(l) }
+        world.push(w)
+        if n.mesh < 0 { continue }
+        let g = m.meshes[n.mesh.to_u64()].clone()
+        if !n.name.is_empty() { g.name = n.name.clone() }
+        if g.joints.len() > 0 {
+            out.push(g)
+            continue
+        }
+        // Normals turn by the cofactor matrix, which stays right under uneven scale and mirrors.
+        let (x, y, z) = (axis(w.x_axis), axis(w.y_axis), axis(w.z_axis))
+        let (cx, cy, cz) = (y.cross(z), z.cross(x), x.cross(y))
+        let mirrored = x.dot(cx) < 0.0
+        for i in 0..g.vertex_count() {
+            let (p, q) = (w.transform_point3(g.at(i)), g.normal_at(i))
+            let r = cx.scale(q.x).add(cy.scale(q.y)).add(cz.scale(q.z)).normalize_or_zero()
+            let nrm = if mirrored { r.neg() } else { r }
+            for (k, a, b) in [(0u64, p.x, nrm.x), (1u64, p.y, nrm.y), (2u64, p.z, nrm.z)] {
+                g.pos[i * 3 + k] = a
+                g.nrm[i * 3 + k] = b
+            }
+        }
+        if mirrored {
+            for t in 0..g.triangle_count() {
+                let k = g.idx[t * 3 + 1]
+                g.idx[t * 3 + 1] = g.idx[t * 3 + 2]
+                g.idx[t * 3 + 2] = k
+            }
+        }
+        out.push(g)
+    }
+    out
+}
+priv fn axis(v: math.Vec4) -> math.Vec3 { math.Vec3.new(v.x, v.y, v.z) }

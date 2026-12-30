@@ -1,0 +1,51 @@
+namespace gltf
+
+/// Many models that stand about, for one file: each thing keeps its name and pivot, and a model that stands ten times, in one colour, is in the file once.
+pub struct Stage {
+    pub model: geo.Model = geo.Model {}
+    pub lights: Vec<Light> = []
+    /// Which meshes a model of `show` became in which tint: from where in `model.meshes`.
+    stood: Vec<(u32, math.Vec3, u64)> = []
+}
+/// A node that shows nothing by itself: a thing with parts, or a place with a name. `parent` is what an earlier call gave, or -1. Returns its number.
+pub fn Stage.node(mut s: Stage, name: str, parent: i32, local: math.Mat4) -> i32 {
+    s.model.nodes.push(geo.Node { name: name.clone(), parent, local: math.Transform.from_cols(axis(local.x_axis), axis(local.y_axis), axis(local.z_axis), axis(local.w_axis)) })
+    s.model.nodes.len().to_i32() - 1
+}
+/// Puts a copy of `m` under `parent`. `id` tells models apart: the same number is the same model. `tint` goes into its materials.
+pub fn Stage.show(mut s: Stage, id: u32, m: geo.Model, name: str, parent: i32, local: math.Mat4, tint: math.Vec3 = math.Vec3.ONE) -> i32 {
+    let found = for x in s.stood { if x.0 == id && x.1 == tint { break Option.Some(x.2) } } else { Option.None }
+    let first = if found is .Some(at) { at } else { s.take(m, tint) }
+    if found is .None { s.stood.push((id, tint, first)) }
+    let top = s.node(name, parent, local)
+    if m.nodes.is_empty() {
+        if m.meshes.len() == 1 { s.model.nodes[top.to_u64()].mesh = first.to_i32() } else {
+            for i in 0..m.meshes.len() { s.model.nodes.push(geo.Node { name: m.meshes[i].name.clone(), parent: top, local: math.Transform.IDENTITY, mesh: (first + i).to_i32() }) }
+        }
+        return top
+    }
+    let base = top + 1
+    for n in m.nodes { s.model.nodes.push(geo.Node { name: n.name.clone(), parent: if n.parent < 0 { top } else { base + n.parent }, local: n.local, mesh: if n.mesh < 0 { -1 } else { first.to_i32() + n.mesh } }) }
+    top
+}
+/// The meshes of a model among those of the stage, with materials and pictures that are there already used again.
+fn Stage.take(mut s: Stage, m: geo.Model, tint: math.Vec3) -> u64 {
+    let first = s.model.meshes.len()
+    let tex = [shelve(mut s.model.textures, t) for t in m.textures]
+    let mat = [{
+        let k = m.materials[i]
+        shared_material(mut s.model, geo.Material { albedo: math.Vec3.new(k.albedo.x * tint.x, k.albedo.y * tint.y, k.albedo.z * tint.z), ..k }, m.material_name(i), tex)
+    } for i in 0..m.materials.len()]
+    for g in m.meshes { s.model.meshes.push(geo.Mesh { material: if g.material.to_u64() < mat.len() { mat[g.material.to_u64()] } else { 0 }, joints: [], weights: [], ..g.clone() }) }
+    first
+}
+/// A light with a node of its own at `at`, which looks along `dir`.
+pub fn Stage.light(mut s: Stage, l: Light, parent: i32, at: math.Mat4) {
+    let n = s.node(l.name, parent, at)
+    s.lights.push(Light { node: n.to_u32(), ..l.clone() })
+}
+/// The file. `small` as for `write`. Colours brighter than white go into the materials.
+pub fn Stage.write(mut s: Stage, small: bool = false) -> Vec<u8> fails { Error } {
+    within_white(mut s.model)
+    write_lit(s.model, s.lights, small, true)?
+}

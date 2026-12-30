@@ -1,0 +1,47 @@
+namespace gputest
+
+/// Solid things, glass, a thin pane and a veil. `sheet`: each with a white picture on it, which changes no colour. `half`: only on every second.
+fn stall(mut b: gfx.Batch, sheet: bool, half: bool) needs { rhi.Host } {
+    for i in 0..12u32 {
+        let k = i.to_f32()
+        let look = match i % 6 {
+            3 => geo.Material { albedo: math.Vec3.new(0.7, 0.9, 0.8), rough: 0.05, transmission: 1.0 }
+            4 => geo.Material { albedo: math.Vec3.new(0.9, 0.3, 0.2), opacity: 0.4, alpha: .Blend }
+            5 => geo.Material { albedo: math.Vec3.new(0.8, 0.8, 1.0), rough: 0.1, transmission: 1.0, alpha: .Blend, double_sided: true }
+            x => geo.Material { albedo: math.Vec3.new(0.8, 0.2 + k * 0.05, 0.3), rough: 0.2 + k * 0.05, metal: if x == 1 { 1.0 } else { 0.0 }, emissive: if x == 2 { math.Vec3.new(0.0, 0.3, 0.1) } else { math.Vec3.ZERO } }
+        }
+        let m = if i % 2 == 0 { geo.sphere(0.3, 16) } else { geo.box(math.Vec3.new(0.5, 0.5, 0.2)) }
+        let on = sheet && !(half && i % 4 < 2)
+        let id = if on { b.add_textured(m, geo.Material { albedo_tex: 0, emissive_tex: 0, ..look }, [geo.Image { w: 4, h: 4, pixels: Vec.filled(64, 255u8) }]) } else { b.add_mesh(m, look) }
+        let _ = b.place(id, [math.Mat4.from_translation(math.Vec3.new((i % 4).to_f32() * 0.8 - 1.2, (i / 4).to_f32() * 0.8 - 0.8, (i % 3).to_f32() * 0.4 - 0.4)).mul(math.Mat4.from_rotation_y(k))], [])
+    }
+}
+fn bare_of(b: gfx.Batch) -> Vec<bool> { [b.part_info(i).bare for i in 0..b.part_count()] }
+test "what has no texture is drawn by a pipeline that reads none, and looks the same, also in fog that comes later" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let (none, all, some) = (gfx.Batch.new(f), gfx.Batch.new(f), gfx.Batch.new(f))
+        // Natively it is asked for, see `Batch.apart`.
+        none.apart = true
+        all.apart = true
+        some.apart = true
+        stall(mut none, false, false)
+        stall(mut all, true, false)
+        stall(mut some, true, true)
+        let able = rhi.caps().compute && !rhi.caps().software
+        assert bare_of(none).all { x => x == able }
+        assert !bare_of(all).any { x => x }
+        assert bare_of(some) == [able && i % 4 < 2 for i in 0..12u32]
+        let lamp = gfx.Light { pos: math.Vec3.new(1.0, 1.0, 2.0), range: 8.0, color: math.Vec3.new(6.0, 4.0, 2.0) }
+        for fog in [0.0f32, 0.15, 0.0] {
+            let env = gfx.Environment { fog_density: fog, ..day() }
+            let (a, z, m) = (shoot(mut f, mut none, env, [lamp]), shoot(mut f, mut all, env, [lamp]), shoot(mut f, mut some, env, [lamp]))
+            assert furthest(a, z) <= 1 && furthest(a, m) <= 1
+        }
+        gfx.Batch.free(move none)
+        gfx.Batch.free(move all)
+        gfx.Batch.free(move some)
+        assert rhi.take_error() == ""
+    }
+}

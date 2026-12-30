@@ -1,0 +1,164 @@
+/// A mesh that goes along with those who walk, over land without an end. Its tiles lie in a ring: one that leaves on one side makes room for one on
+/// the other, and all between them keep their polygons, so agents walk on undisturbed.
+namespace nav
+
+fn Mesh.window(m: Mesh) -> Span2 { Span2 { x0: m.wx, z0: m.wz, x1: m.wx + m.nx, z1: m.wz + m.nz } }
+/// Where a tile of the window lies in the lists, and which one lies there. For a mesh that stands still they are one after the other.
+fn Mesh.slot(m: Mesh, x: i32, z: i32) -> u64 { (ring(z, m.nz) * m.nx + ring(x, m.nx)).to_u64() }
+fn Mesh.home(m: Mesh, t: u64) -> (i32, i32) {
+    let (x, z) = (t.to_i32() % m.nx, t.to_i32() / m.nx)
+    (m.wx + ring(x - m.wx, m.nx), m.wz + ring(z - m.wz, m.nz))
+}
+/// The remainder that is never below 0.
+fn ring(a: i32, n: i32) -> i32 {
+    if a >= 0 && a < n { return a }
+    let r = a % n
+    if r < 0 { r + n } else { r }
+}
+
+/// A mesh of `across` metres round a point, with nothing in it yet: `update_some` fills it, and `roam` takes it along.
+/// It sees whatever the world has inside of it, also what is added later.
+pub fn Mesh.open(w: World, d: Bake, x: f32, z: f32, across: f32) -> Mesh {
+    let side = d.tile.to_f32() * d.cell
+    let sound = d.cell > 0.0 && d.walker.radius > 0.0 && d.walker.height > 0.0 && d.tile >= 16 && d.tile <= 128 && d.walker.radius / d.cell <= 16.0
+    let n = if sound { (across / side).ceil().clamp(2.0, 64.0).to_i32() } else { 0 }
+    let all = (n * n).to_u64()
+    let m = Mesh {
+        bake: d
+        ox: 0.0
+        oz: 0.0
+        side
+        nx: n
+        nz: n
+        tiles: [Tile {} for _i in 0..all]
+        joins: [Joins {} for _i in 0..all]
+        stamp: Vec.filled(all, 1u32)
+        base: Vec.filled(all + 1, 0u32)
+        link_base: Vec.filled(all + 1, 0u32)
+        cluster_base: Vec.filled(all + 1, 0u32)
+        shut: Vec.filled(w.doors.to_u64() + 1, false)
+        seen: w.forgotten + w.changes.len()
+        loose: true
+    }
+    if n > 0 {
+        let r = m.span_at(x, z)
+        m.wx = r.x0
+        m.wz = r.z0
+        for b in r.z0..r.z1 { for a in r.x0..r.x1 { m.waits.push((a, b)) } }
+    }
+    m
+}
+/// Brings the middle of an `open` mesh near a point again, once it is more than a tile and a half away from it. True when it moved: what left the window is forgotten,
+/// what came into it waits for `update_some`.
+pub fn Mesh.roam(mut m: Mesh, x: f32, z: f32) -> bool {
+    if m.nx == 0 { return false }
+    let (cx, cz) = (x / m.side - m.wx.to_f32() - m.nx.to_f32() * 0.5, z / m.side - m.wz.to_f32() - m.nz.to_f32() * 0.5)
+    if cx.abs() <= 1.5 && cz.abs() <= 1.5 { return false }
+    let was = m.window()
+    let to = Mesh.span_at(m, x, z)
+    let gone: Vec<u64> = []
+    for b in was.z0..was.z1 { for a in was.x0..was.x1 { if !in_span((a, b), to) { gone.push(m.slot(a, b)) } } }
+    m.wx = to.x0
+    m.wz = to.z0
+    m.epoch += 1
+    m.changes += 1
+    for t in gone {
+        m.tiles[t] = Tile {}
+        m.joins[t] = Joins {}
+        m.stamp[t] = m.epoch
+    }
+    // Links must not lead into a tile that is somewhere else now.
+    let far = m.leap_tiles()
+    for b in to.z0..to.z1 { for a in to.x0..to.x1 {
+        let t = m.slot(a, b)
+        if gone.contains(t) { m.waits.push((a, b)) } else if a < was.x0 + far || b < was.z0 + far || a >= was.x1 - far || b >= was.z1 - far || a - far < to.x0 || b - far < to.z0 || a + far >= to.x1 || b + far >= to.z1 { m.cut(t, gone) }
+    } }
+    let rest = [q for q in m.waits if in_span(q, to)]
+    m.waits = rest
+    m.count()
+    true
+}
+fn Mesh.span_at(m: Mesh, x: f32, z: f32) -> Span2 {
+    let (a, b) = ((x / m.side - m.nx.to_f32() * 0.5).round().to_i32(), (z / m.side - m.nz.to_f32() * 0.5).round().to_i32())
+    Span2 { x0: a, z0: b, x1: a + m.nx, z1: b + m.nz }
+}
+/// How many tiles away a link may land.
+fn Mesh.leap_tiles(m: Mesh) -> i32 { ((m.bake.walker.jump_far + m.bake.walker.radius * 2.0) / m.side).ceil().to_i32() }
+/// Takes away the links of a tile that lead into others.
+fn Mesh.cut(mut m: Mesh, t: u64, into: Vec<u64>) {
+    let j = std.mem.replace(mut m.joins[t], Joins {})
+    if !(j.link.any { l => into.contains(tile_of(l.to)) }) {
+        m.joins[t] = j
+        return
+    }
+    let drafts: Vec<Draft> = []
+    for p in 0..m.tiles[t].poly.len() { for i in j.first[p].to_u64()..j.first[p + 1].to_u64() { if !into.contains(tile_of(j.link[i].to)) { drafts.push(Draft { poly: p, l: j.link[i] }) } } }
+    let out = sort_out(m, t, drafts)
+    out.wall = std.mem.take(mut j.wall)
+    m.joins[t] = out
+    m.stamp[t] = m.epoch
+}
+/// Notes what changed in the world, then builds the waiting tile nearest to `near`: about a millisecond for one of 48 x 48 voxels. False when none waits.
+/// Call it as often as a frame has time. `Mesh.update` instead does all at once.
+pub fn Mesh.update_some(mut m: Mesh, w: World, near: math.Vec3) -> bool needs { std.tasks.Tasks } {
+    while m.shut.len() <= w.doors.to_u64() { m.shut.push(false) }
+    let end = w.forgotten + w.changes.len()
+    let (all, g) = (m.window(), m.grid())
+    if m.nx > 0 && m.seen != end {
+        let from = if m.seen < w.forgotten { w.changes.len() } else { m.seen - w.forgotten }
+        let boxes = [g.cover(c.lo.x, c.lo.z, c.hi.x, c.hi.z, all) for c in w.changes.view_of()[from..w.changes.len()]]
+        if m.seen < w.forgotten { boxes = [all] }
+        for r in boxes { for b in r.z0..r.z1 { for a in r.x0..r.x1 { if !m.waits.contains((a, b)) { m.waits.push((a, b)) } } } }
+        m.seen = end
+    }
+    if m.waits.len() == 0 { return false }
+    let (at, best) = (0u64, std.f32.INFINITY)
+    for k in 0..m.waits.len() {
+        let (dx, dz) = ((m.waits[k].0.to_f32() + 0.5) * m.side + m.ox - near.x, (m.waits[k].1.to_f32() + 0.5) * m.side + m.oz - near.z)
+        if dx * dx + dz * dz < best {
+            best = dx * dx + dz * dz
+            at = k
+        }
+    }
+    let (a, b) = m.waits[at]
+    let _ = m.waits.try_remove(at)
+    m.rebuild(w, Span2 { x0: a, z0: b, x1: a + 1, z1: b + 1 })
+    true
+}
+/// The next step of somebody whose floor is gone, because the land was dug or heaped there: down or up to the ground, and over it towards the nearest place where one can
+/// walk, up to 24 m away. Where there is none they stand on the ground that is there.
+fn Mesh.back(m: Mesh, p: math.Vec3, step: f32) -> Spot {
+    let at = math.Vec3.new(p.x, m.height(p.x, p.z, p.y), p.z)
+    let s = m.nearest(at, 24.0)
+    let (dx, dz) = (s.pos.x - p.x, s.pos.z - p.z)
+    let d = (dx * dx + dz * dz).sqrt()
+    if !s.found() { return Spot { pos: at } }
+    if d <= step { return s }
+    let (x, z) = (p.x + dx / d * step, p.z + dz / d * step)
+    Spot { pos: math.Vec3.new(x, m.height(x, z, at.y), z) }
+}
+/// How many tiles still wait to be built.
+pub fn Mesh.waiting(m: Mesh) -> u64 { m.waits.len() }
+
+/// As `World.ground`, and gives its number for `reground` and `swap_ground`.
+pub fn World.add_ground(mut w: World, g: geo.Heights) -> u32 {
+    w.ground(g)
+    w.grounds.len().to_u32() - 1
+}
+/// Puts another ground in the place of an old one that is no longer needed; its number stays. With grounds that come and go the world stays as small as what is there.
+pub fn World.swap_ground(mut w: World, i: u32, g: geo.Heights) {
+    let k = i.to_u64()
+    let (lo, hi) = ground_box(w.grounds[k])
+    w.touch(lo, hi)
+    let (a, b) = ground_box(g)
+    w.touch(a, b)
+    w.grounds[k] = g.clone()
+}
+/// Puts another mesh, or the same one elsewhere, in the place of a shape that is no longer needed; its number stays.
+pub fn World.swap_shape(mut w: World, id: u32, mesh: u32, at: math.Mat4, area: u8, solid: bool) {
+    let i = id.to_u64()
+    if w.shapes[i].on { w.touch(w.shapes[i].lo, w.shapes[i].hi) }
+    let (lo, hi) = placed_box(w.meshes[mesh.to_u64()], at)
+    w.shapes[i] = Shape { mesh, at, area, solid, on: true, lo, hi }
+    w.touch(lo, hi)
+}

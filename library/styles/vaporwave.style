@@ -1,0 +1,15 @@
+style vaporwave version=1
+about Pink marble, sea green and lilac under a striped sun, seen from an old video tape.
+for 3d
+needs shader
+
+ground=#b978c8 paper=#f6e4f4 ink=#2a1540 main=#f28fb8 second=#6fcfc2 accent=#93b8f2 light=#fff0fa dark=#2a1540
+normals=smooth pattern=0
+
+# in a running game
+own tiles=1.8 0 8 how large the squares of the ground are, in metres; 0 leaves the ground as it is
+own veins=1 0 1.5 how strongly stone is veined
+own sun=1 0 1 the striped sun
+own tape=1 0 3 how far the colours of the tape lie apart, and its lines
+own neon=#ff40b8 colour of the light in joints and waves
+game shader=vaporwave calm=80 warm=#fff0e8 cool=#9a86d8 glint=1 relief=0.3 nights=0.35 air=0.8 glow=0.3

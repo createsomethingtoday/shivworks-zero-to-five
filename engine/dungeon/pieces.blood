@@ -1,0 +1,331 @@
+namespace dungeon
+
+/// Where a drawn room stands.
+@derive(Copy, Eq) pub enum Where {
+    /// Wherever there is room.
+    Any
+    /// Among the third of the rooms that is farthest from the entrance, on foot.
+    Far
+    /// Among the third that is nearest to it.
+    Near
+    /// Exactly here: the first sign of its first row lies on tile x, z of the level.
+    At(i32, i32)
+    /// Exactly there, for a level with a gate: the middle of the drawing lies so many metres straight in from the gate, and so many to the right as one goes
+    /// in. The upper side of the drawing is the far one.
+    Behind(i32, i32)
+}
+fn Where.exact(w: Where) -> bool { match w { .At(_x, _z) => true, .Behind(_i, _r) => true, _ => false } }
+/// A room drawn by hand, for `Recipe.pieces`. It counts as one of `Recipe.rooms` and always has the floor that is drawn.
+///
+/// | Sign | |
+/// | --- | --- |
+/// | `#`, space | rock |
+/// | `.` | floor |
+/// | `+` | a door or an open way, in the outer wall. Ways lead to these places and to no others; without any they come in where they like |
+/// | `$` `!` | a chest, a foe |
+/// | `k` `*` `@` | where a key lies when the room gets one, where the goal is, where the player starts |
+/// | a letter from `things` | a piece of furniture; the same letter side by side is one thing |
+///
+/// A room in which things are drawn gets nothing else but lamps. One of bare floor is furnished like the others.
+pub struct Piece {
+    /// What it is called in `Area.name` and in the notes. One word.
+    pub name: str = "room"
+    /// `entrance`, `goal`, `treasury`, a role of the style such as `tomb`, or a word of your own. Empty: the level gives it one. One word, `_` for a space.
+    pub role: str = ""
+    /// Rows from north to south, a sign for a metre. After an empty line comes another drawing: the seed takes one of them.
+    pub drawing: str = ""
+    pub place: Where = .Any
+    /// 0 is the uppermost; -1: `Far` and the goal lie on the lowest, others where the seed says.
+    pub storey: i32 = -1
+    /// Whether it may be turned by quarters. Never done for `At` and `Behind`.
+    pub turns: bool = false
+    /// Letters for furniture: "A=altar o=pillar". `furniture` lists what a style has; `_` stands for the space in a name.
+    pub things: str = ""
+}
+const MOST_PIECES: u64 = 12
+/// Longest side of a drawing, with its walls.
+const MOST_SIDE: i32 = 32
+const MOST_FAR: i32 = 120
+const SIGNS: str = "#.+$!k*@"
+
+/// What `Piece.things` may name in a style.
+pub fn furniture(style: str) -> Vec<str> {
+    let own: Vec<str> = match style {
+        "sewer" => ["pump", "outfall", "fungus", "shelf"]
+        "mine" => ["pillar", "heap", "cart", "crystals", "prize", "fungus", "shelf", "bed"]
+        "bunker" => ["generator", "console", "desk", "bunk", "bed", "lockers", "ammunition", "shelf"]
+        "station" => ["cargo", "console", "tank", "plants", "bed", "lockers", "prize"]
+        _ => ["tomb", "altar", "pillar", "figure", "urns", "brazier", "bones", "shelf"]
+    }
+    for m in ["table", "stool", "barrel", "crate"] { own.push(m.clone()) }
+    own
+}
+
+/// A drawing that was read: signs row by row, walls round all of it.
+struct Plot { w: i32, h: i32, cells: Vec<u8> }
+fn Plot.at(p: Plot, x: i32, z: i32) -> u8 { if x < 0 || z < 0 || x >= p.w || z >= p.h { '#' } else { p.cells[(z * p.w + x).to_u64()] } }
+fn Plot.floor(p: Plot, x: i32, z: i32) -> bool { let c = p.at(x, z); c != '#' && c != '+' }
+/// Whether anything but floor and walls is drawn.
+fn Plot.dressed(p: Plot) -> bool { p.cells.any { c => c != '#' && c != '+' && c != '.' } }
+/// By `k` quarters with the clock, seen from above.
+fn Plot.turned(p: Plot, k: u32) -> Plot {
+    let q = Plot { w: p.w, h: p.h, cells: p.cells.clone() }
+    for _i in 0..k % 4 {
+        let cells: Vec<u8> = Vec.with_capacity(q.cells.len())
+        for z in 0..q.w { for x in 0..q.h { cells.push(q.cells[((q.h - 1 - x) * q.w + z).to_u64()]) } }
+        q = Plot { w: q.h, h: q.w, cells }
+    }
+    q
+}
+/// The least box round the floor: x0, z0, x1, z1.
+fn Plot.bounds(p: Plot) -> (i32, i32, i32, i32) {
+    let b = (p.w, p.h, 0i32, 0i32)
+    for z in 0..p.h { for x in 0..p.w { if p.floor(x, z) { b = (std.num.min(b.0, x), std.num.min(b.1, z), std.num.max(b.2, x + 1), std.num.max(b.3, z + 1)) } } }
+    b
+}
+/// The drawings of a piece, or what is wrong with them.
+fn Piece.plots(p: Piece) -> Result<Vec<Plot>, str> {
+    let (out, rows): (Vec<Plot>, Vec<str>) = ([], [])
+    if p.drawing.len() > 8192 { return .Err("its drawing is longer than 8192 signs") }
+    let text = "${p.drawing.replace("\r", "")}\n\n"
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        let row = text[from..i].clone()
+        from = i + 1
+        if row.trim() != "" { rows.push(row); continue }
+        if rows.len() == 0 { continue }
+        if out.len() == 8 { return .Err("it has more than 8 drawings") }
+        // What all rows are set in by is not part of it.
+        let (least, wide) = (1000000u64, 0u64)
+        for q in rows {
+            let k: u64 = 0
+            while q.byte(k) == ' ' { k += 1 }
+            least = std.num.min(least, k)
+        }
+        for q in rows { wide = std.num.max(wide, q.len() - least) }
+        if wide > MOST_SIDE.to_u64() || rows.len() > MOST_SIDE.to_u64() { return .Err("its drawing is $wide by ${rows.len()} signs; $MOST_SIDE by $MOST_SIDE is the most") }
+        let cells: Vec<u8> = []
+        for q in rows { for k in least..least + wide { let c = if k < q.len() { q.byte(k) } else { ' ' }; cells.push(if c == ' ' { '#' } else { c }) } }
+        out.push(Plot { w: wide.to_i32(), h: rows.len().to_i32(), cells })
+        rows = []
+    }
+    if out.len() == 0 { return .Err("it has no drawing: rows of # . and + are missing (in a text they are set in by two spaces)") }
+    .Ok(out)
+}
+/// The letters of `things`, each with a part's name.
+fn Piece.legend(p: Piece) -> Result<Vec<(u8, str)>, str> {
+    let out: Vec<(u8, str)> = []
+    for w in p.things.replace("\n", " ").split(" ") {
+        if w == "" { continue }
+        if w.len() < 3 || w.byte(1) != '=' { return .Err("'${brief(w)}' in its things is not of the form A=altar") }
+        let c = w.byte(0)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) || c == 'k' { return .Err("'${brief(w)}' in its things does not begin with a letter other than k") }
+        for o in out { if o.0 == c { return .Err("the letter ${w[0..1]} stands for two things") } }
+        let name = w[2..w.len()].clone()
+        out.push((c, name.replace("_", " ")))
+    }
+    .Ok(out)
+}
+/// The places in the outer wall that `+` allows for a way `way` tiles wide, or what is wrong with one. A way covers at least one of its signs.
+fn Plot.doorways(p: Plot, way: i32) -> Result<Vec<Port>, str> {
+    let out: Vec<Port> = []
+    for z in 0..p.h { for x in 0..p.w {
+        if p.at(x, z) != '+' { continue }
+        let found = false
+        let sides: u32 = 0
+        for k in 0..4u32 {
+            let (dx, dz) = way_of(k)
+            if !p.floor(x - dx, z - dz) { continue }
+            sides += 1
+            let (ux, uz) = (dz.abs(), dx.abs())
+            // Only the first sign of several side by side speaks for all of them.
+            if p.at(x - ux, z - uz) == '+' && p.floor(x - ux - dx, z - uz - dz) { found = true; continue }
+            let run: i32 = 1
+            while p.at(x + ux * run, z + uz * run) == '+' { run += 1 }
+            let best: Option<Port> = .None
+            let low: i32 = 1000
+            for o in 1 - way..run {
+                let off = (o * 2 + way - run).abs()
+                let (gx, gz) = (x + ux * o, z + uz * o)
+                if off < low && p.opens(gx, gz, dx, dz, way) {
+                    low = off
+                    best = .Some(port_at(gx, gz, dx, dz, way))
+                }
+            }
+            if best is .Some(b) {
+                found = true
+                out.push(b)
+            }
+        }
+        let at = "the + in row ${z + 1}, column ${x + 1}"
+        if sides == 0 { return .Err("$at has no floor beside it") }
+        if !found { return .Err("$at cannot be a way in: one is $way metres wide here, wants floor behind all of it, wall on both sides and nothing of the room before it") }
+    } }
+    .Ok(out)
+}
+fn port_at(gx: i32, gz: i32, dx: i32, dz: i32, way: i32) -> Port {
+    Port { gx, gz, bx: if dx > 0 { gx + 1 } else if dx < 0 { gx - way } else { gx }, bz: if dz > 0 { gz + 1 } else if dz < 0 { gz - way } else { gz }, dx, dz, cost: 7.0 }
+}
+/// Whether a way may go through the wall here: floor behind it, wall beside it, and room for a corridor before it.
+fn Plot.opens(p: Plot, gx: i32, gz: i32, dx: i32, dz: i32, way: i32) -> bool {
+    let (ux, uz) = (dz.abs(), dx.abs())
+    for i in -1..way + 1 { if p.floor(gx + ux * i, gz + uz * i) { return false } }
+    for i in 0..way { if !p.floor(gx + ux * i - dx, gz + uz * i - dz) { return false } }
+    let b = port_at(gx, gz, dx, dz, way)
+    for j in -1..way + 1 { for i in -1..way + 1 { if p.floor(b.bx + i, b.bz + j) { return false } } }
+    true
+}
+/// Whether a way finds a place in the outer wall of a drawing without `+`.
+fn Plot.has_wall(p: Plot, way: i32) -> bool {
+    let b = p.bounds()
+    for k in 0..4u32 {
+        let (dx, dz) = way_of(k)
+        for o in 1..std.num.max(if dz != 0 { b.2 - b.0 } else { b.3 - b.1 }, 1) {
+            let (gx, gz) = if dz != 0 { (b.0 + o, if dz > 0 { b.3 } else { b.1 - 1 }) } else { (if dx > 0 { b.2 } else { b.0 - 1 }, b.1 + o) }
+            if p.opens(gx, gz, dx, dz, way) { return true }
+        }
+    }
+    false
+}
+fn Plot.problem(p: Plot, way: i32, legend: [(u8, str)]) -> str {
+    let (floor, first) = (0u64, 0u64)
+    for i in 0..p.cells.len() {
+        let c = p.cells[i]
+        if c == '#' || c == '+' { continue }
+        let good = legend.any { x => x.0 == c }
+        for k in 0..SIGNS.len() { if SIGNS.byte(k) == c { good = true } }
+        let (row, column) = (i / p.w.to_u64() + 1, i % p.w.to_u64() + 1)
+        if !good { return "row $row, column $column: '${std.text.from_utf8([c]) ?? "?"}' is not a sign; known: $SIGNS and the letters of its things" }
+        if floor == 0 { first = i }
+        floor += 1
+    }
+    let b = p.bounds()
+    if floor < 9 || b.2 - b.0 < 3 || b.3 - b.1 < 3 { return "its floor is smaller than 3 by 3" }
+    // One piece of floor.
+    let seen: Vec<bool> = Vec.filled(p.cells.len(), false)
+    let todo: Vec<u64> = [first]
+    seen[first] = true
+    let i: u64 = 0
+    while i < todo.len() {
+        let (x, z) = ((todo[i] % p.w.to_u64()).to_i32(), (todo[i] / p.w.to_u64()).to_i32())
+        i += 1
+        for k in 0..4u32 {
+            let e = way_of(k)
+            if !p.floor(x + e.0, z + e.1) { continue }
+            let q = ((z + e.1) * p.w + x + e.0).to_u64()
+            if !seen[q] { seen[q] = true; todo.push(q) }
+        }
+    }
+    if todo.len() < floor { return "its floor is in parts that do not touch" }
+    match p.doorways(way) {
+        .Err(e) => e
+        .Ok(q) => if q.len() == 0 && !p.has_wall(way) { "a way in is $way metres wide here and finds no straight wall; draw + where it shall be" } else { "" }
+    }
+}
+/// What is wrong with a piece, or empty.
+fn Piece.problem(p: Piece, r: Recipe) -> str {
+    let who = "Room '${brief(p.name)}'"
+    if !one_word(p.name) { return "$who: its name must be one word of at most 40 letters." }
+    if p.role != "" && !one_word(p.role.replace(" ", "_")) { return "$who: its role must be one word of at most 40 letters, with _ for a space." }
+    if p.storey < -1 || p.storey >= r.storeys.to_i32() { return "$who: storey ${p.storey} is not there; the storeys are 0 to ${r.storeys - 1}." }
+    if p.role == "entrance" && p.storey > 0 { return "$who: the entrance lies on storey 0." }
+    match p.place {
+        .At(x, z) => if x < 0 || z < 0 || x > MOST_FAR || z > MOST_FAR { return "$who: at=$x,$z is outside 0 to $MOST_FAR." }
+        .Behind(i, q) => {
+            if r.gate is .None { return "$who: behind= counts from the gate, and this level has none." }
+            if i < 1 || i > MOST_FAR || q.abs() > MOST_FAR { return "$who: behind=$i,$q is outside 1 to $MOST_FAR metres in and $MOST_FAR to either side." }
+        }
+        _ => {}
+    }
+    let legend: Vec<(u8, str)> = []
+    match p.legend() { .Err(e) => return "$who: $e.", .Ok(l) => legend = l }
+    let have = furniture(r.style)
+    for l in legend { if !known(have, l.1) { return "$who: there is no '${brief(l.1)}' in a ${r.style}; ${suggest(l.1, have)}." } }
+    match p.plots() {
+        .Err(e) => return "$who: $e."
+        .Ok(all) => for q in all { let e = q.problem(plan_of(r.style).way, legend); if e != "" { return "$who: $e." } }
+    }
+    ""
+}
+fn one_word(s: str) -> bool {
+    if s.len() == 0 || s.len() > 40 { return false }
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) == '=' { return false } }
+    true
+}
+/// What is wrong with the drawn rooms of a recipe, or empty.
+fn Recipe.piece_problem(r: Recipe) -> str {
+    if r.pieces.len() > MOST_PIECES { return "${r.pieces.len()} drawn rooms are more than $MOST_PIECES." }
+    for i in 0..r.pieces.len() {
+        let p = r.pieces[i].problem(r)
+        if p != "" { return p }
+        for j in 0..i {
+            if r.pieces[j].name == r.pieces[i].name { return "Two drawn rooms are called '${brief(r.pieces[i].name)}'." }
+            if r.pieces[j].role == r.pieces[i].role && known(["entrance", "goal"], r.pieces[i].role) { return "The rooms '${r.pieces[j].name}' and '${r.pieces[i].name}' both want to be the ${r.pieces[i].role}." }
+        }
+    }
+    if r.pieces.len() > r.rooms.to_u64() { return "${r.pieces.len()} drawn rooms do not go into ${r.rooms} rooms." }
+    ""
+}
+
+/// The piece as in the text form of a recipe.
+fn Piece.text(p: Piece) -> str {
+    let out = "room ${p.name}"
+    if p.role != "" { out.push(" for=${p.role.replace(" ", "_")}") }
+    match p.place { .Any => {}, .Far => out.push(" far"), .Near => out.push(" near"), .At(x, z) => out.push(" at=$x,$z"), .Behind(i, q) => out.push(" behind=$i,$q") }
+    if p.storey >= 0 { out.push(" storey=${p.storey}") }
+    if p.turns { out.push(" turns") }
+    for w in p.things.replace("\n", " ").split(" ") { if w != "" { out.push(" $w") } }
+    out.push("\n")
+    match p.plots() {
+        .Err(_e) => {}
+        .Ok(all) => for i in 0..all.len() {
+            if i > 0 { out.push("\n") }
+            for z in 0..all[i].h.to_u64() {
+                let w = all[i].w.to_u64()
+                out.push("  ${std.text.from_utf8(all[i].cells.slice(z * w, (z + 1) * w)) ?? ""}\n")
+            }
+        }
+    }
+    out
+}
+const PIECE_WORDS: [str; 8] = ["for", "far", "near", "at", "behind", "storey", "turns", "A=altar"]
+/// Reads what stands after `room`. The drawing is in the rows below it.
+fn Piece.read(line: str) -> Result<Piece, str> {
+    let p = Piece { name: "" }
+    for w in line.split(" ") {
+        if w == "" { continue }
+        if p.name == "" {
+            if known(PIECE_WORDS, halves(w).0) { return .Err("'room' needs a name after it, before '${brief(w)}'.") }
+            p.name = w.clone()
+            continue
+        }
+        let (k, v) = halves(w)
+        if k.len() == 1 && v != "" { p.things.push(if p.things == "" { w.clone() } else { " $w" }); continue }
+        match k {
+            "for" => p.role = v.replace("_", " ")
+            "far" => p.place = .Far
+            "near" => p.place = .Near
+            "turns" => p.turns = true
+            "storey" => { let .Some(n) = signed(v) else { return .Err("'${brief(v)}' after 'storey=' is not a whole number.") }; p.storey = n }
+            "at" | "behind" => {
+                let n = v.split(",")
+                if n.len() != 2 { return .Err("'$k=' wants two whole numbers, as $k=12,4.") }
+                let (.Some(a), .Some(b)) = (signed(n[0]), signed(n[1])) else { return .Err("'$k=' wants two whole numbers, as $k=12,4.") }
+                p.place = if k == "at" { Where.At(a, b) } else { Where.Behind(a, b) }
+            }
+            _ => return .Err("'${brief(w)}' is not known for a room; ${suggest(k, PIECE_WORDS)}.")
+        }
+    }
+    if p.name == "" { return .Err("'room' needs a name after it.") }
+    .Ok(p)
+}
+/// "at=3,4" as "at" and "3,4".
+fn halves(w: str) -> (str, str) {
+    for i in 0..w.len() { if w.byte(i) == '=' { return (w[0..i].clone(), w[i + 1..w.len()].clone()) } }
+    (w.clone(), "")
+}
+fn signed(s: str) -> Option<i32> {
+    let n = std.num.parse_i64(s) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if n.abs() > 100000 { .None } else { .Some(n.to_i32()) }
+}

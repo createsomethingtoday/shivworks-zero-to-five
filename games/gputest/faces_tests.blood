@@ -1,0 +1,109 @@
+namespace gputest
+
+/// How wide `t` is on the screen as a title.
+fn title_width(mut u: ui.Ui, t: str) -> f32 {
+    u.begin(app.Input.new(), ui.Pad.new(), 1280, 720, 0.016)
+    u.open("page", ui.Area {})
+    u.title(t)
+    u.close()
+    u.finish()
+    if u.rect_of(t) is .Some(r) { r.w } else { 0.0 }
+}
+test "every theme and art style has a face; it takes titles, and a word it cannot write stays whole" {
+    provide { rhi.Host } {
+        let plain = ui.Ui.new()
+        let (latin, greek) = (title_width(mut plain, "Mill 7"), title_width(mut plain, "Μύλος"))
+        let names = ui.faces()
+        assert names.len() == 20
+        for t in ui.themes() { names.push(t.name.clone()) }
+        for s in ["comic-ink", "cut-paper", "low-poly"] { names.push(s.clone()) }
+        for n in names {
+            let u = ui.Ui.new()
+            u.wear(n)
+            assert u.canvas.fonts.faces.len() == 5
+            assert title_width(mut u, "Mill 7") != latin
+            assert title_width(mut u, "Μύλος") == greek
+            // Other text never falls back to it.
+            assert u.canvas.fonts.find(ui.SANS, 77).0 == ui.SANS
+        }
+        let none = ui.Ui.new()
+        none.wear("no such face")
+        assert none.canvas.fonts.faces.len() == 4
+        assert title_width(mut none, "Mill 7") == latin
+    }
+}
+/// Alpha of the pixel at `x`, `y`.
+fn alpha_at(px: [u8], w: u64, x: u64, y: u64) -> u8 { px[(y * w + x) * 4 + 3] }
+test "a pixel face on the screen is the one of `letters`, point for point, plain and with a rim" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", 64, 64, 1) == 0
+        let paint = ui.Painter.new()
+        for five in [true, false] {
+            let dots = letters.dots(if five { letters.PIXEL5 } else { letters.PIXEL8 })
+            for size in [16u64, 24] {
+                let c = ui.Canvas.new()
+                c.begin(320.0, 64.0)
+                let font = c.face(if five { "pixel5" } else { "pixel8" })
+                assert font >= 4
+                let t = "Aé7g┌─Ž"
+                // Line 1.25: ten rows, and the top of a capital a row and a bit below the top of the line.
+                c.text(t, 8.0, 8.0, ui.TextStyle { font, size: size.to_f32(), line: 1.25 }, 0.0)
+                let px = paint.picture(mut c)
+                let k = size / 8
+                let want: Vec<bool> = Vec.filled(320 * 64, false)
+                let top: i32 = 99
+                for y in 0..64u64 { for x in 0..320u64 { if alpha_at(px, 320, x, y) > 0 && top == 99 { top = y.to_i32() } } }
+                // The caron of the last letter, or the acute, is the first row that has points.
+                let first: i32 = 99
+                for ch in t.chars() { for y in -3..10i32 { if dots.row(ch, y) != 0 { first = std.num.min(first, y) } } }
+                dots.write(t, 10) { x, y =>
+                    for a in 0..k { for b in 0..k { want[((top + (y - first) * k.to_i32()).to_u64() + b) * 320 + 8 + x.to_u64() * k + a] = true } }
+                }
+                let wrong: u64 = 0
+                for y in 0..64u64 { for x in 0..320u64 { if alpha_at(px, 320, x, y) != (if want[y * 320 + x] { 255u8 } else { 0u8 }) { wrong += 1 } } }
+                assert wrong == 0
+                // A rim of one point: whatever touches a point of the letter, corners too.
+                let d = ui.Canvas.new()
+                d.begin(320.0, 64.0)
+                let font = d.face(if five { "pixel5" } else { "pixel8" })
+                d.text(t, 8.0, 8.0, ui.TextStyle { font, size: size.to_f32(), line: 1.25, outline: k.to_f32() }, 0.0)
+                let rim = paint.picture(mut d)
+                for y in k..64 - k { for x in k..320 - k {
+                    let near = false
+                    for a in 0..3u64 { for b in 0..3u64 { if want[(y + b * k - k) * 320 + x + a * k - k] { near = true } } }
+                    if alpha_at(rim, 320, x, y) != (if near { 255u8 } else { 0u8 }) { wrong += 1 }
+                } }
+                assert wrong == 0
+            }
+        }
+    }
+}
+test "a rim half as wide as the letters are high is whole, round and no wider" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", 64, 64, 1) == 0
+        let paint = ui.Painter.new()
+        for turn in [0.0f32, 0.6] {
+            let c = ui.Canvas.new()
+            c.begin(300.0, 300.0)
+            c.free("I", 150.0, 150.0, ui.Free { style: ui.TextStyle { font: ui.BOLD, size: 120.0, align: .Center, outline: 30.0 }, rim: 28.0, turn })
+            let px = paint.picture(mut c)
+            let (cos, sin) = (turn.cos(), turn.sin())
+            // Along the line through the middle, across the I: full up to its half width and the rims, then nothing.
+            let edge: f32 = 0.0
+            for k in 0..120u32 {
+                let (x, y) = (150.0 + k.to_f32() * cos, 150.0 + k.to_f32() * sin)
+                if alpha_at(px, 300, x.to_u64(), y.to_u64()) > 127 {
+                    assert edge == k.to_f32() || k == 0
+                    edge = k.to_f32() + 1.0
+                }
+            }
+            assert edge > 62.0 && edge < 76.0
+            // Above it the same, and no corner of the picture shows.
+            let up: f32 = 0.0
+            for k in 0..140u32 { if alpha_at(px, 300, (150.0 + k.to_f32() * sin).to_u64(), (150.0 - k.to_f32() * cos).to_u64()) > 127 { up = k.to_f32() } }
+            assert up > 96.0 && up < 106.0
+            let corner = (150.0 + edge * cos * 0.97 + up * sin * 0.97, 150.0 + edge * sin * 0.97 - up * cos * 0.97)
+            assert alpha_at(px, 300, corner.0.to_u64(), corner.1.to_u64()) == 0
+        }
+    }
+}

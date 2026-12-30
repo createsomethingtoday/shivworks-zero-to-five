@@ -1,0 +1,3045 @@
+/// Drop-in adopted character (.glb/.fbx) & human motion-capture (.glb/.fbx/.bvh) pipeline
+/// for SHIVWORKS // ZERO-TO-FIVE.
+///
+/// Any rigged Mixamo/humanoid model placed in `games/shivworks/assets/characters/` is adopted
+/// natively via `cast.adopt` + `geo.Model.enliven` (`skin = auto` or sidecar `.map`), while any
+/// combat mocap clip placed in `games/shivworks/assets/moves/` is retargeted via `cast.learn_on`
+/// onto EVERY fighter (both adopted `.glb` models and procedural `look real` actors) and drives
+/// our 19-segment `.Dynamic` active-ragdoll `CombatWorld`.
+namespace shivworks
+
+/// Raw mocap asset parsed once at boot and retargeted onto any fighter skeleton.
+pub struct RawMoveAsset {
+    pub file: str
+    pub model: geo.Model
+}
+
+/// Shared library of real human motion-capture models loaded from `assets/moves/`.
+pub struct MoveLibrary {
+    pub fight_idle: Option<geo.Model> = .None
+    pub muay_thai: Option<geo.Model> = .None
+    pub extras: Vec<RawMoveAsset> = []
+}
+
+/// Per-actor retargeted human combat clips derived from `MoveLibrary`.
+pub struct CombatClips {
+    pub fight_idle: Option<anim.Anim> = .None
+    pub jab_cross: Option<anim.Anim> = .None
+    pub clinch_knee: Option<anim.Anim> = .None
+    pub kick_strike: Option<anim.Anim> = .None
+    pub weave_slip: Option<anim.Anim> = .None
+    pub extra: Vec<anim.Anim> = []
+}
+
+/// Reads an asset file synchronously on native macOS via `plat.Plat.file_open`.
+pub fn read_game_file(path: str) -> Option<Vec<u8>> needs { plat.Plat } {
+    let t = plat.Plat.file_open(path)
+    if t == 0 {
+        return .None
+    }
+    let n = plat.Plat.file_size(t)
+    if n <= 0 {
+        let empty: [u8; 0] = []
+        let _ = plat.Plat.file_read(t, mut empty)
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let _ = plat.Plat.file_read(t, mut buf)
+    .Some(buf)
+}
+
+/// Lists filenames inside an asset subdirectory (`moves/`, `characters/`).
+pub fn list_asset_dir(path: str) -> Vec<str> needs { plat.Plat } {
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = plat.Plat.dir_list(path, mut buf)
+    let out: Vec<str> = []
+    if n <= 0 || n > 8192 {
+        return out
+    }
+    let text = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+    for line in text.split("\n") {
+        let s = line.trim()
+        if !s.is_empty() && !s.ends_with("/") {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+/// Loads a single `.glb`, `.fbx`, or `.bvh` file into a `geo.Model`.
+pub fn load_model_file(path: str) -> Option<geo.Model> needs { plat.Plat } {
+    let bytes = read_game_file(path) ?? { return .None }
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".bvh") {
+        match try gltf.read_bvh(bytes, gltf.Options {}) {
+            .Ok(imp) => .Some(imp.model)
+            .Err(_) => .None
+        }
+    } else if low.ends_with(".glb") || low.ends_with(".gltf") || low.ends_with(".fbx") {
+        match try gltf.read_any(path, bytes, gltf.Options {}) {
+            .Ok(imp) => .Some(imp.model)
+            .Err(_) => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Loads the built-in ShivWorks fighting mocap clips + any drop-in clips in `assets/moves/`.
+pub fn MoveLibrary.load(k: kit.Kit) -> MoveLibrary needs { plat.Plat } {
+    let lib = MoveLibrary {}
+    lib.fight_idle = load_model_file(k.path("moves/fight_idle.glb"))
+    lib.muay_thai = load_model_file(k.path("moves/muay_thai_combo.glb"))
+    let dir = k.path("moves")
+    for name in list_asset_dir(dir) {
+        let low = std.text.ascii_lower_str(name)
+        if low == "fight_idle.glb" || low == "muay_thai_combo.glb" {
+            continue
+        }
+        if low.ends_with(".glb") || low.ends_with(".fbx") || low.ends_with(".bvh") {
+            let full = k.path("moves/$name")
+            if load_model_file(full) is .Some(m) {
+                lib.extras.push(RawMoveAsset { file: name.clone(), model: m })
+            }
+        }
+    }
+    lib
+}
+
+/// Retargets a sliced & optionally looping clip from a parsed `geo.Model` onto `rig`.
+pub fn learn_slice(rig: anim.Rig, model: geo.Model, from: f32, to: f32, looped: bool) -> Option<anim.Anim> {
+    let learned = match try cast.learn_on(rig, model, "") {
+        .Ok(l) => l
+        .Err(_) => { return .None }
+    }
+    if learned.moves.is_empty() {
+        return .None
+    }
+    // Prefer the longest clip (skips empty helper/end-bone tracks in FBX/GLB exports).
+    let best_i: u64 = 0
+    for i in 1..learned.moves.len() {
+        if learned.moves[i].duration > learned.moves[best_i].duration {
+            best_i = i
+        }
+    }
+    let clip = learned.moves[best_i].clone()
+    let end = if to > 0.0 && to < clip.duration { to } else { clip.duration }
+    let start = from.clamp(0.0, (end - 0.15).max(0.0))
+    if start > 0.0 || end < clip.duration {
+        clip = clip.part(rig, start, end)
+    }
+    if looped && !clip.looped {
+        match try clip.looping(rig) {
+            .Ok(lp) => { clip = lp }
+            .Err(_) => {}
+        }
+    }
+    .Some(clip)
+}
+
+/// Retargets the fighting-stance idle, boxing combo, clinch knee, kick, and slip clips onto `rig`.
+pub fn MoveLibrary.retarget(lib: MoveLibrary, rig: anim.Rig) -> CombatClips {
+    let out = CombatClips {}
+    if lib.fight_idle is .Some(m) {
+        out.fight_idle = learn_slice(rig, m, 0.20, 5.80, true)
+    }
+    if lib.muay_thai is .Some(m) {
+        // Verified frame ranges from `build/muay_thai_film.png` (13.7 s Muay Thai mocap):
+        //   1.10..2.55 s: tight guard -> explosive clinch knee strike
+        //   2.65..4.10 s: guard -> full torso-torqued kick strike
+        //   4.60..7.70 s: tight bladed boxing jab/cross/hook combo
+        //   9.40..11.20 s: head-movement weave/slip & reset
+        out.clinch_knee = learn_slice(rig, m, 1.10, 2.55, false)
+        out.kick_strike = learn_slice(rig, m, 2.65, 4.10, false)
+        out.jab_cross = learn_slice(rig, m, 4.60, 7.70, false)
+        out.weave_slip = learn_slice(rig, m, 9.40, 11.20, false)
+    }
+    for ex in lib.extras {
+        if learn_slice(rig, ex.model, 0.0, 0.0, false) is .Some(c) {
+            out.extra.push(c)
+        }
+    }
+    out
+}
+
+@inline(always) priv fn ac_byte(x: f32) -> u8 { (x.clamp(0.0, 1.0) * 255.0 + 0.5).to_u32().to_u8() }
+
+@inline(always) priv fn ac_is_suit05_jeans(u: f32, v: f32) -> bool {
+    u < 0.60 && v > 0.55
+}
+
+@inline(always) priv fn ac_is_suit03_jeans(u: f32, v: f32) -> bool {
+    let _ = u
+    v < 0.58
+}
+
+@inline(always) priv fn ac_is_suit05_pinstripe(u: f32, v: f32) -> bool {
+    (u < 0.205 && v > 0.175 && v < 0.225)
+        || (u > 0.57 && u < 0.70 && v < 0.30)
+        || (u > 0.83 && v > 0.25 && v < 0.56)
+        || (u > 0.60 && u < 0.81 && v > 0.55 && v < 0.64)
+}
+
+@inline(always) priv fn ac_is_suit05_pocket(u: f32, v: f32) -> bool {
+    (u >= 0.175 && u <= 0.255 && v >= 0.105 && v <= 0.168)
+        || (u >= 0.815 && u <= 0.898 && v >= 0.568 && v <= 0.630)
+        || (u >= 0.418 && u <= 0.508 && v >= 0.130 && v <= 0.275)
+        || (u >= 0.248 && u <= 0.290 && v >= 0.345 && v <= 0.545)
+        || (u >= 0.840 && u <= 0.925 && v >= 0.142 && v <= 0.238)
+}
+
+/// Restyles `civ_leather.glb`'s `male_casualsuit05` diffuse texture into a matte distressed
+/// weathered nubuck/suede work jacket over a matte dark-charcoal crewneck tee and
+/// dark charcoal denim jeans, and attaches a zoned 128x128 ORM map so the jacket keeps
+/// matte nubuck/suede roughness (`0.74..0.82`) while the denim stays ultra-matte (`0.96`) even after
+/// `HumanPbrCache.enhance_adopted` runs.
+priv fn restyle_leather_textures(mut m: geo.Model, mat_i: u64) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti >= 0 && ti.to_u64() < m.textures.len() {
+        let tu = ti.to_u64()
+        let w = m.textures[tu].w.to_u64()
+        let h = m.textures[tu].h.to_u64()
+        if w > 0 && h > 0 && m.textures[tu].pixels.len() >= w * h * 4 {
+            m.textures[tu].ktx.clear()
+            let inv_w = 1.0 / w.to_f32()
+            let inv_h = 1.0 / h.to_f32()
+            for y in 0..h {
+                let v = (y.to_f32() + 0.5) * inv_h
+                let my = (y / 8).to_i32()
+                for x in 0..w {
+                    let o = (y * w + x) * 4
+                    let r = m.textures[tu].pixels[o].to_f32()
+                    let g = m.textures[tu].pixels[o + 1].to_f32()
+                    let b = m.textures[tu].pixels[o + 2].to_f32()
+                    if r + g + b < 12.0 { continue }
+                    let u = (x.to_f32() + 0.5) * inv_w
+                    let lum = (r * 0.299 + g * 0.587 + b * 0.114) / 255.0
+                    let fine = pbr_hash(x.to_i32(), y.to_i32(), 71)
+                    if ac_is_suit05_jeans(u, v) {
+                        // Compress bleached thigh highlight ovals & neutralize for (1.15, 0.72, 0.50)
+                        // jacket albedo tint + lower-body vertex darkening -> crisp dark charcoal denim.
+                        let base = if lum > 0.17 { 0.17 + (lum - 0.17) * 0.32 } else { lum }
+                        let grain = 0.94 + 0.12 * fine
+                        m.textures[tu].pixels[o] = ac_byte((base * 0.96 * grain).clamp(0.08, 0.23))
+                        m.textures[tu].pixels[o + 1] = ac_byte((base * 1.28 * grain).clamp(0.10, 0.30))
+                        m.textures[tu].pixels[o + 2] = ac_byte((base * 1.76 * grain).clamp(0.14, 0.41))
+                    } else if ac_is_suit05_pinstripe(u, v) {
+                        // Replace repeated pinstripe shirt with a matte dark-charcoal crewneck tee.
+                        let g_s = 0.92 + 0.16 * fine
+                        m.textures[tu].pixels[o] = ac_byte(0.085 * g_s)
+                        m.textures[tu].pixels[o + 1] = ac_byte(0.115 * g_s)
+                        m.textures[tu].pixels[o + 2] = ac_byte(0.150 * g_s)
+                    } else {
+                        // Distressed espresso-brown leather jacket base (preserves panel seams & adds
+                        // organic multi-scale leather pebble & scuff variation).
+                        let macro_g = pbr_hash((x / 8).to_i32(), my, 83)
+                        let seam = (lum / 0.122).clamp(0.45, 1.32)
+                        let wear = 0.86 + 0.16 * macro_g + 0.08 * fine
+                        m.textures[tu].pixels[o] = ac_byte((0.320 * seam * wear).clamp(0.11, 0.48))
+                        m.textures[tu].pixels[o + 1] = ac_byte((0.250 * seam * wear).clamp(0.08, 0.38))
+                        m.textures[tu].pixels[o + 2] = ac_byte((0.205 * seam * wear).clamp(0.06, 0.31))
+                    }
+                }
+            }
+        }
+    }
+    if m.materials[mat_i].orm_tex < 0 {
+        let side: u32 = 128
+        let s = side.to_u64()
+        let orm_px: Vec<u8> = Vec.filled(s * s * 4, 255u8)
+        let inv_s = 1.0 / s.to_f32()
+        for y in 0..s {
+            let v = (y.to_f32() + 0.5) * inv_s
+            for x in 0..s {
+                let u = (x.to_f32() + 0.5) * inv_s
+                let o = (y * s + x) * 4
+                let gr = pbr_hash(x.to_i32(), y.to_i32(), 97)
+                if ac_is_suit05_jeans(u, v) {
+                    orm_px[o] = 230u8
+                    orm_px[o + 1] = 245u8 // rough = 0.96 matte charcoal denim
+                    orm_px[o + 2] = 0u8
+                } else if ac_is_suit05_pinstripe(u, v) {
+                    orm_px[o] = 222u8
+                    orm_px[o + 1] = 235u8 // rough = 0.92 matte cotton crewneck
+                    orm_px[o + 2] = 0u8
+                } else {
+                    orm_px[o] = 238u8
+                    orm_px[o + 1] = ac_byte(0.74 + 0.08 * gr) // rough = 0.74..0.82 matte weathered nubuck/suede
+                    orm_px[o + 2] = 0u8
+                }
+            }
+        }
+        let orm_idx = m.textures.len().to_i32()
+        m.textures.push(geo.Image { w: side, h: side, srgb: false, pixels: orm_px })
+        m.materials[mat_i].orm_tex = orm_idx
+    }
+}
+
+/// Compresses baked bleached-white thigh highlight ovals in MPFB2 `male_casualsuit05` /
+/// `male_casualsuit03` denim textures so jeans read as real dark indigo/charcoal denim.
+priv fn tone_down_jeans_thigh_texture(mut m: geo.Model, mat_i: u64, is_suit03: bool) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti < 0 || ti.to_u64() >= m.textures.len() { return }
+    let tu = ti.to_u64()
+    let w = m.textures[tu].w.to_u64()
+    let h = m.textures[tu].h.to_u64()
+    if w == 0 || h == 0 || m.textures[tu].pixels.len() < w * h * 4 { return }
+    m.textures[tu].ktx.clear()
+    let inv_w = 1.0 / w.to_f32()
+    let inv_h = 1.0 / h.to_f32()
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) * inv_h
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) * inv_w
+            let in_jeans = if is_suit03 { ac_is_suit03_jeans(u, v) } else { ac_is_suit05_jeans(u, v) }
+            if !in_jeans { continue }
+            let o = (y * w + x) * 4
+            let r = m.textures[tu].pixels[o].to_f32() / 255.0
+            let g = m.textures[tu].pixels[o + 1].to_f32() / 255.0
+            let b = m.textures[tu].pixels[o + 2].to_f32() / 255.0
+            let lum = r * 0.299 + g * 0.587 + b * 0.114
+            if lum < 0.04 { continue }
+            // Roll off bright bleached thigh patches (`lum > 0.16`) softly while keeping weave contrast.
+            let target = if lum > 0.16 { 0.16 + (lum - 0.16) * 0.34 } else { lum }
+            let sc = (target / lum).clamp(0.45, 1.0)
+            m.textures[tu].pixels[o] = ac_byte(r * sc * 0.94)
+            m.textures[tu].pixels[o + 1] = ac_byte(g * sc * 0.96)
+            m.textures[tu].pixels[o + 2] = ac_byte(b * sc)
+        }
+    }
+}
+
+/// Flattens normal-map bevels and dark baked pocket-flap outlines across all 4 pocket boxes
+/// and 4 pocket flaps of `male_casualsuit05` on `civ_heavy.glb` & `civ_hoodie.glb` so their
+/// jackets read as smooth windbreaker / field-parka shells instead of cloned 4-pocket coats.
+priv fn smooth_suit05_pocket_textures(mut m: geo.Model, mat_i: u64) {
+    let ni = m.materials[mat_i].normal_tex
+    if ni >= 0 && ni.to_u64() < m.textures.len() {
+        let nu = ni.to_u64()
+        let w = m.textures[nu].w.to_u64()
+        let h = m.textures[nu].h.to_u64()
+        if w > 0 && h > 0 && m.textures[nu].pixels.len() >= w * h * 4 {
+            m.textures[nu].ktx.clear()
+            let inv_w = 1.0 / w.to_f32()
+            let inv_h = 1.0 / h.to_f32()
+            for y in 0..h {
+                let v = (y.to_f32() + 0.5) * inv_h
+                for x in 0..w {
+                    let u = (x.to_f32() + 0.5) * inv_w
+                    if !ac_is_suit05_pocket(u, v) { continue }
+                    let o = (y * w + x) * 4
+                    let nx = m.textures[nu].pixels[o].to_f32()
+                    let ny = m.textures[nu].pixels[o + 1].to_f32()
+                    let nz = m.textures[nu].pixels[o + 2].to_f32()
+                    m.textures[nu].pixels[o] = ac_byte((nx * 0.12 + 128.0 * 0.88) / 255.0)
+                    m.textures[nu].pixels[o + 1] = ac_byte((ny * 0.12 + 128.0 * 0.88) / 255.0)
+                    m.textures[nu].pixels[o + 2] = ac_byte((nz * 0.12 + 255.0 * 0.88) / 255.0)
+                }
+            }
+        }
+    }
+    let ti = m.materials[mat_i].albedo_tex
+    if ti >= 0 && ti.to_u64() < m.textures.len() {
+        let tu = ti.to_u64()
+        let w = m.textures[tu].w.to_u64()
+        let h = m.textures[tu].h.to_u64()
+        if w > 0 && h > 0 && m.textures[tu].pixels.len() >= w * h * 4 {
+            // Sample clean jacket body color from upper back panel (`u=0.06..0.18, v=0.30..0.44`)
+            let sum_r = 0.0f32
+            let sum_g = 0.0f32
+            let sum_b = 0.0f32
+            let cnt = 0.0f32
+            let x0 = (w.to_f32() * 0.06).to_u64()
+            let x1_raw = (w.to_f32() * 0.18).to_u64()
+            let x1 = if x1_raw < w { x1_raw } else { w }
+            let y0 = (h.to_f32() * 0.30).to_u64()
+            let y1_raw = (h.to_f32() * 0.44).to_u64()
+            let y1 = if y1_raw < h { y1_raw } else { h }
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let o = (y * w + x) * 4
+                    sum_r += m.textures[tu].pixels[o].to_f32() / 255.0
+                    sum_g += m.textures[tu].pixels[o + 1].to_f32() / 255.0
+                    sum_b += m.textures[tu].pixels[o + 2].to_f32() / 255.0
+                    cnt += 1.0
+                }
+            }
+            if cnt > 4.0 {
+                m.textures[tu].ktx.clear()
+                let base_r = sum_r / cnt
+                let base_g = sum_g / cnt
+                let base_b = sum_b / cnt
+                let inv_w = 1.0 / w.to_f32()
+                let inv_h = 1.0 / h.to_f32()
+                for y in 0..h {
+                    let v = (y.to_f32() + 0.5) * inv_h
+                    for x in 0..w {
+                        let u = (x.to_f32() + 0.5) * inv_w
+                        if !ac_is_suit05_pocket(u, v) { continue }
+                        let o = (y * w + x) * 4
+                        let r = m.textures[tu].pixels[o].to_f32() / 255.0
+                        let g = m.textures[tu].pixels[o + 1].to_f32() / 255.0
+                        let b = m.textures[tu].pixels[o + 2].to_f32() / 255.0
+                        let grain = 0.94 + 0.12 * pbr_hash(x.to_i32(), y.to_i32(), 179)
+                        // Blend 78% toward smooth jacket body tone to erase dark pocket-box seam outlines
+                        m.textures[tu].pixels[o] = ac_byte((r * 0.22 + base_r * 0.78 * grain).clamp(0.0, 1.0))
+                        m.textures[tu].pixels[o + 1] = ac_byte((g * 0.22 + base_g * 0.78 * grain).clamp(0.0, 1.0))
+                        m.textures[tu].pixels[o + 2] = ac_byte((b * 0.22 + base_b * 0.78 * grain).clamp(0.0, 1.0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Boundary-pinned Laplacian smoothing on the 4 protruding pocket boxes & 4 flaps of
+/// `male_casualsuit05` (`civ_heavy.glb`, `civ_hoodie.glb`): recesses pocket vertices flush back
+/// onto the smooth torso shell while keeping perimeter seam vertices pinned (100% watertight)
+/// and aligning flattened normals smoothly with the surrounding torso panel.
+priv fn flatten_suit05_pockets(mut g: geo.Mesh) {
+    let nv = g.vertex_count()
+    let n_tris = g.triangle_count()
+    if nv < 4 || n_tris == 0 || g.uv.len() < nv * 2 { return }
+    let is_pkt: Vec<bool> = Vec.filled(nv, false)
+    let pkt_cnt: u64 = 0
+    for v in 0..nv {
+        let u = g.uv[v * 2]
+        let vv = g.uv[v * 2 + 1]
+        if ac_is_suit05_pocket(u, vv) {
+            is_pkt[v] = true
+            pkt_cnt += 1
+        }
+    }
+    if pkt_cnt == 0 { return }
+
+    // Pin all non-pocket vertices and any pocket perimeter vertex sitting within 3.5 mm of the torso shell.
+    let pinned: Vec<bool> = Vec.filled(nv, true)
+    let np_idx: Vec<u64> = []
+    for v in 0..nv {
+        if !is_pkt[v] { np_idx.push(v) }
+    }
+    let has_nrm = g.nrm.len() >= nv * 3
+    let pin_nrm: Vec<math.Vec3> = Vec.filled(nv, math.Vec3.ZERO)
+    for v in 0..nv {
+        if !is_pkt[v] { continue }
+        let p = g.at(v)
+        let near_d2 = std.f32.INFINITY
+        let near_j: u64 = 0
+        for q_i in np_idx {
+            let d2 = p.sub(g.at(q_i)).length_sq()
+            if d2 < near_d2 {
+                near_d2 = d2
+                near_j = q_i
+            }
+        }
+        if near_d2 > 0.0035 * 0.0035 {
+            pinned[v] = false
+        }
+        if has_nrm && !np_idx.is_empty() {
+            pin_nrm[v] = g.normal_at(near_j)
+        }
+    }
+
+    // 20 iterations of boundary-pinned Laplacian smoothing over pocket triangles pull extruded
+    // pocket boxes and overhanging flaps flat onto their sewn torso perimeter.
+    // Save original outer pocket positions so we blend 45% toward the Laplacian chord plane
+    // (sleek low-profile flush seam that stays strictly proud of the convex torso & inner shirt).
+    let orig_pos = g.pos.clone()
+    let sx: Vec<f32> = Vec.filled(nv, 0.0f32)
+    let sy: Vec<f32> = Vec.filled(nv, 0.0f32)
+    let sz: Vec<f32> = Vec.filled(nv, 0.0f32)
+    let deg: Vec<f32> = Vec.filled(nv, 0.0f32)
+    for _iter in 0..20 {
+        for v in 0..nv {
+            if is_pkt[v] && !pinned[v] {
+                sx[v] = 0.0
+                sy[v] = 0.0
+                sz[v] = 0.0
+                deg[v] = 0.0
+            }
+        }
+        for t in 0..n_tris {
+            let a = g.idx[t * 3].to_u64()
+            let b = g.idx[t * 3 + 1].to_u64()
+            let c = g.idx[t * 3 + 2].to_u64()
+            if a >= nv || b >= nv || c >= nv { continue }
+            if !(is_pkt[a] && is_pkt[b] && is_pkt[c]) { continue }
+            let pa = g.at(a)
+            let pb = g.at(b)
+            let pc = g.at(c)
+            if !pinned[a] {
+                sx[a] += pb.x + pc.x; sy[a] += pb.y + pc.y; sz[a] += pb.z + pc.z; deg[a] += 2.0
+            }
+            if !pinned[b] {
+                sx[b] += pa.x + pc.x; sy[b] += pa.y + pc.y; sz[b] += pa.z + pc.z; deg[b] += 2.0
+            }
+            if !pinned[c] {
+                sx[c] += pa.x + pb.x; sy[c] += pa.y + pb.y; sz[c] += pa.z + pb.z; deg[c] += 2.0
+            }
+        }
+        for v in 0..nv {
+            if is_pkt[v] && !pinned[v] && deg[v] > 0.5 {
+                let inv = 1.0 / deg[v]
+                let o = v * 3
+                g.pos[o] = sx[v] * inv
+                g.pos[o + 1] = sy[v] * inv
+                g.pos[o + 2] = sz[v] * inv
+            }
+        }
+    }
+    // Blend 42% toward the flattened chord so convex chest/belly curvature never dips pocket centers
+    // behind the underlying pinstripe shirt (`M03`, `M06`).
+    for v in 0..nv {
+        if is_pkt[v] && !pinned[v] {
+            let o = v * 3
+            g.pos[o] = orig_pos[o] + (g.pos[o] - orig_pos[o]) * 0.42
+            g.pos[o + 1] = orig_pos[o + 1] + (g.pos[o + 1] - orig_pos[o + 1]) * 0.42
+            g.pos[o + 2] = orig_pos[o + 2] + (g.pos[o + 2] - orig_pos[o + 2]) * 0.42
+        }
+    }
+
+    // Recompute smooth torso-aligned normals on flattened pocket vertices so zero hard box crease catches light.
+    if has_nrm {
+        let nx: Vec<f32> = Vec.filled(nv, 0.0f32)
+        let ny: Vec<f32> = Vec.filled(nv, 0.0f32)
+        let nz: Vec<f32> = Vec.filled(nv, 0.0f32)
+        for t in 0..n_tris {
+            let a = g.idx[t * 3].to_u64()
+            let b = g.idx[t * 3 + 1].to_u64()
+            let c = g.idx[t * 3 + 2].to_u64()
+            if a >= nv || b >= nv || c >= nv { continue }
+            if !(is_pkt[a] || is_pkt[b] || is_pkt[c]) { continue }
+            let fnrm = g.at(b).sub(g.at(a)).cross(g.at(c).sub(g.at(a)))
+            if is_pkt[a] && !pinned[a] { nx[a] += fnrm.x; ny[a] += fnrm.y; nz[a] += fnrm.z }
+            if is_pkt[b] && !pinned[b] { nx[b] += fnrm.x; ny[b] += fnrm.y; nz[b] += fnrm.z }
+            if is_pkt[c] && !pinned[c] { nx[c] += fnrm.x; ny[c] += fnrm.y; nz[c] += fnrm.z }
+        }
+        for v in 0..nv {
+            if is_pkt[v] && !pinned[v] {
+                let f_n = math.Vec3.new(nx[v], ny[v], nz[v]).normalize_or_zero()
+                let base_n = if pin_nrm[v].length_sq() > 0.25 { pin_nrm[v] } else { f_n }
+                let blended = if f_n.length_sq() > 0.25 {
+                    base_n.scale(0.65).add(f_n.scale(0.35)).normalize_or_zero()
+                } else {
+                    base_n.normalize_or_zero()
+                }
+                if blended.length_sq() > 0.25 {
+                    let o = v * 3
+                    g.nrm[o] = blended.x
+                    g.nrm[o + 1] = blended.y
+                    g.nrm[o + 2] = blended.z
+                }
+            }
+        }
+    }
+}
+
+/// Softens the sharp normal-map ridges along `player_defender.glb`'s sleeve cuff seam and
+/// lower-mid torso pocket ledges so overhead streetlamps and Fresnel sheen never paint pale
+/// grey horizontal stripes across the jacket in `M07`.
+priv fn soften_player_normal_seams(mut m: geo.Model, mat_i: u64) {
+    let ni = m.materials[mat_i].normal_tex
+    if ni < 0 || ni.to_u64() >= m.textures.len() { return }
+    let nu = ni.to_u64()
+    let w = m.textures[nu].w.to_u64()
+    let h = m.textures[nu].h.to_u64()
+    if w == 0 || h == 0 || m.textures[nu].pixels.len() < w * h * 4 { return }
+    m.textures[nu].ktx.clear()
+    let inv_w = 1.0 / w.to_f32()
+    let inv_h = 1.0 / h.to_f32()
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) * inv_h
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) * inv_w
+            let in_cuff = u >= 0.48 && u <= 0.65 && v >= 0.43 && v <= 0.54
+            let in_pocket = (u >= 0.24 && u <= 0.29 && v >= 0.35 && v <= 0.55)
+                || (u >= 0.60 && u <= 0.96 && v >= 0.68 && v <= 0.96)
+            if !in_cuff && !in_pocket { continue }
+            let o = (y * w + x) * 4
+            let nx = m.textures[nu].pixels[o].to_f32()
+            let ny = m.textures[nu].pixels[o + 1].to_f32()
+            let nz = m.textures[nu].pixels[o + 2].to_f32()
+            // Blend 75% toward flat tangent-space normal (128, 128, 255)
+            m.textures[nu].pixels[o] = ac_byte((nx * 0.25 + 128.0 * 0.75) / 255.0)
+            m.textures[nu].pixels[o + 1] = ac_byte((ny * 0.25 + 128.0 * 0.75) / 255.0)
+            m.textures[nu].pixels[o + 2] = ac_byte((nz * 0.25 + 255.0 * 0.75) / 255.0)
+        }
+    }
+}
+
+/// Replaces `player_defender.glb`'s bright white inner pinstripe dress shirt (`ac_is_suit05_pinstripe`)
+/// with a deep matte charcoal tactical crewneck (`#15171b`) AND blends the pale rectangular sleeve-cuff
+/// UV patch (`u = 0.48..0.65, v = 0.43..0.54`) into the dark charcoal jacket sleeve tone so zero white
+/// undershirt specks or pale cuff rectangles ever show in `M07`.
+priv fn darken_player_undershirt_texture(mut m: geo.Model, mat_i: u64) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti < 0 || ti.to_u64() >= m.textures.len() { return }
+    let tu = ti.to_u64()
+    let w = m.textures[tu].w.to_u64()
+    let h = m.textures[tu].h.to_u64()
+    if w == 0 || h == 0 || m.textures[tu].pixels.len() < w * h * 4 { return }
+    // Sample clean jacket body color from upper back panel (`u=0.06..0.18, v=0.30..0.44`)
+    let sum_r = 0.0f32
+    let sum_g = 0.0f32
+    let sum_b = 0.0f32
+    let cnt = 0.0f32
+    let x0 = (w.to_f32() * 0.06).to_u64()
+    let x1_raw = (w.to_f32() * 0.18).to_u64()
+    let x1 = if x1_raw < w { x1_raw } else { w }
+    let y0 = (h.to_f32() * 0.30).to_u64()
+    let y1_raw = (h.to_f32() * 0.44).to_u64()
+    let y1 = if y1_raw < h { y1_raw } else { h }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let o = (y * w + x) * 4
+            sum_r += m.textures[tu].pixels[o].to_f32() / 255.0
+            sum_g += m.textures[tu].pixels[o + 1].to_f32() / 255.0
+            sum_b += m.textures[tu].pixels[o + 2].to_f32() / 255.0
+            cnt += 1.0
+        }
+    }
+    let sleeve_r = if cnt > 4.0 { (sum_r / cnt).clamp(0.06, 0.16) } else { 0.095f32 }
+    let sleeve_g = if cnt > 4.0 { (sum_g / cnt).clamp(0.06, 0.17) } else { 0.102f32 }
+    let sleeve_b = if cnt > 4.0 { (sum_b / cnt).clamp(0.07, 0.19) } else { 0.115f32 }
+    m.textures[tu].ktx.clear()
+    let inv_w = 1.0 / w.to_f32()
+    let inv_h = 1.0 / h.to_f32()
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) * inv_h
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) * inv_w
+            let in_shirt = ac_is_suit05_pinstripe(u, v)
+            let in_cuff = u >= 0.48 && u <= 0.65 && v >= 0.43 && v <= 0.54
+            if !in_shirt && !in_cuff { continue }
+            let o = (y * w + x) * 4
+            let grain = 0.93 + 0.14 * pbr_hash(x.to_i32(), y.to_i32(), 193)
+            if in_shirt {
+                m.textures[tu].pixels[o] = ac_byte((0.082 * grain).clamp(0.05, 0.14))
+                m.textures[tu].pixels[o + 1] = ac_byte((0.090 * grain).clamp(0.06, 0.15))
+                m.textures[tu].pixels[o + 2] = ac_byte((0.106 * grain).clamp(0.07, 0.17))
+            } else {
+                // Darken & blend the pale rectangular cuff opening UV patch cleanly into dark charcoal jacket sleeve
+                let r = m.textures[tu].pixels[o].to_f32() / 255.0
+                let g = m.textures[tu].pixels[o + 1].to_f32() / 255.0
+                let b = m.textures[tu].pixels[o + 2].to_f32() / 255.0
+                let nr = (r * 0.12 + sleeve_r * 0.88 * grain).clamp(0.05, 0.17)
+                let ng = (g * 0.12 + sleeve_g * 0.88 * grain).clamp(0.05, 0.18)
+                let nb = (b * 0.12 + sleeve_b * 0.88 * grain).clamp(0.06, 0.20)
+                m.textures[tu].pixels[o] = ac_byte(nr)
+                m.textures[tu].pixels[o + 1] = ac_byte(ng)
+                m.textures[tu].pixels[o + 2] = ac_byte(nb)
+            }
+        }
+    }
+}
+
+/// Smooths overly blobby low-frequency sleeve/thigh bump on MPFB2 `male_casualsuit` normal maps
+/// (blending 45% toward flat `(128, 128, 255)`) and injects crisp high-frequency woven twill/denim
+/// diagonal micro-texture so sleeves and jeans in `M03`/`M07`/`M02` read as real woven cloth instead
+/// of pillowy clay lumps.
+priv fn refine_casualsuit_normal_weave(mut m: geo.Model, mat_i: u64, is_suit03: bool, is_leather: bool) {
+    let ni = m.materials[mat_i].normal_tex
+    if ni < 0 || ni.to_u64() >= m.textures.len() { return }
+    let nu = ni.to_u64()
+    let w = m.textures[nu].w.to_u64()
+    let h = m.textures[nu].h.to_u64()
+    if w == 0 || h == 0 || m.textures[nu].pixels.len() < w * h * 4 { return }
+    m.textures[nu].ktx.clear()
+    let inv_w = 1.0 / w.to_f32()
+    let inv_h = 1.0 / h.to_f32()
+    // Scale weave pitch gently for 1024/2048 maps so diagonal twill ribs stay crisp and un-aliased.
+    let step: u64 = if w >= 1536 { 2u64 } else { 1u64 }
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) * inv_h
+        let sy = y / step
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) * inv_w
+            let sx = x / step
+            let o = (y * w + x) * 4
+            // 1) Blend 45% toward flat tangent-space normal (0, 0, 1) to kill blobby clay lumps
+            let bx = (m.textures[nu].pixels[o].to_f32() / 255.0) * 2.0 - 1.0
+            let by = (m.textures[nu].pixels[o + 1].to_f32() / 255.0) * 2.0 - 1.0
+            let bz = (m.textures[nu].pixels[o + 2].to_f32() / 255.0) * 2.0 - 1.0
+            let fx = bx * 0.55
+            let fy = by * 0.55
+            let fz = bz * 0.55 + 0.45
+
+            // 2) Inject crisp high-frequency woven twill / diagonal denim / nubuck micro-normal
+            let in_jeans = if is_suit03 { ac_is_suit03_jeans(u, v) } else { ac_is_suit05_jeans(u, v) }
+            let h_slub = pbr_hash(sx.to_i32(), sy.to_i32(), 211) - 0.5
+            let dx_m: f32 = 0.0
+            let dy_m: f32 = 0.0
+            if in_jeans {
+                // Steep 2-over-1 diagonal denim twill ribs + weft slub
+                let rib = ((sx + sy) & 3).to_f32()
+                let diag = if rib < 1.5 { 1.0f32 } else if rib < 2.5 { -0.4f32 } else { -0.8f32 }
+                let warp = if (sx & 1) == 0 { 0.35f32 } else { -0.35f32 }
+                dx_m = (diag * 0.115 + warp * 0.045 + h_slub * 0.055)
+                dy_m = (diag * 0.115 - warp * 0.030 + (pbr_hash(sx.to_i32(), sy.to_i32(), 223) - 0.5) * 0.055)
+            } else if is_leather {
+                // Fine distressed matte nubuck pebble grain
+                let gx = pbr_hash((sx / 2).to_i32(), (sy / 2).to_i32(), 227) - 0.5
+                let gy = pbr_hash((sx / 2).to_i32(), (sy / 2).to_i32(), 229) - 0.5
+                dx_m = gx * 0.14 + h_slub * 0.05
+                dy_m = gy * 0.14 + (pbr_hash(sx.to_i32(), sy.to_i32(), 233) - 0.5) * 0.05
+            } else {
+                // Crisp 2x2 woven field-twill / canvas jacket micro-weave
+                let phase = ((sx / 2 + sy / 2) & 3)
+                let is_warp = phase < 2
+                let tx = if (sx & 1) == 0 { 1.0f32 } else { -1.0f32 }
+                let ty = if (sy & 1) == 0 { 1.0f32 } else { -1.0f32 }
+                if is_warp {
+                    dx_m = tx * 0.110 + h_slub * 0.045
+                    dy_m = ty * 0.040 + (pbr_hash(sx.to_i32(), sy.to_i32(), 239) - 0.5) * 0.045
+                } else {
+                    dx_m = tx * 0.040 + h_slub * 0.045
+                    dy_m = ty * 0.110 + (pbr_hash(sx.to_i32(), sy.to_i32(), 239) - 0.5) * 0.045
+                }
+            }
+            let nx = fx + dx_m
+            let ny = fy + dy_m
+            let nz = fz.max(0.25)
+            let inv_l = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt()
+            m.textures[nu].pixels[o] = ac_byte((nx * inv_l) * 0.5 + 0.5)
+            m.textures[nu].pixels[o + 1] = ac_byte((ny * inv_l) * 0.5 + 0.5)
+            m.textures[nu].pixels[o + 2] = ac_byte((nz * inv_l) * 0.5 + 0.5)
+        }
+    }
+}
+
+/// Restyles `civ_heavy.glb`'s `male_casualsuit05` into a distinct deep weathered dark-olive /
+/// charcoal-slate field coat over a matte dark charcoal crewneck and matte charcoal denim
+/// (neutralized against the coat's olive-slate albedo multiplier so `M03`'s two fighters
+/// contrast unmistakably), and attaches a matte zoned 128x128 ORM map.
+priv fn restyle_heavy_coat_textures(mut m: geo.Model, mat_i: u64) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti >= 0 && ti.to_u64() < m.textures.len() {
+        let tu = ti.to_u64()
+        let w = m.textures[tu].w.to_u64()
+        let h = m.textures[tu].h.to_u64()
+        if w > 0 && h > 0 && m.textures[tu].pixels.len() >= w * h * 4 {
+            m.textures[tu].ktx.clear()
+            let inv_w = 1.0 / w.to_f32()
+            let inv_h = 1.0 / h.to_f32()
+            for y in 0..h {
+                let v = (y.to_f32() + 0.5) * inv_h
+                let my = (y / 8).to_i32()
+                for x in 0..w {
+                    let o = (y * w + x) * 4
+                    let r = m.textures[tu].pixels[o].to_f32()
+                    let g = m.textures[tu].pixels[o + 1].to_f32()
+                    let b = m.textures[tu].pixels[o + 2].to_f32()
+                    if r + g + b < 12.0 { continue }
+                    let u = (x.to_f32() + 0.5) * inv_w
+                    let lum = (r * 0.299 + g * 0.587 + b * 0.114) / 255.0
+                    let fine = pbr_hash(x.to_i32(), y.to_i32(), 241)
+                    if ac_is_suit05_jeans(u, v) {
+                        // Neutralize olive coat multiplier (0.48, 0.56, 0.40) -> crisp matte dark charcoal denim
+                        let base = if lum > 0.17 { 0.17 + (lum - 0.17) * 0.30 } else { lum }
+                        let grain = 0.93 + 0.14 * fine
+                        m.textures[tu].pixels[o] = ac_byte((base * 1.12 * grain).clamp(0.08, 0.26))
+                        m.textures[tu].pixels[o + 1] = ac_byte((base * 0.98 * grain).clamp(0.07, 0.23))
+                        m.textures[tu].pixels[o + 2] = ac_byte((base * 1.44 * grain).clamp(0.11, 0.34))
+                    } else if ac_is_suit05_pinstripe(u, v) {
+                        // Matte dark heather-charcoal crewneck tee beneath the olive-slate field coat
+                        let gs = 0.92 + 0.16 * fine
+                        m.textures[tu].pixels[o] = ac_byte((0.150 * gs).clamp(0.09, 0.22))
+                        m.textures[tu].pixels[o + 1] = ac_byte((0.132 * gs).clamp(0.08, 0.20))
+                        m.textures[tu].pixels[o + 2] = ac_byte((0.195 * gs).clamp(0.12, 0.28))
+                    } else {
+                        // Weathered deep dark-olive / charcoal-slate canvas coat with subtle slub & wear
+                        let macro_w = pbr_hash((x / 8).to_i32(), my, 251)
+                        let seam = (lum / 0.140).clamp(0.50, 1.30)
+                        let wear = 0.88 + 0.14 * macro_w + 0.08 * fine
+                        m.textures[tu].pixels[o] = ac_byte((0.355 * seam * wear).clamp(0.13, 0.54))
+                        m.textures[tu].pixels[o + 1] = ac_byte((0.385 * seam * wear).clamp(0.15, 0.58))
+                        m.textures[tu].pixels[o + 2] = ac_byte((0.335 * seam * wear).clamp(0.12, 0.50))
+                    }
+                }
+            }
+        }
+    }
+    if m.materials[mat_i].orm_tex < 0 {
+        let side: u32 = 128
+        let s = side.to_u64()
+        let orm_px: Vec<u8> = Vec.filled(s * s * 4, 255u8)
+        let inv_s = 1.0 / s.to_f32()
+        for y in 0..s {
+            let v = (y.to_f32() + 0.5) * inv_s
+            for x in 0..s {
+                let u = (x.to_f32() + 0.5) * inv_s
+                let o = (y * s + x) * 4
+                let gr = pbr_hash(x.to_i32(), y.to_i32(), 257)
+                if ac_is_suit05_jeans(u, v) {
+                    orm_px[o] = 228u8
+                    orm_px[o + 1] = 245u8 // rough = 0.96 matte charcoal denim
+                    orm_px[o + 2] = 0u8
+                } else {
+                    orm_px[o] = 232u8
+                    orm_px[o + 1] = ac_byte(0.86 + 0.08 * gr) // rough = 0.86..0.94 matte weathered field coat
+                    orm_px[o + 2] = 0u8
+                }
+            }
+        }
+        let orm_idx = m.textures.len().to_i32()
+        m.textures.push(geo.Image { w: side, h: side, srgb: false, pixels: orm_px })
+        m.materials[mat_i].orm_tex = orm_idx
+    }
+}
+
+/// Converts `civ_heavy.glb`'s glossy reddish-tan leather shoes (`Human.shoes01`) into scuffed
+/// matte dark-espresso / charcoal-brown work boots directly in-memory (albedo desaturation +
+/// scuffed grain + matte 128x128 ORM map so `HumanPbrCache.enhance_adopted` never re-attaches
+/// glossy leather roughness).
+priv fn restyle_heavy_boots_textures(mut m: geo.Model, mat_i: u64) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti >= 0 && ti.to_u64() < m.textures.len() {
+        let tu = ti.to_u64()
+        let w = m.textures[tu].w.to_u64()
+        let h = m.textures[tu].h.to_u64()
+        if w > 0 && h > 0 && m.textures[tu].pixels.len() >= w * h * 4 {
+            m.textures[tu].ktx.clear()
+            for y in 0..h {
+                let my = (y / 6).to_i32()
+                for x in 0..w {
+                    let o = (y * w + x) * 4
+                    let r = m.textures[tu].pixels[o].to_f32() / 255.0
+                    let g = m.textures[tu].pixels[o + 1].to_f32() / 255.0
+                    let b = m.textures[tu].pixels[o + 2].to_f32() / 255.0
+                    let lum = r * 0.299 + g * 0.587 + b * 0.114
+                    // Kill orange-red dress-shoe saturation (84% toward dark espresso charcoal-brown + scuff breakup)
+                    let scuff = 0.86 + 0.18 * pbr_hash((x / 6).to_i32(), my, 263) + 0.10 * pbr_hash(x.to_i32(), y.to_i32(), 269)
+                    let nr = (lum * 0.84 + r * 0.16) * 0.78 * scuff
+                    let ng = (lum * 0.84 + g * 0.16) * 0.72 * scuff
+                    let nb = (lum * 0.84 + b * 0.16) * 0.68 * scuff
+                    m.textures[tu].pixels[o] = ac_byte(nr.clamp(0.06, 0.58))
+                    m.textures[tu].pixels[o + 1] = ac_byte(ng.clamp(0.05, 0.52))
+                    m.textures[tu].pixels[o + 2] = ac_byte(nb.clamp(0.05, 0.48))
+                }
+            }
+        }
+    }
+    let ni = m.materials[mat_i].normal_tex
+    if ni >= 0 && ni.to_u64() < m.textures.len() {
+        let nu = ni.to_u64()
+        let w = m.textures[nu].w.to_u64()
+        let h = m.textures[nu].h.to_u64()
+        if w > 0 && h > 0 && m.textures[nu].pixels.len() >= w * h * 4 {
+            m.textures[nu].ktx.clear()
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (y * w + x) * 4
+                    let bx = (m.textures[nu].pixels[o].to_f32() / 255.0) * 2.0 - 1.0
+                    let by = (m.textures[nu].pixels[o + 1].to_f32() / 255.0) * 2.0 - 1.0
+                    let bz = (m.textures[nu].pixels[o + 2].to_f32() / 255.0) * 2.0 - 1.0
+                    let gx = (pbr_hash(x.to_i32(), y.to_i32(), 271) - 0.5) * 0.16
+                    let gy = (pbr_hash(x.to_i32(), y.to_i32(), 277) - 0.5) * 0.16
+                    let nx = bx * 0.65 + gx
+                    let ny = by * 0.65 + gy
+                    let nz = (bz * 0.65 + 0.35).max(0.25)
+                    let inv_l = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt()
+                    m.textures[nu].pixels[o] = ac_byte((nx * inv_l) * 0.5 + 0.5)
+                    m.textures[nu].pixels[o + 1] = ac_byte((ny * inv_l) * 0.5 + 0.5)
+                    m.textures[nu].pixels[o + 2] = ac_byte((nz * inv_l) * 0.5 + 0.5)
+                }
+            }
+        }
+    }
+    if m.materials[mat_i].orm_tex < 0 {
+        let side: u32 = 128
+        let s = side.to_u64()
+        let orm_px: Vec<u8> = Vec.filled(s * s * 4, 255u8)
+        for y in 0..s {
+            for x in 0..s {
+                let o = (y * s + x) * 4
+                let sc = pbr_hash((x / 2).to_i32(), (y / 2).to_i32(), 281)
+                orm_px[o] = ac_byte(0.84 + 0.14 * sc)
+                // High matte work-boot roughness (0.92..1.00) so even `* 0.82` stays >= 0.76..0.82 matte
+                orm_px[o + 1] = ac_byte(0.92 + 0.08 * sc)
+                orm_px[o + 2] = 0u8
+            }
+        }
+        let orm_idx = m.textures.len().to_i32()
+        m.textures.push(geo.Image { w: side, h: side, srgb: false, pixels: orm_px })
+        m.materials[mat_i].orm_tex = orm_idx
+    }
+}
+
+/// Adds subtle multi-scale organic dermal capillary/melanin breakup and micro-pore grain
+/// directly onto real MPFB2 `Human.body` diffuse maps (`w >= 64 && h >= 64`) so close-up faces
+/// (`M05`, `M02`, `M03`, `M04`) never read as airbrushed plastic mannequins.
+priv fn enhance_adopted_skin_texture(mut m: geo.Model, body_tex_i: i32) {
+    if body_tex_i < 0 || body_tex_i.to_u64() >= m.textures.len() { return }
+    let tu = body_tex_i.to_u64()
+    let w = m.textures[tu].w.to_u64()
+    let h = m.textures[tu].h.to_u64()
+    if w < 64 || h < 64 || m.textures[tu].pixels.len() < w * h * 4 { return }
+    m.textures[tu].ktx.clear()
+    for y in 0..h {
+        let cy = (y / 6).to_i32()
+        let my = (y / 18).to_i32()
+        for x in 0..w {
+            let o = (y * w + x) * 4
+            let r = m.textures[tu].pixels[o].to_f32() / 255.0
+            let g = m.textures[tu].pixels[o + 1].to_f32() / 255.0
+            let b = m.textures[tu].pixels[o + 2].to_f32() / 255.0
+            if r + g + b < 0.08 { continue }
+            let pore = pbr_hash(x.to_i32(), y.to_i32(), 293)
+            let pit = if pore < 0.22 { (0.22 - pore) * 0.22 } else { 0.0 }
+            let meso = pbr_hash((x / 6).to_i32(), cy, 307) - 0.5
+            let cap = pbr_hash((x / 18).to_i32(), my, 311) - 0.5
+            let shade = 1.0 - pit + meso * 0.045
+            let warm = cap * 0.055
+            m.textures[tu].pixels[o] = ac_byte((r * (shade + warm)).clamp(0.0, 1.0))
+            m.textures[tu].pixels[o + 1] = ac_byte((g * (shade - warm * 0.35)).clamp(0.0, 1.0))
+            m.textures[tu].pixels[o + 2] = ac_byte((b * (shade - warm * 0.65)).clamp(0.0, 1.0))
+        }
+    }
+}
+
+@inline(always) priv fn closest_on_segment_t(p: math.Vec3, a: math.Vec3, b: math.Vec3) -> (math.Vec3, f32) {
+    let ab = b.sub(a)
+    let len2 = ab.length_sq()
+    if len2 <= 1.0e-8 { return (a, 0.0) }
+    let t = (p.sub(a).dot(ab) / len2).clamp(0.0, 1.0)
+    (a.add(ab.scale(t)), t)
+}
+
+/// Recesses clothing-covered `Human.body` vertices (arms, forearms, elbows, shoulders, torso,
+/// and legs) inward by `-14 mm` toward the limb bone centerline or along `-nrm` so bare skin
+/// can NEVER poke through long-sleeve jacket/shirt meshes during aggressive elbow bends (`M05`,
+/// `knife_4angles`, `M07`), while keeping hands (`dist_to_hand <= 0.045 m`), all 10 fingers,
+/// wrists, neck, face, and the visible front V-neck collar zone 100% untouched.
+priv fn recess_covered_body_skin(
+    mut g: geo.Mesh,
+    rig: anim.Rig,
+    neck_p: math.Vec3,
+    hip_y: f32,
+    is_player: bool,
+) {
+    let nv = g.vertex_count()
+    if nv == 0 { return }
+    let has_nrm = g.nrm.len() >= nv * 3
+    let arm_l_raw = rig.of(anim.ARM)
+    let fore_l_raw = rig.of(anim.FORE)
+    let hand_l_raw = rig.of(anim.HAND)
+    let arm_r_raw = rig.of(anim.ARM + anim.RIGHT)
+    let fore_r_raw = rig.of(anim.FORE + anim.RIGHT)
+    let hand_r_raw = rig.of(anim.HAND + anim.RIGHT)
+    let has_arm_l = arm_l_raw >= 0 && arm_l_raw.to_u64() < rig.world.len()
+    let has_fore_l = fore_l_raw >= 0 && fore_l_raw.to_u64() < rig.world.len()
+    let has_hand_l = hand_l_raw >= 0 && hand_l_raw.to_u64() < rig.world.len()
+    let has_arm_r = arm_r_raw >= 0 && arm_r_raw.to_u64() < rig.world.len()
+    let has_fore_r = fore_r_raw >= 0 && fore_r_raw.to_u64() < rig.world.len()
+    let has_hand_r = hand_r_raw >= 0 && hand_r_raw.to_u64() < rig.world.len()
+    let arm_l_p = if has_arm_l { rig.world[arm_l_raw.to_u64()].p } else { math.Vec3.ZERO }
+    let fore_l_p = if has_fore_l { rig.world[fore_l_raw.to_u64()].p } else { math.Vec3.ZERO }
+    let hand_l_p = if has_hand_l { rig.world[hand_l_raw.to_u64()].p } else { math.Vec3.ZERO }
+    let arm_r_p = if has_arm_r { rig.world[arm_r_raw.to_u64()].p } else { math.Vec3.ZERO }
+    let fore_r_p = if has_fore_r { rig.world[fore_r_raw.to_u64()].p } else { math.Vec3.ZERO }
+    let hand_r_p = if has_hand_r { rig.world[hand_r_raw.to_u64()].p } else { math.Vec3.ZERO }
+
+    let fl_vec = if has_fore_l && has_hand_l { hand_l_p.sub(fore_l_p) } else { math.Vec3.ZERO }
+    let fl_len = fl_vec.length()
+    let fl_dir = if fl_len > 0.05 { fl_vec.scale(1.0 / fl_len) } else { math.Vec3.ZERO }
+    let fr_vec = if has_fore_r && has_hand_r { hand_r_p.sub(fore_r_p) } else { math.Vec3.ZERO }
+    let fr_len = fr_vec.length()
+    let fr_dir = if fr_len > 0.05 { fr_vec.scale(1.0 / fr_len) } else { math.Vec3.ZERO }
+
+    // Mark hand + all 30 digit joints so skinned hand/wrist/finger vertices remain 100% untouched.
+    let has_skin = !g.joints.is_empty() && !g.weights.is_empty() && !rig.skin.is_empty()
+    let is_hand_j: Vec<bool> = Vec.filled(rig.len(), false)
+    if has_hand_l { is_hand_j[hand_l_raw.to_u64()] = true }
+    if has_hand_r { is_hand_j[hand_r_raw.to_u64()] = true }
+    for side in 0..2u64 {
+        for k in 0..15u64 {
+            let dj = rig.digits[side][k]
+            if dj >= 0 && dj.to_u64() < rig.len() {
+                is_hand_j[dj.to_u64()] = true
+            }
+        }
+    }
+
+    for v in 0..nv {
+        let p = g.at(v)
+        // 1) Never touch head, face, or upper neck (`y >= neck_p.y - 0.040`, except player shoulder-top guard)
+        let is_player_sh_top = is_player && p.y >= neck_p.y - 0.040 && p.y < neck_p.y - 0.020
+            && (p.x.abs() > 0.062 || p.z > neck_p.z - 0.005)
+        if p.y >= neck_p.y - 0.040 && !is_player_sh_top { continue }
+        // 2) Never touch feet inside shoes (toes are thinner than 14 mm)
+        if p.y < 0.12 { continue }
+        // 3) Never touch visible front V-neck collar zone (`|x| < 0.085 && y > neck_p.y - 0.14 && z < neck_p.z`)
+        if p.x.abs() < 0.085 && p.y > neck_p.y - 0.14 && p.z < neck_p.z { continue }
+        // 4) Never touch hands, wrists (`<= 0.045 m`), or ANY distal palm/finger vertices!
+        let d_hl = if has_hand_l { p.distance(hand_l_p) } else { 99.0 }
+        let d_hr = if has_hand_r { p.distance(hand_r_p) } else { 99.0 }
+        let d_hand = d_hl.min(d_hr)
+        if d_hand <= 0.045 { continue }
+        let wrist_margin = d_hand
+        if fl_len > 0.05 {
+            let proj_l = p.sub(fore_l_p).dot(fl_dir)
+            let rad_l = p.sub(fore_l_p.add(fl_dir.scale(proj_l))).length()
+            if rad_l < 0.15 {
+                if proj_l >= fl_len - 0.045 { continue }
+                let m_l = fl_len - proj_l
+                if m_l < wrist_margin { wrist_margin = m_l }
+            }
+        }
+        if fr_len > 0.05 {
+            let proj_r = p.sub(fore_r_p).dot(fr_dir)
+            let rad_r = p.sub(fore_r_p.add(fr_dir.scale(proj_r))).length()
+            if rad_r < 0.15 {
+                if proj_r >= fr_len - 0.045 { continue }
+                let m_r = fr_len - proj_r
+                if m_r < wrist_margin { wrist_margin = m_r }
+            }
+        }
+        if has_skin {
+            let w_hd: f32 = 0.0
+            for slot in 0..4u64 {
+                let si = g.joints[v * 4 + slot].to_u64()
+                if si < rig.skin.len() {
+                    let j = rig.skin[si].to_u64()
+                    if j < is_hand_j.len() && is_hand_j[j] {
+                        w_hd += g.weights[v * 4 + slot]
+                    }
+                }
+            }
+            if w_hd > 0.05 { continue }
+        }
+
+        // Smooth feathering around wrist cuffs (0.045..0.068 m), V-neck collar edge, neck line, and ankles
+        let w_wrist = fm_smooth(0.045, 0.068, wrist_margin)
+        let w_foot = fm_smooth(0.12, 0.18, p.y)
+        let w_vneck = if p.y > neck_p.y - 0.165 && p.z < neck_p.z + 0.020 {
+            let dx_v = fm_smooth(0.085, 0.108, p.x.abs())
+            let dy_v = 1.0 - fm_smooth(neck_p.y - 0.165, neck_p.y - 0.140, p.y)
+            let dz_v = fm_smooth(neck_p.z, neck_p.z + 0.020, p.z)
+            dx_v.max(dy_v).max(dz_v)
+        } else {
+            1.0
+        }
+        let depth: f32 = if is_player_sh_top {
+            0.0080 * fm_smooth(neck_p.y - 0.020, neck_p.y - 0.040, p.y).max(0.45)
+        } else {
+            let w_neck = if is_player && (p.x.abs() > 0.062 || p.z > neck_p.z - 0.005) {
+                0.57 + 0.43 * fm_smooth(neck_p.y - 0.040, neck_p.y - 0.062, p.y)
+            } else {
+                fm_smooth(neck_p.y - 0.040, neck_p.y - 0.062, p.y)
+            }
+            0.0140 * (w_wrist * w_foot * w_vneck * w_neck).clamp(0.0, 1.0)
+        }
+        if depth <= 1.0e-5 { continue }
+
+        // Prefer radial contraction straight toward the nearest arm/forearm bone centerline for
+        // upper-arm shaft (`t > 0.08`), elbow, and forearm vertices (zero risk of vertex inversion
+        // inside thin sleeves!), while shoulder-cap / torso vertices recess strictly along `-nrm`.
+        let best_cp = math.Vec3.ZERO
+        let best_d = std.f32.INFINITY
+        if has_arm_l && has_fore_l {
+            let (cp, t) = closest_on_segment_t(p, arm_l_p, fore_l_p)
+            let d = p.distance(cp)
+            if t > 0.08 && d < best_d { best_d = d; best_cp = cp }
+        }
+        if has_fore_l && has_hand_l {
+            let (cp, _) = closest_on_segment_t(p, fore_l_p, hand_l_p)
+            let d = p.distance(cp)
+            if d < best_d { best_d = d; best_cp = cp }
+        }
+        if has_arm_r && has_fore_r {
+            let (cp, t) = closest_on_segment_t(p, arm_r_p, fore_r_p)
+            let d = p.distance(cp)
+            if t > 0.08 && d < best_d { best_d = d; best_cp = cp }
+        }
+        if has_fore_r && has_hand_r {
+            let (cp, _) = closest_on_segment_t(p, fore_r_p, hand_r_p)
+            let d = p.distance(cp)
+            if d < best_d { best_d = d; best_cp = cp }
+        }
+
+        let o = v * 3
+        if best_d < 0.095 && best_d > 0.008 {
+            let move_d = depth.min((best_d - 0.006).max(0.0))
+            let rad_dir = p.sub(best_cp).scale(1.0 / best_d)
+            g.pos[o] = p.x - rad_dir.x * move_d
+            g.pos[o + 1] = p.y - rad_dir.y * move_d
+            g.pos[o + 2] = p.z - rad_dir.z * move_d
+        } else {
+            let nrm = if has_nrm { g.normal_at(v).normalize_or_zero() } else { math.Vec3.ZERO }
+            if nrm.length_sq() > 0.25 {
+                g.pos[o] = p.x - nrm.x * depth
+                g.pos[o + 1] = p.y - nrm.y * depth
+                g.pos[o + 2] = p.z - nrm.z * depth
+            } else {
+                let cx = if p.y < hip_y - 0.05 { if p.x < 0.0 { -0.10 } else { 0.10 } } else { 0.0 }
+                let to_c = math.Vec3.new(p.x - cx, 0.0, p.z)
+                let l_c = to_c.length()
+                if l_c > 0.015 {
+                    let md = depth.min(l_c - 0.010)
+                    g.pos[o] = p.x - (to_c.x / l_c) * md
+                    g.pos[o + 2] = p.z - (to_c.z / l_c) * md
+                }
+            }
+        }
+    }
+}
+
+/// Neutralizes bright coral-pink lip pixels in `human.lips`'s diffuse texture on `civ_flanker.glb`
+/// and `civ_blade.glb` directly in-memory so the closed mouth blends seamlessly into the weathered
+/// matte stubble skin around it with zero bright oval pink-lip or tongue pop.
+priv fn neutralize_lip_texture(mut m: geo.Model, mat_i: u64, body_tex_i: i32) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti < 0 || ti == body_tex_i || ti.to_u64() >= m.textures.len() { return }
+    let tu = ti.to_u64()
+    let w = m.textures[tu].w.to_u64()
+    let h = m.textures[tu].h.to_u64()
+    if w == 0 || h == 0 || m.textures[tu].pixels.len() < w * h * 4 { return }
+    m.textures[tu].ktx.clear()
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4
+            let r = m.textures[tu].pixels[o].to_f32() / 255.0
+            let g = m.textures[tu].pixels[o + 1].to_f32() / 255.0
+            let b = m.textures[tu].pixels[o + 2].to_f32() / 255.0
+            let lum = r * 0.299 + g * 0.587 + b * 0.114
+            // Strongly desaturate coral-pink redness (82% toward matte brownish-skin luminance)
+            let nr = (lum * 0.82 + r * 0.18) * 1.03
+            let ng = (lum * 0.82 + g * 0.18) * 0.96
+            let nb = (lum * 0.82 + b * 0.18) * 0.92
+            m.textures[tu].pixels[o] = ac_byte(nr.clamp(0.0, 0.72))
+            m.textures[tu].pixels[o + 1] = ac_byte(ng.clamp(0.0, 0.66))
+            m.textures[tu].pixels[o + 2] = ac_byte(nb.clamp(0.0, 0.62))
+        }
+    }
+}
+
+/// Softens crushed jet-black `hair_8` eyebrow texels on `civ_flanker.glb` & `civ_blade.glb`
+/// into natural dark-brown hair tones while preserving alpha transparency along brow hair edges.
+priv fn soften_brow_texture(mut m: geo.Model, mat_i: u64) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti < 0 || ti.to_u64() >= m.textures.len() { return }
+    let tu = ti.to_u64()
+    let w = m.textures[tu].w.to_u64()
+    let h = m.textures[tu].h.to_u64()
+    if w == 0 || h == 0 || m.textures[tu].pixels.len() < w * h * 4 { return }
+    m.textures[tu].ktx.clear()
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4
+            if m.textures[tu].pixels[o + 3] < 8u8 { continue }
+            let grain = 0.88 + 0.24 * pbr_hash((x / 2).to_i32(), y.to_i32(), 131)
+            m.textures[tu].pixels[o] = ac_byte((0.46 * grain).clamp(0.28, 0.60))
+            m.textures[tu].pixels[o + 1] = ac_byte((0.37 * grain).clamp(0.22, 0.49))
+            m.textures[tu].pixels[o + 2] = ac_byte((0.31 * grain).clamp(0.18, 0.42))
+        }
+    }
+}
+
+/// Lifts `civ_flanker.glb`'s crushed pitch-black `(17,17,17)` scalp-hair texture into warm
+/// deep dark espresso-brown with preserved strand contrast so `M05`/`M06` never read as a
+/// solid black rubber swim cap.
+priv fn lift_flanker_hair_texture(mut m: geo.Model, mat_i: u64) {
+    let ti = m.materials[mat_i].albedo_tex
+    if ti < 0 || ti.to_u64() >= m.textures.len() { return }
+    let tu = ti.to_u64()
+    let w = m.textures[tu].w.to_u64()
+    let h = m.textures[tu].h.to_u64()
+    if w == 0 || h == 0 || m.textures[tu].pixels.len() < w * h * 4 { return }
+    m.textures[tu].ktx.clear()
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * w + x) * 4
+            let a = m.textures[tu].pixels[o + 3]
+            if a < 8u8 { continue }
+            let lum = (m.textures[tu].pixels[o].to_f32() * 0.30
+                + m.textures[tu].pixels[o + 1].to_f32() * 0.59
+                + m.textures[tu].pixels[o + 2].to_f32() * 0.11) / 255.0
+            let strand = (lum / 0.068).clamp(0.65, 1.55)
+            let grain = 0.90 + 0.20 * pbr_hash((x / 2).to_i32(), y.to_i32(), 113)
+            let v = strand * grain
+            m.textures[tu].pixels[o] = ac_byte((0.285 * v).clamp(0.14, 0.42))
+            m.textures[tu].pixels[o + 1] = ac_byte((0.220 * v).clamp(0.10, 0.33))
+            m.textures[tu].pixels[o + 2] = ac_byte((0.175 * v).clamp(0.08, 0.27))
+        }
+    }
+}
+
+/// Calibrates PS5-grade PBR material parameters (subsurface skin scattering, wet ocular
+/// clearcoat, anisotropic hair strand glint, matte woven fabric sheen, and worn leather)
+/// on an adopted character's models while keeping all skin & fabric `rough >= 0.54` so
+/// screen-space wet reflections (`Environment.mirror`) never bleed onto faces or jackets.
+pub fn enhance_adopted_pbr(mut c: cast.Cast, rel_file: str) {
+    let low_file = rel_file.lower()
+    let is_rock = low_file == "rock_sparring.glb" || low_file.ends_with("/rock_sparring.glb")
+    let is_heavy = low_file == "civ_heavy.glb" || low_file.ends_with("/civ_heavy.glb")
+    let is_hoodie = low_file == "civ_hoodie.glb" || low_file.ends_with("/civ_hoodie.glb")
+    let is_leather = low_file == "civ_leather.glb" || low_file.ends_with("/civ_leather.glb")
+    let is_flanker = low_file == "civ_flanker.glb" || low_file.ends_with("/civ_flanker.glb")
+    let is_blade = low_file == "civ_blade.glb" || low_file.ends_with("/civ_blade.glb")
+    let is_player = low_file == "player_defender.glb" || low_file.ends_with("/player_defender.glb")
+    let is_fp_arms = low_file.contains("player_fp_arms")
+    let is_matte_hair = is_hoodie || is_leather
+    let hips_raw = c.rig.of(anim.HIPS)
+    let hip_y: f32 = if hips_raw >= 0 && hips_raw.to_u64() < c.rig.world.len() {
+        c.rig.world[hips_raw.to_u64()].p.y
+    } else {
+        0.92
+    }
+    let neck_raw = c.rig.of(anim.NECK)
+    let neck_p = if neck_raw >= 0 && neck_raw.to_u64() < c.rig.world.len() {
+        c.rig.world[neck_raw.to_u64()].p
+    } else {
+        math.Vec3.new(0.0, hip_y + 0.62, 0.0)
+    }
+    let hand_l_raw = c.rig.of(anim.HAND)
+    let hand_r_raw = c.rig.of(anim.HAND + anim.RIGHT)
+    let fore_l_raw = c.rig.of(anim.FORE)
+    let fore_r_raw = c.rig.of(anim.FORE + anim.RIGHT)
+    let has_hand_l = hand_l_raw >= 0 && hand_l_raw.to_u64() < c.rig.world.len()
+    let has_hand_r = hand_r_raw >= 0 && hand_r_raw.to_u64() < c.rig.world.len()
+    let hand_l_p = if has_hand_l { c.rig.world[hand_l_raw.to_u64()].p } else { math.Vec3.ZERO }
+    let hand_r_p = if has_hand_r { c.rig.world[hand_r_raw.to_u64()].p } else { math.Vec3.ZERO }
+    let fore_l_p = if fore_l_raw >= 0 && fore_l_raw.to_u64() < c.rig.world.len() { c.rig.world[fore_l_raw.to_u64()].p } else { hand_l_p }
+    let fore_r_p = if fore_r_raw >= 0 && fore_r_raw.to_u64() < c.rig.world.len() { c.rig.world[fore_r_raw.to_u64()].p } else { hand_r_p }
+    for m in mut c.models {
+        let n = m.materials.len()
+        let is_skin: Vec<bool> = Vec.filled(n, false)
+        let is_body_mesh: Vec<bool> = Vec.filled(n, false)
+        let is_suit: Vec<bool> = Vec.filled(n, false)
+        let is_hoodie_suit: Vec<bool> = Vec.filled(n, false)
+        let is_player_suit: Vec<bool> = Vec.filled(n, false)
+        let is_flat_pocket_suit: Vec<bool> = Vec.filled(n, false)
+        let is_heavy_shoe: Vec<bool> = Vec.filled(n, false)
+        let is_player_shoe: Vec<bool> = Vec.filled(n, false)
+        let leather_restyle_i: i32 = -1
+        let heavy_coat_restyle_i: i32 = -1
+        let heavy_boot_restyle_i: i32 = -1
+        let suit_weave_i: i32 = -1
+        let suit_weave_is_03 = false
+        let jeans_tone_i: i32 = -1
+        let jeans_is_suit03 = false
+        let player_nrm_i: i32 = -1
+        let pocket_smooth_i: i32 = -1
+        let flanker_hair_i: i32 = -1
+        let body_tex_i: i32 = -1
+        let lips_neutralize_i: i32 = -1
+        let brow_soften_i: i32 = -1
+        for i in 0..n {
+            let name = m.material_name(i).lower()
+            let k = m.materials[i]
+            if is_rock {
+                if name.contains("head_skin") || name.contains("body_skin") || name.contains("skin") {
+                    // Keep `skin = 0.0` on `rock_sparring.glb` to avoid dark shadow-termination
+                    // artifacts on its imported tangents; attenuate linear albedo factor & raise
+                    // roughness so overhead garage lights never clip forehead/shoulders to neon peach.
+                    k.skin = 0.0
+                    k.rough = 0.62
+                    k.clearcoat = 0.04
+                    k.sheen = 0.06
+                    k.metal = 0.0
+                    k.albedo = math.Vec3.new(k.albedo.x * 0.80, k.albedo.y * 0.78, k.albedo.z * 0.77)
+                } else if name.contains("eye_ball") {
+                    k.rough = 0.12
+                    k.clearcoat = 1.0
+                    k.metal = 0.0
+                } else if name.contains("boots") || name.contains("kneepad") {
+                    k.rough = 0.44
+                    k.clearcoat = 0.15
+                    k.metal = 0.0
+                } else if name.contains("material #") {
+                    // Trunks / pads / wraps: override glTF omitted-metallicFactor default (`1.0`)
+                    // with matte athletic fabric well above the wet-mirror roughness threshold.
+                    k.rough = 0.88
+                    k.metal = 0.0
+                    k.sheen = 0.20
+                } else {
+                    k.metal = 0.0
+                }
+            } else {
+                if name.contains("fingernail") {
+                    // Clean warm natural nail plate (eliminates dark/black fingertip polygon caps
+                    // from running the living-skin shader over MPFB2 fingernail meshes).
+                    k.skin = 0.0
+                    k.metal = 0.0
+                    k.rough = 0.50
+                    k.clearcoat = 0.08
+                    k.albedo = math.Vec3.new(0.76, 0.62, 0.56)
+                } else if name.contains("human.lips") {
+                    // Matte weathered adult male lips desaturated into natural skin-taupe (eliminates bright pink lip/tongue look).
+                    k.skin = 1.0
+                    k.translucency = 0.02
+                    k.rough = 0.90
+                    k.metal = 0.0
+                    k.sheen = 0.0
+                    k.clearcoat = 0.0
+                    if is_blade || is_flanker {
+                        k.albedo = math.Vec3.new(k.albedo.x * 0.38, k.albedo.y * 0.34, k.albedo.z * 0.33)
+                        lips_neutralize_i = i.to_i32()
+                    } else {
+                        k.albedo = math.Vec3.new(k.albedo.x * 0.44, k.albedo.y * 0.41, k.albedo.z * 0.40)
+                    }
+                    is_skin[i] = true
+                } else if name.contains("human.body") || name.contains("human.ears") || name.contains("skin") {
+                    // Warm & normalize MPFB2 linear skin albedo multiplier (`k.albedo` multiplies
+                    // `f.colour * ink.rgb` in Bones' living-skin shader) and raise roughness so
+                    // close-ups and warm sodium streetlamps never clip faces to waxy orange-peach clay.
+                    if name.contains("human.body") {
+                        body_tex_i = k.albedo_tex
+                        is_body_mesh[i] = true
+                    }
+                    k.skin = 1.0
+                    k.translucency = 0.08
+                    k.rough = if is_blade || is_flanker { 0.74 } else { 0.68 }
+                    k.metal = 0.0
+                    k.sheen = 0.04
+                    k.albedo = math.Vec3.new(k.albedo.x * 0.68, k.albedo.y * 0.63, k.albedo.z * 0.60)
+                    is_skin[i] = true
+                } else if name.contains("eye_") || name == "eye" {
+                    // Wet living ocular cornea (`skin = -1.0`, IOR 1.42, rough 0.02, clearcoat 1.0):
+                    // calibrated sclera albedo (0.86, 0.85, 0.84) so close-up eyes stay alive and
+                    // catch overhead storefront/streetlamp light, while keeping `civ_leather.glb`
+                    // grounded at (0.48, 0.46, 0.45) under the bright cyan ATM.
+                    k.albedo = if is_leather {
+                        math.Vec3.new(0.48, 0.46, 0.45)
+                    } else {
+                        math.Vec3.new(0.86, 0.85, 0.84)
+                    }
+                    k.skin = -1.0
+                    k.ior = 1.42
+                    k.clearcoat = 1.0
+                    k.rough = 0.02
+                    k.metal = 0.0
+                } else if name.contains("hair_") || name == "hair" {
+                    // Differentiate matte eyebrows (`hair_8`) from scalp hair (`hair_12` etc.)
+                    // while keeping zero clearcoat/metal and attenuated albedo under night lamps.
+                    // Enable subtle 3D procedural fibrous strands (`strands = 0.12`) on
+                    // `civ_leather.glb` (P02 ATM combover) and `civ_hoodie.glb` while holding
+                    // `rough = 0.90`, `sheen = 0.0`, `ior = 1.25` so zero lavender glare returns.
+                    let is_brow_mat = name.contains("hair_8")
+                    if is_brow_mat {
+                        k.strands = if is_matte_hair { 0.0 } else { 0.22 }
+                        k.rough = if is_matte_hair { 0.88 } else { 0.78 }
+                        k.sheen = if is_matte_hair { 0.0 } else { 0.08 }
+                        if is_blade || is_flanker {
+                            brow_soften_i = i.to_i32()
+                        }
+                    } else if is_matte_hair {
+                        k.strands = 0.12
+                        k.rough = 0.90
+                        k.sheen = 0.0
+                        k.ior = 1.25
+                        k.translucency = 0.0
+                    } else if is_blade || is_flanker {
+                        // Lift M05/M04/M06 scalp hair out of crushed black swim-cap into rich
+                        // deep dark espresso-brown with crisp anisotropic fibrous strands (`strands = 0.52`).
+                        k.strands = 0.52
+                        k.rough = 0.76
+                        k.sheen = 0.06
+                        k.translucency = 0.04
+                        if is_flanker {
+                            flanker_hair_i = i.to_i32()
+                        }
+                    } else {
+                        k.strands = 0.28
+                        k.rough = if is_heavy || is_player { 0.78 } else { 0.76 }
+                        k.sheen = 0.04
+                        k.translucency = 0.04
+                    }
+                    k.clearcoat = 0.0
+                    k.metal = 0.0
+                    if is_matte_hair {
+                        k.albedo = math.Vec3.new(k.albedo.x * 0.24, k.albedo.y * 0.22, k.albedo.z * 0.21)
+                    } else if (is_blade || is_flanker) && is_brow_mat {
+                        // Soft natural dark-brown eyebrows on M04/M05/M06 (no harsh black Sharpie marker).
+                        k.albedo = math.Vec3.new(k.albedo.x * 0.38, k.albedo.y * 0.33, k.albedo.z * 0.30)
+                    } else if is_blade || is_flanker {
+                        k.albedo = math.Vec3.new(k.albedo.x * 0.59, k.albedo.y * 0.56, k.albedo.z * 0.55)
+                    } else {
+                        k.albedo = math.Vec3.new(k.albedo.x * 0.66, k.albedo.y * 0.64, k.albedo.z * 0.62)
+                    }
+                    k.double_sided = true
+                } else if name.contains("suit") || name.contains("casualsuit") || name.contains("shirt") || name.contains("pant") || name.contains("jean") || name.contains("worksuit") {
+                    // Matte woven fabric & denim (kills ceramic-glazed vinyl sheen streaks on jeans
+                    // across P03, P04, P04_side, and P06 — MPFB2 jeans share `casualsuit` materials).
+                    is_suit[i] = true
+                    k.rough = 0.94
+                    k.metal = 0.0
+                    k.sheen = 0.08
+                    k.clearcoat = 0.0
+                    k.translucency = 0.03
+                    if name.contains("suit") || name.contains("casualsuit") || name.contains("shirt") {
+                        if name.contains("casualsuit") {
+                            suit_weave_i = i.to_i32()
+                            suit_weave_is_03 = name.contains("casualsuit03")
+                        }
+                        if is_heavy {
+                            // Deep weathered dark-olive / charcoal-slate field coat on Stage 3 `civ_heavy.glb`
+                            // over matte dark charcoal denim so `M03`'s two fighters immediately contrast clearly.
+                            k.albedo = math.Vec3.new(k.albedo.x * 0.48, k.albedo.y * 0.56, k.albedo.z * 0.40)
+                            k.rough = 0.88
+                            k.sheen = 0.12
+                            k.clearcoat = 0.0
+                            heavy_coat_restyle_i = i.to_i32()
+                            pocket_smooth_i = i.to_i32()
+                            is_flat_pocket_suit[i] = true
+                        } else if is_leather {
+                            // Restyle `civ_leather.glb` (P02 ATM) into a matte distressed weathered
+                            // nubuck/suede work jacket over matte charcoal crewneck & dark denim
+                            // (zero glossy wet-latex sleeve streaks!).
+                            k.albedo = math.Vec3.new(k.albedo.x * 1.15, k.albedo.y * 0.72, k.albedo.z * 0.50)
+                            k.rough = 0.78
+                            k.clearcoat = 0.0
+                            k.sheen = 0.08
+                            k.translucency = 0.0
+                            leather_restyle_i = i.to_i32()
+                        } else if is_hoodie {
+                            // Lift `civ_hoodie.glb` crushed #050508 black jacket into a rich weathered
+                            // olive-field parka with flattened pocket boxes so `M06` reads distinct.
+                            k.albedo = math.Vec3.new(k.albedo.x * 3.15, k.albedo.y * 3.95, k.albedo.z * 2.25)
+                            k.sheen = 0.24
+                            k.rough = 0.88
+                            k.clearcoat = 0.0
+                            is_hoodie_suit[i] = true
+                            is_flat_pocket_suit[i] = true
+                            pocket_smooth_i = i.to_i32()
+                            jeans_tone_i = i.to_i32()
+                        } else if is_flanker {
+                            // Tint civ_flanker.glb (`male_casualsuit03`) to a weathered warm-olive field tone.
+                            k.albedo = math.Vec3.new(k.albedo.x * 1.42, k.albedo.y * 1.36, k.albedo.z * 1.04)
+                            k.sheen = 0.24
+                            jeans_tone_i = i.to_i32()
+                            jeans_is_suit03 = name.contains("casualsuit03")
+                        } else if is_player {
+                            // Deepen player defender casualsuit to rich dark charcoal/slate so painted
+                            // denim highlights & jacket piping recede naturally in third-person side view (`M07`).
+                            k.albedo = math.Vec3.new(k.albedo.x * 0.74, k.albedo.y * 0.76, k.albedo.z * 0.80)
+                            is_player_suit[i] = true
+                            jeans_tone_i = i.to_i32()
+                            player_nrm_i = i.to_i32()
+                        } else {
+                            jeans_tone_i = i.to_i32()
+                        }
+                    } else if name.contains("pant") || name.contains("jean") {
+                        let jean_s = if is_flanker { 0.58 } else { 0.74 }
+                        k.albedo = math.Vec3.new(k.albedo.x * jean_s, k.albedo.y * (jean_s + 0.02), k.albedo.z * (jean_s + 0.06))
+                        k.rough = 0.96
+                    }
+                } else if name.contains("shoe") {
+                    k.rough = 0.74
+                    k.clearcoat = 0.0
+                    k.metal = 0.0
+                    if is_heavy {
+                        // Scuffed matte dark-espresso / charcoal-brown work boots on civ_heavy.glb (`M03`)
+                        // replacing glossy reddish leather dress shoes (`rough = 0.82`, `clearcoat = 0.0`).
+                        k.albedo = math.Vec3.new(k.albedo.x * 0.22, k.albedo.y * 0.20, k.albedo.z * 0.19)
+                        k.rough = 0.82
+                        k.clearcoat = 0.0
+                        is_heavy_shoe[i] = true
+                        heavy_boot_restyle_i = i.to_i32()
+                    } else if is_player {
+                        // Structured tactical boots on player_defender.glb (`M03` & `M07`): lifted
+                        // matte charcoal base modulated per-vertex into dark tread outsole, weathered
+                        // charcoal-grey midsole/welt band, and contrasting upper vamp/laces.
+                        k.albedo_tex = -1
+                        k.albedo = math.Vec3.new(0.026, 0.025, 0.024)
+                        k.rough = 0.72
+                        k.clearcoat = 0.04
+                        k.sheen = 0.04
+                        is_player_shoe[i] = true
+                    }
+                }
+            }
+            m.materials[i] = k
+        }
+        // Apply per-character texture-level wardrobe, skin & hair upgrades (non-destructive in-memory RGBA8).
+        if !is_rock {
+            if body_tex_i >= 0 {
+                enhance_adopted_skin_texture(mut m, body_tex_i)
+            }
+            if suit_weave_i >= 0 {
+                refine_casualsuit_normal_weave(mut m, suit_weave_i.to_u64(), suit_weave_is_03, is_leather)
+            }
+            if leather_restyle_i >= 0 {
+                restyle_leather_textures(mut m, leather_restyle_i.to_u64())
+            }
+            if heavy_coat_restyle_i >= 0 {
+                restyle_heavy_coat_textures(mut m, heavy_coat_restyle_i.to_u64())
+            }
+            if heavy_boot_restyle_i >= 0 {
+                restyle_heavy_boots_textures(mut m, heavy_boot_restyle_i.to_u64())
+            }
+            if jeans_tone_i >= 0 {
+                tone_down_jeans_thigh_texture(mut m, jeans_tone_i.to_u64(), jeans_is_suit03)
+            }
+            if player_nrm_i >= 0 {
+                soften_player_normal_seams(mut m, player_nrm_i.to_u64())
+                darken_player_undershirt_texture(mut m, player_nrm_i.to_u64())
+            }
+            if pocket_smooth_i >= 0 {
+                smooth_suit05_pocket_textures(mut m, pocket_smooth_i.to_u64())
+            }
+            if flanker_hair_i >= 0 {
+                lift_flanker_hair_texture(mut m, flanker_hair_i.to_u64())
+            }
+            if lips_neutralize_i >= 0 {
+                neutralize_lip_texture(mut m, lips_neutralize_i.to_u64(), body_tex_i)
+            }
+            if brow_soften_i >= 0 {
+                soften_brow_texture(mut m, brow_soften_i.to_u64())
+            }
+        }
+        // Reset vertex color alpha to `1.0` on skin meshes (matching `geo.Model.enliven`) so
+        // the skin shader never interprets uninitialized vertex alpha as dark stubble blobs;
+        // on `civ_hoodie.glb`, smoothly balance lower-body denim vertex tint below the jacket hem
+        // so the shared `male_casualsuit05` jeans stay rich dark indigo while the jacket stays lifted.
+        if !is_rock {
+            for g in mut m.meshes {
+                let mi = g.material.to_u64()
+                if mi < n && is_flat_pocket_suit[mi] {
+                    // Preserve clean watertight front torso shell (avoid pulling pocket flaps behind
+                    // the inner pinstripe shirt in `M03`/`M06`; normal/albedo seam smoothing handles visual flattening).
+                    let _ = g.vertex_count()
+                }
+                if mi < n && is_skin[mi] {
+                    for v in 0..g.color.len() / 4 {
+                        g.color[v * 4 + 3] = 1.0
+                    }
+                    // Recess all clothing-covered `Human.body` skin vertices (arms, forearms, elbows,
+                    // shoulders, torso, legs) inward by `-14 mm` so bare skin NEVER clips through
+                    // sleeves or shoulder seams during aggressive bends (`M05`, `knife_4angles`, `M07`).
+                    if is_body_mesh[mi] && !is_fp_arms {
+                        recess_covered_body_skin(mut g, c.rig, neck_p, hip_y, is_player)
+                    }
+                } else if mi < n && is_hoodie_suit[mi] {
+                    let nv = g.vertex_count()
+                    if nv > 0 {
+                        if g.color.len() < nv * 4 {
+                            g.color = Vec.filled(nv * 4, 1.0f32)
+                        }
+                        for v in 0..nv {
+                            let py = g.at(v).y
+                            let jacket_t = fm_smooth(hip_y - 0.10, hip_y - 0.02, py)
+                            let c4 = v * 4
+                            g.color[c4] *= 0.30 + 0.70 * jacket_t
+                            g.color[c4 + 1] *= 0.30 + 0.70 * jacket_t
+                            g.color[c4 + 2] *= 0.42 + 0.58 * jacket_t
+                            g.color[c4 + 3] = 1.0
+                        }
+                    }
+                } else if mi < n && is_player_suit[mi] && (has_hand_l || has_hand_r) {
+                    // Eliminate BOTH remaining horizontal pale-grey stripes on `player_defender.glb` (`M07`):
+                    // 1) Strengthen wrist-cuff vertex darkening (`scale = 0.14`) and soften axial cuff-fold normals;
+                    // 2) Smoothly darken (`0.28x`) and flatten upward-facing pocket-ledge normals across the exact
+                    //    lower-mid torso seam band (`hip_y + 0.15 .. hip_y + 0.27`);
+                    // 3) Deepen lower-body jeans below `hip_y - 0.02` to tone down baked thigh highlight streaks.
+                    let nv = g.vertex_count()
+                    if nv > 0 {
+                        if g.color.len() < nv * 4 {
+                            g.color = Vec.filled(nv * 4, 1.0f32)
+                        }
+                        let has_nrm = g.nrm.len() >= nv * 3
+                        let axis_l = hand_l_p.sub(fore_l_p).normalize_or_zero()
+                        let axis_r = hand_r_p.sub(fore_r_p).normalize_or_zero()
+                        let has_skin = !g.joints.is_empty() && !g.weights.is_empty() && !c.rig.skin.is_empty()
+                        let max_proj_l = -std.f32.INFINITY
+                        let max_proj_r = -std.f32.INFINITY
+                        if has_skin {
+                            let hl_u = if has_hand_l { hand_l_raw.to_u64() } else { 999999u64 }
+                            let hr_u = if has_hand_r { hand_r_raw.to_u64() } else { 999999u64 }
+                            let fl_u = if fore_l_raw >= 0 { fore_l_raw.to_u64() } else { 999999u64 }
+                            let fr_u = if fore_r_raw >= 0 { fore_r_raw.to_u64() } else { 999999u64 }
+                            for v in 0..nv {
+                                let wl: f32 = 0.0
+                                let wr: f32 = 0.0
+                                for slot in 0..4u64 {
+                                    let si = g.joints[v * 4 + slot].to_u64()
+                                    if si < c.rig.skin.len() {
+                                        let j = c.rig.skin[si].to_u64()
+                                        let wt = g.weights[v * 4 + slot]
+                                        if j == hl_u || j == fl_u { wl += wt }
+                                        if j == hr_u || j == fr_u { wr += wt }
+                                    }
+                                }
+                                let p = g.at(v)
+                                if wl > 0.35 && axis_l.length_sq() > 0.5 {
+                                    let pr = p.sub(fore_l_p).dot(axis_l)
+                                    if pr > max_proj_l { max_proj_l = pr }
+                                }
+                                if wr > 0.35 && axis_r.length_sq() > 0.5 {
+                                    let pr = p.sub(fore_r_p).dot(axis_r)
+                                    if pr > max_proj_r { max_proj_r = pr }
+                                }
+                            }
+                        }
+                        let hl_u = if has_hand_l { hand_l_raw.to_u64() } else { 999999u64 }
+                        let hr_u = if has_hand_r { hand_r_raw.to_u64() } else { 999999u64 }
+                        let fl_u = if fore_l_raw >= 0 { fore_l_raw.to_u64() } else { 999999u64 }
+                        let fr_u = if fore_r_raw >= 0 { fore_r_raw.to_u64() } else { 999999u64 }
+                        for v in 0..nv {
+                            let p = g.at(v)
+                            let d_joint = (if has_hand_l { p.distance(hand_l_p) } else { 99.0 })
+                                .min(if has_hand_r { p.distance(hand_r_p) } else { 99.0 })
+                            let d_cuff = d_joint
+                            let on_l_arm = false
+                            let on_r_arm = false
+                            if has_skin {
+                                let wl: f32 = 0.0
+                                let wr: f32 = 0.0
+                                for slot in 0..4u64 {
+                                    let si = g.joints[v * 4 + slot].to_u64()
+                                    if si < c.rig.skin.len() {
+                                        let j = c.rig.skin[si].to_u64()
+                                        let wt = g.weights[v * 4 + slot]
+                                        if j == hl_u || j == fl_u { wl += wt }
+                                        if j == hr_u || j == fr_u { wr += wt }
+                                    }
+                                }
+                                if wl > 0.35 && max_proj_l > -100.0 && axis_l.length_sq() > 0.5 {
+                                    on_l_arm = true
+                                    let band = (max_proj_l - p.sub(fore_l_p).dot(axis_l)).max(0.0)
+                                    if band < d_cuff { d_cuff = band }
+                                }
+                                if wr > 0.35 && max_proj_r > -100.0 && axis_r.length_sq() > 0.5 {
+                                    on_r_arm = true
+                                    let band = (max_proj_r - p.sub(fore_r_p).dot(axis_r)).max(0.0)
+                                    if band < d_cuff { d_cuff = band }
+                                }
+                            }
+                            if d_cuff < 0.110 {
+                                let w = 1.0 - fm_smooth(0.056, 0.110, d_cuff)
+                                let scale = 1.0 - 0.86 * w
+                                let c4 = v * 4
+                                g.color[c4] *= scale
+                                g.color[c4 + 1] *= scale
+                                g.color[c4 + 2] *= scale
+                                g.color[c4 + 3] = 1.0
+                                if has_nrm && d_cuff < 0.085 && (on_l_arm || on_r_arm) {
+                                    let ax = if on_l_arm { axis_l } else { axis_r }
+                                    let nv3 = g.normal_at(v)
+                                    let proj = nv3.dot(ax)
+                                    let flat = nv3.sub(ax.scale(proj * 0.78)).normalize_or_zero()
+                                    if flat.length_sq() > 0.25 {
+                                        let o3 = v * 3
+                                        g.nrm[o3] = flat.x
+                                        g.nrm[o3 + 1] = flat.y
+                                        g.nrm[o3 + 2] = flat.z
+                                    }
+                                }
+                            }
+                            // Erase horizontal pale-grey lower-mid torso seam & pocket-ledge highlight (`M07`,
+                            // located right below the breast pocket at `hip_y + 0.18 .. hip_y + 0.25`).
+                            let torso_band = 1.0 - fm_smooth(0.035, 0.072, (p.y - (hip_y + 0.215)).abs())
+                            if torso_band > 0.01 && p.x.abs() < 0.25 && d_cuff >= 0.110 {
+                                let ts = 1.0 - 0.72 * torso_band
+                                let c4 = v * 4
+                                g.color[c4] *= ts
+                                g.color[c4 + 1] *= ts
+                                g.color[c4 + 2] *= ts
+                                g.color[c4 + 3] = 1.0
+                                if has_nrm {
+                                    let nv3 = g.normal_at(v)
+                                    if nv3.y > 0.30 {
+                                        let flat = math.Vec3.new(nv3.x, nv3.y * 0.20, nv3.z).normalize_or_zero()
+                                        if flat.length_sq() > 0.25 {
+                                            let o3 = v * 3
+                                            g.nrm[o3] = flat.x
+                                            g.nrm[o3 + 1] = flat.y
+                                            g.nrm[o3 + 2] = flat.z
+                                        }
+                                    }
+                                }
+                            }
+                            // Tone down baked white thigh highlight streaks on lower-body denim (`p.y < hip_y - 0.02`).
+                            if p.y < hip_y - 0.02 && p.x.abs() < 0.26 && d_cuff >= 0.110 {
+                                let leg_t = fm_smooth(hip_y - 0.02, hip_y - 0.10, p.y)
+                                let thigh_t = 1.0 - fm_smooth(0.10, 0.28, (p.y - (hip_y - 0.24)).abs())
+                                let denim_s = 1.0 - leg_t * (0.24 + 0.07 * thigh_t)
+                                let c4 = v * 4
+                                g.color[c4] *= denim_s
+                                g.color[c4 + 1] *= denim_s
+                                g.color[c4 + 2] *= denim_s
+                                g.color[c4 + 3] = 1.0
+                            }
+                            // Tuck hidden inner-shirt (`ac_is_suit05_pinstripe`) & upper-collar vertices
+                            // near the top shoulder seam (`y > neck_p.y - 0.16 && |x| > 0.08`) inward by
+                            // `-6 mm` (and `-4.5 mm` elsewhere on hidden undershirt) so zero bright
+                            // shoulder pinpoint specks ever poke through the jacket seam in `M07`.
+                            if g.uv.len() >= nv * 2 {
+                                let uu = g.uv[v * 2]
+                                let vv = g.uv[v * 2 + 1]
+                                let is_shirt_uv = ac_is_suit05_pinstripe(uu, vv)
+                                let in_sh_seam = p.y > neck_p.y - 0.16 && p.x.abs() > 0.08
+                                if is_shirt_uv && (in_sh_seam || p.x.abs() > 0.042 || p.z > -0.025) {
+                                    let recess = if in_sh_seam { 0.0060f32 } else { 0.0045f32 }
+                                    let nrm = if has_nrm { g.normal_at(v).normalize_or_zero() } else { math.Vec3.ZERO }
+                                    let o3 = v * 3
+                                    if nrm.length_sq() > 0.25 {
+                                        g.pos[o3] = p.x - nrm.x * recess
+                                        g.pos[o3 + 1] = p.y - nrm.y * recess
+                                        g.pos[o3 + 2] = p.z - nrm.z * recess
+                                    } else {
+                                        g.pos[o3] = p.x * (if in_sh_seam { 0.960 } else { 0.972 })
+                                        g.pos[o3 + 1] = p.y - (if in_sh_seam { 0.0045 } else { 0.0030 })
+                                        g.pos[o3 + 2] = p.z * (if in_sh_seam { 0.960 } else { 0.972 })
+                                    }
+                                    if in_sh_seam || (p.y > hip_y + 0.42 && (p.x.abs() > 0.055 || p.z > -0.015)) {
+                                        let dark_s = if in_sh_seam { 0.25f32 } else { 0.35f32 }
+                                        let c4 = v * 4
+                                        g.color[c4] *= dark_s
+                                        g.color[c4 + 1] *= dark_s
+                                        g.color[c4 + 2] *= dark_s
+                                        g.color[c4 + 3] = 1.0
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if mi < n && is_heavy_shoe[mi] {
+                    // Dark vulcanized rubber outsole band along the bottom 2.2 cm of `civ_heavy.glb`'s
+                    // weathered dark charcoal-brown work boots (`M03`) + subtle welt seam crease.
+                    let nv = g.vertex_count()
+                    if nv > 0 {
+                        if g.color.len() < nv * 4 {
+                            g.color = Vec.filled(nv * 4, 1.0f32)
+                        }
+                        let sole_y = std.f32.INFINITY
+                        for v in 0..nv {
+                            let py = g.at(v).y
+                            if py < sole_y { sole_y = py }
+                        }
+                        let base_y = if sole_y.abs() < 0.008 { 0.0f32 } else { sole_y }
+                        for v in 0..nv {
+                            let p = g.at(v)
+                            let h = (p.y - base_y).max(0.0)
+                            let c4 = v * 4
+                            let w_sole = 1.0 - fm_smooth(0.019, 0.024, h)
+                            let welt = fm_gauss(0.0, h - 0.023, 0.0, 1.0, 0.0035, 1.0)
+                            let scuff = 0.94 + 0.12 * fm_hash(p)
+                            let r_s = (1.0 - w_sole) * scuff + w_sole * 0.36
+                            let g_s = (1.0 - w_sole) * scuff + w_sole * 0.38
+                            let b_s = (1.0 - w_sole) * scuff + w_sole * 0.42
+                            let w_dark = 1.0 - 0.24 * welt
+                            g.color[c4] *= (r_s * w_dark).clamp(0.24, 1.06)
+                            g.color[c4 + 1] *= (g_s * w_dark).clamp(0.26, 1.06)
+                            g.color[c4 + 2] *= (b_s * w_dark).clamp(0.28, 1.06)
+                            g.color[c4 + 3] = 1.0
+                        }
+                    }
+                } else if mi < n && is_player_shoe[mi] {
+                    // Structured tactical boots on `player_defender.glb` (`M03` & `M07`):
+                    //   - Dark rubber tread outsole (`y < 0.010 m`)
+                    //   - Distinct weathered charcoal-grey rubber midsole/welt band (`y = 0.010..0.026 m`)
+                    //   - Matte dark tactical leather upper (`y > 0.026 m`) with toe-cap, ankle-cuff,
+                    //     and instep lace-panel contrast shading.
+                    let nv = g.vertex_count()
+                    if nv > 0 {
+                        if g.color.len() < nv * 4 {
+                            g.color = Vec.filled(nv * 4, 1.0f32)
+                        }
+                        let sole_y = std.f32.INFINITY
+                        let min_zl = std.f32.INFINITY
+                        let max_zl = -std.f32.INFINITY
+                        let min_zr = std.f32.INFINITY
+                        let max_zr = -std.f32.INFINITY
+                        let sum_xl = 0.0f32
+                        let cnt_l = 0.0f32
+                        let sum_xr = 0.0f32
+                        let cnt_r = 0.0f32
+                        for v in 0..nv {
+                            let p = g.at(v)
+                            if p.y < sole_y { sole_y = p.y }
+                            if p.x < 0.0 {
+                                if p.z < min_zl { min_zl = p.z }
+                                if p.z > max_zl { max_zl = p.z }
+                                sum_xl += p.x
+                                cnt_l += 1.0
+                            } else {
+                                if p.z < min_zr { min_zr = p.z }
+                                if p.z > max_zr { max_zr = p.z }
+                                sum_xr += p.x
+                                cnt_r += 1.0
+                            }
+                        }
+                        let cxl = if cnt_l > 0.5 { sum_xl / cnt_l } else { -0.11 }
+                        let cxr = if cnt_r > 0.5 { sum_xr / cnt_r } else { 0.11 }
+                        let base_y = if sole_y.abs() < 0.008 { 0.0f32 } else { sole_y }
+                        for v in 0..nv {
+                            let p = g.at(v)
+                            let h = (p.y - base_y).max(0.0)
+                            let (fcx, fmin_z, fmax_z) = if p.x < 0.0 { (cxl, min_zl, max_zl) } else { (cxr, min_zr, max_zr) }
+                            let w_tread = 1.0 - fm_smooth(0.008, 0.011, h)
+                            let w_mid = fm_smooth(0.009, 0.012, h) * (1.0 - fm_smooth(0.024, 0.028, h))
+                            let welt_seam = fm_gauss(0.0, h - 0.027, 0.0, 1.0, 0.0028, 1.0)
+                            let grain = 0.94 + 0.12 * fm_hash(p)
+                            let c4 = v * 4
+
+                            // Upper vamp/toe-cap/lace-panel/collar contrast
+                            let upper_r = 0.48 * grain
+                            let upper_g = 0.47 * grain
+                            let upper_b = 0.46 * grain
+                            let toe_t = (1.0 - fm_smooth(fmin_z + 0.055, fmin_z + 0.082, p.z)) * (1.0 - fm_smooth(0.055, 0.085, h))
+                            let lace_x = 1.0 - fm_smooth(0.018, 0.036, (p.x - fcx).abs())
+                            let lace_z = fm_smooth(fmin_z + 0.050, fmin_z + 0.078, p.z) * (1.0 - fm_smooth(fmin_z + 0.145, fmin_z + 0.180, p.z))
+                            let lace_y = fm_smooth(0.048, 0.068, h) * (1.0 - fm_smooth(0.138, 0.168, h))
+                            let w_lace = (lace_x * lace_z * lace_y).clamp(0.0, 1.0)
+                            let lace_rib = 0.5 + 0.5 * (h * 260.0).sin()
+                            let cuff_t = fm_smooth(0.135, 0.170, h)
+                            let heel_t = fm_smooth(fmax_z - 0.070, fmax_z - 0.040, p.z) * (1.0 - fm_smooth(0.085, 0.125, h))
+
+                            let u_scale = 1.0 - 0.18 * toe_t + 0.16 * cuff_t - 0.10 * heel_t
+                            let lace_mod = 1.0 - 0.34 * w_lace + 0.42 * w_lace * lace_rib
+                            let ur = upper_r * u_scale * lace_mod
+                            let ug = upper_g * u_scale * lace_mod
+                            let ub = upper_b * u_scale * lace_mod
+
+                            // Blend tread outsole (`~0.28`), weathered charcoal-grey midsole (`~1.44`), and upper (`~0.48`)
+                            let w_up = (1.0 - w_tread - w_mid).clamp(0.0, 1.0)
+                            let br = (w_tread * 0.28 + w_mid * 1.40 * grain + w_up * ur) * (1.0 - 0.28 * welt_seam)
+                            let bg = (w_tread * 0.29 + w_mid * 1.43 * grain + w_up * ug) * (1.0 - 0.28 * welt_seam)
+                            let bb = (w_tread * 0.30 + w_mid * 1.48 * grain + w_up * ub) * (1.0 - 0.28 * welt_seam)
+
+                            g.color[c4] *= br.clamp(0.18, 1.65)
+                            g.color[c4 + 1] *= bg.clamp(0.18, 1.65)
+                            g.color[c4 + 2] *= bb.clamp(0.18, 1.65)
+                            g.color[c4 + 3] = 1.0
+                        }
+                    }
+                } else if mi < n && is_suit[mi] {
+                    // Tone down baked white thigh highlight streaks across ALL NPC jeans (`casualsuit`/
+                    // `jean`/`pant` lower-body vertices below `hip_y - 0.02`) using subtle vertex-color
+                    // deepening (`0.69x..0.76x`) so jeans look like real dark indigo/charcoal denim.
+                    let nv = g.vertex_count()
+                    if nv > 0 {
+                        if g.color.len() < nv * 4 {
+                            g.color = Vec.filled(nv * 4, 1.0f32)
+                        }
+                        for v in 0..nv {
+                            let p = g.at(v)
+                            if p.y < hip_y - 0.02 && p.x.abs() < 0.26 {
+                                let leg_t = fm_smooth(hip_y - 0.02, hip_y - 0.10, p.y)
+                                let thigh_t = 1.0 - fm_smooth(0.10, 0.28, (p.y - (hip_y - 0.24)).abs())
+                                let denim_s = 1.0 - leg_t * (0.24 + 0.07 * thigh_t)
+                                let c4 = v * 4
+                                g.color[c4] *= denim_s
+                                g.color[c4 + 1] *= denim_s
+                                g.color[c4 + 2] *= denim_s
+                                g.color[c4 + 3] = 1.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Recenters adopted character digit pivots (e.g. MPFB2 `game_engine` armatures whose
+/// exported finger bones sit 5-7 cm away from the skinned finger vertices) directly onto each
+/// phalanx's true anatomical proximal hinge knuckle derived from bind-pose mesh vertices.
+/// Leaves well-aligned rigs (max digit deviation <= 0.015 m) untouched.
+pub fn recenter_adopted_digit_pivots(mut c: cast.Cast) {
+    if c.models.is_empty() || c.rig.len() == 0 || c.rig.skin.is_empty() {
+        return
+    }
+    let n = c.rig.len()
+    let sum_p: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    let sum_w: Vec<f32> = Vec.filled(n, 0.0f32)
+    let cnt: Vec<u64> = Vec.filled(n, 0u64)
+
+    for g in c.models[0].meshes {
+        if g.joints.is_empty() || g.weights.is_empty() {
+            continue
+        }
+        let nv = g.vertex_count()
+        for v in 0..nv {
+            let vp = g.at(v)
+            for slot in 0..4u64 {
+                let w = g.weights[v * 4 + slot]
+                if w < 0.35 {
+                    continue
+                }
+                let si = g.joints[v * 4 + slot].to_u64()
+                if si >= c.rig.skin.len() {
+                    continue
+                }
+                let j = c.rig.skin[si].to_u64()
+                if j >= n {
+                    continue
+                }
+                sum_p[j] = sum_p[j].add(vp.scale(w))
+                sum_w[j] += w
+                cnt[j] += 1
+            }
+        }
+    }
+
+    let cent: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    for j in 0..n {
+        if sum_w[j] > 0.0 {
+            cent[j] = sum_p[j].scale(1.0 / sum_w[j])
+        }
+    }
+
+    let updated: Vec<bool> = Vec.filled(n, false)
+    let any_updated = false
+
+    for s in 0..2u64 {
+        let hand_raw = c.rig.of(anim.HAND + (s * 8).to_u32())
+        if hand_raw < 0 || hand_raw.to_u64() >= n {
+            continue
+        }
+        let hand_i = hand_raw.to_u64()
+        let p_hand = c.rig.world[hand_i].p
+        let hand_cent = if cnt[hand_i] > 0 { cent[hand_i] } else { p_hand }
+
+        let proposed: [math.Vec3; 15] = [math.Vec3.ZERO; 15]
+        let has_prop: [bool; 15] = [false; 15]
+        let max_dev: f32 = 0.0
+
+        for finger in 0..5u64 {
+            let base = finger * 3u64
+            for seg in 0..3u64 {
+                let idx = base + seg
+                let j_raw = c.rig.digits[s][idx]
+                if j_raw < 0 || j_raw.to_u64() >= n {
+                    continue
+                }
+                let j = j_raw.to_u64()
+                if cnt[j] == 0 {
+                    continue
+                }
+
+                let p_parent = if seg == 0 {
+                    p_hand
+                } else if has_prop[idx - 1] {
+                    proposed[idx - 1]
+                } else {
+                    let pj_raw = c.rig.digits[s][idx - 1]
+                    if pj_raw >= 0 && pj_raw.to_u64() < n {
+                        c.rig.world[pj_raw.to_u64()].p
+                    } else {
+                        p_hand
+                    }
+                }
+
+                // Finger extension unit axis: prefer cent[next] - cent[j] when next phalanx exists,
+                // falling back cleanly to cent[j] - p_parent (or cent[j] - hand_cent).
+                let raw_dir = math.Vec3.ZERO
+                if seg < 2 {
+                    let next_raw = c.rig.digits[s][idx + 1]
+                    if next_raw >= 0 && next_raw.to_u64() < n && cnt[next_raw.to_u64()] > 0 {
+                        raw_dir = cent[next_raw.to_u64()].sub(cent[j])
+                    }
+                }
+                if raw_dir.length_sq() <= 1.0e-6 {
+                    raw_dir = cent[j].sub(p_parent)
+                }
+                if raw_dir.length_sq() <= 1.0e-6 {
+                    raw_dir = cent[j].sub(hand_cent)
+                }
+                if raw_dir.length_sq() <= 1.0e-6 {
+                    continue
+                }
+                let dir = raw_dir.normalize_or_zero()
+
+                // Scan skinned vertices weighted >= 0.40 (falling back to >= 0.35) to locate
+                // the true proximal hinge knuckle of phalanx `j` along `dir`.
+                let min_proj = std.f32.INFINITY
+                let max_proj = -std.f32.INFINITY
+                let min_proj_lo = std.f32.INFINITY
+                let max_proj_lo = -std.f32.INFINITY
+                let found_hi = false
+                let found_lo = false
+
+                for g in c.models[0].meshes {
+                    if g.joints.is_empty() || g.weights.is_empty() {
+                        continue
+                    }
+                    let nv = g.vertex_count()
+                    for v in 0..nv {
+                        let w_j: f32 = 0.0
+                        for slot in 0..4u64 {
+                            let si = g.joints[v * 4 + slot].to_u64()
+                            if si < c.rig.skin.len() && c.rig.skin[si].to_u64() == j {
+                                w_j += g.weights[v * 4 + slot]
+                            }
+                        }
+                        if w_j >= 0.35 {
+                            let proj = g.at(v).sub(cent[j]).dot(dir)
+                            if proj < min_proj_lo { min_proj_lo = proj }
+                            if proj > max_proj_lo { max_proj_lo = proj }
+                            found_lo = true
+                            if w_j >= 0.40 {
+                                if proj < min_proj { min_proj = proj }
+                                if proj > max_proj { max_proj = proj }
+                                found_hi = true
+                            }
+                        }
+                    }
+                }
+
+                let (lo, hi) = if found_hi {
+                    (min_proj, max_proj)
+                } else if found_lo {
+                    (min_proj_lo, max_proj_lo)
+                } else {
+                    (0.0f32, 0.0f32)
+                }
+
+                let true_pivot = cent[j].add(dir.scale(lo + 0.12 * (hi - lo)))
+                // Guarantee each phalanx pivot stays strictly distal to its parent by >= 1.4 cm.
+                let distal = true_pivot.sub(p_parent).dot(dir)
+                if distal < 0.014 {
+                    true_pivot = true_pivot.add(dir.scale(0.014 - distal))
+                }
+
+                proposed[idx] = true_pivot
+                has_prop[idx] = true
+                let dev = c.rig.world[j].p.distance(true_pivot)
+                if dev > max_dev {
+                    max_dev = dev
+                }
+            }
+        }
+
+        if max_dev > 0.015 {
+            for idx in 0..15u64 {
+                if !has_prop[idx] {
+                    continue
+                }
+                let j = c.rig.digits[s][idx].to_u64()
+                c.rig.world[j].p = proposed[idx]
+                updated[j] = true
+                any_updated = true
+            }
+        }
+    }
+
+    if !any_updated {
+        return
+    }
+
+    // Refresh local rest translations and inverse bind matrices for all recentered digit joints
+    // (and any direct children whose parent pivot moved).
+    for j in 0..n {
+        let p = c.rig.parent[j]
+        let parent_shifted = p >= 0 && updated[p.to_u64()]
+        if !updated[j] && !parent_shifted {
+            continue
+        }
+        if p >= 0 {
+            let pw = c.rig.world[p.to_u64()]
+            c.rig.rest[j].p = anim.rot(pw.q.conjugate(), c.rig.world[j].p.sub(pw.p)).scale(1.0 / pw.s)
+        }
+        if updated[j] {
+            let inv = math.Mat4.from_translation(c.rig.world[j].p.neg())
+            for si in 0..c.rig.skin.len() {
+                if c.rig.skin[si].to_u64() == j {
+                    c.rig.inv_bind[si] = inv
+                    for m in mut c.models {
+                        if !m.skeletons.is_empty() && si < m.skeletons[0].inverse_bind.len() {
+                            m.skeletons[0].inverse_bind[si] = inv
+                        }
+                    }
+                }
+            }
+        }
+        if j < c.rig.node.len() {
+            let ni = c.rig.node[j].to_u64()
+            for m in mut c.models {
+                if ni < m.nodes.len() {
+                    m.nodes[ni].local = c.rig.rest[j].to_transform()
+                }
+            }
+        }
+    }
+}
+
+priv fn fm_smooth(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn fm_gauss(dx: f32, dy: f32, dz: f32, rx: f32, ry: f32, rz: f32) -> f32 {
+    let u = dx / rx
+    let v = dy / ry
+    let w = dz / rz
+    (-(u * u + v * v + w * w)).exp()
+}
+
+priv fn fm_hash(p: math.Vec3) -> f32 {
+    let d = p.x * 1297.3 + p.y * 3119.7 + p.z * 743.1
+    let h = d.sin() * 43758.5453
+    h - h.floor()
+}
+
+/// Synthesizes live anatomical facial expression morph targets (`jaw`, `brow_angry`, `squint`,
+/// `sneer`, `flare`, `blink_l`, `blink_r`, `smile`, `wide`, `press`), bakes anatomical facial
+/// cavity AO / vascular flush / 5-o'clock stubble onto `human.body` and `human.ears`, lifts
+/// overhanging bangs on `civ_hoodie.glb`, fills smooth morph normals, and wires `c.fits` so
+/// `anim.Face` drives live scowling, squinting, flaring, and blinking every frame.
+/// Leaves non-MPFB2 characters (without `human.lips`) cleanly untouched.
+pub fn synthesize_adopted_face_morphs(mut c: cast.Cast, rel_file: str) {
+    if c.models.is_empty() || c.rig.len() == 0 || c.models[0].meshes.is_empty() {
+        return
+    }
+    let head_raw = c.rig.of(anim.HEAD)
+    if head_raw < 0 || head_raw.to_u64() >= c.rig.len() {
+        return
+    }
+    let head_i = head_raw.to_u64()
+    let head_p = c.rig.world[head_i].p
+    let neck_raw = c.rig.of(anim.NECK)
+    let neck_p = if neck_raw >= 0 && neck_raw.to_u64() < c.rig.len() {
+        c.rig.world[neck_raw.to_u64()].p
+    } else {
+        head_p.add(math.Vec3.new(0.0, -0.09, 0.0))
+    }
+
+    let mat_names: Vec<str> = []
+    for i in 0..c.models[0].materials.len() {
+        mat_names.push(c.models[0].material_name(i).lower())
+    }
+
+    // 1. Auto-locate per-character facial landmarks directly from post-adopt bind vertices (-Z forward).
+    let mouth_sum = math.Vec3.ZERO
+    let mouth_cnt: u64 = 0
+    let mouth_min_x = std.f32.INFINITY
+    let mouth_max_x = -std.f32.INFINITY
+    let mouth_min_y = std.f32.INFINITY
+    let mouth_max_y = -std.f32.INFINITY
+    let mouth_z_front = std.f32.INFINITY
+
+    let eye_l_sum = math.Vec3.ZERO
+    let eye_l_cnt: u64 = 0
+    let eye_r_sum = math.Vec3.ZERO
+    let eye_r_cnt: u64 = 0
+
+    let brow_sum = math.Vec3.ZERO
+    let brow_cnt: u64 = 0
+
+    for g in c.models[0].meshes {
+        let mi = g.material.to_u64()
+        if mi >= mat_names.len() { continue }
+        let mname = mat_names[mi]
+        let nv = g.vertex_count()
+        if mname.contains("human.lips") {
+            for v in 0..nv {
+                let p = g.at(v)
+                mouth_sum = mouth_sum.add(p)
+                mouth_cnt += 1
+                if p.x < mouth_min_x { mouth_min_x = p.x }
+                if p.x > mouth_max_x { mouth_max_x = p.x }
+                if p.y < mouth_min_y { mouth_min_y = p.y }
+                if p.y > mouth_max_y { mouth_max_y = p.y }
+                if p.z < mouth_z_front { mouth_z_front = p.z }
+            }
+        } else if mname.contains("eye_") || mname == "eye" {
+            for v in 0..nv {
+                let p = g.at(v)
+                if p.x < 0.0 {
+                    eye_l_sum = eye_l_sum.add(p)
+                    eye_l_cnt += 1
+                } else if p.x > 0.0 {
+                    eye_r_sum = eye_r_sum.add(p)
+                    eye_r_cnt += 1
+                }
+            }
+        } else if mname.contains("hair_8") {
+            for v in 0..nv {
+                brow_sum = brow_sum.add(g.at(v))
+                brow_cnt += 1
+            }
+        }
+    }
+
+    if mouth_cnt == 0 {
+        return
+    }
+    let mouth_hw = 0.5 * (mouth_max_x - mouth_min_x)
+    if mouth_hw < 0.008 {
+        return
+    }
+    let mouth_c = mouth_sum.scale(1.0 / mouth_cnt.to_f32())
+    let mouth_y = 0.5 * (mouth_min_y + mouth_max_y)
+
+    let eye_l = if eye_l_cnt > 0 {
+        eye_l_sum.scale(1.0 / eye_l_cnt.to_f32())
+    } else {
+        math.Vec3.new(-0.0325, mouth_y + 0.072, mouth_z_front + 0.014)
+    }
+    let eye_r = if eye_r_cnt > 0 {
+        eye_r_sum.scale(1.0 / eye_r_cnt.to_f32())
+    } else {
+        math.Vec3.new(0.0325, mouth_y + 0.072, mouth_z_front + 0.014)
+    }
+    let eye_y = 0.5 * (eye_l.y + eye_r.y)
+    let eye_z = 0.5 * (eye_l.z + eye_r.z)
+    let s = ((eye_r.x - eye_l.x) / 0.065).clamp(0.75, 1.35)
+
+    let brow_y = if brow_cnt > 0 { brow_sum.y / brow_cnt.to_f32() } else { eye_y + 0.022 * s }
+    let brow_z = if brow_cnt > 0 { brow_sum.z / brow_cnt.to_f32() } else { eye_z - 0.008 * s }
+    let tmj = math.Vec3.new(0.0, eye_y - 0.030 * s, head_p.z - 0.015 * s)
+
+    let low_file = rel_file.lower()
+    let is_hoodie = low_file.contains("civ_hoodie.glb")
+    let is_leather = low_file.contains("civ_leather.glb")
+    let is_blade = low_file.contains("civ_blade.glb")
+    let is_flanker = low_file.contains("civ_flanker.glb")
+    let is_heavy = low_file.contains("civ_heavy.glb")
+    let is_defender = low_file.contains("player_defender.glb")
+    let is_m05_face = is_blade || is_flanker
+    let is_hostile_face = is_blade || is_flanker || is_heavy
+    let is_weathered_male = is_blade || is_flanker || is_heavy || is_defender
+    let jaw_max_rad = (if is_hostile_face { -6.8f32 } else { -3.2f32 }) * (std.f32.PI / 180.0)
+
+    // 2. Bake anatomical facial vertex shading (`human.body`, `human.ears`), lift overhanging
+    //    forehead bangs on `civ_hoodie.glb`, and synthesize named morph targets on
+    //    `human.body`, `human.lips`, and `hair_8` (eyebrows).
+    for g in mut c.models[0].meshes {
+        let mi = g.material.to_u64()
+        if mi >= mat_names.len() { continue }
+        let mname = mat_names[mi]
+        let is_body = mname.contains("human.body")
+        let is_lips = mname.contains("human.lips")
+        let is_ears = mname.contains("human.ears")
+        let is_brow = mname.contains("hair_8")
+        let is_scalp_hair = (mname.contains("hair_") || mname == "hair") && !is_brow
+
+        if is_ears {
+            let nv = g.vertex_count()
+            if nv > 0 {
+                if g.color.len() < nv * 4 {
+                    g.color = Vec.filled(nv * 4, 1.0f32)
+                }
+                let ear_min_ax = std.f32.INFINITY
+                let ear_max_ax = 0.0f32
+                let ear_sum_y = 0.0f32
+                let ear_sum_z = 0.0f32
+                for v in 0..nv {
+                    let p = g.at(v)
+                    let ax = p.x.abs()
+                    if ax < ear_min_ax { ear_min_ax = ax }
+                    if ax > ear_max_ax { ear_max_ax = ax }
+                    ear_sum_y += p.y
+                    ear_sum_z += p.z
+                }
+                let ear_cy = ear_sum_y / nv.to_f32()
+                let ear_cz = ear_sum_z / nv.to_f32()
+                let ear_hi = (ear_max_ax - 0.003 * s).max(ear_min_ax + 0.006 * s)
+                for v in 0..nv {
+                    let p = g.at(v)
+                    let inner = 1.0 - fm_smooth(ear_min_ax + 0.003 * s, ear_hi, p.x.abs())
+                    let mid = fm_gauss(0.0, p.y - ear_cy, p.z - ear_cz, 1.0, 0.018 * s, 0.014 * s)
+                    // Subtle ear-concha cavity darkening (~0.84 average, deeper in inner concha)
+                    // paired with warm capillary flush along the translucent outer ear rim & lobe.
+                    let ao_ear = 0.88 - 0.12 * (inner * mid).clamp(0.0, 1.0)
+                    let outer_rim = (1.0 - inner).clamp(0.0, 1.0)
+                    let c4 = v * 4
+                    g.color[c4] = (g.color[c4] * ao_ear * (1.0 + 0.055 * outer_rim)).clamp(0.32, 1.08)
+                    g.color[c4 + 1] = (g.color[c4 + 1] * ao_ear * (1.0 - 0.020 * outer_rim)).clamp(0.32, 1.08)
+                    g.color[c4 + 2] = (g.color[c4 + 2] * ao_ear * (1.0 - 0.040 * outer_rim)).clamp(0.32, 1.08)
+                    g.color[c4 + 3] = 1.0
+                }
+            }
+            continue
+        }
+
+        if is_scalp_hair {
+            let nv = g.vertex_count()
+            if is_leather {
+                // Lift the entire overhanging asymmetric combover fringe (`short03` on Stage 2 P02
+                // `civ_leather.glb`, which drops -2.3 cm below his right eyebrow in +X post-adopt space)
+                // cleanly above BOTH eyebrows (+4.6 cm smoothly blended into crown & right temple).
+                for v in 0..nv {
+                    let p = g.at(v)
+                    if p.x > -0.055 * s && p.x < 0.098 * s && p.y < brow_y + 0.068 * s && p.y > eye_y - 0.028 * s && p.z < eye_z + 0.050 * s {
+                        let wy = (1.0 - fm_smooth(brow_y + 0.022 * s, brow_y + 0.068 * s, p.y))
+                            * fm_smooth(eye_y - 0.028 * s, eye_y - 0.012 * s, p.y)
+                        let wz = 1.0 - fm_smooth(eye_z + 0.018 * s, eye_z + 0.050 * s, p.z)
+                        let wx = fm_smooth(-0.055 * s, -0.015 * s, p.x)
+                            * (1.0 - fm_smooth(0.076 * s, 0.098 * s, p.x))
+                        let w = (wy * wz * wx).clamp(0.0, 1.0)
+                        if w > 1.0e-4 {
+                            let o = v * 3
+                            let right_pull = fm_smooth(0.0, 0.040 * s, p.x)
+                            g.pos[o] = p.x - 0.004 * s * w * right_pull
+                            g.pos[o + 1] = p.y + 0.046 * s * w
+                            g.pos[o + 2] = p.z + 0.008 * s * w
+                        }
+                    }
+                }
+            } else if is_hoodie {
+                for v in 0..nv {
+                    let p = g.at(v)
+                    if p.x > -0.068 * s && p.x < 0.068 * s && p.y < brow_y + 0.064 * s && p.y > eye_y - 0.024 * s && p.z < eye_z + 0.034 * s {
+                        let wy = (1.0 - fm_smooth(brow_y + 0.024 * s, brow_y + 0.064 * s, p.y))
+                            * fm_smooth(eye_y - 0.024 * s, eye_y - 0.004 * s, p.y)
+                        let wz = 1.0 - fm_smooth(eye_z + 0.004 * s, eye_z + 0.034 * s, p.z)
+                        let wx = 1.0 - fm_smooth(0.048 * s, 0.068 * s, p.x.abs())
+                        let right_bias = fm_smooth(-0.015 * s, 0.018 * s, p.x)
+                        let side_bias = 0.80 + 0.20 * right_bias
+                        let w = (wy * wz * wx * side_bias).clamp(0.0, 1.0)
+                        if w > 1.0e-4 {
+                            let o = v * 3
+                            g.pos[o] = p.x - 0.004 * s * w * right_bias
+                            g.pos[o + 1] = p.y + 0.038 * s * w
+                            g.pos[o + 2] = p.z + 0.004 * s * w
+                        }
+                    }
+                }
+            }
+            if is_m05_face {
+                // 1) Gently tuck stray lower-earlobe back-hair wisps behind both ears inward & upward
+                //    so smudgy grey blobs dangling behind the earlobes vanish cleanly at 200% macro.
+                // 2) Sculpt a clean, natural slightly-receded organic hairline arch on `civ_flanker.glb`
+                //    (`M05`/`M06`) and `civ_blade.glb` (`M04`) with ZERO coarse sine-wave Lego-block zig-zag!
+                let base_drop = if is_flanker { 0.0045 } else { 0.0020 }
+                for v in 0..nv {
+                    let p = g.at(v)
+                    let o = v * 3
+                    let ax = p.x.abs()
+                    if p.y < eye_y - 0.008 * s && ax > 0.055 * s && p.z > eye_z + 0.025 * s {
+                        let wy = 1.0 - fm_smooth(eye_y - 0.026 * s, eye_y - 0.008 * s, p.y)
+                        let wx = fm_smooth(0.055 * s, 0.066 * s, ax)
+                        let wz = fm_smooth(eye_z + 0.025 * s, eye_z + 0.050 * s, p.z)
+                        let w = (wy * wx * wz).clamp(0.0, 1.0)
+                        if w > 1.0e-4 {
+                            let sgn: f32 = if p.x < 0.0 { -1.0 } else { 1.0 }
+                            let extra_up = fm_smooth(eye_y - 0.035 * s, eye_y - 0.065 * s, p.y)
+                            g.pos[o] = p.x - sgn * 0.008 * s * w
+                            g.pos[o + 1] = p.y + (0.008 + 0.004 * extra_up) * s * w
+                            p = g.at(v)
+                        }
+                    }
+                    if p.y > brow_y + 0.004 * s && p.y < brow_y + 0.088 * s && ax < 0.082 * s && p.z < eye_z + 0.065 * s {
+                        let wy = fm_smooth(brow_y + 0.004 * s, brow_y + 0.018 * s, p.y)
+                            * (1.0 - fm_smooth(brow_y + 0.058 * s, brow_y + 0.088 * s, p.y))
+                        let wz = 1.0 - fm_smooth(eye_z + 0.020 * s, eye_z + 0.065 * s, p.z)
+                        let wx = 1.0 - fm_smooth(0.065 * s, 0.082 * s, ax)
+                        let m_recess = fm_gauss(ax - 0.042 * s, 0.0, 0.0, 0.018 * s, 1.0, 1.0)
+                        let center_arch = 0.0014 * s * (1.0 - fm_smooth(0.0, 0.028 * s, ax))
+                        let w_hl = (wy * wz * wx).clamp(0.0, 1.0)
+                        if w_hl > 1.0e-4 {
+                            let smooth_arch = -base_drop * s * (1.0 - 0.58 * m_recess) - center_arch
+                            g.pos[o + 1] = p.y + smooth_arch * w_hl
+                            g.pos[o + 2] = p.z + 0.0014 * s * w_hl
+                        }
+                    }
+                }
+            }
+            // 3) Kill the thick "Playmobil helmet" hair ledge across ALL adopted characters (`M02`,
+            //    `M03`, `M04`, `M05`, `M06`, `M07`): compute the lowest hairline/temple/nape border
+            //    height in 36 azimuth sectors around the skull center and smoothly taper border
+            //    vertices inward (-2.8 mm toward skull center) so the scalp hair cap blends naturally.
+            if nv > 0 {
+                let skull_cz = eye_z + 0.088 * s
+                let bins: u64 = 36
+                let bin_min_y: Vec<f32> = Vec.filled(bins, std.f32.INFINITY)
+                let global_min_y = std.f32.INFINITY
+                let two_pi = 2.0 * std.f32.PI
+                for v in 0..nv {
+                    let p = g.at(v)
+                    if p.y < global_min_y { global_min_y = p.y }
+                    let dx = p.x
+                    let dz = p.z - skull_cz
+                    let r_xz = (dx * dx + dz * dz).sqrt()
+                    if r_xz < 0.024 * s { continue }
+                    let ang = dx.atan2(dz) + std.f32.PI
+                    let b = ((ang / two_pi) * bins.to_f32()).floor().clamp(0.0, (bins - 1).to_f32()).to_u64()
+                    if p.y < bin_min_y[b] { bin_min_y[b] = p.y }
+                }
+                let rim_y: Vec<f32> = Vec.filled(bins, global_min_y)
+                for b in 0..bins {
+                    let b_prev = (b + bins - 1) % bins
+                    let b_next = (b + 1) % bins
+                    let sum = 0.0f32
+                    let wt = 0.0f32
+                    if bin_min_y[b] < 1.0e8 { sum += bin_min_y[b] * 2.0; wt += 2.0 }
+                    if bin_min_y[b_prev] < 1.0e8 { sum += bin_min_y[b_prev]; wt += 1.0 }
+                    if bin_min_y[b_next] < 1.0e8 { sum += bin_min_y[b_next]; wt += 1.0 }
+                    if wt > 0.0 {
+                        rim_y[b] = sum / wt
+                    }
+                }
+                for v in 0..nv {
+                    let p = g.at(v)
+                    let dx = p.x
+                    let dz = p.z - skull_cz
+                    let r_xz = (dx * dx + dz * dz).sqrt()
+                    if r_xz < 0.024 * s { continue }
+                    let ang = dx.atan2(dz) + std.f32.PI
+                    let bf = (ang / two_pi) * bins.to_f32()
+                    let b0 = bf.floor().clamp(0.0, (bins - 1).to_f32()).to_u64()
+                    let b1 = (b0 + 1) % bins
+                    let frac = (bf - b0.to_f32()).clamp(0.0, 1.0)
+                    let local_rim = rim_y[b0] * (1.0 - frac) + rim_y[b1] * frac
+                    let dist_rim = (p.y - local_rim).max(0.0)
+                    let w_rim = (1.0 - fm_smooth(0.0, 0.026 * s, dist_rim)) * fm_smooth(0.024 * s, 0.048 * s, r_xz)
+                    if w_rim > 1.0e-4 {
+                        let inv_r = 1.0 / r_xz
+                        let pull = 0.0028 * s * w_rim
+                        let o = v * 3
+                        g.pos[o] = p.x - dx * inv_r * pull
+                        g.pos[o + 2] = p.z - dz * inv_r * pull
+                    }
+                }
+            }
+            continue
+        }
+
+        if !is_body && !is_lips && !is_brow { continue }
+
+        let nv = g.vertex_count()
+        // Gently expand `hair_8` eyebrow height (`±1.6 mm` subtle vertical loft on upper/lower brow
+        // vertices relative to each local-X brow centerline) on `civ_flanker.glb` & `civ_blade.glb`
+        // so brows read as thick, grounded masculine brows rather than razor-thin marker lines,
+        // and add subtle aggressive inner-brow downward tension on hostile attackers (`M05`/`M03`).
+        if is_hostile_face && is_brow && nv >= 2 {
+            let new_y: Vec<f32> = Vec.filled(nv, 0.0f32)
+            let new_z: Vec<f32> = Vec.filled(nv, 0.0f32)
+            for v in 0..nv {
+                let p = g.at(v)
+                let inner_frown = 1.0 - fm_smooth(0.016 * s, 0.044 * s, p.x.abs())
+                let frown_drop = -0.0018 * s * inner_frown
+                new_z[v] = p.z - 0.0010 * s * inner_frown
+                if is_m05_face {
+                    let lo_y = p.y
+                    let hi_y = p.y
+                    for u in 0..nv {
+                        let q = g.at(u)
+                        if (q.x - p.x).abs() < 0.007 * s && (q.x * p.x >= 0.0) {
+                            if q.y < lo_y { lo_y = q.y }
+                            if q.y > hi_y { hi_y = q.y }
+                        }
+                    }
+                    let span = hi_y - lo_y
+                    if span > 1.0e-4 {
+                        let mid_y = 0.5 * (lo_y + hi_y)
+                        let t = ((p.y - mid_y) / (0.5 * span)).clamp(-1.0, 1.0)
+                        let tail_taper = 1.0 - 0.32 * fm_smooth(0.044 * s, 0.058 * s, p.x.abs())
+                        new_y[v] = p.y + t * 0.0016 * s * tail_taper + frown_drop
+                    } else {
+                        new_y[v] = p.y + frown_drop
+                    }
+                } else {
+                    new_y[v] = p.y + frown_drop
+                }
+            }
+            for v in 0..nv {
+                g.pos[v * 3 + 1] = new_y[v]
+                g.pos[v * 3 + 2] = new_z[v]
+            }
+        }
+        let n3 = nv * 3
+        if (is_body || is_lips) && g.color.len() < nv * 4 {
+            g.color = Vec.filled(nv * 4, 1.0f32)
+        }
+        let jaw_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let brow_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let squint_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let sneer_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let flare_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let blink_l_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let blink_r_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let smile_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let wide_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+        let press_buf: Vec<f32> = Vec.filled(n3, 0.0f32)
+
+        let has_jaw = false
+        let has_brow = false
+        let has_squint = false
+        let has_sneer = false
+        let has_flare = false
+        let has_blink_l = false
+        let has_blink_r = false
+        let has_smile = false
+        let has_wide = false
+        let has_press = false
+
+        for v in 0..nv {
+            let p = g.at(v)
+            // Rest-pose lip sculpt on `civ_blade.glb` & `civ_flanker.glb` (`M04`/`M05`/`M06`),
+            // applied identically to `human.lips` and coincident `human.body` vermilion border
+            // vertices for watertight continuity: tuck protruding center lower lip inward
+            // (+0.0038*s in +Z) and smoothly raise outer vermilion mouth corners (+4.2 mm `+Y`)
+            // so the face reads as a realistic tense street attacker with zero cartoonish frown.
+            if is_m05_face && (is_lips || is_body) && p.y > mouth_y - 0.024 * s && p.y < mouth_y + 0.018 * s && p.x.abs() < mouth_hw * 1.60 && p.z < mouth_z_front + 0.032 * s {
+                let low_w = (1.0 - fm_smooth(mouth_y - 0.002 * s, mouth_y + 0.001 * s, p.y))
+                    * fm_smooth(mouth_y - 0.020 * s, mouth_y - 0.009 * s, p.y)
+                let ctr_w = 1.0 - fm_smooth(mouth_hw * 0.55, mouth_hw * 1.05, p.x.abs())
+                let front_w = 1.0 - fm_smooth(mouth_z_front + 0.012 * s, mouth_z_front + 0.028 * s, p.z)
+                let w_tuck = (low_w * ctr_w * front_w).clamp(0.0, 1.0)
+                let c_l = fm_gauss(p.x + mouth_hw * 0.96, p.y - mouth_y, p.z - (mouth_z_front + 0.008 * s), 0.013 * s, 0.010 * s, 0.017 * s)
+                let c_r = fm_gauss(p.x - mouth_hw * 0.96, p.y - mouth_y, p.z - (mouth_z_front + 0.008 * s), 0.013 * s, 0.010 * s, 0.017 * s)
+                let w_crn = (c_l + c_r).clamp(0.0, 1.0)
+                if w_tuck > 1.0e-4 || w_crn > 1.0e-4 {
+                    let o_r = v * 3
+                    g.pos[o_r + 1] = p.y + 0.0018 * s * w_crn
+                    g.pos[o_r + 2] = p.z + 0.0048 * s * w_tuck + 0.0016 * s * w_crn
+                    p = g.at(v)
+                }
+            }
+            // Anatomical facial vertex shading pass on `human.body` (cavity AO, soft forehead
+            // hairline penumbra, vertical glabella frown furrows, vascular flush, and gritty
+            // 5-o'clock beard stubble), keeping vertex color alpha strictly at `1.0`.
+            if is_body && p.y > neck_p.y - 0.06 * s && p.z < head_p.z + 0.04 * s {
+                let c4 = v * 4
+                let cr = g.color[c4]
+                let cg = g.color[c4 + 1]
+                let cb = g.color[c4 + 2]
+
+                // 1) Upper-eyelid & upper orbital-socket AO + upper-lashline darkening restricted
+                //    cleanly to `p.y >= eye_y - 0.001*s` so hooded brows have deep upper-socket
+                //    realism while the lower eyelid stays natural warm skin (`ao_lower >= 0.88`,
+                //    eliminating smeared gothic lower-lid eyeliner).
+                let d_el = ((p.x - eye_l.x) * (p.x - eye_l.x) + (p.y - eye_l.y) * (p.y - eye_l.y)).sqrt()
+                let d_er = ((p.x - eye_r.x) * (p.x - eye_r.x) + (p.y - eye_r.y) * (p.y - eye_r.y)).sqrt()
+                let d_eye = d_el.min(d_er)
+                let front_eye = 1.0 - fm_smooth(eye_z + 0.010 * s, eye_z + 0.032 * s, p.z)
+                let orb = (1.0 - fm_smooth(0.008 * s, 0.026 * s, d_eye)) * front_eye
+                let upper_lid = fm_smooth(eye_y - 0.001 * s, eye_y + 0.004 * s, p.y)
+                let lower_lid = (1.0 - upper_lid) * orb
+                let under_brow = fm_smooth(eye_y - 0.001 * s, eye_y + 0.008 * s, p.y)
+                    * (1.0 - fm_smooth(brow_y - 0.002 * s, brow_y + 0.010 * s, p.y))
+                let inner_canthus = 1.0 - fm_smooth(0.016 * s, 0.036 * s, p.x.abs())
+                let w_orb = (orb * upper_lid * (0.76 + 0.24 * under_brow + 0.14 * inner_canthus)).clamp(0.0, 1.0)
+                let lash_l = fm_gauss(p.x - eye_l.x, p.y - (eye_l.y + 0.0055 * s), p.z - (eye_l.z - 0.006 * s), 0.014 * s, 0.0036 * s, 0.012 * s)
+                let lash_r = fm_gauss(p.x - eye_r.x, p.y - (eye_r.y + 0.0055 * s), p.z - (eye_r.z - 0.006 * s), 0.014 * s, 0.0036 * s, 0.012 * s)
+                let w_lash = ((lash_l + lash_r).clamp(0.0, 1.0)) * fm_smooth(eye_y - 0.001 * s, eye_y + 0.002 * s, p.y)
+                let orb_str = if is_hostile_face { 0.29f32 } else { 0.25f32 }
+                let lash_str = if is_hostile_face { 0.22f32 } else { 0.19f32 }
+                let ao_upper = (1.0 - orb_str * w_orb) * (1.0 - lash_str * w_lash)
+                let ao_lower = 1.0 - 0.08 * lower_lid
+                let ao_eye = ao_upper * ao_lower
+
+                // 2) Under-nose / nostril crease AO (0.72..1.0)
+                let w_nose = (1.0 - fm_smooth(0.006 * s, 0.018 * s, p.x.abs()))
+                    * (1.0 - fm_smooth(0.003 * s, 0.010 * s, (p.y - (mouth_y + 0.024 * s)).abs()))
+                    * (1.0 - fm_smooth(mouth_z_front + 0.010 * s, mouth_z_front + 0.026 * s, p.z))
+                let ao_nose = 1.0 - (if is_hostile_face { 0.28f32 } else { 0.24f32 }) * w_nose
+
+                // 3) Softened mentolabial & mouth-corner AO (`ao_mouth >= 0.93`) so zero dark
+                //    `( )` brackets ever frame the closed mouth on close-up macro faces (`M05`).
+                let front_mouth = 1.0 - fm_smooth(mouth_z_front + 0.018 * s, mouth_z_front + 0.040 * s, p.z)
+                let w_mento = (1.0 - fm_smooth(mouth_hw * 0.45, mouth_hw * 1.15, p.x.abs()))
+                    * (1.0 - fm_smooth(0.002 * s, 0.010 * s, (p.y - (mouth_y - 0.015 * s)).abs()))
+                    * front_mouth
+                let w_mc = (fm_gauss(p.x + mouth_hw * 1.02, p.y - mouth_y, p.z - (mouth_z_front + 0.008 * s), 0.009 * s, 0.008 * s, 0.016 * s)
+                    + fm_gauss(p.x - mouth_hw * 1.02, p.y - mouth_y, p.z - (mouth_z_front + 0.008 * s), 0.009 * s, 0.008 * s, 0.016 * s)).clamp(0.0, 1.0)
+                let ao_mouth = 1.0 - (0.07 * w_mento).max(0.04 * w_mc)
+
+                // 4) Smooth under-chin / anterior sub-mandibular crease shadow (0.83..1.0):
+                //    tucked strictly beneath the front chin/throat and fading smoothly down toward
+                //    the collar without wrapping onto the lateral neck (eliminates P05 collar smudge).
+                let neck_fade_hi = (mouth_y - 0.052 * s).max(neck_p.y + 0.025 * s)
+                let w_jaw_y = (1.0 - fm_smooth(mouth_y - 0.048 * s, mouth_y - 0.030 * s, p.y))
+                    * fm_smooth(neck_p.y - 0.025 * s, neck_fade_hi, p.y)
+                let w_jaw_z = fm_smooth(mouth_z_front + 0.012 * s, mouth_z_front + 0.034 * s, p.z)
+                    * (1.0 - fm_smooth(head_p.z - 0.018 * s, head_p.z + 0.008 * s, p.z))
+                let w_jaw_x = 1.0 - fm_smooth(0.032 * s, 0.058 * s, p.x.abs())
+                let ao_jaw = 1.0 - 0.17 * (w_jaw_y * w_jaw_z * w_jaw_x).clamp(0.0, 1.0)
+
+                // 4b) Wider soft 2.4 cm feathered dark baby-hair/root gradient + temple sideburn taper
+                //     on `human.body` directly beneath the clean organic hairline arch (zero zig-zag!).
+                let ax_hl = p.x.abs()
+                let m_rec_b = fm_gauss(ax_hl - 0.042 * s, 0.0, 0.0, 0.018 * s, 1.0, 1.0)
+                let hl_y = brow_y + (0.050 + 0.004 * m_rec_b) * s - 0.019 * s * fm_smooth(0.026 * s, 0.062 * s, ax_hl)
+                let w_hl_y = fm_smooth(hl_y - 0.024 * s, hl_y + 0.006 * s, p.y)
+                let w_hl_x = 1.0 - fm_smooth(0.064 * s, 0.090 * s, ax_hl)
+                let w_hl_z = 1.0 - fm_smooth(head_p.z + 0.008 * s, head_p.z + 0.038 * s, p.z)
+                let root_grain = 0.92 + 0.16 * fm_hash(p)
+                let hl_str = (if is_m05_face { 0.36f32 } else { 0.30f32 }) * root_grain
+                let w_sb_x = fm_smooth(0.048 * s, 0.062 * s, ax_hl) * (1.0 - fm_smooth(0.074 * s, 0.088 * s, ax_hl))
+                let w_sb_y = fm_smooth(eye_y - 0.028 * s, eye_y + 0.006 * s, p.y)
+                    * (1.0 - fm_smooth(brow_y + 0.028 * s, brow_y + 0.050 * s, p.y))
+                let w_sb_z = fm_smooth(eye_z - 0.006 * s, eye_z + 0.018 * s, p.z)
+                    * (1.0 - fm_smooth(head_p.z + 0.016 * s, head_p.z + 0.036 * s, p.z))
+                let sideburn = (if is_m05_face { 0.22f32 } else { 0.17f32 }) * (w_sb_x * w_sb_y * w_sb_z).clamp(0.0, 1.0)
+                let ao_hairline = (1.0 - hl_str * (w_hl_y * w_hl_x * w_hl_z).clamp(0.0, 1.0)) * (1.0 - sideburn)
+
+                // 4b2) Soft feathered natural brow-ridge overhang & brow-hair shadow base directly onto
+                //      `human.body` behind `hair_8` across all adopted faces so eyes sit recessed inside
+                //      sockets (strictly above `eye_y + 0.008*s` to preserve lower eyelids).
+                let ao_brow_base: f32 = 1.0
+                if p.y > eye_y + 0.008 * s && p.y < brow_y + 0.016 * s && p.x.abs() > 0.009 * s && p.x.abs() < 0.062 * s && p.z < eye_z + 0.014 * s {
+                    let ax_b = p.x.abs()
+                    let arch_y = brow_y + 0.003 * s * (fm_smooth(0.016 * s, 0.048 * s, ax_b) - 0.5)
+                    let bw_x = fm_smooth(0.010 * s, 0.017 * s, ax_b) * (1.0 - fm_smooth(0.048 * s, 0.060 * s, ax_b))
+                    let bw_y = fm_gauss(0.0, p.y - arch_y, 0.0, 1.0, 0.0068 * s, 1.0)
+                    let bw_z = 1.0 - fm_smooth(eye_z - 0.002 * s, eye_z + 0.014 * s, p.z)
+                    let bw = (bw_x * bw_y * bw_z).clamp(0.0, 1.0)
+                    let brow_str = if is_m05_face { 0.34f32 } else { 0.24f32 }
+                    ao_brow_base = 1.0 - brow_str * bw
+                }
+
+                // 4c) Vertical glabella "11" frown-furrow AO creases between the inner eyebrows
+                //     + horizontal procerus nasal-root tension crease on hostile attackers (`M05`/`M03`).
+                let ao_glabella: f32 = 1.0
+                if is_weathered_male && p.y > brow_y - 0.012 * s && p.y < brow_y + 0.032 * s && p.x.abs() < 0.048 * s && p.z < eye_z + 0.012 * s {
+                    let g_front = 1.0 - fm_smooth(eye_z - 0.004 * s, eye_z + 0.010 * s, p.z)
+                    let g_y = fm_smooth(brow_y - 0.004 * s, brow_y + 0.002 * s, p.y)
+                        * (1.0 - fm_smooth(brow_y + 0.014 * s, brow_y + 0.023 * s, p.y))
+                    let crease_l = fm_gauss(p.x + 0.0095 * s, 0.0, 0.0, 0.0036 * s, 1.0, 1.0)
+                    let crease_r = fm_gauss(p.x - 0.0095 * s, 0.0, 0.0, 0.0036 * s, 1.0, 1.0)
+                    let w_11 = ((crease_l + crease_r).clamp(0.0, 1.0) * g_y * g_front).clamp(0.0, 1.0)
+                    let w_fore = fm_gauss(0.0, p.y - (brow_y + 0.024 * s), 0.0, 1.0, 0.0036 * s, 1.0)
+                        * (1.0 - fm_smooth(0.022 * s, 0.044 * s, p.x.abs())) * g_front
+                    if is_hostile_face {
+                        let w_proc = fm_gauss(p.x, p.y - (brow_y - 0.005 * s), 0.0, 0.0105 * s, 0.0032 * s, 1.0) * g_front
+                        ao_glabella = 1.0 - 0.38 * w_11 - 0.18 * w_proc - 0.11 * w_fore
+                    } else {
+                        ao_glabella = 1.0 - 0.24 * w_11 - 0.07 * w_fore
+                    }
+                }
+
+                // 4d) Anatomical nasolabial fold & lateral cheek-tension depth on hostile attackers
+                //     (`civ_blade.glb`, `civ_flanker.glb`, `civ_heavy.glb`), stopping strictly ABOVE
+                //     the mouth corners (`p.y >= mouth_y + 0.004*s`) so zero `( )` brackets form and
+                //     strictly BELOW the lower eyelids (`p.y <= mouth_y + 0.032*s`).
+                let ao_naso: f32 = 1.0
+                if is_hostile_face && p.y > mouth_y + 0.002 * s && p.y < mouth_y + 0.034 * s && p.x.abs() > 0.010 * s && p.x.abs() < 0.058 * s && p.z < head_p.z + 0.005 * s {
+                    let nf_front = 1.0 - fm_smooth(mouth_z_front + 0.014 * s, eye_z + 0.018 * s, p.z)
+                    let ax_n = p.x.abs()
+                    let x0 = 0.0145 * s
+                    let y0 = mouth_y + 0.025 * s
+                    let vx = 0.0185 * s
+                    let vy = -0.0190 * s
+                    let t_seg = (((ax_n - x0) * vx + (p.y - y0) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0)
+                    let dx_n = ax_n - (x0 + vx * t_seg)
+                    let dy_n = p.y - (y0 + vy * t_seg)
+                    let d_seg = (dx_n * dx_n + dy_n * dy_n).sqrt()
+                    let end_fade = fm_smooth(0.0, 0.14, t_seg) * (1.0 - fm_smooth(0.84, 1.0, t_seg))
+                    let w_naso = (1.0 - fm_smooth(0.0014 * s, 0.0064 * s, d_seg)) * end_fade
+                        * fm_smooth(mouth_y + 0.003 * s, mouth_y + 0.008 * s, p.y) * nf_front
+                    let w_buccal = fm_gauss(ax_n - 0.044 * s, p.y - (mouth_y + 0.010 * s), 0.0, 0.011 * s, 0.012 * s, 1.0) * nf_front
+                    ao_naso = 1.0 - 0.22 * w_naso - 0.08 * w_buccal
+                }
+
+                let ao = ao_eye * ao_nose * ao_mouth * ao_jaw * ao_hairline * ao_brow_base * ao_glabella * ao_naso
+                cr *= ao
+                cg *= ao
+                cb *= ao
+
+                // 5) Anatomical 3-zone facial color-temperature variation:
+                //    warm capillary flush on cheekbones & nose bridge/tip + subtle cool-golden forehead zone
+                let front_face = 1.0 - fm_smooth(eye_z + 0.018 * s, head_p.z + 0.005 * s, p.z)
+                let w_cheek_x = fm_smooth(0.018 * s, 0.028 * s, p.x.abs())
+                    * (1.0 - fm_smooth(0.050 * s, 0.064 * s, p.x.abs()))
+                let w_cheek_y = fm_smooth(mouth_y + 0.008 * s, mouth_y + 0.020 * s, p.y)
+                    * (1.0 - fm_smooth(eye_y - 0.016 * s, eye_y - 0.006 * s, p.y))
+                let w_cheek = w_cheek_x * w_cheek_y * front_face
+                let w_bridge = (1.0 - fm_smooth(0.005 * s, 0.015 * s, p.x.abs()))
+                    * fm_smooth(mouth_y + 0.022 * s, mouth_y + 0.036 * s, p.y)
+                    * (1.0 - fm_smooth(eye_y - 0.004 * s, eye_y + 0.008 * s, p.y))
+                    * (1.0 - fm_smooth(mouth_z_front + 0.010 * s, eye_z + 0.006 * s, p.z))
+                let w_flush = (w_cheek + w_bridge * 0.90).clamp(0.0, 1.0)
+                cr *= 1.0 + 0.058 * w_flush
+                cg *= 1.0 - 0.018 * w_flush
+                cb *= 1.0 - 0.030 * w_flush
+
+                let w_fore_z = fm_smooth(brow_y + 0.008 * s, brow_y + 0.034 * s, p.y)
+                    * (1.0 - fm_smooth(brow_y + 0.055 * s, brow_y + 0.080 * s, p.y))
+                    * (1.0 - fm_smooth(0.052 * s, 0.076 * s, p.x.abs())) * front_face
+                cr *= 1.0 - 0.018 * w_fore_z
+                cg *= 1.0 + 0.004 * w_fore_z
+                cb *= 1.0 + 0.016 * w_fore_z
+
+                // 6) Realistic cool-charcoal 5-o'clock beard stubble along chin, lower jawline &
+                //    philtrum/upper lip across all adopted adult male faces (stronger weathered follicle
+                //    grain on `civ_blade`, `civ_flanker`, `civ_heavy`, and `player_defender`).
+                let st_max_x = if is_weathered_male { 0.070 * s } else { 0.062 * s }
+                let st_max_z = if is_weathered_male { head_p.z + 0.008 * s } else { head_p.z - 0.004 * s }
+                if p.y < mouth_y + 0.015 * s && p.y > mouth_y - 0.056 * s && p.x.abs() < st_max_x && p.z < st_max_z {
+                    let cheek_drop = if is_weathered_male {
+                        0.010 * s * fm_smooth(0.028 * s, 0.060 * s, p.x.abs())
+                    } else {
+                        0.006 * s * fm_smooth(0.028 * s, 0.058 * s, p.x.abs())
+                    }
+                    let w_st_y = (1.0 - fm_smooth(mouth_y + 0.006 * s - cheek_drop, mouth_y + 0.013 * s - cheek_drop, p.y))
+                        * fm_smooth(mouth_y - 0.054 * s, mouth_y - 0.038 * s, p.y)
+                    let w_st_x = 1.0 - fm_smooth(st_max_x - 0.012 * s, st_max_x, p.x.abs())
+                    let w_st_z = 1.0 - fm_smooth(st_max_z - 0.018 * s, st_max_z - 0.003 * s, p.z)
+                    let lip_hole = fm_gauss(p.x - mouth_c.x, p.y - mouth_y, p.z - mouth_z_front, mouth_hw * 0.92, 0.0085 * s, 0.018 * s)
+                    let w_stubble = (w_st_y * w_st_x * w_st_z * (1.0 - lip_hole)).clamp(0.0, 1.0)
+                    if w_stubble > 1.0e-3 {
+                        if is_weathered_male {
+                            let grain = 0.88 + 0.24 * fm_hash(p)
+                            let sr = (1.0 - w_stubble * (1.0 - 0.66 * grain)).clamp(0.58, 1.0)
+                            let sg = (1.0 - w_stubble * (1.0 - 0.69 * grain)).clamp(0.61, 1.0)
+                            let sb = (1.0 - w_stubble * (1.0 - 0.74 * grain)).clamp(0.66, 1.0)
+                            cr *= sr
+                            cg *= sg
+                            cb *= sb
+                        } else {
+                            let grain = 0.91 + 0.18 * fm_hash(p)
+                            let sr = (1.0 - w_stubble * (1.0 - 0.75 * grain)).clamp(0.68, 1.0)
+                            let sg = (1.0 - w_stubble * (1.0 - 0.78 * grain)).clamp(0.71, 1.0)
+                            let sb = (1.0 - w_stubble * (1.0 - 0.82 * grain)).clamp(0.75, 1.0)
+                            cr *= sr
+                            cg *= sg
+                            cb *= sb
+                        }
+                    }
+                }
+
+                g.color[c4] = cr.clamp(0.34, 1.08)
+                g.color[c4 + 1] = cg.clamp(0.34, 1.08)
+                g.color[c4 + 2] = cb.clamp(0.34, 1.08)
+                g.color[c4 + 3] = 1.0
+            }
+            // Soft feathered sideburn & nape hair-fade gradient around the ear & back of neck on
+            // `player_defender.glb` (`M07`) so the profile hairline transitions organically into skin.
+            if is_defender && is_body && p.y > neck_p.y - 0.04 * s && p.y < brow_y + 0.065 * s {
+                let c4 = v * 4
+                let ax = p.x.abs()
+                let grain = 0.90 + 0.20 * fm_hash(p)
+                // 1) Profile sideburn taper cleanly in front of & above both ears
+                let sb_x = fm_smooth(0.046 * s, 0.060 * s, ax) * (1.0 - fm_smooth(0.082 * s, 0.096 * s, ax))
+                let sb_y = fm_smooth(mouth_y - 0.008 * s, eye_y + 0.012 * s, p.y)
+                    * (1.0 - fm_smooth(brow_y + 0.025 * s, brow_y + 0.052 * s, p.y))
+                let sb_z = fm_smooth(eye_z + 0.008 * s, eye_z + 0.032 * s, p.z)
+                    * (1.0 - fm_smooth(head_p.z + 0.014 * s, head_p.z + 0.036 * s, p.z))
+                let w_sb = (sb_x * sb_y * sb_z).clamp(0.0, 1.0)
+                // 2) Feathered behind-ear & back-of-neck nape fade gradient
+                let nape_floor = neck_p.y + 0.012 * s + 0.014 * s * fm_smooth(0.022 * s, 0.058 * s, ax)
+                let nape_y = fm_smooth(nape_floor - 0.020 * s, nape_floor + 0.032 * s, p.y)
+                    * (1.0 - fm_smooth(eye_y + 0.042 * s, eye_y + 0.068 * s, p.y))
+                let nape_z = fm_smooth(head_p.z - 0.010 * s, head_p.z + 0.022 * s, p.z)
+                let nape_x = 1.0 - fm_smooth(0.064 * s, 0.088 * s, ax)
+                let w_nape = (nape_y * nape_z * nape_x).clamp(0.0, 1.0)
+                let w_fade = (w_sb * 0.34).max(w_nape * 0.38) * grain
+                if w_fade > 1.0e-3 {
+                    let fr = (1.0 - w_fade * 1.04).clamp(0.46, 1.0)
+                    let fg = (1.0 - w_fade * 1.00).clamp(0.48, 1.0)
+                    let fb = (1.0 - w_fade * 0.96).clamp(0.50, 1.0)
+                    g.color[c4] = (g.color[c4] * fr).clamp(0.32, 1.08)
+                    g.color[c4 + 1] = (g.color[c4 + 1] * fg).clamp(0.32, 1.08)
+                    g.color[c4 + 2] = (g.color[c4 + 2] * fb).clamp(0.32, 1.08)
+                    g.color[c4 + 3] = 1.0
+                }
+            }
+            // Matte dark charcoal cotton crewneck undershirt on `civ_flanker.glb`'s open V-neck
+            // chest (with a clean curved collar line & subtle clavicle AO right above it so zero
+            // flat matte pink chest shows inside his pinstripe collar in `M05`).
+            if is_flanker && is_body && p.y > neck_p.y - 0.24 * s && p.x.abs() < 0.110 * s && p.z < head_p.z + 0.04 * s {
+                let crew_base = (mouth_y - 0.110 * s).max(neck_p.y - 0.045 * s)
+                let crew_y = crew_base + 0.016 * s * fm_smooth(0.012 * s, 0.072 * s, p.x.abs())
+                if p.y < crew_y + 0.024 * s {
+                    let c4 = v * 4
+                    let w_x = 1.0 - fm_smooth(0.088 * s, 0.108 * s, p.x.abs())
+                    if p.y >= crew_y {
+                        // Subtle clavicle / collar-rim AO shadow directly above the curved crewneck band
+                        let w_clav = (1.0 - fm_smooth(crew_y, crew_y + 0.022 * s, p.y)) * w_x
+                        let clav_ao = 1.0 - 0.22 * w_clav
+                        g.color[c4] *= clav_ao
+                        g.color[c4 + 1] *= clav_ao
+                        g.color[c4 + 2] *= clav_ao
+                        g.color[c4 + 3] = 1.0
+                    } else {
+                        // Matte dark charcoal cotton crewneck tee (counter-tinted cool so warm skin
+                        // albedo multiplies into neutral dark charcoal cotton) + subtle ribbed collar trim.
+                        let w_crew = (1.0 - fm_smooth(crew_y - 0.008 * s, crew_y, p.y)) * w_x
+                        let collar_rib = 1.0 - 0.16 * fm_smooth(crew_y - 0.012 * s, crew_y - 0.002 * s, p.y)
+                        let grain = 0.94 + 0.12 * fm_hash(p)
+                        let tr = 0.135 * collar_rib * grain
+                        let tg = 0.165 * collar_rib * grain
+                        let tb = 0.205 * collar_rib * grain
+                        g.color[c4] = (g.color[c4] * (1.0 - w_crew) + tr * w_crew).clamp(0.08, 1.08)
+                        g.color[c4 + 1] = (g.color[c4 + 1] * (1.0 - w_crew) + tg * w_crew).clamp(0.08, 1.08)
+                        g.color[c4 + 2] = (g.color[c4 + 2] * (1.0 - w_crew) + tb * w_crew).clamp(0.08, 1.08)
+                        g.color[c4 + 3] = 1.0
+                    }
+                }
+            }
+            // Skip vertices far below the neck or behind the face on the full body mesh.
+            if is_body && (p.y < neck_p.y - 0.01 || p.z > head_p.z + 0.025 * s) {
+                continue
+            }
+            let o = v * 3
+            let sx: f32 = if p.x < -0.003 * s { -1.0 } else if p.x > 0.003 * s { 1.0 } else { p.x / (0.003 * s) }
+
+            // --- JAW (TMJ hinge rotation opening mandible & lower lip for tense gritted-teeth shout) ---
+            if is_lips {
+                // Only shade deep central oral cavity behind the vermilion curve (NEVER the curved
+                // outer mouth corners, and skip on closed-mouth M05 faces to eliminate dark `( )` brackets).
+                if !is_m05_face && p.z > mouth_z_front + 0.025 * s && p.x.abs() < mouth_hw * 0.62 {
+                    let c4 = v * 4
+                    g.color[c4] *= 0.56
+                    g.color[c4 + 1] *= 0.34
+                    g.color[c4 + 2] *= 0.32
+                }
+                // Subtle central lip-parting tension crease strictly inside the inner 54% of mouth width
+                // on hostile attackers (`M05`/`M03`) — leaves outer corners 100% clean (zero `( )` brackets).
+                if is_hostile_face && p.x.abs() < mouth_hw * 0.54 && (p.y - mouth_y).abs() < 0.0030 * s && p.z < mouth_z_front + 0.015 * s {
+                    let w_cx = 1.0 - fm_smooth(mouth_hw * 0.22, mouth_hw * 0.54, p.x.abs())
+                    let w_cy = 1.0 - fm_smooth(0.0005 * s, 0.0030 * s, (p.y - mouth_y).abs())
+                    let w_part = (w_cx * w_cy).clamp(0.0, 1.0)
+                    let part_ao = 1.0 - 0.26 * w_part
+                    let c4 = v * 4
+                    g.color[c4] *= part_ao
+                    g.color[c4 + 1] *= part_ao
+                    g.color[c4 + 2] *= part_ao
+                }
+                let corner_t = (p.x.abs() / mouth_hw.max(0.012)).clamp(0.0, 1.0)
+                let dp = math.Vec3.ZERO
+                if p.y < mouth_y + 0.001 * s {
+                    let lower_w = 1.0 - fm_smooth(mouth_y - 0.0022 * s, mouth_y + 0.001 * s, p.y)
+                    let w_jaw = lower_w * (1.0 - 0.30 * corner_t * corner_t)
+                    if w_jaw > 1.0e-4 {
+                        let q = math.Quat.from_rotation_x(jaw_max_rad * w_jaw)
+                        dp = tmj.add(q.mul_vec3(p.sub(tmj))).sub(p)
+                        // Subtle inward mouth-corner pull as jaw opens
+                        dp.x -= sx * 0.0020 * s * corner_t * lower_w
+                    }
+                } else if corner_t > 0.65 {
+                    let cw = fm_smooth(0.65, 0.98, corner_t) * (1.0 - fm_smooth(mouth_y + 0.001 * s, mouth_y + 0.007 * s, p.y))
+                    if cw > 1.0e-4 {
+                        dp = math.Vec3.new(-sx * 0.0016 * s * cw, -0.0032 * s * cw, 0.0012 * s * cw)
+                    }
+                }
+                if dp.length_sq() > 1.0e-12 {
+                    jaw_buf[o] = dp.x
+                    jaw_buf[o + 1] = dp.y
+                    jaw_buf[o + 2] = dp.z
+                    has_jaw = true
+                }
+            } else if is_body && p.y > neck_p.y + 0.015 * s && p.z < head_p.z + 0.012 * s {
+                let above_neck = fm_smooth(neck_p.y + 0.015 * s, neck_p.y + 0.055 * s, p.y)
+                let below_mouth = 1.0 - fm_smooth(mouth_y - 0.006 * s, mouth_y + 0.013 * s, p.y)
+                let front_w = 1.0 - fm_smooth(head_p.z - 0.024 * s, head_p.z + 0.012 * s, p.z)
+                let side_w = 1.0 - fm_smooth(0.048 * s, 0.088 * s, p.x.abs())
+                let w_jaw = (above_neck * below_mouth * front_w * side_w).clamp(0.0, 1.0)
+                if w_jaw > 1.0e-4 {
+                    let q = math.Quat.from_rotation_x(jaw_max_rad * w_jaw)
+                    let dp = tmj.add(q.mul_vec3(p.sub(tmj))).sub(p)
+                    if dp.length_sq() > 1.0e-12 {
+                        jaw_buf[o] = dp.x
+                        jaw_buf[o + 1] = dp.y
+                        jaw_buf[o + 2] = dp.z
+                        has_jaw = true
+                    }
+                }
+            }
+
+            // --- BROW_ANGRY (depress inner brows, pull inward, protrude glabella forward) ---
+            let b_dx = if is_hostile_face { 0.0052f32 } else { 0.0042f32 }
+            let b_dy = if is_hostile_face { 0.0096f32 } else { 0.0075f32 }
+            let b_dz = if is_hostile_face { 0.0030f32 } else { 0.0022f32 }
+            if is_brow {
+                let inner = 1.0 - fm_smooth(0.018 * s, 0.058 * s, p.x.abs())
+                let w = 0.28 + 0.72 * inner
+                brow_buf[o] = -sx * b_dx * s * w
+                brow_buf[o + 1] = -b_dy * s * w
+                brow_buf[o + 2] = -b_dz * s * w
+                has_brow = true
+            } else if is_body {
+                let gl = fm_gauss(p.x - eye_l.x * 0.75, p.y - brow_y, p.z - brow_z, 0.026 * s, 0.016 * s, 0.028 * s)
+                let gr = fm_gauss(p.x - eye_r.x * 0.75, p.y - brow_y, p.z - brow_z, 0.026 * s, 0.016 * s, 0.028 * s)
+                let w = (gl + gr).clamp(0.0, 1.0)
+                if w > 1.0e-3 {
+                    brow_buf[o] = -sx * b_dx * s * w
+                    brow_buf[o + 1] = -b_dy * s * w
+                    brow_buf[o + 2] = -b_dz * s * w
+                    has_brow = true
+                }
+            }
+
+            // --- SQUINT, FLARE, BLINK_L, BLINK_R (body face mesh) ---
+            if is_body {
+                // Narrow BOTH lower lid upward (+4.6 mm) and upper lid slightly downward (-3.2 mm)
+                // so active predator squint (`squint: 0.52`) visibly hoods the eyes with zero doll stare.
+                let sql = fm_gauss(p.x - eye_l.x, p.y - (eye_l.y - 0.013 * s), p.z - (eye_l.z - 0.006 * s), 0.022 * s, 0.014 * s, 0.024 * s)
+                let sqr = fm_gauss(p.x - eye_r.x, p.y - (eye_r.y - 0.013 * s), p.z - (eye_r.z - 0.006 * s), 0.022 * s, 0.014 * s, 0.024 * s)
+                let w_sq_lo = (sql + sqr).clamp(0.0, 1.0) * (1.0 - fm_smooth(eye_y - 0.001 * s, eye_y + 0.004 * s, p.y))
+                let sq_ul = fm_gauss(p.x - eye_l.x, p.y - (eye_l.y + 0.006 * s), p.z - (eye_l.z - 0.008 * s), 0.016 * s, 0.008 * s, 0.018 * s)
+                let sq_ur = fm_gauss(p.x - eye_r.x, p.y - (eye_r.y + 0.006 * s), p.z - (eye_r.z - 0.008 * s), 0.016 * s, 0.008 * s, 0.018 * s)
+                let w_sq_up = (sq_ul + sq_ur).clamp(0.0, 1.0) * fm_smooth(eye_y - 0.001 * s, eye_y + 0.003 * s, p.y)
+                if w_sq_lo > 1.0e-3 || w_sq_up > 1.0e-3 {
+                    squint_buf[o + 1] = (0.0046 * w_sq_lo - 0.0032 * w_sq_up) * s
+                    squint_buf[o + 2] = (-0.0010 * w_sq_lo - 0.0008 * w_sq_up) * s
+                    has_squint = true
+                }
+
+                let fll = fm_gauss(p.x + 0.014 * s, p.y - (mouth_y + 0.026 * s), p.z - (mouth_z_front - 0.004 * s), 0.011 * s, 0.010 * s, 0.014 * s)
+                let flr = fm_gauss(p.x - 0.014 * s, p.y - (mouth_y + 0.026 * s), p.z - (mouth_z_front - 0.004 * s), 0.011 * s, 0.010 * s, 0.014 * s)
+                let w_fl = (fll + flr).clamp(0.0, 1.0)
+                if w_fl > 1.0e-3 {
+                    flare_buf[o] = sx * (if is_hostile_face { 0.0038f32 } else { 0.0028f32 }) * s * w_fl
+                    flare_buf[o + 1] = (if is_hostile_face { 0.0012f32 } else { 0.0008f32 }) * s * w_fl
+                    has_flare = true
+                }
+
+                if p.x < 0.0 {
+                    let up_l = fm_smooth(eye_l.y - 0.002 * s, eye_l.y + 0.003 * s, p.y)
+                    let w_bl = up_l * fm_gauss(p.x - eye_l.x, p.y - (eye_l.y + 0.006 * s), p.z - (eye_l.z - 0.008 * s), 0.015 * s, 0.009 * s, 0.018 * s)
+                    if w_bl > 1.0e-3 {
+                        blink_l_buf[o + 1] = -0.0095 * s * w_bl
+                        blink_l_buf[o + 2] = -0.0026 * s * w_bl
+                        has_blink_l = true
+                    }
+                } else {
+                    let up_r = fm_smooth(eye_r.y - 0.002 * s, eye_r.y + 0.003 * s, p.y)
+                    let w_br = up_r * fm_gauss(p.x - eye_r.x, p.y - (eye_r.y + 0.006 * s), p.z - (eye_r.z - 0.008 * s), 0.015 * s, 0.009 * s, 0.018 * s)
+                    if w_br > 1.0e-3 {
+                        blink_r_buf[o + 1] = -0.0095 * s * w_br
+                        blink_r_buf[o + 2] = -0.0026 * s * w_br
+                        has_blink_r = true
+                    }
+                }
+            }
+
+            // --- SNEER, SMILE, WIDE, PRESS (lips + surrounding facial tissue) ---
+            if is_lips || is_body {
+                let w_sn: f32 = if is_lips {
+                    let up = fm_smooth(mouth_y - 0.001 * s, mouth_y + 0.0025 * s, p.y)
+                    let ctr = 1.0 - 0.35 * (p.x.abs() / mouth_hw.max(0.012)).clamp(0.0, 1.0)
+                    up * ctr
+                } else {
+                    let snl = fm_gauss(p.x + 0.016 * s, p.y - (mouth_y + 0.018 * s), p.z - mouth_z_front, 0.018 * s, 0.016 * s, 0.022 * s)
+                    let snr = fm_gauss(p.x - 0.016 * s, p.y - (mouth_y + 0.018 * s), p.z - mouth_z_front, 0.018 * s, 0.016 * s, 0.022 * s)
+                    (snl + snr).clamp(0.0, 1.0) * fm_smooth(mouth_y - 0.002 * s, mouth_y + 0.004 * s, p.y)
+                }
+                if w_sn > 1.0e-3 {
+                    // Cleanly lift upper lip margin & canine snarl zone without pushing lips forward into a pout.
+                    let sn_lip = if is_hostile_face { 0.0125f32 } else { 0.0110f32 }
+                    let sn_body = if is_hostile_face { 0.0098f32 } else { 0.0085f32 }
+                    sneer_buf[o + 1] = (if is_lips { sn_lip } else { sn_body }) * s * w_sn
+                    sneer_buf[o + 2] = 0.0010 * s * w_sn
+                    has_sneer = true
+                }
+
+                let cl = fm_gauss(p.x + mouth_hw, p.y - mouth_y, p.z - (mouth_z_front + 0.008 * s), 0.017 * s, 0.014 * s, 0.020 * s)
+                let cr = fm_gauss(p.x - mouth_hw, p.y - mouth_y, p.z - (mouth_z_front + 0.008 * s), 0.017 * s, 0.014 * s, 0.020 * s)
+                let w_corner = (cl + cr).clamp(0.0, 1.0)
+                if w_corner > 1.0e-3 {
+                    smile_buf[o] = sx * 0.0055 * s * w_corner
+                    smile_buf[o + 1] = 0.0065 * s * w_corner
+                    smile_buf[o + 2] = 0.0035 * s * w_corner
+                    has_smile = true
+
+                    // Pull mouth corners horizontally back & tautly stretched for fierce grimace tension.
+                    wide_buf[o] = sx * 0.0092 * s * w_corner
+                    wide_buf[o + 1] = -0.0010 * s * w_corner
+                    wide_buf[o + 2] = 0.0044 * s * w_corner
+                    has_wide = true
+                }
+                // Flatten and slightly depress the central lower lip under `wide` so aggressive scowls
+                // (e.g. P05) never push the lower lip forward/up into a sulky pout.
+                if is_lips && p.y <= mouth_y + 0.001 * s {
+                    let low_lip = 1.0 - fm_smooth(mouth_y - 0.002 * s, mouth_y + 0.001 * s, p.y)
+                    let ctr_lip = 1.0 - fm_smooth(mouth_hw * 0.65, mouth_hw * 1.05, p.x.abs())
+                    let w_taut = (low_lip * ctr_lip).clamp(0.0, 1.0)
+                    if w_taut > 1.0e-3 {
+                        wide_buf[o + 1] = wide_buf[o + 1] - 0.0020 * s * w_taut
+                        wide_buf[o + 2] = wide_buf[o + 2] + 0.0030 * s * w_taut
+                        has_wide = true
+                    }
+                }
+
+                let w_pr = fm_gauss(p.x - mouth_c.x, p.y - mouth_y, p.z - mouth_z_front, mouth_hw * 1.15, 0.014 * s, 0.020 * s)
+                if w_pr > 1.0e-3 {
+                    let sy = ((mouth_y - p.y) / (0.008 * s)).clamp(-1.0, 1.0)
+                    press_buf[o + 1] = sy * 0.0024 * s * w_pr
+                    press_buf[o + 2] = 0.0022 * s * w_pr
+                    has_press = true
+                }
+            }
+        }
+
+        let added = false
+        if has_jaw { g.morphs.push(geo.Morph { name: "jaw", pos: jaw_buf }); added = true }
+        if has_brow { g.morphs.push(geo.Morph { name: "brow_angry", pos: brow_buf }); added = true }
+        if has_squint { g.morphs.push(geo.Morph { name: "squint", pos: squint_buf }); added = true }
+        if has_sneer { g.morphs.push(geo.Morph { name: "sneer", pos: sneer_buf }); added = true }
+        if has_flare { g.morphs.push(geo.Morph { name: "flare", pos: flare_buf }); added = true }
+        if has_blink_l { g.morphs.push(geo.Morph { name: "blink_l", pos: blink_l_buf }); added = true }
+        if has_blink_r { g.morphs.push(geo.Morph { name: "blink_r", pos: blink_r_buf }); added = true }
+        if has_smile { g.morphs.push(geo.Morph { name: "smile", pos: smile_buf }); added = true }
+        if has_wide { g.morphs.push(geo.Morph { name: "wide", pos: wide_buf }); added = true }
+        if has_press { g.morphs.push(geo.Morph { name: "press", pos: press_buf }); added = true }
+        if added {
+            anim.fill_morph_normals(mut g)
+        }
+    }
+
+    // 3. Rebuild `c.fits` across ALL meshes in `c.models[0].meshes` so `Actor.show_face` + `push_posed`
+    //    bind live `anim.Face` weights to our synthesized morph targets every frame.
+    let names: Vec<str> = []
+    for q in anim.SHAPE_NAMES {
+        names.push(q.clone())
+    }
+    let fits: Vec<anim.Fit> = []
+    let driven: u64 = 0
+    for g in c.models[0].meshes {
+        let fit = anim.Fit.new(names, g)
+        driven += fit.len()
+        fits.push(move fit)
+    }
+    if driven > 0 {
+        c.fits = fits
+    }
+}
+
+/// Adopts an external rigged `.glb` or `.fbx` character file from `games/shivworks/assets/characters/`
+/// onto Bones' humanoid rig with `geo.Model.enliven` subsurface skin/hair/wet-eye shading.
+pub fn adopt_character_file(
+    k: kit.Kit,
+    rel_file: str,
+    name: str,
+    height: f32,
+    seed: u32,
+) -> Option<cast.Cast> needs { plat.Plat } {
+    let full = k.path("characters/$rel_file")
+    let model = load_model_file(full) ?? { return .None }
+    // Look for sidecar `.map` (e.g., `rock_sparring.map`), else enable `skin = auto`.
+    let map_rel = if rel_file.ends_with(".glb") || rel_file.ends_with(".fbx") {
+        "${rel_file[0..rel_file.len() - 4]}.map"
+    } else {
+        "$rel_file.map"
+    }
+    let map_text = if read_game_file(k.path("characters/$map_rel")) is .Some(mb) {
+        std.text.from_utf8_slice(mb) ?? "skin = auto\n"
+    } else {
+        "skin = auto\n"
+    }
+    match try cast.adopt(model, name, cast.Adopt { map: map_text, height, seed }) {
+        .Ok(adopted) => {
+            recenter_adopted_digit_pivots(mut adopted.cast)
+            synthesize_adopted_face_morphs(mut adopted.cast, rel_file)
+            enhance_adopted_pbr(mut adopted.cast, rel_file)
+            .Some(adopted.cast)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Maps each ShivWorks stage/recipe slot to an adopted `.glb` character in `assets/characters/`
+/// when present on disk, falling back seamlessly to procedural `look real` actors if absent.
+pub fn stage_character_file(stage_idx: u64, recipe_id: u64) -> Option<(str, f32)> {
+    // Stage 3 (Parking Garage Clinch, index 2): grounded heavy street attacker in realistic
+    // dark street clothes (`civ_heavy.glb`) cohesive with the realistic self-defense setting.
+    if stage_idx == 2 {
+        return .Some(("civ_heavy.glb", 1.86))
+    }
+    // Stage 7 (VCAST Lot, index 6): keep front decoy (`recipe_id == 1`) on `civ_hoodie.glb`
+    // (weathered olive-charcoal waxed canvas) so all 6 hero shots (`P01..P06`) use all 6 distinct
+    // GLB models (`panhandler`, `leather`, `heavy`, `blade`, `flanker`, `hoodie`).
+    if stage_idx == 6 {
+        if recipe_id == 1 {
+            return .Some(("civ_hoodie.glb", 1.80))
+        }
+        if recipe_id == 5 {
+            return .Some(("civ_panhandler.glb", 1.78))
+        }
+    }
+    // Civilian & tactical everyday-clothes MPFB2 adopted cast (when generated in `assets/characters/`):
+    match recipe_id {
+        0 => .Some(("civ_panhandler.glb", 1.78))
+        1 => .Some(("civ_hoodie.glb", 1.80))
+        2 => .Some(("civ_leather.glb", 1.82))
+        3 => .Some(("civ_heavy.glb", 1.86))
+        4 => .Some(("civ_blade.glb", 1.79))
+        _ => .Some(("civ_flanker.glb", 1.84))
+    }
+}

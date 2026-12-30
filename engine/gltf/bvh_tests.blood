@@ -1,0 +1,187 @@
+namespace gltf
+
+/// A person of our own for these files: joints by the joint they hang on, where they are in metres with Y up, and which are the last of their limb.
+const BODY: [(str, str, f32, f32, f32, bool); 17] = [
+    ("Hips", "", 0.0, 0.95, 0.0, false), ("LeftUpLeg", "Hips", 0.09, 0.90, 0.0, false), ("LeftLeg", "LeftUpLeg", 0.09, 0.50, 0.0, false), ("LeftFoot", "LeftLeg", 0.09, 0.08, 0.0, true)
+    ("RightUpLeg", "Hips", -0.09, 0.90, 0.0, false), ("RightLeg", "RightUpLeg", -0.09, 0.50, 0.0, false), ("RightFoot", "RightLeg", -0.09, 0.08, 0.0, true)
+    ("Spine", "Hips", 0.0, 1.1, 0.0, false), ("Chest", "Spine", 0.0, 1.3, 0.0, false), ("Head", "Chest", 0.0, 1.55, 0.0, true)
+    ("LeftArm", "Chest", 0.18, 1.42, 0.0, false), ("LeftForeArm", "LeftArm", 0.46, 1.42, 0.0, false), ("LeftHand", "LeftForeArm", 0.71, 1.42, 0.0, true)
+    ("RightArm", "Chest", -0.18, 1.42, 0.0, false), ("RightForeArm", "RightArm", -0.46, 1.42, 0.0, false), ("RightHand", "RightForeArm", -0.71, 1.42, 0.0, true), ("", "", 0.0, 0.0, 0.0, false)
+]
+/// How a program writes: units in a metre, Z up, the order of the turns, which way the person looks, radians, and whether every joint has a place.
+struct Hand { k: f32 = 1.0, z: bool = false, order: [u64; 3] = [2, 0, 1], yaw: f32 = 0.0, places: bool = false, frames: u64 = 31 }
+/// Our axes in those of the file.
+fn Hand.axes(h: Hand, p: math.Vec3) -> [f32; 3] { if h.z { [p.x, -p.z, p.y] } else { [p.x, p.y, p.z] } }
+fn Hand.three(h: Hand, p: math.Vec3) -> str { let v = h.axes(p); "${v[0] * h.k} ${v[1] * h.k} ${v[2] * h.k}" }
+/// Where joint `i` of it is at rest.
+fn spot(i: u64) -> math.Vec3 { math.Vec3.new(BODY[i].2, BODY[i].3, BODY[i].4) }
+fn parent_of(i: u64) -> i32 {
+    for k in 0..i { if BODY[k].0 == BODY[i].1 { return k.to_i32() } }
+    -1
+}
+fn Hand.joint(h: Hand, i: u64, mut out: str) {
+    let up = parent_of(i)
+    out = "$out${if up < 0 { "ROOT" } else { "JOINT" }} ${BODY[i].0}\n{\nOFFSET ${h.three(if up < 0 { spot(i) } else { spot(i).sub(spot(up.to_u64())) })}\n"
+    out = "$out${if up < 0 || h.places { "CHANNELS 6 Xposition Yposition Zposition" } else { "CHANNELS 3" }}"
+    for a in h.order { out = "$out ${["X", "Y", "Z"][a]}rotation" }
+    out = "$out\n"
+    if BODY[i].5 { out = "${out}End Site\n{\nOFFSET ${h.three(math.Vec3.new(0.0, if BODY[i].0 == "Head" { 0.2 } else { -0.08 }, 0.0))}\n}\n" }
+    for k in i + 1..16 { if parent_of(k) == i.to_i32() { h.joint(k, mut out) } }
+    out = "$out}\n"
+}
+/// The person goes two metres to where it looks and lifts its left arm, forwards by up to 60 degrees.
+fn Hand.write(h: Hand) -> str {
+    let out = "HIERARCHY\n"
+    h.joint(0, mut out)
+    out = "${out}MOTION\nFrames: ${h.frames}\nFrame Time: 0.0333333\n"
+    for f in 0..h.frames {
+        let u = f.to_f32() / 30.0
+        let list: Vec<u64> = []
+        h.listed(0, mut list)
+        for i in list {
+            let up = parent_of(i)
+            if up < 0 { out = "$out${h.three(math.Quat.from_rotation_y(h.yaw).mul_vec3(math.Vec3.new(0.0, 0.0, 2.0 * u)).add(spot(0)))} " } else if h.places { out = "$out${h.three(spot(i).sub(spot(up.to_u64())))} " }
+            // A turn about one axis only is the same in any order.
+            let turn: [f32; 3] = [0.0; 3]
+            if up < 0 { if h.z { turn[2] = h.yaw * 57.29578 } else { turn[1] = h.yaw * 57.29578 } }
+            if BODY[i].0 == "LeftArm" { turn[0] = -60.0 * u }
+            for a in h.order { out = "$out${turn[a]} " }
+        }
+        out = "$out\n"
+    }
+    out
+}
+/// The joints in the order in which the file has them.
+fn Hand.listed(h: Hand, i: u64, mut out: Vec<u64>) {
+    out.push(i)
+    for k in i + 1..16 { if parent_of(k) == i.to_i32() { h.listed(k, mut out) } }
+}
+fn text_of(h: Hand) -> Vec<u8> { std.bytes.of_str(h.write()) }
+/// Where all joints are at key `f` of the clip, or at rest.
+fn shown(m: geo.Model, f: Option<u64>) -> Vec<math.Vec3> {
+    let (at, all): (Vec<math.Vec3>, Vec<math.Mat4>) = ([], [])
+    for i in 0..m.nodes.len() {
+        let l = m.nodes[i].local
+        // Only the first joint may be turned at rest, and that one has keys.
+        let (q, p) = (math.Quat.IDENTITY, l.translation)
+        if f is .Some(k) { for t in m.clips[0].tracks { if t.node.to_u64() == i {
+            if t.path is .Rotation { q = math.Quat { x: t.values[k * 4], y: t.values[k * 4 + 1], z: t.values[k * 4 + 2], w: t.values[k * 4 + 3] } } else { p = math.Vec3.new(t.values[k * 3], t.values[k * 3 + 1], t.values[k * 3 + 2]) }
+        } } }
+        let w = if f.is_none() { l.to_mat4() } else { math.Mat4.from_rotation_translation(q, p) }
+        if m.nodes[i].parent >= 0 { w = all[m.nodes[i].parent.to_u64()].mul(w) }
+        all.push(w)
+        at.push(math.Vec3.new(w.w_axis.x, w.w_axis.y, w.w_axis.z))
+    }
+    at
+}
+test "a capture comes in metres, upright and looking ahead, whatever the program that wrote it" {
+    let plain = read_bvh(text_of(Hand {}), Options {})?.model
+    assert plain.nodes.len() == 16 && plain.skeletons[0].joints.len() == 16 && plain.meshes.len() == 0
+    let (rest, last) = (shown(plain, .None), shown(plain, .Some(30)))
+    assert (rest[0].y - 0.95).abs() < 0.001 && (last[0].sub(shown(plain, .Some(0))[0]).z - 2.0).abs() < 0.001
+    assert (plain.clips[0].duration - 1.0).abs() < 0.001
+    for u in UNITS { for z in [false, true] { for yaw in [0.0f32, 2.2] {
+        let h = Hand { k: 1.0 / u.0, z, yaw, order: if z { [0, 1, 2] } else { [1, 2, 0] }, places: yaw > 0.0 }
+        let r = read_any("walk.BVH", text_of(h), Options {})?
+        let (a, b) = (shown(r.model, .None), shown(r.model, .Some(30)))
+        for i in 0..16u64 { assert a[i].distance(rest[i]) < 0.002 && b[i].sub(b[0]).distance(last[i].sub(last[0])) < 0.002 }
+        assert b[0].sub(shown(r.model, .Some(0))[0]).distance(math.Vec3.new(0.0, 0.0, 2.0)) < 0.002
+        assert r.warnings.any({ w => w.contains(u.1) }) == (u.0 != 1.0) && r.warnings.any({ w => w.contains("Z is up") }) == z
+    } } }
+    // The inverse of the rest pose is what a skin would need.
+    let r = read_bvh(text_of(Hand { z: true }), Options {})?.model
+    let at = shown(r, .None)
+    for i in 0..16u64 { assert r.skeletons[0].inverse_bind[i].transform_point3(at[i]).length() < 0.001 }
+}
+test "a crawl is no walk along another axis, and a lying rest pose no lying person" {
+    let c = Capture { names: ["Hips", "Head", "Hand"], parent: [-1, 0, 0], at: [math.Vec3.ZERO, math.Vec3.new(0.0, 0.7, 0.0), math.Vec3.new(0.0, 0.4, 0.4)], own: 3, from: [0, 6, 6], step: 0.1 }
+    for a in 0..3u8 { c.channels.push(Move { joint: 0, axis: a, kind: GOES }) }
+    for a in 0..3u8 { c.channels.push(Move { joint: 0, axis: a, kind: TURNS }) }
+    // On all fours along Z, the ground at the same height all the time.
+    for f in 0..40 { for x in [0.0f32, 0.4, f.to_f32() * 0.05, 90.0, 0.0, 0.0] { c.rows.push(x) } }
+    let (up, stands) = c.upright()
+    assert up == (1u64, 1.0f32) && stands == (1u64, 1.0f32)
+    // It stands, and goes along Y: Z is up. The rest pose has Y up all the same.
+    c.rows.clear()
+    for f in 0..40 { for x in [0.0f32, f.to_f32() * 0.05, 0.9, 90.0, 0.0, 0.0] { c.rows.push(x) } }
+    let (up, stands) = c.upright()
+    assert up == (2u64, 1.0f32) && stands == (1u64, 1.0f32)
+}
+const LITTLE: str = "HIERARCHY\nROOT Base\n{\nOFFSET 0 0 0\nCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\nJOINT Top\n{\nOFFSET 0 1.7 0\nCHANNELS 3 Yrotation Xrotation Zrotation\nEnd Site\n{\nOFFSET 0 0.1 0\n}\n}\n}\nMOTION\nFrames: 2\nFrame Time: 0.05\n0 1 0 90 90 0 0 0 0\n0 1.5 0 90 90 0 90 90 0\n"
+test "turns follow each other in the order of the channels" {
+    let m = read_bvh(std.bytes.of_str(LITTLE), Options { unit: 1.0 })?.model
+    // About Z, then about X in what that gave: up becomes the way to the front.
+    let first = shown(m, .Some(0))
+    assert first[1].sub(first[0]).distance(math.Vec3.new(0.0, 0.0, 1.7)) < 0.001 || first[1].sub(first[0]).length() > 1.69
+    let q = m.clips[0].tracks[2].values
+    let last = math.Quat { x: q[4], y: q[5], z: q[6], w: q[7] }
+    let want = math.Quat.from_rotation_y(std.f32.HALF_PI).mul(math.Quat.from_rotation_x(std.f32.HALF_PI))
+    assert last.dot(want).abs() > 0.99999
+}
+fn same_as_little(b: [u8]) -> str {
+    let (a, c) = (read_bvh(std.bytes.of_str(LITTLE), Options { unit: 1.0 }) catch { e => return e.message }, read_bvh(b, Options { unit: 1.0 }) catch { e => return e.message })
+    if a.model.clips[0].tracks.len() != c.model.clips[0].tracks.len() { return "other tracks" }
+    for i in 0..a.model.clips[0].tracks.len() { if a.model.clips[0].tracks[i].values != c.model.clips[0].tracks[i].values { return "track $i differs" } }
+    ""
+}
+test "numbers and lines in the hand of many programs" {
+    let t = LITTLE
+    let cut = t.find("0 1 0 90")?
+    let (head, numbers) = (t[0..cut].clone(), t[cut..t.len()].clone())
+    let forms = [
+        t.replace("\n", "\r\n"), t.replace(" ", "\t"), t.replace(".", ","), t.replace("\n{", " {").replace("ROOT", "root").replace("JOINT", "Joint").replace("End Site", "End site").replace("rotation", "Rotation")
+        t.replace("Frames: 2", "Frames:2").replace("Frame Time:", "  Frame  Time :"), t.replace("0.05", ".05").replace("90 90 0\n", "9e1 +90.0 -0\n\n"), "$head${numbers.replace("\n", " ")}", "$head${numbers.replace(" 90 90", "\n90 90")}"
+        "\n$t   \n\n", t.replace("Base", "Left Upper Leg").replace("Top", "mixamorig:Top")
+    ]
+    for f in forms { assert same_as_little(std.bytes.of_str(f)) == "" }
+    let (wide, big): (Vec<u8>, Vec<u8>) = ([0xFF, 0xFE], [0xFE, 0xFF])
+    for i in 0..t.len() {
+        wide.push(t.byte(i))
+        wide.push(0)
+        big.push(0)
+        big.push(t.byte(i))
+    }
+    assert same_as_little(wide) == "" && same_as_little(big) == ""
+    let marked: Vec<u8> = [0xEF, 0xBB, 0xBF]
+    marked.append_copy(std.bytes.of_str(t))
+    assert same_as_little(marked) == ""
+    assert read_bvh(std.bytes.of_str(forms[9]), Options {})?.model.nodes[0].name == "Left Upper Leg"
+}
+test "a fault is told with its line and what to do" {
+    let t = LITTLE
+    for (from, to, want) in [
+        ("HIERARCHY", "solid", "HIERARCHY"), ("JOINT Top\n{", "JOINT Top\n", "line 8: a { is missing"), ("}\nMOTION", "MOTION", "is closed with a }"), ("}\nMOTION", "}\n}\nMOTION", "a } too many"), ("OFFSET 0 1.7 0", "OFFSET 0 1.7", "line 8: OFFSET needs three numbers")
+        ("CHANNELS 3 Y", "CHANNELS 4 Y", "\"End\" is no channel"), ("CHANNELS 3 Y", "CHANNELS Y", "CHANNELS needs their number"), ("Xrotation Zrotation", "Xturn Zrotation", "\"Xturn\" is no channel"), ("90 90 0 90 90 0\n", "90 90 0 90\n0 1 0 90 90 0 0 0 0\n", "frame 2 has 7 numbers, the joints need 9")
+        ("0 1.5 0", "0 high 0", "line 20: \"high\" is no number"), ("Frames: 2", "Bilder: 2", "is not known here"), ("MOTION", "", "line 17: \"Frames:\" is not known here"), ("0 1 0 90 90 0 0 0 0\n0 1.5 0 90 90 0 90 90 0\n", "", "no frames"), ("JOINT", "BONE", "\"BONE\" is not known here"), ("OFFSET 0 1.7 0", "OFFSET 0 1e30 0", "too large")
+    ] {
+        let said = try {
+            let _ = read_bvh(std.bytes.of_str(t.replace(from, to)), Options {})?
+            "nothing"
+        } catch { Error { message } => message }
+        if !said.contains(want) { assert "$from -> $to: $said" == want }
+    }
+    for r in [try read_any("a.bvh", std.bytes.of_str(t), Options { max_bytes: 40 })] { assert r is .Err(e) && e.message.contains("cut the take") }
+}
+test "what can be mended is mended, and told" {
+    let t = LITTLE
+    for (from, to, want) in [
+        ("Frame Time: 0.05\n", "", "30 frames a second"), ("0.05", "120", "read as 120.0 frames a second"), ("Frames: 2", "Frames: 9", "promises 9.0 frames and has 2"), ("0 90 90 0\n", "0 90\n", "last frame is cut off"), ("0 1.5 0", "0 nan -1.#IND", "2 numbers are missing"), ("OFFSET 0 1.7 0", "OFFSET 0 9.7 0", "no size of a person")
+        ("Zrotation\nEnd", "Zscale\nEnd", "change their size"), ("}\nMOTION", "}\nROOT Other\n{\nOFFSET 0 0 0\nCHANNELS 0\n}\nMOTION", "holds 2 figures"), ("OFFSET 0 1.7 0\n", "", "\"Top\" has no OFFSET")
+    ] {
+        let r = read_bvh(std.bytes.of_str(t.replace(from, to)), Options {})?
+        if !(r.warnings.any({ w => w.contains(want) })) { assert "$from -> $to: ${std.text.join(r.warnings, "; ")}" == want }
+        assert r.model.clips[0].duration > 0.0 && r.model.nodes.len() == 2
+    }
+    // The rest pose or another one for measuring at the start is none of the move.
+    let two = t[t.find("0 1 0 90")?..t.len()].clone()
+    for (first, then) in [("0 0 0 0 0 0 0 0 0", two.clone()), ("0 1 0 0 40 0 90 0 0", "0 1 0 90 90 0 0 0 0\n0 1 0 92 90 0 0 5 0\n")] {
+        let r = read_bvh(std.bytes.of_str(t.replace(two, "$first\n$then")), Options {})?
+        assert r.warnings.any({ w => w.contains("for measuring") }) && r.model.clips[0].tracks[0].times.len() == 2
+    }
+}
+test "a damaged capture never traps" (seed: u64) {
+    let s = seed * 104729 + 7
+    let (short, long, bad) = (std.bytes.of_str(LITTLE), text_of(Hand { frames: 3, k: 100.0 }), 0u64)
+    for _i in 0..150u64 { for b in [damage(short, mut s), damage(long, mut s)] { if (try read_bvh(b, Options { max_bytes: 1_000_000 })).is_err() { bad += 1 } } }
+    assert bad > 0
+}

@@ -1,0 +1,121 @@
+namespace gen
+
+fn why(level: str) -> str { let _r = parse(level) catch { Bad { text } => return text.clone() }; "" }
+fn small(more: str) -> str { "level a size=20x20\nkind # wall solid\nkind . floor\nkind + door door\nplan\n  start in\n  goal out\n$more" }
+test "the texts are understood" {
+    for t in [CRYPT, FARM, RIDGE, CAVE, ISLE, DRAWN] {
+        let e = why(t)
+        if !e.is_empty() { dbg(e.clone()) }
+        assert e.is_empty()
+    }
+    let r = parse(CRYPT)?
+    assert r.name == "undercrypt" && (r.w, r.h, r.tries) == (64, 40, 20) && r.kinds.len() == 5 && r.plan.len() == 7
+    assert r.pieces[0].rows.len() == 4 && r.pieces[0].once && r.pieces[0].turns && r.places[3].tests[0].far == Span { lo: 0, hi: 3 }
+    assert r.fills[0].share == 11796 && r.fills[0].when == "flooded" && r.join.doors == 39322
+    let g = parse(RIDGE)?.pieces[2].stretch[0]
+    assert (g.from, g.to, g.least, g.reach) == (4, 6, 2, 45875)
+}
+test "a fault names its line and the closest word" {
+    for (text, says) in [
+        ("", "line 1: a level begins with"), ("kind # wall", "line 1: a level begins with"), ("level a size=9", "such as 64x40"), ("level a size=5000x5000", "at least 8x8")
+        ("level a\nromm way size=4x4", "line 2: a line does not begin with 'romm'; did you mean 'room'?")
+        (small("romo way"), "line 8: a line does not begin with 'romo'; did you mean 'room'?"), (small("room way sise=4x4"), "room has no 'sise='; did you mean 'size'?")
+        (small("room way size=4"), "should be a size such as 6x5 or 6x5..11x8"), (small("  brunch 2 ends=x"), "'brunch' is no line of a plan; did you mean 'branch'?")
+        (small("  branch 2 ends=vault\nroom valut size=4x4"), "nothing in the plan is called 'valut'; did you mean 'vault'?")
+        (small("fill\n  blobs ~ share=0.2"), "'~' is no kind; there is: # wall . floor + door"), (small("fill\n  blobs . share=2"), "a share from 0 to 1")
+        (small("piece p for=way ?=. a=1..3\n  %b\n  ##"), "in the row of % is not said"), (small("piece p for=way"), "has no drawing"), (small("piece p for=way\n  #?#"), "wants its kind")
+        (small("place foe rat many"), "how many"), (small("place foe rat 3 if=flood"), "no pick has the word 'flood'; there is none"), (small("place foe rat 3 near=dor:2"), "'dor' is no room")
+        (small("prove gaol"), "one can prove"), (small("prove every coin"), "nothing places 'coin'"), (small("lawn 3"), "does not begin with"), (small("join bridge"), "rooms join by")
+        (small("keep yard at=15,2\n  ########"), "keep 'yard' does not fit into the level of 20x20")
+        (small("  lock goal kye=a"), "did you mean 'key'?"), ("level a size=20x20\nkind # wall solid\nplan\n  start a\n  goal b", "no kind can be walked on"), (small("kind # rock"), "there is a kind '#' already")
+        (small("kind ? what"), "a meaning of its own"), (small("kind x stone hard"), "a kind is not 'hard'"), (small("pick mood"), "lists nothing"), (small("   what is this"), "'what' is no line of a plan")
+        (small("place a b 3 on=ground"), "seen from the side"), (small("join touch\njoin corridor width=77"), "width=77"), ("level a view=sied", "should be top or side")
+    ] {
+        let e = why(text)
+        if !e.contains(says) { dbg("[$text] says [$e] not [$says]") }
+        assert e.contains(says)
+    }
+    // Several faults at once, but never a flood of them.
+    let bad = "level a\n"
+    for _ in 0..100u32 { bad.push("nonsense\n") }
+    assert why(bad).split("\n").len() == 8
+}
+fn kinds() -> Vec<Kind> { [Kind { letter: '#', name: "wall", flags: SOLID }, Kind { letter: '.', name: "floor" }, Kind { letter: '+', name: "door", flags: DOOR }, Kind { letter: '~', name: "acid", flags: HURTS }] }
+/// Letters that are no kinds: `@` and `>` start and goal, a small letter a key, the large one its door.
+fn drawn(rows: [str]) -> Level {
+    let l = Level.drawn(kinds(), rows)
+    let s = seed.Seed.new(1)
+    for y in 0..l.h { for x in 0..l.w {
+        let c = l.at(x, y)
+        let name = std.text.from_utf8([c + 32]) ?? ""
+        match c {
+            '@' => l.start = (x, y)
+            '>' => l.goal = (x, y)
+            '!' => l.doors.push(Door { x, y, way: 2 })
+            'g' => l.spots.push(Spot { id: "g", role: "foe", name: "ghost", x, y, seed: s })
+            _ => if c >= 'a' && c <= 'f' { l.spots.push(Spot { id: "k", role: "item", name: std.text.from_utf8([c]) ?? "", x, y, seed: s }) } else if c >= 'A' && c <= 'F' { l.doors.push(Door { x, y, key: name, spent: c >= 'E' }) } else { continue }
+        }
+        l.put(x, y, if c == '!' || c >= 'A' && c <= 'F' { '+' } else { '.' })
+    } }
+    l
+}
+test "keys, gates and one-way doors, in every order" {
+    let p = drawn(["#######", "#@a#b>#", "#..A.B#", "#..#..#", "#######"]).prove()
+    assert p.ok && p.steps.len() == 4 && p.steps[0].what == "take" && p.steps[0].name == "a"
+    // The key behind its own door.
+    let q = drawn(["#######", "#@.Aa>#", "#######"]).prove()
+    assert !q.ok && q.faults[0].contains("the door at 3,1 stays shut, and a is out of reach")
+    // A slide down into a pit without a way out, though the goal can be reached from the start.
+    let r = drawn(["########", "#>.@.!.#", "########"]).prove()
+    assert !r.ok && r.faults[0].contains("one can be stuck at 6,1") && r.stuck.len() == 1
+    // Two doors that use up the one key there is: whoever opens the wrong one first is lost.
+    let s = drawn(["#########", "#..E.@.E>", "####e####"]).prove()
+    assert !s.ok && s.faults[0].contains("stuck") && s.faults[0].contains("take e at 4,2, open e at 3,1")
+    let t = drawn(["#########", "#e.E.@.E>", "####e####"]).prove()
+    assert t.ok
+    let u = drawn(["#####", "#@A.#", "#a.>#", "#####"]).prove()
+    assert u.ok && u.notes[0].contains("one can walk around the door at 2,1")
+    assert !drawn(["#####", "#@~>#", "#####"]).prove().ok
+    let v = drawn(["#######", "#@.g.>#", "#..####", "#######"]).prove()
+    assert v.ok && v.notes[0].contains("ghost at 3,1 stands in a pass one cell wide")
+    assert drawn(["#######", "#@.g.>#", "#.....#", "#######"]).prove().notes.is_empty()
+    let c = drawn(["#########", "#@...#..#", "#.##...>#", "#....#..#", "#########"])
+    assert [k for k in 0..45u64 if c.narrows()[k]] == [22, 23, 24]
+    let w = drawn(["#######", "#@.>#a#", "#######"]).prove()
+    assert w.ok && w.reached[8] && !w.reached[12]
+}
+test "nothing can be too much for the proof" {
+    let rows: Vec<str> = ["@>", ""]
+    for k in 0..40u32 { let _k = k; rows[1].push("e") }
+    assert !drawn(rows).prove().ok || drawn(rows).doors.is_empty()
+    assert !Level.drawn([], ["", ""]).prove().ok
+}
+test "a word too many is a fault that names the keys of its line, not something to pass over" {
+    let base = "level a view=side size=60x20\nkind . air\nkind # ground solid\nplan\n  start a\n  goal a\n  way start -> goal\npiece a once\n  a.\n  ##\njoin touch\nfill\n"
+    let bad = why("$base  ground # 24\n")
+    assert bad.contains("'24' has no meaning in a line `ground`") && bad.contains("depth=")
+    assert !why("$base  ground # depth=24\n").contains("no meaning")
+}
+/// "" when a text has this fault and no other.
+fn one(t: str, says: str) -> str { let e = why(t); if e.split("\n").len() == 1 && e.contains(says) { "" } else { "[$t] says [$e] not only [$says]" } }
+fn ways(more: str) -> str { why("level a size=40x40\nkind # wall solid\nkind . floor\npick mood\n  3 dry\n  1 wet\n  0 never\npick size\n  1 small\n  1 large\nplan\n  start in\n  goal out\n$more") }
+test "what leads nowhere is told in the same round as what cannot be read, and nothing that only follows from another fault" {
+    // A key and a word, a room and a pick: four slips, four lines.
+    let e = why(small("room way sise=4x4\nroom valut size=4x4\nplace foe rat 3 if=flood\nprove gaol"))
+    assert e.split("\n").len() == 4 && e.contains("no 'sise='") && e.contains("'valut'") && e.contains("no pick has the word 'flood'") && e.contains("one can prove")
+    // A kind, a pick, a block or a piece with a slip in it: what asks for its names is not called wrong as well.
+    assert one(small("kind ~ water sloww\nfill\n  blobs ~ share=0.1\nplace item reed 3 near=water:2"), "a kind is not 'sloww'").is_empty()
+    assert one(small("kin ~ water slow\nfill\n  blobs ~ share=0.1 on=.~"), "did you mean 'kind'?").is_empty()
+    assert one(small("pick mood\n  x flooded\nplace foe rat 3 if=flooded"), "a pick lists a weight").is_empty()
+    assert one(small("pik mood\n  3 dry\n  1 flooded\nplace foe rat 3 if=flooded"), "did you mean 'pick'?").is_empty()
+    assert one(small("piece vault for=way wieght=2\n  ####\n  #$.#\n  ####\nplace item coin 1 on=$ in=vault"), "did you mean 'weight'?").is_empty()
+    assert one(small("  brunch 2 ends=vault\nroom vault size=4x4"), "did you mean 'branch'?").is_empty()
+    assert one("level a veiw=side size=60x20\nkind . air\nkind # ground solid\nplan\n  start a\n  goal b\n  way start -> goal\nplace coin coin 3 on=jump_arc\njoin touch", "did you mean 'view'?").is_empty()
+    assert one("level a size=20x20\nkind # wall solid\nkind . floor\npln\n  start in\n  goal out", "did you mean 'plan'?").is_empty()
+}
+test "when every way waits for a word, each word that can be picked has one" {
+    let e = ways("  way start -> goal rooms=2 if=dry")
+    assert e == "line 14: no way leads to the goal when `pick mood` says 'wet': add one with if=wet, or one without if="
+    assert ways("  way start -> goal rooms=2 if=dry\n  way start -> goal rooms=3 if=small").contains("says 'wet'")
+    for good in ["  way start -> goal", "  way start -> goal rooms=2 if=dry\n  way start -> goal rooms=5 if=wet", "  way start -> goal rooms=2 if=dry\n  way start -> goal", "  way start -> goal rooms=1 if=dry\n  way start -> goal rooms=2 if=small\n  way start -> goal rooms=3 if=large"] { assert ways(good).is_empty() }
+}

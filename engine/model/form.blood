@@ -1,0 +1,370 @@
+namespace model
+
+// Finished files: what is wrong with the shape of a model that no recipe made, whatever program wrote it. Nobody wrote down what was meant, so
+// only what is wrong for every use counts as a fault; what is right in one model and wrong in the next is a note.
+
+/// Up to this many triangles the slower looks are taken: what flickers, and what hangs in the air.
+const FORM_WHOLE: u64 = 400_000
+/// Pieces that are held against one another, to see which hang in the air.
+const FORM_PIECES: u64 = 300
+const FORM_SOUND: str = "facing out, no hole in sight, no flicker"
+
+/// Triangles of a whole model in one solid, joined by place; `mat` of a face is a row in `of`.
+priv struct Joined {
+    s: Solid = Solid {}
+    of: Vec<Sheet> = []
+}
+/// What a mesh of the model is called and made of.
+priv struct Sheet { name: str, look: u64
+    /// Its back is drawn too, or it is seen through: no hole and no wrong side shows.
+    both: bool
+    clear: bool
+}
+fn Joined.of(m: geo.Model) -> Joined {
+    let f = Joined {}
+    let world: Vec<math.Mat4> = []
+    let list: Vec<(u64, math.Mat4, str)> = []
+    for n in m.nodes {
+        let l = n.local.to_mat4()
+        let w = if n.parent < 0 { l } else { world[n.parent.to_u64()].mul(l) }
+        world.push(w)
+        if n.mesh >= 0 {
+            let g = m.meshes[n.mesh.to_u64()]
+            list.push((n.mesh.to_u64(), if g.joints.len() > 0 { math.Mat4.IDENTITY } else { w }, if n.name.is_empty() { g.name.clone() } else { n.name.clone() }))
+        }
+    }
+    if m.nodes.len() == 0 { for i in 0..m.meshes.len() { list.push((i, math.Mat4.IDENTITY, m.meshes[i].name.clone())) } }
+    for q in list {
+        let g = m.meshes[q.0]
+        let k = if m.materials.len() == 0 { geo.Material {} } else { m.materials[std.num.min(g.material.to_u64(), m.materials.len() - 1)] }
+        let clear = k.opacity < 1.0 || k.transmission > 0.0 || !(k.alpha is .Opaque)
+        f.of.push(Sheet { name: if q.2.is_empty() { "mesh ${q.0}" } else { q.2.clone() }, look: g.material.to_u64(), both: k.double_sided || clear, clear })
+        let first = f.s.p.len().to_u32()
+        for i in 0..g.vertex_count() { let _ = f.s.point(q.1.transform_point3(g.at(i))) }
+        let turned = q.1.x_axis.truncate().cross(q.1.y_axis.truncate()).dot(q.1.z_axis.truncate()) < 0.0
+        for t in 0..g.triangle_count() {
+            let (a, b, c) = (first + g.idx[t * 3], first + g.idx[t * 3 + 1], first + g.idx[t * 3 + 2])
+            if turned { f.s.tri(a, c, b, (f.of.len() - 1).to_u32()) } else { f.s.tri(a, b, c, (f.of.len() - 1).to_u32()) }
+        }
+    }
+    f
+}
+
+/// One closed or open surface of a model.
+priv struct Shell {
+    /// Its faces, how large they are together, and what they enclose: below 0 when they look inwards.
+    faces: Vec<u32> = []
+    area: f32 = 0.0
+    volume: f32 = 0.0
+    /// The way through its openings, all together: as long as they are large.
+    gape: f32 = 0.0
+    holes: Vec<Opening> = []
+    rims: u64 = 0
+}
+/// A ring of edges with nothing on the other side.
+priv struct Opening { at: math.Vec3
+    /// Out of the opening, as long as the opening is large.
+    out: math.Vec3
+    /// Corners of the ring.
+    ring: Vec<u32>
+}
+fn Joined.shells(f: Joined) -> Vec<Shell> {
+    let s = f.s
+    let (id, n) = s.shells()
+    let out: Vec<Shell> = [Shell {} for _i in 0..n]
+    for i in 0..s.faces() { out[id[i].to_u64()].faces.push(i.to_u32()) }
+    for q in mut out {
+        let c = s.p[s.face(q.faces[0].to_u64())[0].to_u64()]
+        for i in q.faces {
+            let v = s.face(i.to_u64())
+            let (a, b, d) = (s.p[v[0].to_u64()].sub(c), s.p[v[1].to_u64()].sub(c), s.p[v[2].to_u64()].sub(c))
+            q.area += b.sub(a).cross(d.sub(a)).length() * 0.5
+            q.volume += a.dot(b.cross(d)) / 6.0
+        }
+    }
+    // Rings: open edges of one shell that share a corner.
+    let rims = s.rims()
+    let up = [i for i in 0..rims.len()]
+    let first: Map<u64, u64> = Map.new()
+    for i in 0..rims.len() { for p in [rims[i].0, rims[i].1] {
+        let key = (id[rims[i].2.to_u64()].to_u64() << 32) | p.to_u64()
+        if first.lookup(key) is .Some(j) {
+            let (a, b) = (root(up, i), root(up, j))
+            up[std.num.max(a, b)] = std.num.min(a, b)
+        } else { first.insert(key, i) }
+    } }
+    let row: Map<u64, u64> = Map.new()
+    let rings: Vec<Vec<u64>> = []
+    for i in 0..rims.len() {
+        let r = root(up, i)
+        if row.lookup(r) is .Some(k) { rings[k].push(i) } else {
+            row.insert(r, rings.len())
+            rings.push([i])
+        }
+    }
+    for g in rings {
+        let h = id[rims[g[0]].2.to_u64()].to_u64()
+        out[h].rims += g.len()
+        let c = math.Vec3.ZERO
+        for i in g { c = c.add(s.p[rims[i].0.to_u64()]) }
+        c = c.scale(1.0 / g.len().to_f32())
+        let n = math.Vec3.ZERO
+        // The missing face runs against the edges that lack it.
+        for i in g { n = n.add(s.p[rims[i].1.to_u64()].sub(c).cross(s.p[rims[i].0.to_u64()].sub(c)).scale(0.5)) }
+        out[h].gape += n.length()
+        out[h].holes.push(Opening { at: c, out: n, ring: [rims[i].0 for i in g] })
+    }
+    out
+}
+/// Whether somebody outside sees the back of this model's faces through an opening. From several places in it one looks out, several ways: where the sky
+/// is, a camera can be.
+fn Joined.sees_in(f: Joined, t: Bvh, o: Opening, size: f32) -> bool {
+    let n = o.out.normalize_or_zero()
+    if n.length_sq() < 0.5 { return false }
+    let side = n.cross(if n.y.abs() < 0.8 { math.Vec3.Y } else { math.Vec3.X }).normalize_or_zero()
+    let up = side.cross(n)
+    let (seen, all) = (0u32, 0u32)
+    let few = o.ring.len() / 6 + 1
+    let from: Vec<math.Vec3> = [o.at]
+    for i in 0..o.ring.len() { if i % few == 0 { from.push(o.at.lerp(f.s.p[o.ring[i].to_u64()], 0.6)) } }
+    for p in from { for w in [n, n.add(side.scale(0.6)), n.sub(side.scale(0.6)), n.add(up.scale(0.6)), n.sub(up.scale(0.6))] {
+        let d = w.normalize_or_zero()
+        all += 1
+        if t.ray(p.add(d.scale(size * 0.0001)), d, size * 4.0, true).0 >= 0.0 { continue }
+        let h = t.ray(p.add(d.scale(size * 0.0001)), d.neg(), size * 4.0, false)
+        if h.0 >= 0.0 && !f.of[f.s.mat[h.1.to_u64()].to_u64()].both && f.s.normal(h.1.to_u64()).dot(d) < -0.01 { seen += 1 }
+    } }
+    seen * 4 >= all
+}
+
+/// What is wrong or odd about a finished model, whoever made it. `name` tells what it is, for its usual size: the name of the file will do.
+/// `up`: the kind of file says which way is up, as glTF and FBX do.
+pub fn form(m: geo.Model, name: str, up: bool) -> Report {
+    let f = Joined.of(m)
+    let tris = f.s.faces()
+    for p in f.s.p { if !p.is_finite() {
+        let r = Report { about: "$tris triangles" }
+        r.fault("corners that lie nowhere: numbers in the file are not finite; export it again")
+        return r
+    } }
+    let whole = f.s.bounds()
+    let d = whole.max.sub(whole.min)
+    let size = fmax(d.length(), 0.000001)
+    let r = Report { about: "size ${fine(d.x)} x ${fine(d.y)} x ${fine(d.z)} m (x y z), ${f.of.len()} meshes, $tris triangles, ${m.materials.len()} materials", good: FORM_SOUND }
+    if tris == 0 { return r }
+    f.scale(name, whole, up, mut r)
+    f.s.weld(size * 0.00003)
+    // Neighbours of different detail: no gap to be seen. Its time grows with the square of the open edges.
+    if f.s.rims().len() < 3000 { f.s.stitch(size * 0.00003) }
+    f.s.triangulate()
+    let shells = f.shells()
+    let t = f.s.tree()
+    f.turned(shells, t, whole, mut r)
+    f.open(shells, t, whole, mut r)
+    if tris <= FORM_WHOLE {
+        flickers(m, size, mut r)
+        if m.skeletons.len() == 0 { f.hanging(shells, mut r) }
+    }
+    for c in m.clips {
+        if c.tracks.is_empty() && c.morphs.is_empty() { r.note("the clip \"${c.name}\" moves nothing") }
+    }
+    r
+}
+/// Size, the ground, and which way is up.
+fn Joined.scale(f: Joined, name: str, whole: math.Aabb, up: bool, mut r: Report) {
+    let d = whole.max.sub(whole.min)
+    let (long, size) = (d.x.max(d.y).max(d.z), d.length())
+    let toy = words_of(name).any({ w => w == "toy" || w == "mini" || w == "tiny" || w == "small" || w == "giant" || w == "huge" })
+    if !toy && usual(name) is .Some(q) {
+        let k = fmax(long / q.1, q.1 / fmax(long, 0.000001))
+        // Files come in centimetres, millimetres and inches: those are 100, 1000 and 39 times off. Less may be meant.
+        let text = "a ${q.0} is usually about ${fine(q.1)} m, this one is ${fine(long)} m"
+        if k > 20.0 { r.fault("$text: scale it by ${fine(if long > q.1 { nearest_unit(k) } else { 1.0 / nearest_unit(k) })}, or tell the program that wrote it to use metres") } else if k > 5.0 { r.note(text) }
+    } else if long > 500.0 { r.note("${fine(long)} m long: files count in metres; one in millimetres comes out 1000 times too large") } else if long < 0.01 { r.note("only ${fine(long * 1000.0)} mm long: files count in metres") }
+    let mid = middle_of(whole)
+    // Standing on z = 0 with y about the middle: made in a program where z is up.
+    let lies = whole.min.z.abs() < size * 0.004 && d.z > size * 0.2 && whole.min.y < -d.y * 0.4 && whole.max.y > d.y * 0.4
+    if lies { r.note("stands on z = 0 and not on y = 0, so it probably lies on its back: ${if up { "it was exported without turning z up into y up" } else { "this kind of file does not say which way is up" }}; turn it by -90 degrees around x") } else if whole.min.y.abs() > size * 0.01 {
+        r.note("the lowest point is ${fine(whole.min.y.abs())} m ${if whole.min.y < 0.0 { "below" } else { "above" }} y=0")
+    }
+    if v2(mid.x, mid.z).length() > size * 0.5 { r.note("stands off centre, at (${fine(mid.x)}, ${fine(mid.z)}) in x and z") }
+}
+fn nearest_unit(k: f32) -> f32 {
+    for u in [39.37f32, 100.0, 1000.0] { if k > u * 0.35 && k < u * 2.8 { return 1.0 / u } }
+    1.0 / k
+}
+/// The names of what these faces belong to, most first.
+fn Joined.whose(f: Joined, faces: [u32]) -> str {
+    let n: Vec<u32> = Vec.filled(f.of.len(), 0u32)
+    let best: u64 = 0
+    for i in faces { n[f.s.mat[i.to_u64()].to_u64()] += 1 }
+    for i in 0..n.len() { if n[i] > n[best] { best = i } }
+    "\"${f.of[best].name}\""
+}
+fn Joined.both(f: Joined, q: Shell) -> bool { q.faces.any({ i => f.of[f.s.mat[i.to_u64()].to_u64()].both }) }
+fn Joined.box(f: Joined, q: Shell) -> math.Aabb {
+    let (lo, hi) = (math.Vec3.splat(std.f32.MAX), math.Vec3.splat(-std.f32.MAX))
+    for i in q.faces { for v in f.s.face(i.to_u64()) {
+        lo = lo.min(f.s.p[v.to_u64()])
+        hi = hi.max(f.s.p[v.to_u64()])
+    } }
+    math.Aabb.new(lo, hi)
+}
+/// Bodies with their faces inwards.
+fn Joined.turned(f: Joined, shells: [Shell], every: Bvh, whole: math.Aabb, mut r: Report) {
+    // How much a body encloses for its surface; a ball has 0.094.
+    let full = [q.volume / fmax((q.area * q.area.sqrt()), 0.000000000001) for q in shells]
+    let shut = [q.gape < q.area * 0.02 for q in shells]
+    let inward = [i for i in 0..shells.len() if full[i] < if shut[i] { -0.0001f32 } else { -0.01 } && shells[i].gape < shells[i].area * 0.25]
+    if inward.is_empty() { return }
+    let good = Solid {}
+    good.p = f.s.p.clone()
+    for i in 0..shells.len() { if shut[i] && full[i] > 0.0 { for q in shells[i].faces {
+        let v = f.s.face(q.to_u64())
+        good.tri(v[0], v[1], v[2], 0)
+    } } }
+    let t = good.tree()
+    let (wrong, room): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in inward {
+        if f.both(shells[i]) { continue }
+        let b = f.box(shells[i])
+        // The inner wall of something hollow looks into the hollow, and stands inside of the outer one.
+        let (inside, all) = (0u32, 0u32)
+        for k in 0..shells[i].faces.len() { if k % (shells[i].faces.len() / 7 + 1) == 0 {
+            all += 1
+            if t.inside(f.s.centre(shells[i].faces[k].to_u64())) { inside += 1 }
+        } }
+        if inside * 2 > all { continue }
+        // The lining of a tube that another body goes round has its backs to that one: nobody sees them.
+        let size = whole.max.sub(whole.min).length()
+        let bare: u32 = 0
+        for k in 0..shells[i].faces.len() { if k % (shells[i].faces.len() / 23 + 1) == 0 {
+            let q = shells[i].faces[k].to_u64()
+            let back = f.s.normal(q).neg()
+            if every.ray(f.s.centre(q).add(back.scale(size * 0.0001)), back, size * 4.0, true).0 < 0.0 { bare += 1 }
+        } }
+        if bare == 0 { continue }
+        // A sky, or a room that is looked at from within, holds all the rest.
+        if shells.len() > 1 && b.max.sub(b.min).length() > whole.max.sub(whole.min).length() * 0.98 { room.push(i) } else { wrong.push(i) }
+    }
+    f.told(shells, wrong, mut r, true, "faces point inwards, so it looks hollow or is not there at all:", "reverse the order of its corners")
+    f.told(shells, room, mut r, false, "faces point inwards, right for a room or a sky seen from within:", "")
+}
+/// One finding for all of these shells, by the mesh they belong to.
+fn Joined.told(f: Joined, shells: [Shell], list: [u64], mut r: Report, bad: bool, what: str, todo: str) {
+    if list.is_empty() { return }
+    let names: Vec<str> = []
+    let count: Vec<u64> = []
+    let places: Vec<str> = []
+    for i in list {
+        let n = f.whose(shells[i].faces)
+        places.push("$n at ${spot(middle_of(f.box(shells[i])))}")
+        let k = names.len()
+        for j in 0..names.len() { if names[j] == n { k = j } }
+        if k == names.len() {
+            names.push(n)
+            count.push(0)
+        }
+        count[k] += 1
+    }
+    let text = "$what ${some(["${names[i]}${times(count[i])}" for i in 0..names.len()], 4)} at ${spot(middle_of(f.box(shells[list[0]])))}${if todo.is_empty() { "" } else { "; $todo" }}"
+    if bad { r.faults.push(Finding { text, places }) } else { r.notes.push(Finding { text, places }) }
+}
+/// Holes that somebody sees, and what else is open.
+fn Joined.open(f: Joined, shells: [Shell], t: Bvh, whole: math.Aabb, mut r: Report) {
+    let size = whole.max.sub(whole.min).length()
+    let sheets: Vec<u64> = []
+    let under: Vec<u64> = []
+    let bad: Vec<(f32, str, str)> = []
+    let edges: u64 = 0
+    for i in 0..shells.len() {
+        let q = shells[i]
+        if q.rims == 0 { continue }
+        edges += q.rims
+        // A sheet has no inside that one could look into. What is open has less than a sixth of its surface missing.
+        if f.both(q) || q.gape > q.area * 0.25 || q.volume < 0.01 * (q.area * q.area.sqrt()) {
+            sheets.push(i)
+            continue
+        }
+        let below = false
+        let seen = false
+        for o in q.holes {
+            let wide = (o.out.length() * 1.2732).sqrt()
+            if wide < size * 0.002 { continue }
+            if o.out.normalize_or_zero().y < -0.7 { below = true } else if f.sees_in(t, o, size) {
+                bad.push((wide, "a hole in ${f.whose(q.faces)} at ${spot(o.at)}, ${fine(wide)} m wide, open ${match toward(o.out) { "up" => "at the top", "down" => "underneath", w => "to $w" }}", ""))
+                seen = true
+            }
+        }
+        if !seen { if below { under.push(i) } else { sheets.push(i) } }
+    }
+    if bad.len() > 0 {
+        sorting.by(mut bad) { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } }
+        r.faults.push(Finding { text: "${bad[0].1}: one looks in, and the backs of its faces are not drawn${if bad.len() > 1 { "; ${bad.len() - 1} more such ${if bad.len() == 2 { "hole" } else { "holes" }}" } else { "" }}; close it, or make the material double-sided", places: [b.1.clone() for b in bad] })
+    }
+    f.told(shells, under, mut r, false, "open underneath, where nobody looks:", "")
+    if sheets.len() > 0 { f.told(shells, sheets, mut r, false, "$edges open edges, right for sheets such as leaves and cloth, not for a solid body or a 3D print:", "") }
+}
+/// Whether the two colours are one in more or less light, as baked shade makes them: nobody sees such a pair flicker.
+fn shade(c: geo.Clash) -> bool {
+    let k: Vec<f32> = []
+    for t in [c.one.clone(), c.other.clone()] { for i in 0..3u64 { k.push((std.num.parse_u64_radix(t[t.len() - 6 + i * 2..t.len() - 4 + i * 2], 16) ?? 0).to_f32() + 2.0) } }
+    let (lo, hi) = (fmin(k[0] / k[3], fmin(k[1] / k[4], k[2] / k[5])), fmax(k[0] / k[3], fmax(k[1] / k[4], k[2] / k[5])))
+    hi / lo < 1.06 && hi < 1.4 && lo > 1.0 / 1.4
+}
+/// Two colours in one plane. Slivers for the size of the model, such as the ends of staves that overlap by a hair, are a note.
+fn flickers(m: geo.Model, size: f32, mut r: Report) {
+    let all = [c.clone() for c in m.clashes() if c.seen > 0.02 && !shade(c)]
+    for bad in [true, false] {
+        let list = [c.clone() for c in all if (c.area > size * size * 0.0001) == bad]
+        if list.is_empty() { continue }
+        let c = list[0]
+        let text = "flicker, two colours in one plane: ${c.one} and ${c.other} at ${spot(c.at)} ${toward(c.facing)}, ${fine(c.area * 10000.0)} cm2${if list.len() > 1 { "; ${list.len() - 1} more such ${if list.len() == 2 { "place" } else { "places" }}" } else { "" }}; move one of them 1 mm out"
+        let places = ["${c.one} and ${c.other} at ${spot(c.at)} ${toward(c.facing)}, ${fine(c.area * 10000.0)} cm2" for c in list]
+        if bad { r.faults.push(Finding { text, places }) } else { r.notes.push(Finding { text: "a sliver of $text", places }) }
+    }
+}
+/// Pieces that touch nothing and stand on nothing, that are there twice or that nobody sees. Many a file is a set of things side by side, and many
+/// a machine has its works inside, so none of it is a fault.
+fn Joined.hanging(f: Joined, shells: [Shell], mut r: Report) {
+    if shells.len() < 2 || shells.len() > FORM_PIECES { return }
+    let s = Held {}
+    for q in shells {
+        let b = Solid {}
+        b.p = f.s.p.clone()
+        for i in q.faces {
+            let v = f.s.face(i.to_u64())
+            b.tri(v[0], v[1], v[2], 0)
+        }
+        b.clean()
+        s.box.push(b.bounds())
+        s.tree.push(b.tree())
+        s.body.push(move b)
+        s.lift.push(math.Vec3.ZERO)
+        s.up.push(-1)
+    }
+    // Twice in one place, and what lies wholly inside of a body that nobody can look through.
+    let (all, hair) = (s.long(), fmax(s.long() * 0.00005, 0.000001))
+    let shut = [q.rims == 0 && q.volume > 0.0 && !f.both(q) for q in shells]
+    let (twice, lost): (Vec<u64>, Vec<u64>) = ([], [])
+    for i in 0..shells.len() {
+        if ![j for j in 0..i if s.body[i].p.len() == s.body[j].p.len() && s.box[i].min.distance(s.box[j].min) <= hair && s.box[i].max.distance(s.box[j].max) <= hair && !s.body[i].p.any({ p => s.tree[j].nearest(p, hair * 2.0).0 > hair })].is_empty() {
+            twice.push(i)
+            continue
+        }
+        // The inner wall of something hollow is no body.
+        if shells[i].volume < 0.0 { continue }
+        let near = [j for j in 0..shells.len() if j != i && shut[j] && box_gap(s.box[i], s.box[j]) == 0.0]
+        if s.hidden(i, near, all * 0.0001) is .Some(_) { lost.push(i) }
+    }
+    f.told(shells, twice, mut r, false, "twice in one place, double work for the same picture:", "leave one away")
+    f.told(shells, lost, mut r, false, "wholly inside of a closed body, so nobody ever sees it:", "")
+    let reach = touch_reach(s.bounds())
+    let group = s.groups(reach)
+    let held = s.held(group, reach)
+    let loose = [i for i in 0..shells.len() if !held[i]]
+    if loose.is_empty() { return }
+    let first = [i for i in loose if group[i] == group[loose[0]]]
+    let gap = if s.way(first, held) is .Some(w) { ", ${fine(w.gap)} m from ${if w.to == NONE { "the ground" } else { f.whose(shells[w.to.to_u64()].faces) }}" } else { "" }
+    f.told(shells, loose, mut r, false, "hangs in the air, touching nothing$gap:", "")
+}

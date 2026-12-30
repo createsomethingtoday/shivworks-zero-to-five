@@ -1,0 +1,32 @@
+// node --test tools/agent/test/start.test.mjs: how long a browser is waited for, and when not. The page is a stand-in, so no browser is needed.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { spawnSync } from 'node:child_process'
+import { join } from 'node:path'
+import { started, reached } from '../web-start.mjs'
+
+/// A page whose text and game are what `see` says.
+const page = see => Object.assign(new EventEmitter(), { evaluate: async () => see() }), quick = async f => { const t0 = Date.now(), said = await f(); assert.ok(Date.now() - t0 < 2000, 'at once'); return said }
+
+test('a page that starts late is waited for', async () => { const t0 = Date.now(); assert.equal(await started(page(() => Date.now() - t0 > 300 ? { up: true } : {}), 5000, 10), '') })
+test('a page that never starts says so, with the load of the machine and what to do', async () => { assert.match(await started(page(() => ({})), 1000, 10), /^the game has not started within 1 s \(load \d+ on \d+ cores\)\. The machine is (busy: wait|not busy, so look)/) })
+test('a page that says why it cannot start is not waited for', async () => { assert.equal(await quick(() => started(page(() => ({ said: 'This browser has no WebGPU' })))), 'This browser has no WebGPU') })
+test('an error on the page ends the wait', async () => { const p = page(() => ({})); setTimeout(() => p.emit('pageerror', Error('unreachable')), 50); assert.equal(await quick(() => started(p)), 'unreachable') })
+test('a page that dies ends the wait', async () => {
+  const p = page(() => ({})); setTimeout(() => p.emit('crash'), 50); assert.match(await quick(() => started(p)), /^the page has died/)
+  // The question that was on its way fails as well: what is told is the death.
+  let dead; const q = page(() => { if (dead) throw Error('Target crashed'); return {} }); setTimeout(() => { dead = true; setTimeout(() => q.emit('crash'), 20) }, 50); assert.match(await quick(() => started(q)), /^the page has died/)
+})
+// The bench puts its marks into the text of host.js, so whoever changes that text there hears of it here and not in the middle of a measurement.
+test('the bench of the worker finds its marks in host.js', () => { const r = spawnSync('node', [join(import.meta.dirname, '../../bench-worker.mjs'), '--marks'], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr) })
+test('the picture of a game that has ended short of its number is taken, and no game that still draws is cut off', () => {
+  const b = { frames: 0, busy: () => false }, real = performance.now; let t = 0; globalThis.window = { bones: b }; performance.now = () => t
+  try {
+    const at = (ms, frames, ends = true) => { t = ms; b.frames = frames; return reached([61, ends]) }
+    assert.ok(!at(0, 0)); assert.ok(!at(5000, 0), 'nothing drawn yet'); for (let i = 1; i <= 45; i++) assert.ok(!at(5000 + i * 100, i))
+    assert.ok(!at(9900, 45)); assert.ok(!at(12000, 45, false), 'a game that goes on is waited for'); assert.ok(at(12000, 45)); assert.ok(at(12001, 61, false))
+    delete b.waited; for (let i = 1; i <= 5; i++) assert.ok(!at(20000 + i * 1000, i)); assert.ok(!at(31000, 5), 'one that takes a second a picture is slow, not over'); assert.ok(at(33500, 5))
+    delete b.waited; at(40000, 45); b.busy = () => true; assert.ok(!at(50000, 45), 'pipelines still compile'); b.busy = () => false; assert.ok(!at(50100, 45)); assert.ok(at(51000, 45))
+  } finally { performance.now = real; delete globalThis.window }
+})

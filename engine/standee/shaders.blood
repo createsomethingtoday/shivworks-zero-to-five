@@ -1,0 +1,70 @@
+namespace standee
+
+/// Where a picture lies, who stands where, and which side of it the eye sees. For the camera and for the lights that throw shadows.
+const PLACE: str = """
+struct Pic { rect: vec4f, at: vec4f };                                              // left, top, width, height in points of a page; its left and upper edge from the foot, page, 0
+struct One { pos: vec3f, size: f32, turn: f32, pic: f32, sides: f32, glow: f32, tint: vec4f };  // metres a point; radians; sides: 0 never turns round, 1 a profile, 3 and 5 half a round; tint.a: how white
+@group(1) @binding(0) var<storage, read> st_pics: array<Pic>;
+@group(1) @binding(1) var<storage, read> st_ones: array<One>;
+struct Side { pic: u32, flip: f32 };
+fn st_side(t: One, to: vec3f, right: vec3f) -> Side {
+  if (t.sides < 0.5) { return Side(u32(t.pic), 1.0); }
+  let f = vec3f(-sin(t.turn), 0.0, -cos(t.turn)); let x = dot(f, right); if (t.sides < 1.5) { return Side(u32(t.pic), select(1.0, -1.0, x < 0.0)); }
+  let round = (t.sides - 1.0) * 2.0; let k = i32(floor(atan2(x, dot(f, to)) / 6.2831853 * round + 0.5)); return Side(u32(t.pic + f32(abs(k))), select(1.0, -1.0, k < 0));
+}
+fn st_corner(v: u32) -> vec2f { return array<vec2f, 6>(vec2f(0, 0), vec2f(1, 0), vec2f(0, 1), vec2f(0, 1), vec2f(1, 0), vec2f(1, 1))[v]; }
+"""
+/// The picture for the camera. The light is worked out once for each point, in its middle, so that shadows have the edges of the points too.
+const DRAW: str = """
+@group(1) @binding(2) var st_inks: texture_2d_array<f32>;
+@group(1) @binding(3) var st_forms: texture_2d_array<f32>;  // which way each point looks, and in blue how much it glows
+struct O { @builtin(position) @invariant p: vec4f, @location(0) q: vec2f, @location(1) @interpolate(flat) foot: vec4f, @location(2) @interpolate(flat) right: vec4f, @location(3) @interpolate(flat) rect: vec4f, @location(4) @interpolate(flat) at: vec4f, @location(5) @interpolate(flat) tint: vec4f, @location(6) @interpolate(flat) k: vec4u };
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O {
+  let t = st_ones[i]; let d = bones_seen_from(t.pos) - t.pos; let to = normalize(vec3f(d.x, 0.0, d.z) + vec3f(0, 0, 1e-5)); let right = vec3f(to.z, 0.0, -to.x); let s = st_side(t, to, right); let c = st_pics[s.pic];
+  // One point more on each side, over which the edge can fade.
+  let q = st_corner(v) * (c.rect.zw + 2.0) - 1.0; let w = t.pos + (right * ((c.at.x + q.x) * s.flip) + vec3f(0, c.at.y - q.y, 0)) * t.size;
+  var o: O; o.p = bones.vp * vec4f(w, 1.0); o.q = q; o.foot = vec4f(t.pos, t.size); o.right = vec4f(right, s.flip); o.rect = c.rect; o.at = c.at; o.tint = t.tint; o.k = vec4u(u32(t.glow * 256.0), u32(c.at.z), i, 0u); return o;
+}
+// Points stay hard however large, and mix over the width of one pixel at their edges.
+struct StInk { c: vec4f, wide: f32 };
+fn st_ink(q: vec2f, o: O) -> StInk {
+  let f = max(fwidth(q), vec2f(1e-4)); let wide = max(f.x, f.y); let m = floor(q - 0.5) + 0.5; let s = m + clamp((q - m - 0.5) / f + 0.5, vec2f(0), vec2f(1));
+  let c = textureSampleLevel(st_inks, bones_linear, (o.rect.xy + clamp(s, vec2f(-1), o.rect.zw + 1.0)) / vec2f(textureDimensions(st_inks)), o.k.y, clamp(log2(wide), 0.0, 2.0)); return StInk(c, wide);
+}
+@fragment fn fs_shape(o: O) -> @location(0) vec4f { let a = st_ink(o.q, o).c.a; if (a < 0.1) { discard; }
+//#single
+  if (a <= bones_noise(o.p.xy)) { discard; }
+//#end
+  return vec4f(0, 0, 0, a);
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+  let ink = st_ink(o.q, o); let c = clamp(floor(o.q) + 0.5, vec2f(0.5), o.rect.zw - 0.5); let size = o.foot.w; let right = o.right.xyz; let face = vec3f(-right.z, 0.0, right.x);
+  let form = textureLoad(st_forms, vec2i(o.rect.xy + c), o.k.y, 0); let b = form.xy * 2.0 - 1.0; let n = normalize(right * (b.x * o.right.w) + vec3f(0, b.y, 0) + face * sqrt(max(1.0 - dot(b, b), 0.05)));
+  let across = (o.at.x + c.x) * o.right.w * size; let world = o.foot.xyz + right * across + vec3f(0, (o.at.y - c.y) * size, 0); var lit_at = world;
+  if (bones.sun_dir.w > 0.0) {
+    // What throws this one's shadow is the same picture turned to the sun, through the same foot. In front of it only others can stand in the light.
+    let h = normalize(vec3f(bones.sun_dir.x, 0.0, bones.sun_dir.z) + vec3f(0, 0, 1e-5)); let ahead = max(size * 1.5 - dot(right, h) * across, 0.0); lit_at += h * ahead + vec3f(0, min(ahead * bones.sun_dir.y / max(length(bones.sun_dir.xz), 0.3), 0.5), 0);
+  }
+  let glow = f32(o.k.x) / 256.0; let color = mix(ink.c.rgb * o.tint.rgb, vec3f(1.0), o.tint.a); let own = max(form.z, min(glow, 1.0));
+  var s = bones_surface(color * (1.0 - own), n, 0.9, 0.0); s.emissive = color * (form.z * 1.6 + glow + o.tint.a * 0.6); bones_flat_normal = face;
+  return bones_weigh(bones_fog_solid(bones_light(s, lit_at, o.p.xy), world));
+}
+"""
+/// Into a shadow map: turned to the light, so that a figure never throws the shadow of a board seen from its edge.
+const CAST: str = """
+@group(1) @binding(2) var st_inks: texture_2d_array<f32>;
+struct O { @builtin(position) p: vec4f, @location(0) q: vec2f, @location(1) @interpolate(flat) rect: vec4f, @location(2) @interpolate(flat) page: u32 };
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O {
+  let t = st_ones[i]; let m = bones_cast.vp; let deep = vec3f(m[0].w, m[1].w, m[2].w); var d = -vec3f(m[0].z, m[1].z, m[2].z); let lamp = dot(deep, deep) > 0.01;
+  // A lamp stands where three planes of its view meet.
+  if (lamp) { let x = vec3f(m[0].x, m[1].x, m[2].x); let y = vec3f(m[0].y, m[1].y, m[2].y); let k = cross(y, deep); d = -(k * m[3].x + cross(deep, x) * m[3].y + cross(x, y) * m[3].w) / dot(x, k) - t.pos; }
+  let to = normalize(vec3f(d.x, 0.0, d.z) + vec3f(0, 0, 1e-5)); let right = vec3f(to.z, 0.0, -to.x); let s = st_side(t, to, right); let c = st_pics[s.pic]; let q = st_corner(v) * c.rect.zw;
+  // The light of a lamp is looked up where the figure is; so what throws the shadow stands a little behind.
+  let back = select(vec3f(0), to * (c.rect.z * 0.5 * t.size), lamp); let w = t.pos - back + (right * ((c.at.x + q.x) * s.flip) + vec3f(0, c.at.y - q.y, 0)) * t.size;
+  var o: O; o.p = m * vec4f(w, 1.0); o.q = c.rect.xy + q; o.rect = c.rect; o.page = u32(c.at.z); return o;
+}
+@fragment fn fs(o: O) { if (textureLoad(st_inks, vec2i(clamp(o.q, o.rect.xy, o.rect.xy + o.rect.zw - 1.0)), o.page, 0).a < 0.5) { discard; } }
+"""
+const LABEL: str = """
+@fragment fn known_fs(o: O) -> BonesLabel { if (st_ink(o.q, o).c.a < 0.5) { discard; } return bones_label(o.p, vec3f(-o.right.z, 0.0, o.right.x), 50331648u + o.k.z, BONES_FIGURE, vec4f(0)); }
+"""

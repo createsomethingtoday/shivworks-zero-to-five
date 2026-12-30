@@ -1,0 +1,66 @@
+namespace gltf
+
+/// Files keep no colour brighter than white. Bright vertex colours move into the material, and what is too much there
+/// into its texture, so that the product stays the same. Materials with the same texture share the brighter one.
+pub fn within_white(mut m: geo.Model) {
+    prune(mut m)
+    let peak: Vec<f32> = []
+    for i in 0..m.materials.len() {
+        // Each channel for itself: a cream belly on a brown body needs much more blue, but no more red.
+        let v = [1.0f32, 1.0, 1.0]
+        for g in m.meshes { if g.material.to_u64() == i { for x in 0..g.color.len() { if x % 4 != 3 { v[x % 4] = std.f32.max(v[x % 4], g.color[x]) } } } }
+        if v[0] * v[1] * v[2] > 1.0 { for g in 0..m.meshes.len() { if m.meshes[g].material.to_u64() == i { for x in 0..m.meshes[g].color.len() { if x % 4 != 3 { m.meshes[g].color[x] = m.meshes[g].color[x] / v[x % 4] } } } } }
+        let c = m.materials[i].albedo
+        m.materials[i].albedo = math.Vec3.new(c.x * v[0], c.y * v[1], c.z * v[2])
+        peak.push(std.f32.max(c.x * v[0], std.f32.max(c.y * v[1], c.z * v[2])))
+    }
+    // What the picture has no room for goes into vertex colours that are darker than white, such as those of a ground whose picture is only its grain.
+    for i in 0..peak.len() {
+        let at = m.materials[i].albedo_tex
+        if at < 0 || peak[i] <= room_of(m.textures[at.to_u64()]) { continue }
+        let (all, top) = (true, 0.0f32)
+        for g in m.meshes { if g.material.to_u64() == i {
+            all = all && !g.color.is_empty()
+            for x in 0..g.color.len() { if x % 4 != 3 { top = top.max(g.color[x]) } }
+        } }
+        if !all || top <= 0.0 || top >= 1.0 { continue }
+        let k = peak[i].min(1.0 / top)
+        for g in mut m.meshes { if g.material.to_u64() == i { for x in 0..g.color.len() { if x % 4 != 3 { g.color[x] = (g.color[x] * k).min(1.0) } } } }
+        m.materials[i].albedo = m.materials[i].albedo.scale(1.0 / k)
+        peak[i] = peak[i] / k
+    }
+    // Materials share one brighter picture as far as it has room below white; what needs more has its own, so that nobody else loses by it.
+    let sources = m.textures.len()
+    for t in 0..sources {
+        let room = room_of(m.textures[t])
+        let shared: f32 = 1.0
+        for i in 0..peak.len() { if m.materials[i].albedo_tex == t.to_i32() && peak[i] <= room { shared = std.f32.max(shared, peak[i]) } }
+        for i in 0..peak.len() { if m.materials[i].albedo_tex == t.to_i32() && peak[i] <= room { peak[i] = shared } }
+    }
+    let made: Vec<(i32, f32, i32)> = []
+    for i in 0..peak.len() {
+        if peak[i] <= 1.0 { continue }
+        let c = m.materials[i].albedo.scale(1.0 / peak[i])
+        m.materials[i].albedo = c
+        let at = m.materials[i].albedo_tex
+        if at < 0 { continue }
+        let copy: i32 = -1
+        for k in made { if k.0 == at && k.1 == peak[i] { copy = k.2 } }
+        if copy < 0 {
+            let t = m.textures[at.to_u64()].clone()
+            let k = std.f32.pow(peak[i], 1.0 / 2.2)
+            for x in 0..t.pixels.len() { if x % 4 != 3 { t.pixels[x] = std.f32.min((t.pixels[x].to_f32() * k).round(), 255.0).to_u8() } }
+            copy = m.textures.len().to_i32()
+            m.textures.push(t)
+            made.push((at, peak[i], copy))
+        }
+        m.materials[i].albedo_tex = copy
+    }
+    prune(mut m)
+}
+/// How many times brighter a picture can be before its brightest pixel is white.
+fn room_of(t: geo.Image) -> f32 {
+    let top: u8 = 1
+    for x in 0..t.pixels.len() { if x % 4 != 3 && t.pixels[x] > top { top = t.pixels[x] } }
+    std.f32.pow(255.0 / top.to_f32(), 2.2)
+}

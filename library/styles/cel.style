@@ -1,0 +1,11 @@
+style cel version=1
+about Two tones with one hard border, clean ink lines: the look of drawn series.
+for 3d
+needs shader
+
+ground=#cfe6f2 paper=#ffffff ink=#241a28 main=#e2574c second=#3f7fbf accent=#ffc83d light=#ffffff dark=#3a3350
+normals=smooth pattern=0.2 steps=2 line=2.4 inner=1
+
+# in a running game
+own hair=0.6 0 1 how bright the band of light in hair is
+game shader=cel steps=2 border=0.14 soft=0 warm=#fffaf0 cool=#a2a4d2 glint=0.5 rim=0.35 line=2.4 inner=1.2 swell=0.4 relief=0 calm=120 air=0.8 reach=220

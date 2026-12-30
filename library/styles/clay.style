@@ -1,0 +1,17 @@
+style clay version=1
+about Modelling clay on a small stage: thumb prints, rounded rims, soft light, a dull shine.
+for 3d
+needs shader
+
+ground=#7f9c62 paper=#efe6d4 ink=#2c2430 main=#d2523a second=#3f7fa6 accent=#f0b838 light=#fff4e2 dark=#4a3f5a
+normals=smooth pattern=0
+
+# in a running game
+own thumb=0.16 0.05 1 how large a dent is, in metres, where one stands close
+own dents=1 0 2 how deep the dents are
+own prints=1 0 2 how clear the lines of the skin are in them
+own rounded=1 0 2 how far rims are rounded, as if pressed by hand
+own boil=1 0 1 whether the clay changes a little between pictures when `beat` holds it
+own frame=1 0 1.5 how much darker the corners of the picture are
+still boil
+game shader=clay calm=80 warm=#fff3df cool=#8f93b4 glint=0.5 relief=0.3 nights=0.45 air=0.6 creases=0.6

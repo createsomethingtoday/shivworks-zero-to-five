@@ -1,0 +1,298 @@
+namespace gputest
+
+// The parallel camera, `gfx.Camera.wide`. It is the limit of a lens that moves away while it zooms in, so most of its pictures are held against that of a lens: one that stands very
+// far away, or, for a level floor seen from straight above, where everything is equally far, one at the same place.
+
+fn slant() -> math.Vec3 { math.Vec3.new(1.0, 0.816, 1.0) }
+/// The same picture through a long lens from `away` metres.
+fn from_afar(c: gfx.Camera, away: f32) -> gfx.Camera {
+    let back = c.eye.sub(c.target).normalize_or_zero()
+    gfx.Camera { eye: c.target.add(back.scale(away)), fov: 2.0 * (c.wide * 0.5 / away).atan(), wide: 0.0, near: 1.0, ..c }
+}
+/// The same picture through the lens that a parallel camera imitates.
+fn as_lens(c: gfx.Camera) -> gfx.Camera { gfx.Camera { wide: 0.0, near: 0.1, ..c } }
+/// A floor 40 m wide with posts, walls and balls on it.
+fn yard(mut b: gfx.Batch, shine: f32) needs { rhi.Host } {
+    let stone = geo.Material { albedo: math.Vec3.splat(0.5), rough: shine }
+    b.push(b.add_mesh(geo.box(math.Vec3.new(40.0, 0.2, 40.0)), stone), placed_at(0.0, -0.1, 0.0))
+    let post = b.add_mesh(geo.box(math.Vec3.new(0.6, 2.0, 0.6)), geo.Material { albedo: math.Vec3.new(0.7, 0.3, 0.2), rough: 0.8 })
+    for x in 0..7u32 { for z in 0..7u32 { b.push(post, placed_at(x.to_f32() * 5.0 - 15.0, 1.0, z.to_f32() * 5.0 - 15.0)) } }
+    let ball = b.add_mesh(geo.sphere(0.8, 24), geo.Material { albedo: math.Vec3.new(0.2, 0.4, 0.7), rough: 0.6 })
+    for i in 0..6u32 { b.push(ball, placed_at(i.to_f32() * 5.0 - 12.5, 0.8, 2.5 - i.to_f32())) }
+}
+/// Lamps all over the yard, near the viewer and far from them.
+fn lamps_of_yard() -> Vec<gfx.Light> {
+    let l: Vec<gfx.Light> = []
+    for i in 0..60u32 { l.push(gfx.Light { pos: math.Vec3.new((i * 7 % 31).to_f32() - 15.0, 1.2, (i * 11 % 29).to_f32() - 14.0), range: 4.0, color: math.Vec3.new(2.0 + (i % 3).to_f32(), 3.0, 2.0 + (i % 2).to_f32() * 3.0), shadow: false }) }
+    l
+}
+/// The same for squares of 8 by 8 pixels: a lens far away still has a little perspective, which moves edges by part of a pixel, but light that is missing in a part of the picture shows.
+fn check_squares(name: str, a: [u8], b: [u8], most: f32) needs { rhi.Host } {
+    for y in 0..SIDE / 8 { for x in 0..SIDE / 8 {
+        let sum: i32 = 0
+        for j in 0..8u32 { for i in 0..8u32 { sum += pixel(a, x * 8 + i, y * 8 + j).g - pixel(b, x * 8 + i, y * 8 + j).g } }
+        let off = (sum.to_f32() / 64.0).abs()
+        if off > most { rhi.Host.say("$name: $off apart in the square $x, $y, at most $most") }
+        assert off <= most
+    } }
+}
+fn check_near(name: str, a: [u8], b: [u8], most: f32) needs { rhi.Host } {
+    let off = mean_off(a, b)
+    if off > most { rhi.Host.say("$name: $off apart, at most $most") }
+    assert off <= most
+}
+
+test "parallel: sixty lamps light the yard as they do for a lens far away" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        yard(mut b, 0.9)
+        let c = gfx.parallel(math.Vec3.ZERO, slant(), 22.0)
+        let lit = shoot_from(mut f, mut b, c, dim(), lamps_of_yard())
+        let far = shoot_from(mut f, mut b, from_afar(c, 3000.0), dim(), lamps_of_yard())
+        let dark = shoot_from(mut f, mut b, c, dim(), [])
+        assert mean_off(lit, dark) > 20.0
+        check_squares("lamps", lit, far, 5.0)
+    }
+}
+test "parallel: shaped lamps, spots with shadows and decals are where a lens far away sees them" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        yard(mut b, 0.9)
+        let c = gfx.parallel(math.Vec3.new(1.0, 0.0, 0.0), slant(), 12.0)
+        let l = [gfx.Light { pos: math.Vec3.new(-2.0, 3.0, 2.0), range: 12.0, color: math.Vec3.splat(9.0), form: .Rect, size: math.Vec2.new(2.0, 1.0), shadow: false }, gfx.Light { pos: math.Vec3.new(3.0, 5.0, 4.0), range: 14.0, color: math.Vec3.splat(120.0), spot: true, dir: math.Vec3.new(-0.3, -1.0, -0.4).normalize_or_zero(), angle: 0.7 }]
+        let ink = f.decals.picture([paint([255, 0, 0, 255])], 0)
+        let _ = f.decals.add(gfx.Decal { picture: ink, at: math.Vec3.new(2.5, 0.0, 2.0), facing: math.Vec3.Y, size: math.Vec2.new(3.0, 3.0) })
+        let near = shoot_from(mut f, mut b, c, dim(), l)
+        assert f.decals.shown == 1
+        let far = shoot_from(mut f, mut b, from_afar(c, 3000.0), dim(), l)
+        check_squares("shapes, spots and decals", near, far, 5.0)
+        let red_ones: u32 = 0
+        for y in 0..SIDE { for x in 0..SIDE { if red(pixel(near, x, y)) { red_ones += 1 } } }
+        assert red_ones > 200
+    }
+}
+test "parallel: things cast the sun's shadow all over the picture" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        b.push(b.add_mesh(geo.box(math.Vec3.new(60.0, 0.2, 60.0)), geo.Material { albedo: math.Vec3.splat(0.5), rough: 1.0 }), placed_at(0.0, -0.1, 0.0))
+        let lid = b.add_mesh(geo.box(math.Vec3.new(2.0, 0.1, 2.0)), geo.Material {})
+        // Lids float 4 m up; the sun stands in the west at 45 degrees, so each darkens the floor 4 m further east.
+        let spots = [(-8.0f32, -8.0f32), (0.0f32, 0.0f32), (6.0f32, 7.0f32), (-9.0f32, 6.0f32)]
+        for s in spots { b.push(lid, placed_at(s.0 - 4.0, 4.0, s.1)) }
+        let sunny = gfx.Environment { sun_dir: math.Vec3.new(-0.7071, 0.7071, 0.0), sun_color: math.Vec3.splat(3.0), ..dim() }
+        for wide in [24.0f32, 60.0f32] {
+            let c = gfx.parallel(math.Vec3.ZERO, math.Vec3.Y, wide)
+            let px = shoot_from(mut f, mut b, c, sunny, [])
+            let m = c.lens(1.0).mul(c.view())
+            for s in spots {
+                let q = m.mul_vec4(math.Vec4.new(s.0, 0.0, s.1, 1.0))
+                let q2 = m.mul_vec4(math.Vec4.new(s.0, 0.0, s.1 + 2.6, 1.0))
+                let (dark, bright) = (pixel(px, ((q.x / q.w * 0.5 + 0.5) * SIDE.to_f32()).to_u32(), ((0.5 - q.y / q.w * 0.5) * SIDE.to_f32()).to_u32()), pixel(px, ((q2.x / q2.w * 0.5 + 0.5) * SIDE.to_f32()).to_u32(), ((0.5 - q2.y / q2.w * 0.5) * SIDE.to_f32()).to_u32()))
+                if dark.g * 3 > bright.g { rhi.Host.say("at ${s.0} ${s.1}, $wide m wide: ${dark.g} in the shadow, ${bright.g} beside it") }
+                assert dark.g * 3 < bright.g && bright.g > 80
+            }
+        }
+    }
+}
+/// How far the middle of two pictures is apart: there a lens looks straight down, too.
+fn middle_off(a: [u8], b: [u8]) -> f32 {
+    let sum: i32 = 0
+    for y in 32..64u32 { for x in 32..64u32 {
+        let (p, q) = (pixel(a, x, y), pixel(b, x, y))
+        sum += (p.r - q.r).abs() + (p.g - q.g).abs() + (p.b - q.b).abs()
+    } }
+    sum.to_f32() / 3072.0
+}
+/// A floor with low ridges on it, whose sides both cameras see, from straight above: as far from the lens as from the parallel camera, so all else has to be the same, too.
+fn from_above(name: str, post: gfx.Post, env: gfx.Environment, lamps: [gfx.Light], least: f32, most: f32) needs { rhi.Host } {
+    let f = plain()
+    let b = gfx.Batch.new(f)
+    b.push(b.add_mesh(geo.box(math.Vec3.new(40.0, 0.2, 40.0)), geo.Material { albedo: math.Vec3.splat(0.5), rough: 0.9 }), placed_at(0.0, -0.1, 0.0))
+    let step = b.add_mesh(geo.box(math.Vec3.new(0.6, 0.6, 1.2)), geo.Material { albedo: math.Vec3.splat(0.6), rough: 0.9 })
+    for i in 0..9u32 { b.push(step, placed_at((i % 3).to_f32() * 2.4 - 2.4, 0.0, (i / 3).to_f32() * 2.4 - 2.4).mul(math.Mat4.from_rotation_z(0.7853982))) }
+    let c = gfx.parallel(math.Vec3.ZERO, math.Vec3.Y, 8.0)
+    let same = as_lens(c)
+    let plainly = gfx.Environment { contact: 0.0, mirror: 0.0, fog_density: 0.0, ..env }
+    let bare = shoot_from(mut f, mut b, c, plainly, lamps)
+    let bare_lens = shoot_from(mut f, mut b, same, plainly, lamps)
+    f.post = post
+    let ours = shoot_from(mut f, mut b, c, env, lamps)
+    let lens = shoot_from(mut f, mut b, same, env, lamps)
+    let (does, should) = (middle_off(ours, bare), middle_off(lens, bare_lens))
+    if does < least || (does / should - 1.0).abs() > 0.2 { rhi.Host.say("$name: $does by it, $should for a lens") }
+    assert does >= least && (does / should - 1.0).abs() <= 0.2
+    check_near(name, ours, lens, most)
+}
+test "parallel: occlusion, fog, contact shadows and the lens do what they do for a lens" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let post = plain().post
+        let bright = gfx.Environment { zenith: math.Vec3.splat(0.6), horizon: math.Vec3.splat(0.6), ground: math.Vec3.splat(0.3), ..dim() }
+        from_above("occlusion", gfx.Post { ao: 1.0, ao_radius: 0.8, ..post }, bright, [], 0.4, 1.0)
+        // One colour all over the sky: straight down is where fog turns from the horizon's to the zenith's, and only the lens looks past it.
+        from_above("fog", post, gfx.Environment { fog_density: 0.05, zenith: math.Vec3.new(0.9, 0.2, 0.2), horizon: math.Vec3.new(0.9, 0.2, 0.2), ..bright }, [], 5.0, 5.0)
+        from_above("contact", post, gfx.Environment { sun_dir: math.Vec3.new(0.8, 0.5, 0.0).normalize_or_zero(), sun_color: math.Vec3.splat(4.0), contact: 0.5, ..bright }, [], 0.1, 2.0)
+        from_above("lens", gfx.Post { lens: 60.0, focus: 3.0, ..post }, bright, [], 0.3, 1.6)
+        from_above("aperture", gfx.Post { aperture: 0.2, focus: 3.0, ..post }, bright, [], 0.2, 1.6)
+    }
+}
+test "parallel: the sky is that of a lens, and stands still while the camera slides" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let env = gfx.Environment { fog_density: 0.0 }
+        let c = gfx.parallel(math.Vec3.ZERO, math.Vec3.new(0.0, 0.0, 1.0), 10.0)
+        let sky = shoot_from(mut f, mut b, c, env, [])
+        check_near("sky", sky, shoot_from(mut f, mut b, as_lens(c), env, []), 0.1)
+        check_near("sky after a slide", sky, shoot_from(mut f, mut b, gfx.parallel(math.Vec3.new(30.0, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 1.0), 10.0), env, []), 0.1)
+        assert pixel(sky, 48, 4).b > pixel(sky, 48, 40).r || pixel(sky, 48, 4) != pixel(sky, 48, 40)
+    }
+}
+test "parallel: temporal smoothing keeps still pictures sharp and follows a slide" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let ends: Vec<Vec<u8>> = []
+        for (taa, moving) in [(false, false), (true, false), (true, true)] {
+            let f = plain()
+            f.post.taa = taa
+            let b = gfx.Batch.new(f)
+            yard(mut b, 0.9)
+            b.upload()
+            for i in 0..24u32 { draw_once(mut f, mut b, i.to_f64() * 0.016, gfx.parallel(math.Vec3.new((if moving { i } else { 23 }).to_f32() * 0.12, 0.0, 0.0), slant(), 14.0), dim(), lamps_of_yard()) }
+            assert rhi.take_error() == ""
+            ends.push(rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true))
+        }
+        check_near("taa at rest", ends[1], ends[0], 2.5)
+        check_near("taa in a slide", ends[2], ends[1], 3.0)
+    }
+}
+test "parallel: a snapped slide draws the same pixels, moved by whole ones" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        yard(mut b, 0.9)
+        let first = shoot_from(mut f, mut b, along(0.0).snapped(SIDE), dim(), lamps_of_yard())
+        // Along the picture's right side, by 5.3 pixels.
+        let go = 5.3 * 14.0 / SIDE.to_f32() / 1.41421
+        let loose = shoot_from(mut f, mut b, along(go), dim(), lamps_of_yard())
+        let snapped = shoot_from(mut f, mut b, along(go).snapped(SIDE), dim(), lamps_of_yard())
+        let (whole, part) = (slid(first, snapped, 5), slid(first, loose, 5))
+        if whole > 25 { rhi.Host.say("snapped $whole, loose $part") }
+        assert whole <= 25 && part > 1000
+    }
+}
+fn along(x: f32) -> gfx.Camera { gfx.parallel(math.Vec3.new(x, 0.0, -x), slant(), 14.0) }
+/// Pixels that are not the same after a move by `by`, but for those at the border, which are smoothed with what is outside. One step more or less is the dither against bands.
+fn slid(a: [u8], b: [u8], by: u32) -> u32 {
+    let n: u32 = 0
+    for y in 2..SIDE - 2 { for x in 2..SIDE - by - 2 { if (pixel(b, x, y).g - pixel(a, x + by, y).g).abs() > 2 { n += 1 } } }
+    n
+}
+test "parallel: labels tell metres, and what lies behind the eye is seen" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let wall = b.add_mesh(geo.box(math.Vec3.new(2.0, 2.0, 0.5)), geo.Material {})
+        b.push(wall, placed_at(-1.5, 0.0, 0.0))
+        // Behind the eye, which stands about 5 m before the target.
+        b.push(wall, placed_at(1.5, 0.0, 20.0))
+        let c = gfx.parallel(math.Vec3.ZERO, math.Vec3.Z, 5.0)
+        assert c.reach() < 10.0
+        let s = labelled(mut f, mut b, c, SIDE, SIDE, 0.0)
+        let row = (SIDE / 2 * SIDE).to_u64()
+        let (left, right) = ((SIDE / 5).to_u64(), (SIDE - SIDE / 5).to_u64())
+        assert (s.depth[row + left] - (c.reach() - 0.25)).abs() < 0.01 && (s.depth[row + right] - (c.reach() - 20.25)).abs() < 0.01
+        assert s.ids[row + left] != s.ids[row + right] && s.ids[row + left] > 255 && s.ids[row + right] > 255
+        // Between the two there is sky.
+        assert s.ids[row + (SIDE / 2).to_u64()] == 0 && (s.camera.wide - 5.0).abs() < 0.001
+    }
+}
+/// How many pixels a look has drawn a line over.
+fn lines_in(a: [u8], b: [u8]) -> i32 {
+    let n: i32 = 0
+    for y in 0..SIDE { for x in 0..SIDE { if pixel(b, x, y).g - pixel(a, x, y).g > 40 { n += 1 } } }
+    n
+}
+test "parallel: a drawn look has its lines and its light where a lens at the same distance has them" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        // Near by: no line is wider than 2 cm.
+        let chalk = geo.Material { albedo: math.Vec3.splat(0.8), rough: 0.9 }
+        b.push(b.add_mesh(geo.box(math.Vec3.new(8.0, 0.2, 8.0)), chalk), placed_at(0.0, -0.1, 0.0))
+        let post = b.add_mesh(geo.box(math.Vec3.new(0.4, 0.4, 0.4)), chalk)
+        for x in 0..2u32 { for z in 0..2u32 { b.push(post, placed_at(x.to_f32() - 0.5, 0.2, z.to_f32() - 0.5)) } }
+        let sunny = gfx.Environment { fog_density: 0.0 }
+        // From straight above a lens shows the floor as a parallel camera does, but for the sides of the posts.
+        let c = gfx.parallel(math.Vec3.ZERO, math.Vec3.new(0.0, 1.0, 0.001), 2.4)
+        let counts: Vec<i32> = []
+        for from in [c, as_lens(c)] {
+            f.wear(.Some(gfx.Ink { name: "plain", set: look_set("steps=1 cool=#ffffff") }))
+            let bare = shoot_from(mut f, mut b, from, sunny, [])
+            f.wear(.Some(gfx.Ink { name: "lined", set: look_set("steps=1 cool=#ffffff line=12") }))
+            counts.push(lines_in(shoot_from(mut f, mut b, from, sunny, []), bare))
+        }
+        rhi.Host.say("pixels of lines: ${counts[0]}, through a lens ${counts[1]}")
+        assert counts[0] > 100 && (counts[0] - counts[1]).abs() * 10 < counts[1] * 4
+        // From the corner a floor is no border, however slanted, and every post has one all round.
+        let s = gfx.parallel(math.Vec3.ZERO, slant(), 2.4)
+        let drawn = shoot_from(mut f, mut b, s, sunny, [])
+        f.wear(.Some(gfx.Ink { name: "plain", set: look_set("steps=1 cool=#ffffff") }))
+        let lined = lines_in(drawn, shoot_from(mut f, mut b, s, sunny, []))
+        rhi.Host.say("from the corner: $lined")
+        assert lined > 100 && lined < (SIDE * SIDE / 3).to_i32()
+        f.wear(.None)
+    }
+}
+test "parallel: land that ends far off goes over into the sky in fog of two colours" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        // It ends 300 m behind the target, which is 45 m up in a picture that shows 60 up and down: far above the horizon of a lens.
+        b.push(b.add_mesh(geo.box(math.Vec3.new(900.0, 1.0, 600.0)), geo.Material { rough: 1.0, albedo: math.Vec3.splat(0.01) }), placed_at(0.0, -0.5, 0.0))
+        let px = shoot_from(mut f, mut b, gfx.parallel(math.Vec3.ZERO, math.Vec3.new(0.0, 0.15, 1.0), 120.0), gfx.Environment { fog_density: 0.05, ..foggy(true) }, [])
+        for y in 2..SIDE / 2 {
+            let (p, q) = (pixel(px, 20, y), pixel(px, 20, y + 1))
+            assert (p.r - q.r).abs() < 6 && (p.g - q.g).abs() < 6 && (p.b - q.b).abs() < 6
+        }
+        let far = pixel(px, 20, 2)
+        assert far.b > far.r + 60
+    }
+}
+test "parallel: figures of points face the camera alike, wherever they stand" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let k = kit.Kit.open(kit.KitDesc { title: "standees", sky: false })
+        k.menu = .Play
+        let front = sprite.Art.new(16, 32)
+        front.rect(0, 0, 16, 32, ui.rgb(0xff2020))
+        let kin = k.standee("idle", [front], 1.0, 0)
+        let seen: Vec<u32> = []
+        for x in [-2.6f32, 0.0, 2.6] {
+            for _ in 0..3 {
+                k.batch.clear()
+                k.ui.begin(k.app.input, ui.Pad.new(), SIDE, SIDE, 0.0)
+                k.view = seq.View { wide: 7.0, ..seq.View.look(math.Vec3.new(0.0, 1.2, -5.0), math.Vec3.new(0.0, 0.8, 0.0), 0.7) }
+                k.stand(kin, kin.pose("idle", 0.0), standee.Standee { at: math.Vec3.new(x, 0.0, 0.0) })
+                k.show()
+            }
+            seen.push(count(rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true), { r, g, b => r > b + 40 && r > g + 40 }))
+        }
+        assert rhi.take_error() == ""
+        rhi.Host.say("points of red: ${seen[0]}, ${seen[1]}, ${seen[2]}")
+        assert seen[1] > 200
+        // A pixel more or less along each side.
+        for n in seen { assert (n.to_i32() - seen[1].to_i32()).abs() * 12 < seen[1].to_i32() }
+    }
+}

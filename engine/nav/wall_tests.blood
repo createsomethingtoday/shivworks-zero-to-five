@@ -1,0 +1,63 @@
+namespace nav
+
+/// The outline of a hook of floor, one corner at every voxel's edge, with the inside on the left: a passage 4 voxels wide that goes 40 along
+/// x and turns back along itself, round a wall 6 voxels thick. `beyond` says what lies across.
+priv fn hook(beyond: |i32, i32| -> u16) -> Vec<Corner> {
+    let turns: Vec<(i32, i32)> = [(0, 0), (0, 4), (36, 4), (36, 10), (0, 10), (0, 14), (40, 14), (40, 0)]
+    let out: Vec<Corner> = []
+    for k in 0..turns.len() {
+        let (a, b) = (turns[k], turns[(k + 1) % turns.len()])
+        let n = std.num.max((b.0 - a.0).abs(), (b.1 - a.1).abs())
+        for s in 0..n {
+            let (x, z) = (a.0 + (b.0 - a.0) / n * s, a.1 + (b.1 - a.1) / n * s)
+            out.push(Corner { x, z, y: 0.0, beyond: beyond(x, z) })
+        }
+    }
+    out
+}
+test "an outline is straightened to the same corners wherever it begins" {
+    // Walls all round, where no corner is kept from the start, and a neighbour along one stretch.
+    for open in [false, true] {
+        let c = hook() { x, z => if open && z == 14 && x >= 10 && x < 20 { 7 } else { NONE16 } }
+        let n = c.len()
+        let want = if open { 10u64 } else { 8 }
+        for start in 0..n {
+            let turned: Vec<Corner> = [c[(i + start) % n] for i in 0..n]
+            let out = straighten(turned, 0.5)
+            assert out.len() == want
+            // Every corner of the hook is still there.
+            for (x, z) in [(0i32, 0i32), (0, 4), (36, 4), (36, 10), (0, 10), (0, 14), (40, 14), (40, 0)] {
+                let found = false
+                for e in out { if e.x == x && e.z == z { found = true } }
+                assert found
+            }
+        }
+    }
+    assert straighten([], 1.1).len() == 0
+}
+test "no polygon runs through a wall" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..12u64 {
+            let w = World.new()
+            let _ = w.add(geo.box(math.Vec3.new(30.0, 1.0, 30.0)), math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)))
+            let walls: Vec<(math.Vec3, f32, f32)> = []
+            for i in 0..14u64 {
+                let k = seed * 100 + i
+                let (at, yaw, half) = (math.Vec3.new(noise(1, k) * 26.0 - 13.0, 1.0, noise(2, k) * 26.0 - 13.0), noise(3, k) * 3.14, 1.0 + noise(4, k) * 5.0)
+                walls.push((at, yaw, half))
+                let _ = w.place(w.mesh(geo.box(math.Vec3.new(half * 2.0, 2.4, 0.5))), math.Mat4.from_translation(at).mul(math.Mat4.from_rotation_y(yaw)), BLOCKED, true)
+            }
+            let m = Mesh.bake(w, Bake {})
+            for t in m.tiles { for p in t.poly { for k in 0..p.n.to_u64() {
+                let (a, b) = (t.vert[p.v[k].to_u64()], t.vert[p.v[(k + 1) % p.n.to_u64()].to_u64()])
+                for e in 0..20u32 {
+                    let q = a.mix(b, e.to_f32() / 20.0)
+                    for (at, yaw, half) in walls {
+                        let (dx, dz) = (q.x - at.x, q.z - at.z)
+                        assert (dx * yaw.cos() - dz * yaw.sin()).abs() > half || (dx * yaw.sin() + dz * yaw.cos()).abs() > 0.25
+                    }
+                }
+            } } }
+        }
+    }
+}

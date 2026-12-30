@@ -1,0 +1,535 @@
+/// The plan, before any piece: the shape of the land, the way from the landing to the top, squares, ways off it, a landmark, bridges over it all; then houses of one
+/// to three columns with their doors to the ways, gardens, and houses over the ways. Only then `dress` and the solver choose tiles.
+namespace pieces
+
+struct Making {
+    t: Town
+    hill: Vec<f32>
+    seed: seed.Seed
+    chosen: Vec<i32>
+    /// The highest storey a way may have.
+    most: u32
+    /// Whether the set has bridges.
+    over: bool = false
+    /// A column of each square.
+    squares: Vec<u64> = []
+}
+fn Making.wants(m: Making, cond: i32) -> bool { cond < 0 || m.chosen.contains(cond) }
+/// The last line of the plan for something that the choice allows, or its defaults.
+fn Making.order(m: Making, s: Set, verb: str) -> Option<Order> {
+    let last: Option<Order> = .None
+    for o in s.plan { if o.verb == verb && m.wants(o.cond) { last = .Some(o.clone()) } }
+    last
+}
+fn Span.pick(p: Span, s: seed.Seed) -> u32 { p.lo + (s.n % (p.hi - p.lo + 1).to_u64()).to_u32() }
+
+/// Builds a town from a set that its `check` calls sound. The same seed gives the same bits everywhere. What the plan wished for and could not be had
+/// stands in `left_out`; `ok` is false when something is not true that must be.
+pub fn Set.build(s: Set, from: seed.Seed) -> Town {
+    let best: Option<Town> = .None
+    for i in 0..12u32 {
+        let t = s.attempt(from.of("try", i.to_u64()), from)
+        t.tries = i + 1
+        if t.ok { return t }
+        if best is .None { best = .Some(t) }
+    }
+    best ?? Town { grid: Grid.square(1, 1, s.cell), columns: [Column {}] }
+}
+fn Set.attempt(s: Set, now: seed.Seed, root: seed.Seed) -> Town {
+    // The large choices come from the seed itself, so that another try is the same kind of town.
+    let (chosen, picked, out): (Vec<i32>, Vec<str>, Mask) = ([], [], Mask {})
+    let first: u64 = 0
+    for p in s.picks {
+        let dice = root.of("pick", 0).of(p.name, 0).dice()
+        let i = dice.pick(p.weights)
+        for k in 0..p.words.len() { if k != i { out = out.join(s.rules.cond[first + k]) } }
+        chosen.push((first + i).to_i32())
+        picked.push(p.words[i].clone())
+        first += p.words.len()
+    }
+    let m = Making { t: Town { set: s.name.clone(), seed: now, grid: Grid { points: [], quads: [] }, levels: s.levels.to_u64(), picked, out }, hill: [], seed: now, chosen, most: s.levels - 3 }
+    let o = m.order(s, "grid") ?? Order { word: "loose", count: Span { lo: 4, hi: 4 } }
+    m.t.grid = if o.word == "square" { Grid.square(o.size.lo, o.size.hi, s.cell) } else { Grid.loose(std.num.clamp(o.count.pick(now.of("rings", 0)), 1, 9), s.cell, now.of("grid", 0)) }
+    let n = m.t.grid.quads.len()
+    m.t.columns = Vec.filled(n, Column {})
+    m.land(s)
+    m.ways(s)
+    m.houses(s)
+    m.finish(s)
+    m.t
+}
+/// How many storeys the land should have at each place, below 0.5 for the sea.
+fn Making.land(mut m: Making, s: Set) {
+    let o = m.order(s, "land") ?? Order { word: "hill" }
+    let (g, d) = (m.t.grid.clone(), m.seed.of("land", 0).dice())
+    let high = std.num.min(o.high.pick(m.seed.of("high", 0)), m.most).to_f32() + 0.35
+    let (ax, ay, turn) = (d.span(-0.2, 0.2), d.span(-0.2, 0.2), d.span(-0.6, 0.6))
+    let lumps = m.seed.of("lumps", 0)
+    // What is far lies low: the landing is in front, towards +z.
+    let (co, si) = (turn.cos(), turn.sin())
+    m.hill = [{
+        let (px, py) = (g.middle[q].x / g.reach, g.middle[q].y / g.reach)
+        let (x, z) = ((px - ax) * co - (py - ay) * si, (px - ax) * si + (py - ay) * co)
+        let r = (x * x + z * z).sqrt()
+        let lump = roll(lumps, ((px + 2.0) * 2.5).to_u64(), ((py + 2.0) * 2.5).to_u64()) - 0.5
+        let h = match o.word {
+            // Long, with a crest from end to end.
+            "ridge" => high * (1.1 - z.abs() * 1.9 - x.abs() * 0.35)
+            // Two hills with a low neck between them.
+            "twins" => (high * (1.1 - 2.0 * ((x.abs() - 0.52) * (x.abs() - 0.52) + z * z).sqrt())).max(0.9 - z.abs() * 2.4 - (x.abs() - 0.5).max(0.0) * 4.0)
+            // A ring that is open in front: a harbour.
+            "crater" => if z > 0.0 && x.abs() < 0.24 || r < 0.32 { -2.0 } else { high * (1.1 - (r - 0.66).abs() * 2.0) * (0.8 - z * 0.4) }
+            // From the front up to the back, in terraces.
+            "slope" => high * (0.5 - z * 0.75) + (1.0 - r) * 0.8
+            "flat" => 1.3 - r
+            _ => high * (1.12 - r * 1.25)
+        } + lump * 1.2
+        if h < 0.25 { 0.0 } else { h.clamp(0.5, high) }
+    } for q in 0..g.quads.len()]
+}
+
+/// A step of a search for ways: along the level, by a stair up or down in the column between, or by a bridge over the column between.
+@derive(Copy) struct Step { cost: f32, q: u32, l: u32, from: i32, kind: u8, side: u8, over: u32 }
+const FLAT: u8 = 0
+const UP: u8 = 1
+const DOWN: u8 = 2
+const OVER: u8 = 3
+/// Finds the cheapest way from the ways there are (or one place) to a column at a level, and lays it. `high`: it seeks to run over the land and over other ways.
+fn Making.lead(mut m: Making, first: Option<u64>, goal: u64, level: u32, high: bool) -> bool {
+    let (g, n, levels) = (m.t.grid.clone(), m.t.columns.len(), m.t.levels)
+    let best: Vec<f32> = Vec.filled(n * levels, 1.0e9f32)
+    let steps: Vec<Step> = []
+    let heap: Vec<(f32, u32)> = []
+    let bridges = m.most > 0 && m.over
+    for q in 0..n {
+        let c = m.t.columns[q]
+        if if first is .Some(f) { f != q } else { !c.street() } { continue }
+        put(mut heap, (0.0, steps.len().to_u32()))
+        steps.push(Step { cost: 0.0, q: q.to_u32(), l: c.base.to_u32(), from: -1, kind: FLAT, side: 0, over: 0 })
+    }
+    let end: i32 = -1
+    while heap.len() > 0 {
+        let i = take(mut heap)
+        let s = steps[i.to_u64()]
+        let (q, l) = (s.q.to_u64(), s.l.to_u64())
+        if s.cost > best[l * n + q] { continue }
+        if q == goal && s.l == level && s.from >= 0 {
+            end = i.to_i32()
+            break
+        }
+        for k in 0..4u64 {
+            let (a, j) = g.next[q][k]
+            if a < 0 { continue }
+            let a = a.to_u64()
+            let (z, _) = g.next[a][(j.to_u64() + 2) % 4]
+            let fresh = m.free(steps, i, a, goal, l)
+            if fresh {
+                let c = s.cost + 1.0 + m.toll(a, s.l, high) + 0.3 * roll(m.seed, a, 3)
+                if c < best[l * n + a] {
+                    best[l * n + a] = c
+                    put(mut heap, (c, steps.len().to_u32()))
+                    steps.push(Step { cost: c, q: a.to_u32(), l: s.l, from: i.to_i32(), kind: FLAT, side: k.to_u8(), over: 0 })
+                }
+            }
+            if z < 0 || z.to_u64() == q { continue }
+            let z = z.to_u64()
+            let c = m.t.columns[a]
+            // Over another way, one storey up or more: the ground below it has to be a street without a house or a bridge.
+            if bridges && c.street() && c.cross == 0 && l > c.base.to_u64() && !m.on_path(steps, i, a) && m.free(steps, i, z, goal, l) {
+                let x = s.cost + (if high { 0.4f32 } else { 3.0 }) + m.toll(z, s.l, high)
+                if x < best[l * n + z] {
+                    best[l * n + z] = x
+                    put(mut heap, (x, steps.len().to_u32()))
+                    steps.push(Step { cost: x, q: z.to_u32(), l: s.l, from: i.to_i32(), kind: OVER, side: k.to_u8(), over: a.to_u32() })
+                }
+            }
+            // A stair in the next column, straight on to the one behind it.
+            if !fresh || a == goal { continue }
+            for up in [true, false] {
+                if up && l + 2 >= levels || !up && l == 0 { continue }
+                let to = if up { l + 1 } else { l - 1 }
+                if !m.free(steps, i, z, goal, to) { continue }
+                let c = s.cost + 2.2 + m.toll(z, to.to_u32(), high) + 0.3 * roll(m.seed, a, 4)
+                if c < best[to * n + z] {
+                    best[to * n + z] = c
+                    put(mut heap, (c, steps.len().to_u32()))
+                    steps.push(Step { cost: c, q: z.to_u32(), l: to.to_u32(), from: i.to_i32(), kind: if up { UP } else { DOWN }, side: k.to_u8(), over: a.to_u32() })
+                }
+            }
+        }
+    }
+    if end < 0 { return false }
+    let i = end
+    while i >= 0 {
+        let s = steps[i.to_u64()]
+        let q = s.q.to_u64()
+        m.t.columns[q].use_ = .Way
+        m.t.columns[q].base = s.l.to_u8()
+        if s.from >= 0 {
+            let f = steps[s.from.to_u64()]
+            let k = s.side.to_u64()
+            let (a, j) = g.next[f.q.to_u64()][k]
+            m.t.columns[f.q.to_u64()].open |= bit(k)
+            if s.kind == FLAT { m.t.columns[q].open |= bit(j.to_u64()) } else {
+                let far = (j.to_u64() + 2) % 4
+                m.t.columns[q].open |= bit(g.next[a.to_u64()][far].1.to_u64())
+                if s.kind == OVER {
+                    m.t.columns[a.to_u64()].cross = s.l.to_u8()
+                    m.t.columns[a.to_u64()].cross_open = bit(j.to_u64()) | bit(far)
+                } else {
+                    // The stair's own low side: towards where it came from when it climbs.
+                    m.t.columns[a.to_u64()] = Column { use_: .Stair, base: std.num.min(s.l, f.l).to_u8(), open: bit(if s.kind == UP { j.to_u64() } else { far }) }
+                }
+            }
+        }
+        i = s.from
+    }
+    true
+}
+/// Dear where much would have to be piled up or cut away; a high way likes to be above the land.
+fn Making.toll(m: Making, q: u64, l: u32, high: bool) -> f32 {
+    let d = l.to_f32() - m.hill[q]
+    if high { if d > 0.7 { 0.1 } else { 1.0 + d.abs() } } else { 0.9 * d.abs() + (if m.hill[q] < 0.5 { 1.5f32 } else { 0.0 }) }
+}
+fn Making.on_path(m: Making, steps: [Step], from: u32, q: u64) -> bool {
+    let i = from.to_i32()
+    while i >= 0 {
+        let s = steps[i.to_u64()]
+        if s.q.to_u64() == q || s.kind != FLAT && s.over.to_u64() == q { return true }
+        i = s.from
+    }
+    false
+}
+/// Whether a way may take a column: nobody uses it, or it is the goal and a street at this level, and the way has not been there.
+fn Making.free(m: Making, steps: [Step], from: u32, q: u64, goal: u64, l: u64) -> bool {
+    let c = m.t.columns[q]
+    (c.use_ == Use.None || q == goal && c.street() && c.base.to_u64() == l) && !m.on_path(steps, from, q)
+}
+fn before(a: (f32, u32), b: (f32, u32)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+fn put(mut h: Vec<(f32, u32)>, x: (f32, u32)) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 && before(h[i], h[(i - 1) / 2]) {
+        h.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+fn take(mut h: Vec<(f32, u32)>) -> u32 {
+    let last = h.len() - 1
+    h.swap(0, last)
+    let top = h[last].1
+    h.truncate(last)
+    let i: u64 = 0
+    while i * 2 + 1 < h.len() {
+        let c = i * 2 + 1
+        if c + 1 < h.len() && before(h[c + 1], h[c]) { c += 1 }
+        if !before(h[c], h[i]) { break }
+        h.swap(i, c)
+        i = c
+    }
+    top
+}
+fn Making.rim(m: Making, q: u64) -> bool { let x = m.t.grid.next[q]; x[0].0 < 0 || x[1].0 < 0 || x[2].0 < 0 || x[3].0 < 0 }
+fn Making.apart(m: Making, a: u64, b: u64) -> f32 { m.t.grid.middle[a].sub(m.t.grid.middle[b]).length() / m.t.grid.reach }
+
+fn Making.ways(mut m: Making, s: Set) {
+    let n = m.t.columns.len()
+    m.over = s.has(BRIDGE)
+    // The landing is the shore in front; the top is the highest place.
+    let (start, goal, front, peak) = (0u64, 0u64, -1.0e9f32, -1.0f32)
+    for q in 0..n {
+        let p = m.t.grid.middle[q]
+        let f = (p.y + p.x * 0.2) / m.t.grid.reach - (if m.hill[q] < 0.5 { 2.0f32 } else { 0.0 })
+        if f > front {
+            front = f
+            start = q
+        }
+        let h = m.hill[q] + roll(m.seed, q, 7) * 0.05
+        if !m.rim(q) && h > peak {
+            peak = h
+            goal = q
+        }
+    }
+    if goal == start { goal = (start + n / 2) % n }
+    m.t.start = start.to_u32()
+    m.t.goal = goal.to_u32()
+    let top = std.num.min(m.hill[goal].round().to_u32(), m.most)
+    if !m.lead(.Some(start), goal, top, false) {
+        m.t.why = "no way from the landing to the top"
+        m.t.columns[start].use_ = .Way
+    }
+    // Squares and ways off, in the order of the text.
+    let k: u64 = 0
+    for o in s.plan {
+        k += 1
+        if !m.wants(o.cond) { continue }
+        let own = m.seed.of(o.verb, k)
+        let want = o.count.pick(own)
+        match o.verb {
+            "square" => {
+                let got: u32 = 0
+                for i in 0..want.to_u64() { for turn in 0..8u64 { if m.square(o, own.of("one", i * 8 + turn)) {
+                    got += 1
+                    break
+                } } }
+                m.miss(want, got, "square", o.line)
+            }
+            "branch" => {
+                let got: u32 = 0
+                for i in 0..n * 2 {
+                    if got == want { break }
+                    let q = own.at(i.to_i64(), 0).n % n
+                    if m.t.columns[q].use_ != Use.None || m.hill[q] < 0.5 { continue }
+                    let near = false
+                    for j in 0..n { if m.t.columns[j].use_ == Use.Way && m.apart(j, q) < 0.2 { near = true } }
+                    if !near && m.lead(.None, q, std.num.min(m.hill[q].round().to_u32(), m.most), false) { got += 1 }
+                }
+                m.miss(want, got, "branch", o.line)
+            }
+            "high" => {
+                let got: u32 = 0
+                for i in 0..80u64 {
+                    // From one street above the ground to another, both far enough apart to be worth it.
+                    let streets: Vec<u64> = [q for q in 0..n if m.t.columns[q].street() && m.t.columns[q].base > 0]
+                    if got == want || streets.len() < 2 { break }
+                    let (a, b) = (streets[own.at(i.to_i64(), 1).n % streets.len()], streets[own.at(i.to_i64(), 2).n % streets.len()])
+                    let y = m.t.columns[b]
+                    if a == b || m.apart(a, b) < 0.35 { continue }
+                    if m.lead(.Some(a), b, y.base.to_u32(), true) { got += 1 }
+                }
+                m.miss(want, got, "high way", o.line)
+            }
+            "landmark" => if s.has(LANDMARK) && want > 0 { if !m.monument(s, o, own) { m.miss(1, 0, "landmark", o.line) } }
+            _ => {}
+        }
+    }
+    // Streets of one height that lie side by side run together now and then.
+    for q in 0..n { if m.t.columns[q].use_ == Use.Way { for k in 0..4u64 {
+        let (a, _) = m.t.grid.next[q][k]
+        if a > q.to_i32() && roll(m.seed, q, a.to_u64()) < 0.5 { m.link(q, k) }
+    } } }
+    // A lane straight over low ground is a bridge, where no stair ends at it.
+    if m.over { for q in 0..n {
+        let c = m.t.columns[q]
+        if c.use_ != Use.Way || c.base == 0 || !straight(c.open) || c.cross > 0 || m.hill[q] > c.base.to_f32() - 0.9 || q == goal { continue }
+        let stair = false
+        for k in 0..4u64 { let a = m.t.grid.next[q][k].0; if a >= 0 && m.t.columns[a.to_u64()].use_ == Use.Stair { stair = true } }
+        if !stair { m.t.columns[q].floats = true }
+    } }
+    for q in 0..n { let c = m.t.columns[q]; if c.centre && c.open != 15 { m.t.columns[q].centre = false } }
+}
+fn Making.miss(mut m: Making, want: u32, got: u32, what: str, line: u32) { if got < want { m.t.left_out.push("line $line: only $got of $want ${what}${if want > 1 { if what == "branch" { "es" } else { "s" } } else { "" }} found room") } }
+/// Opens two neighbouring streets of one height to each other.
+fn Making.link(mut m: Making, q: u64, k: u64) {
+    let (a, j) = m.t.grid.next[q][k]
+    if a < 0 { return }
+    let (c, o) = (m.t.columns[q], m.t.columns[a.to_u64()])
+    if c.use_ != Use.Way || o.use_ != Use.Way || c.base != o.base { return }
+    m.t.columns[q].open |= bit(k)
+    m.t.columns[a.to_u64()].open |= bit(j.to_u64())
+}
+fn Making.square(mut m: Making, o: Order, own: seed.Seed) -> bool {
+    let n = m.t.columns.len()
+    let from: Option<u64> = .None
+    if o.at == "top" { from = .Some(m.t.goal.to_u64()) } else if o.at == "start" { from = .Some(m.t.start.to_u64()) } else { for i in 0..80i64 {
+        let q = own.at(i, 0).n % n
+        let c = m.t.columns[q]
+        let ends = c.open == 1 || c.open == 2 || c.open == 4 || c.open == 8
+        if !c.street() || c.cross > 0 || o.at == "end" && !ends || m.apart(q, m.t.goal.to_u64()) < 0.3 || m.apart(q, m.t.start.to_u64()) < 0.3 { continue }
+        from = .Some(q)
+        break
+    } }
+    let .Some(q) = from else { return false }
+    let level = m.t.columns[q].base
+    let (all, want): (Vec<u64>, u64) = ([q], o.size.pick(own.of("size", 0)).to_u64())
+    let i: u64 = 0
+    // Round about, nearest first, where the land is about level.
+    while i < all.len() && all.len() < want {
+        for k in 0..4u64 {
+            let a = m.t.grid.next[all[i]][k].0
+            if a < 0 || all.len() >= want { continue }
+            let a = a.to_u64()
+            let c = m.t.columns[a]
+            if all.contains(a) || c.cross > 0 || !(c.use_ == Use.None && (m.hill[a] - level.to_f32()).abs() < 1.9 && (m.hill[a] >= 0.5 || o.at == "start") || c.street() && c.base == level) { continue }
+            all.push(a)
+        }
+        i += 1
+    }
+    if all.len() < std.num.min(o.size.lo.to_u64(), 5) { return false }
+    for a in all { if m.t.columns[a].use_ == Use.None { m.t.columns[a] = Column { use_: .Way, base: level } } }
+    for a in all { for k in 0..4u64 { let b = m.t.grid.next[a][k].0; if b >= 0 && all.contains(b.to_u64()) { m.link(a, k) } } }
+    let centre = false
+    for a in all { if !centre && m.t.columns[a].open == 15 && a != m.t.goal.to_u64() && a != m.t.start.to_u64() {
+        m.t.columns[a].centre = true
+        centre = true
+    } }
+    m.squares.push(q)
+    true
+}
+/// The landmark stands beside a square, the top or the landing, on the highest ground there, with its door to it.
+fn Making.monument(mut m: Making, s: Set, o: Order, own: seed.Seed) -> bool {
+    let low = m.t.levels
+    for t in s.of_role(LANDMARK).but(m.t.out).list() { low = std.num.min(low, s.pieces[s.tiles[t.to_u64()].piece.to_u64()].sides.len()) }
+    let near: Vec<u64> = if o.at == "start" { [m.t.start.to_u64()] } else if o.at == "square" && m.squares.len() > 0 { m.squares.clone() } else { [m.t.goal.to_u64()] }
+    let (best, high): (Option<(u64, u64)>, f32) = (.None, -1.0e9)
+    for q in 0..m.t.columns.len() {
+        if m.t.columns[q].use_ != Use.None { continue }
+        for k in 0..4u64 {
+            let a = m.t.grid.next[q][k].0
+            if a < 0 { continue }
+            let c = m.t.columns[a.to_u64()]
+            if !c.street() || c.base.to_u64() + low > m.t.levels { continue }
+            let far: f32 = 9.0
+            for x in near { far = far.min(m.apart(x, q)) }
+            let v = m.hill[q] * 0.15 - far * 3.0 + roll(own, q, k) * 0.2
+            if v > high {
+                high = v
+                best = .Some((q, k))
+            }
+        }
+    }
+    let .Some((q, k)) = best else { return false }
+    m.t.columns[q] = Column { use_: .Landmark, base: m.t.columns[m.t.grid.next[q][k].0.to_u64()].base, open: bit(k) }
+    m.t.landmark = q.to_i32()
+    true
+}
+
+fn Making.houses(mut m: Making, s: Set) {
+    let n = m.t.columns.len()
+    // Quarters: each column belongs to the nearest of a few places, and each quarter has a kin of its own.
+    let count = std.num.clamp(if m.order(s, "quarters") is .Some(o) { o.count.pick(m.seed.of("quarters", 0)) } else { 1 }, 1, 8).to_u64()
+    let mids: Vec<u64> = [m.seed.of("quarter", i).n % n for i in 0..count]
+    let kins: Vec<u8> = [if s.kins.len() > 1 { (1 + (m.seed.of("first kin", 0).n + i) % (s.kins.len() - 1)).to_u8() } else { 0 } for i in 0..count]
+    for q in 0..n {
+        let (at, far): (u64, f32) = (0, 9.0)
+        for i in 0..count { let d = m.apart(q, mids[i]); if d < far { far = d; at = i } }
+        m.t.columns[q].quarter = at.to_u8()
+    }
+    let order: Vec<u32> = [q.to_u32() for q in 0..n]
+    let dice = m.seed.of("houses", 0).dice()
+    dice.shuffle(mut order)
+    let wish = m.order(s, "houses") ?? Order { share: 0.0 }
+    let gardens = if s.has(GARDEN) { (m.order(s, "gardens") ?? Order { share: 0.0 }).share } else { 0.0f32 }
+    if !s.has(HOUSE) { wish.share = 0.0 }
+    let lot: u16 = 0
+    // First what stands beside a way, then what lies behind.
+    for front in [true, false] { for q0 in order {
+        let q = q0.to_u64()
+        if m.t.columns[q].use_ != Use.None { continue }
+        let (side, level) = (-1i32, 0u8)
+        for k in 0..4u64 {
+            let a = m.t.grid.next[q][k].0
+            if a >= 0 && m.t.columns[a.to_u64()].street() && (side < 0 || dice.chance(0.5)) {
+                side = k.to_i32()
+                level = m.t.columns[a.to_u64()].base
+            }
+        }
+        if front && side < 0 { continue }
+        let d = dice.unit()
+        if m.hill[q] < 0.5 && (d > 0.3 || side < 0) { continue }
+        let own = m.t.columns[q]
+        if d < wish.share * (if front { 1.0f32 } else { 0.8 }) {
+            let base = if side >= 0 { level } else { std.num.min(m.hill[q].round().to_u32(), m.most).to_u8() }
+            let most = std.num.max(m.t.levels.to_i32() - 1 - base.to_i32(), 1).to_u32()
+            let c = Column { use_: .House, base, tall: std.num.min(wish.tall.lo + (dice.unit() * dice.unit() * (wish.tall.hi - wish.tall.lo + 1).to_f32()).to_u32(), most).to_u8(), lot, quarter: own.quarter, kin: if dice.chance(0.85) || s.kins.len() < 2 { kins[own.quarter.to_u64()] } else { 1 + dice.below((s.kins.len() - 1).to_u32()).to_u8() } }
+            lot += 1
+            m.t.columns[q] = c
+            // The house grows into free neighbours, straight on where it can.
+            let (at, way, left) = (q, if side >= 0 { (side.to_u64() + 1) % 4 } else { dice.below(4).to_u64() }, dice.between(wish.lot.lo.to_i32(), wish.lot.hi.to_i32()) - 1)
+            let turns: u32 = 0
+            while left > 0 && turns < 4 {
+                let (a, j) = m.t.grid.next[at][way]
+                if a >= 0 && m.t.columns[a.to_u64()].use_ == Use.None && m.hill[a.to_u64()] >= 0.5 && (m.hill[a.to_u64()] - base.to_f32()).abs() < 1.7 {
+                    m.t.columns[a.to_u64()] = c
+                    at = a.to_u64()
+                    way = (j.to_u64() + 2) % 4
+                    left -= 1
+                } else {
+                    turns += 1
+                    way = (way + (if turns == 1 { 2 } else { 1 })) % 4
+                }
+            }
+        } else if side >= 0 && dice.chance(gardens) { m.t.columns[q] = Column { use_: .Garden, base: level, open: bit(side.to_u64()), quarter: own.quarter } } else if s.has(WILD) && m.hill[q] >= 0.5 { m.t.columns[q] = Column { use_: .Wild, base: std.num.min(std.num.max(m.hill[q].round().to_u32(), 1) - 1, m.most).to_u8(), quarter: own.quarter } }
+    } }
+    // Houses that reach over a way: from the house beside it, with the same roof.
+    let o = m.order(s, "passages") ?? Order { share: 0.0 }
+    if !s.has(PASSAGE) { return }
+    for q in 0..n {
+        let c = m.t.columns[q]
+        if !c.street() || c.cross > 0 || c.centre || !straight(m.lanes_only(q)) || q == m.t.start.to_u64() || q == m.t.goal.to_u64() || !dice.chance(o.share) { continue }
+        for k in 0..4u64 {
+            let a = m.t.grid.next[q][k].0
+            if a < 0 { continue }
+            let h = m.t.columns[a.to_u64()]
+            if h.use_ != Use.House || h.top() < c.base + 2 || h.top() > c.base + 4 { continue }
+            m.t.columns[q] = Column { tall: h.top() - c.base - 1, lot: h.lot, kin: h.kin, quarter: h.quarter, ..c }
+            break
+        }
+    }
+}
+/// The open sides of a street that are not doors: a garden or a landmark there keeps a house from reaching over it.
+fn Making.lanes_only(m: Making, q: u64) -> u8 {
+    let c = m.t.columns[q]
+    for k in 0..4u64 {
+        let (a, j) = m.t.grid.next[q][k]
+        if a < 0 { continue }
+        let o = m.t.columns[a.to_u64()]
+        if (o.use_ == Use.Garden || o.use_ == Use.Landmark) && o.base == c.base && o.open == bit(j.to_u64()) { return 0 }
+    }
+    c.open
+}
+/// Chooses the tiles. Where they do not go together, what stands there is taken away again, houses and gardens before ways.
+fn Making.finish(mut m: Making, s: Set) {
+    let n = m.t.columns.len()
+    let all: Vec<u32> = [q.to_u32() for q in 0..n]
+    let gone: u32 = 0
+    while gone < 40 {
+        match m.t.dressed(s, all) {
+            .Ok(cells) => {
+                m.t.cells = cells
+                break
+            }
+            .Err(x) => {
+                gone += 1
+                let q = x.cell.to_u64() % n
+                let list: Vec<u64> = [q]
+                for k in 0..4u64 { let a = m.t.grid.next[q][k].0; if a >= 0 { list.push(a.to_u64()) } }
+                let did = false
+                for a in list {
+                    let c = m.t.columns[a]
+                    if did || c.use_ == Use.None { continue }
+                    if c.use_ == Use.House || c.use_ == Use.Garden || c.use_ == Use.Wild || c.use_ == Use.Landmark {
+                        did = true
+                        m.t.left_out.push("${what_is(c.use_)}: ${s.explain(x)}")
+                        if c.use_ == Use.Landmark { m.t.landmark = -1 }
+                        m.t.columns[a] = Column { quarter: c.quarter }
+                    } else if c.tall > 0 {
+                        did = true
+                        m.t.left_out.push("house over a way: ${s.explain(x)}")
+                        m.t.columns[a].tall = 0
+                    }
+                }
+                if !did {
+                    m.t.why = "the pieces do not go together: ${s.explain(x)}"
+                    break
+                }
+            }
+        }
+    }
+    if m.t.cells.len() == 0 {
+        m.t.cells = Vec.filled(n * m.t.levels, 0u8)
+        if m.t.why == "" { m.t.why = "the pieces do not go together" }
+        return
+    }
+    if m.t.why == "" { m.t.why = m.t.unproved(s) }
+    m.t.ok = m.t.why == ""
+}
+fn what_is(u: Use) -> str { match u { .House => "a house", .Garden => "a garden", .Wild => "a piece of land", .Landmark => "the landmark", .Way => "a way", .Stair => "a stair", .None => "nothing" } }
+/// A clash in words: which pieces could have stood there, and what beside them left none.
+pub fn Set.explain(s: Set, x: Clash) -> str {
+    if x.side == 7 { return "no piece answers there" }
+    let where_ = if x.side < 4 { "beside" } else if x.side == 4 { "under" } else { "on" }
+    if x.by.empty() { return "${names_of(s, x.was)} cannot stand there" }
+    let more = if x.side < 4 { let k = x.side.to_u64(); " ('${words_of(s, x.was, k)}' there)" } else { "" }
+    "${names_of(s, x.was)}$more cannot stand $where_ ${names_of(s, x.by)}"
+}

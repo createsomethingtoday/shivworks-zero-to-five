@@ -1,0 +1,14 @@
+style leaded-glass version=1
+about A church window that lives: panes of deep colour in lead, light through them.
+for 3d
+needs shader
+
+ground=#3f7a52 paper=#f3e7c0 ink=#14131a main=#b32436 second=#1f57a8 accent=#f0b02e light=#fff2c0 dark=#14131a
+normals=smooth pattern=0
+
+# in a running game
+own lead=5 1 14 how wide the lead between two panes is, in pixels of a picture 1080 high
+own pane=0.55 0.15 3 how large a pane is, in metres, where one stands close; far ones grow with the distance
+own unlike=1 0 1.5 how much neighbouring panes differ
+own ripple=1 0 1.5 how uneven the glass is
+game shader=leaded-glass calm=80 warm=#fff4d8 cool=#8388a8 line=5 inner=0 reach=160 relief=0 nights=0.35 air=0.4 glow=0.35

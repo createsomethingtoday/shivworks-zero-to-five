@@ -1,0 +1,160 @@
+namespace kit
+
+/// The ground of a scene, read from its `terrain` block.
+@derive(Copy, Eq) pub struct Land {
+    pub on: bool = false
+    pub at: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub size: f32 = 100.0
+    pub relief: f32 = 0.0
+    pub scale: f32 = 40.0
+    pub flat: f32 = 0.0
+    pub seed: u32 = 1
+    /// Metres a side of the flat facets the ground is made of; 0 for a smooth one.
+    pub facets: f32 = 0.0
+}
+/// A stretch of trodden path: from, to, width.
+@derive(Copy, Eq) struct Trail { a: math.Vec3, b: math.Vec3, width: f32 }
+
+/// The `terrain` block of a scene, or none.
+pub fn land_of(f: scene.Flat, s: scene.Schemas) -> Land {
+    for i in f.items {
+        if i.block("terrain") is .Some(b) { return Land { on: true, at: i.pos(), size: s.num(b, "size"), relief: s.num(b, "relief"), scale: s.num(b, "scale"), flat: s.num(b, "flat"), seed: s.num(b, "seed").to_u32(), facets: s.num(b, "facets") } }
+    }
+    Land {}
+}
+/// Smooth noise on the plane, 0..1.
+@overflow(wrap)
+pub fn noise(x: f32, z: f32, seed: u32) -> f32 {
+    let (i, j) = (x.floor(), z.floor())
+    let (u, v) = (x - i, z - j)
+    let (a, b) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let (ii, jj) = ((i + 40000.0).to_u32(), (j + 40000.0).to_u32())
+    let p = scene.chance(ii, jj, seed) * (1.0 - a) + scene.chance(ii + 1, jj, seed) * a
+    let q = scene.chance(ii, jj + 1, seed) * (1.0 - a) + scene.chance(ii + 1, jj + 1, seed) * a
+    p * (1.0 - b) + q * b
+}
+/// Height of the ground in metres.
+pub fn Land.height(l: Land, x: f32, z: f32) -> f32 {
+    if l.relief == 0.0 { return l.at.y }
+    let (u, v) = ((x - l.at.x) / l.scale, (z - l.at.z) / l.scale)
+    let h = noise(u, v, l.seed) + noise(u * 2.1, v * 2.1, l.seed + 1) * 0.4 + noise(u * 4.3, v * 4.3, l.seed + 2) * 0.12
+    let r = ((x - l.at.x) * (x - l.at.x) + (z - l.at.z) * (z - l.at.z)).sqrt()
+    l.at.y + h * l.relief * std.f32.smoothstep(l.flat, l.flat + l.scale * 0.8 + 1.0, r)
+}
+/// The same as samples, about half a metre apart, for physics and drawing.
+fn Land.map(l: Land) -> geo.Heights {
+    let n = std.f32.clamp(l.size / 0.5, 32.0, 384.0).to_u32() + 1
+    let cell = l.size / (n - 1).to_f32()
+    let g = geo.Heights { n, cell, origin_x: l.at.x - l.size * 0.5, origin_z: l.at.z - l.size * 0.5, h: Vec.filled(n.to_u64() * n.to_u64(), 0.0f32) }
+    for j in 0..n { for i in 0..n { g.h[(j * n + i).to_u64()] = l.height(g.origin_x + i.to_f32() * cell, g.origin_z + j.to_f32() * cell) } }
+    g
+}
+/// Still water that lies in the ground: its middle at the surface, half its size, its depth.
+@derive(Copy, Eq) struct Basin { at: math.Vec3, half: math.Vec2, depth: f32 }
+/// Hollows the ground out under water, with a shelving shore.
+fn dig(mut g: geo.Heights, b: Basin) {
+    for j in 0..g.n { for i in 0..g.n {
+        let (x, z) = ((g.origin_x + i.to_f32() * g.cell - b.at.x) / b.half.x, (g.origin_z + j.to_f32() * g.cell - b.at.z) / b.half.y)
+        let r = (x * x + z * z).sqrt()
+        if r > 1.2 { continue }
+        let k = (j * g.n + i).to_u64()
+        let bed = b.at.y - 0.05 - b.depth * std.f32.smoothstep(1.0, 0.55, r)
+        g.h[k] = std.f32.min(g.h[k], bed + (g.h[k] - bed) * std.f32.smoothstep(0.95, 1.2, r))
+    } }
+}
+/// Metres on the plane from the middle of a path.
+fn Trail.off(t: Trail, p: math.Vec3) -> f32 {
+    let run = math.Vec3.new(t.b.x - t.a.x, 0.0, t.b.z - t.a.z)
+    let s = (((p.x - t.a.x) * run.x + (p.z - t.a.z) * run.z) / run.length_sq().max(0.0001)).clamp(0.0, 1.0)
+    let (dx, dz) = (p.x - t.a.x - run.x * s, p.z - t.a.z - run.z * s)
+    (dx * dx + dz * dz).sqrt()
+}
+/// The ground `m` in two, cut along the middle of the paths' soft edges: what grows over, and what is trodden. Both keep colours and normals, and meet without a gap.
+fn part_paths(m: geo.Mesh, trails: [Trail], ragged: f32 = 0.7) -> (geo.Mesh, geo.Mesh) {
+    let off: Vec<f32> = Vec.filled(m.vertex_count(), 1.0e9)
+    for i in 0..off.len() {
+        let p = m.at(i)
+        for t in trails {
+            let d = t.off(p) - t.width * 0.425 - 0.175
+            // The ragged edge lies within a metre; farther away its noise changes nothing.
+            off[i] = off[i].min(if d > 1.0 + ragged { d } else { d + (noise(p.x * 1.3, p.z * 1.3, 79) - 0.5) * ragged })
+        }
+    }
+    (one_side(m, off, 1.0), one_side(m, off, -1.0))
+}
+/// The part of `m` where `off` times `side` is not below 0.
+fn one_side(m: geo.Mesh, off: [f32], side: f32) -> geo.Mesh {
+    let o = geo.Mesh { name: m.name.clone(), material: m.material }
+    let kept: Vec<u32> = Vec.filled(off.len(), NONE)
+    for t in 0..m.idx.len() / 3 {
+        // Most triangles lie wholly on one side.
+        let here: u32 = 0
+        for k in 0..3u64 { if off[m.idx[t * 3 + k].to_u64()] * side >= 0.0 { here += 1 } }
+        if here == 0 { continue }
+        if here == 3 {
+            for k in 0..3u64 {
+                let i = m.idx[t * 3 + k].to_u64()
+                if kept[i] == NONE { kept[i] = cut_at(mut o, m, i, i, 0.0) }
+                o.idx.push(kept[i])
+            }
+            continue
+        }
+        let ring: Vec<u32> = []
+        for k in 0..3u64 {
+            let (i, j) = (m.idx[t * 3 + k].to_u64(), m.idx[t * 3 + (k + 1) % 3].to_u64())
+            if off[i] * side >= 0.0 {
+                if kept[i] == NONE { kept[i] = cut_at(mut o, m, i, i, 0.0) }
+                ring.push(kept[i])
+            }
+            // From the lower number to the higher, so that both parts and both neighbours cut an edge at the very same point.
+            if (off[i] >= 0.0) != (off[j] >= 0.0) {
+                let (a, b) = (std.num.min(i, j), std.num.max(i, j))
+                ring.push(cut_at(mut o, m, a, b, off[a] / (off[a] - off[b])))
+            }
+        }
+        for k in 2..ring.len() { for v in [ring[0], ring[k - 1], ring[k]] { o.idx.push(v) } }
+    }
+    o
+}
+/// Adds to `o` the vertex of `m` that lies `s` of the way from `a` to `b`.
+fn cut_at(mut o: geo.Mesh, m: geo.Mesh, a: u64, b: u64, s: f32) -> u32 {
+    for k in 0..3u64 {
+        o.pos.push(m.pos[a * 3 + k] + (m.pos[b * 3 + k] - m.pos[a * 3 + k]) * s)
+        o.nrm.push(m.nrm[a * 3 + k] + (m.nrm[b * 3 + k] - m.nrm[a * 3 + k]) * s)
+    }
+    for k in 0..2u64 { o.uv.push(m.uv[a * 2 + k] + (m.uv[b * 2 + k] - m.uv[a * 2 + k]) * s) }
+    for k in 0..4u64 { o.color.push(m.color[a * 4 + k] + (m.color[b * 4 + k] - m.color[a * 4 + k]) * s) }
+    (o.pos.len() / 3 - 1).to_u32()
+}
+/// What `Cover` has to know of each sample of the ground: the colour of `m`, and how much may grow, 0..1: nothing on a path, under water or where it is steep.
+fn soil_of(g: geo.Heights, m: geo.Mesh, trails: [Trail], basins: [Basin]) -> Vec<f32> {
+    let out = m.color.clone()
+    for i in 0..m.vertex_count() {
+        let p = m.at(i)
+        let k = std.f32.smoothstep(0.72, 0.86, m.normal_at(i).y)
+        for t in trails { k = k.min(std.f32.smoothstep(t.width * 0.38, t.width * 0.5 + 0.45, t.off(p) + (noise(p.x * 1.3, p.z * 1.3, 79) - 0.5) * 0.7)) }
+        for b in basins { if (p.x - b.at.x).abs() < b.half.x && (p.z - b.at.z).abs() < b.half.y && p.y < b.at.y + 0.06 { k = 0.0 } }
+        out[i * 4 + 3] = k
+    }
+    out
+}
+/// The ground to look at: its colours drift between two, paths are trodden into it, and it is bare where it is steep.
+fn ground_mesh(g: geo.Heights, a: math.Vec3, b: math.Vec3, trails: [Trail]) -> geo.Mesh {
+    let m = g.mesh()
+    m.color = Vec.filled(m.vertex_count() * 4, 1.0f32)
+    for i in 0..m.vertex_count() {
+        let c = ground_color(m.at(i), m.normal_at(i), a, b, trails)
+        for (x, v) in [(0u64, c.x), (1u64, c.y), (2u64, c.z)] { m.color[i * 4 + x] = v }
+    }
+    m
+}
+/// The colour at a place whose normal is `n`.
+fn ground_color(p: math.Vec3, n: math.Vec3, a: math.Vec3, b: math.Vec3, trails: [Trail]) -> math.Vec3 {
+    let k = std.f32.smoothstep(0.45, 0.75, noise(p.x * 0.35, p.z * 0.35, 77) * 0.6 + noise(p.x * 1.7, p.z * 1.7, 78) * 0.4)
+    k = k.max(std.f32.smoothstep(0.80, 0.62, n.y))
+    for t in trails {
+        let edge = t.off(p) + (noise(p.x * 1.3, p.z * 1.3, 79) - 0.5) * 0.7
+        k = k.max(1.0 - std.f32.smoothstep(t.width * 0.35, t.width * 0.5 + 0.35, edge))
+    }
+    a.mix(b, k).scale(0.82 + 0.36 * noise(p.x * 2.9, p.z * 2.9, 80))
+}

@@ -1,0 +1,324 @@
+/// `level`: the program behind `tools/bones level`: reads, shows and tries out the level texts of `gen`.
+namespace sprite_tool
+
+const LEVEL_HELP: str = """
+level check FILE [hero=WORDS]                      can it be read, and can the first levels be played? names the line of each fault
+level show FILE [seed=N] [hero=WORDS] out=PICTURE.png     one level: letters, what stands where, what was left out, how it is won
+level many FILE [seeds=200] [hero=WORDS]           how long, how full, how different; which seeds failed and why
+      pick=NAME:WORD,…                             for all three: decides a pick, as a game does with rules.choose
+level text KIND                                    a text to begin from: crypt farm cave isle drawn ridge
+"""
+/// The texts there are to begin from, with other names that people have for them.
+const READY: [(str, str, str); 6] = [
+    ("crypt", "dungeon rogue roguelike crawler floor", gen.CRYPT), ("cave", "cavern mine warren tunnels", gen.CAVE), ("farm", "fields village", gen.FARM),
+    ("isle", "island overworld sea", gen.ISLE), ("ridge", "platformer platform side jump runner", gen.RIDGE), ("drawn", "hand puzzle vault", gen.DRAWN)
+]
+/// The hero of a level from the side: what moves it, its size and that of a cell.
+@derive(Copy) struct Body { feel: sprite.Feel, w: f32 = 10.0, h: f32 = 14.0, cell: f32 = 16.0 }
+fn Body.hero(b: Body) -> sprite.Jumper { sprite.Jumper.new(b.cell, b.cell, b.feel, sprite.Walker { x: 0.0, y: 0.0, w: b.w, h: b.h }) }
+/// `speed=105 jump=52 w=10 cell=16`: the numbers of the game's `sprite.Feel` and `sprite.Walker`; what is not said stays as Bones has it.
+fn body_of(words: str) -> Body fails { Failed } {
+    let b = Body { feel: sprite.Feel {} }
+    for w in words.replace(",", " ").split(" ") {
+        if w.is_empty() { continue }
+        let i = w.find("=") ?? w.len()
+        let (name, t) = (w[0..i].clone(), w[std.num.min(i + 1, w.len())..w.len()].clone())
+        let v = (std.num.parse_f64(t) catch { _ => fail Failed { why: "hero: \"$w\" is not a name and a number, such as speed=105" } }).to_f32()
+        if v < 0.0 || v > 10000.0 { fail Failed { why: "hero: $name=$t is out of all measure" } }
+        match name {
+            "speed" => b.feel.speed = v, "start" => b.feel.start = v, "stop" => b.feel.stop = v, "air" => b.feel.air = v, "jump" => b.feel.jump = v, "rise" => b.feel.rise = v.max(0.02)
+            "fall" => b.feel.fall = v, "max_fall" => b.feel.max_fall = v, "cut" => b.feel.cut = v, "coyote" => b.feel.coyote = v, "buffer" => b.feel.buffer = v, "air_jumps" => b.feel.air_jumps = v.to_u32()
+            "w" => b.w = v, "h" => b.h = v, "cell" => b.cell = v.max(1.0)
+            _ => fail Failed { why: "hero: there is no '$name'${gen.closest(name, ["speed", "start", "stop", "air", "jump", "rise", "fall", "max_fall", "cut", "coyote", "buffer", "air_jumps", "w", "h", "cell"])}" }
+        }
+    }
+    b
+}
+struct Text { rules: gen.Rules, body: Body }
+/// Which text, and what was asked about its hero and its picks.
+struct Asked { path: str, hero: str, picks: str }
+/// Reads a text. The hero stands behind the option, else in the text, in a line `// hero: speed=105 jump=52`, so that nobody has to say it twice.
+fn level_of(q: Asked) -> Text needs { std.sys.Fs } fails { Failed } {
+    let path = q.path
+    let text = std.text.from_utf8_lossy(load(path)?)
+    let lines = text.replace("\r", "").split("\n")
+    let rules = gen.parse(text.replace("\r", "")) catch { gen.Bad { text } => {
+        let out: str = ""
+        for f in text.split("\n") {
+            out.push("${if out.is_empty() { "" } else { "\n" }}$path: $f")
+            // The line itself, so that nobody has to open the file.
+            let n = if f.starts_with("line ") { std.num.parse_u64(f[5..f.find(":") ?? 5]) ?? 0 } else { 0 }
+            if n > 0 && n <= lines.len() && !lines[n - 1].trim().is_empty() { out.push("\n    ${lines[n - 1].trim()}") }
+        }
+        fail Failed { why: out }
+    } }
+    for w in q.picks.replace(":", "=").split(",") {
+        let i = w.find("=") ?? w.len()
+        if !w.is_empty() && !rules.choose(w[0..i], w[std.num.min(i + 1, w.len())..w.len()]) { fail Failed { why: "pick: the text has no '$w'; it has ${if rules.picks.is_empty() { "no picks" } else { std.text.join(["${p.name}:${std.text.join(p.words, "|")}" for p in rules.picks], ", ") }}" } }
+    }
+    let words = q.hero.clone()
+    if words.is_empty() { for l in lines { let t = l.trim(); if t.starts_with("// hero:") { words = t[8..t.len()].clone() } } }
+    Text { rules, body: body_of(words)? }
+}
+fn make(t: Text, s: seed.Seed) -> gen.Level { if t.rules.side { t.rules.make_for(s, t.body.hero()) } else { t.rules.make(s) } }
+/// A number, or words, which are a seed as well.
+fn seed_of(t: str) -> seed.Seed { let n: Option<u64> = try std.num.parse_u64(t); if n is .Some(k) { seed.Seed.new(k) } else { seed.Seed.from_words(t) } }
+
+struct Made { n: u64, ms: f64 = 0.0, l: Option<gen.Level> = Option.None }
+/// The levels of the seeds `from` to `to`, on all threads, in their order.
+fn made(t: Text, from: u64, to: u64) -> Vec<Made> needs { std.tasks.Tasks } {
+    let all: Vec<Made> = [Made { n } for n in from..=to]
+    par.chunks(mut all, 1) { _, some => for m in mut some {
+        let t0 = std.perf.now_ns()
+        m.l = .Some(make(t, seed.Seed.new(m.n)))
+        m.ms = (std.perf.now_ns() - t0).to_f64() / 1.0e6
+    } }
+    all
+}
+fn many_words(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+fn about(t: Text) -> str {
+    let r: view gen.Rules = t.rules
+    let out = "${r.name}: ${r.w}x${r.h}, seen from ${if r.side { "the side" } else { "above" }}; ${many_words(r.kinds.len(), "kind")}, ${many_words(r.rooms.len(), "sort")} of rooms, ${many_words(r.pieces.len(), "piece")}, ${many_words(r.picks.len(), "pick")}, ${many_words(r.places.len(), "line")} of things"
+    if r.side {
+        let reach = gen.Reach.measure(mut t.body.hero())
+        out.push("\nhero: speed=${two(t.body.feel.speed)} jump=${two(t.body.feel.jump)} w=${two(t.body.w)} h=${two(t.body.h)} cell=${two(t.body.cell)}; it gets up steps of ${reach.high} cells and over gaps of ${reach.gap(0)}${if reach.double { ", with a second jump in the air" } else { "" }}")
+    }
+    out
+}
+/// What stands in a text and does nothing. No fault, but seldom meant.
+fn idle(r: gen.Rules) -> Vec<str> {
+    let out: Vec<str> = []
+    let asked: Vec<str> = []
+    for q in r.plan { asked.push(q.when.clone()) }
+    for q in r.rooms { asked.push(q.when.clone()) }
+    for q in r.pieces { asked.push(q.when.clone()) }
+    for q in r.fills { asked.push(q.when.clone()) }
+    for q in r.places { asked.push(q.when.clone()) }
+    for q in r.keeps { asked.push(q.when.clone()) }
+    for p in r.picks { if !p.words.any({ w => asked.contains(w) }) { out.push("line ${p.line}: no line asks for a word of '${p.name}' with if=, so the pick changes nothing but `level.picked(\"${p.name}\")`") } }
+    for i in 1..r.kinds.len() {
+        let k: view gen.Kind = r.kinds[i]
+        if k.letter == r.floor() || k.flags & gen.DOOR != 0 || r.join.kind == k.letter { continue }
+        let drawn = r.pieces.any({ p => p.maybe == k.letter || p.rows.any({ v => v.contains(k.letter) }) }) || r.keeps.any({ p => p.rows.any({ v => v.contains(k.letter) }) })
+        if !drawn && !r.fills.any({ f => f.kind == k.letter }) && !r.rooms.any({ h => h.kind == k.letter }) { out.push("kind ${k.name}: no piece, fill or room has it, so only the game can put it there") }
+    }
+    for q in r.plan { if (q.what is .Branch) && !q.ends.is_empty() && !r.places.any({ p => p.into.contains(q.ends) }) && !r.pieces.any({ p => p.roles.contains(q.ends) }) && !r.plan.any({ x => x.behind == q.ends }) { out.push("line ${q.line}: nothing is placed in '${q.ends}': whoever goes there finds an empty room; add a line such as `place item gold 1 in=${q.ends}`") } }
+    out
+}
+fn level_check(q: Asked) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let (t, path) = (level_of(q)?, q.path.clone())
+    say(about(t))
+    let n: u64 = if t.rules.side { 6 } else { 20 }
+    let (bad, wishes): (u64, Vec<(str, u32)>) = (0, [])
+    for m in made(t, 1, n) {
+        let .Some(l) = m.l else { continue }
+        if !l.ok { bad += 1; if bad <= 3 { say("seed ${m.n}: ${l.why}") } }
+        let seen: Vec<str> = []
+        for w in l.left_out {
+            // The same wish counts once a level, whatever numbers it had.
+            let head = w[0..w.find(":") ?? w.len()].clone()
+            if seen.contains(head) { continue }
+            seen.push(head.clone())
+            let hit = false
+            for x in mut wishes { if x.0.starts_with(head) { x.1 += 1; hit = true } }
+            if !hit { wishes.push((w.clone(), 1)) }
+        }
+    }
+    for w in wishes { say("left out in ${w.1} of $n, ${w.0}") }
+    for h in idle(t.rules) { say("note: $h") }
+    say(if bad == 0 { "ok: the text can be read, and the levels of seeds 1 to $n can all be played; look at one: bones level show $path --seed 1" } else { "$bad of the levels of seeds 1 to $n cannot be made: ask for less, or for more room; see one: bones level show $path --seed N" })
+    bad == 0
+}
+fn level_many(q: Asked, n: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    let (t, path) = (level_of(q)?, q.path.clone())
+    say(about(t))
+    let (s, times, failed, seen): (gen.Spread, Vec<i32>, Vec<str>, Vec<str>) = (gen.Spread {}, [], [], [])
+    let at: u64 = 1
+    while at <= n {
+        for m in made(t, at, std.num.min(at + 63, n)) {
+            let .Some(l) = m.l else { continue }
+            times.push((m.ms * 100.0).to_i32())
+            if !l.ok { failed.push("seed ${m.n}: ${l.why}") } else { s.add(l) }
+            for q in l.rooms { if !seen.contains(q.name) { seen.push(q.name.clone()) } }
+        }
+        at += 64
+    }
+    s.made = n.to_u32()
+    say(s.text().trim())
+    say(if t.rules.side { "(the way is counted in ticks: 60 are a second of play without a pause)" } else { "(the way is counted in steps from the start to the goal, with all doors open)" })
+    let best = gen.middle_of(times)
+    say("time to make one: mostly about ${two(best.1.to_f32() / 100.0)} ms, at most ${two(best.2.to_f32() / 100.0)} ms on this machine")
+    for p in t.rules.pieces { if !seen.contains(p.name) { say("note: line ${p.line}: the piece ${p.name} came in none of them") } }
+    for i in 0..std.num.min(failed.len(), 8) { say(failed[i]) }
+    if failed.len() > 8 { say("and ${failed.len() - 8} more") }
+    if !failed.is_empty() { say("${failed.len()} of $n failed: a game takes the next seed then, but better mend the text; see one: bones level show $path --seed ${failed[0][5..failed[0].find(":") ?? 5]}") }
+    failed.is_empty()
+}
+/// `RIGHT 12, RIGHT+JUMP 20`: what is pressed for how many ticks.
+fn presses(p: [u8]) -> str {
+    let (out, i, n): (str, u64, u64) = ("", 0, 0)
+    while i < p.len() {
+        let j = i
+        // The tick of the press itself belongs to the hold after it.
+        let what = p[i] & (gen.LEFT | gen.RIGHT | gen.DOWN)
+        let jump = p[i] & (gen.JUMP | gen.HOLD) != 0
+        while j < p.len() && p[j] & (gen.LEFT | gen.RIGHT | gen.DOWN) == what && (p[j] & (gen.JUMP | gen.HOLD) != 0) == jump && (j == i || p[j] & gen.JUMP == 0) { j += 1 }
+        n += 1
+        if n <= 60 { out.push("${if out.is_empty() { "" } else { ", " }}${if what & gen.LEFT != 0 { "left" } else if what & gen.RIGHT != 0 { "right" } else { "nothing" }}${if what & gen.DOWN != 0 { "+down" } else { "" }}${if jump { "+jump" } else { "" }} ${j - i}") }
+        i = j
+    }
+    if n > 60 { out.push(", and ${n - 60} more") }
+    out
+}
+/// The letters with the numbers of their rows and columns, so that a place in a message is found; rows with nothing in them are left out.
+fn numbered(l: gen.Level) -> str {
+    let (out, rows, gone): (str, Vec<str>, u32) = ("     ", l.print(true).split("\n"), 0)
+    for x in 0..(l.w + 9) / 10 { let t = "${x * 10}"; out.push(t); for _ in t.len()..10 { out.push(" ") } }
+    out = "${out.trim_end()}\n"
+    let empty = " ".replace(" ", std.text.from_utf8([l.kinds[0].letter]) ?? "")
+    for y in 0..l.h {
+        if rows[y.to_u64()].replace(empty, "").is_empty() { gone += 1; continue }
+        out.push("${if y < 10 { "  " } else if y < 100 { " " } else { "" }}$y  ${rows[y.to_u64()]}\n")
+    }
+    if gone > 0 { out.push("     and $gone rows with nothing but ${l.kinds[0].name}\n") }
+    out
+}
+/// What `show` is asked for.
+struct Wanted { seed: str, to: str }
+fn level_show(q: Asked, w: Wanted) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Failed } {
+    let t = level_of(q)?
+    say(about(t))
+    let l = make(t, seed_of(w.seed))
+    say("seed ${w.seed}: ${if l.ok { "can be played" } else { l.why }}; try ${l.tries} of ${t.rules.tries}")
+    for p in l.picks { say("pick ${p.0}: ${p.1}") }
+    say("\n${numbered(l)}\n@ start ${l.start.0},${l.start.1}  > goal ${l.goal.0},${l.goal.1}; large letters are things: the first letter of the name")
+    say("letters: ${std.text.join(["${std.text.from_utf8([k.letter]) ?? ""} ${k.name}" for k in l.kinds], "  ")}")
+    say("rooms, x,y and size: ${std.text.join(["${q.role}${if q.name.is_empty() || q.name == q.role { "" } else { "(${q.name})" }} ${q.x},${q.y} ${q.w}x${q.h}" for q in l.rooms], "; ")}")
+    let (names, things): (Vec<str>, Vec<str>) = ([], [])
+    for s in l.spots { let one = "${s.role} ${s.name}"; if !names.contains(one) { names.push(one) } }
+    for n in names { things.push("$n at ${std.text.join(["${s.x},${s.y}" for s in l.spots if "${s.role} ${s.name}" == n], " ")}") }
+    if !things.is_empty() { say("things: ${std.text.join(things, "; ")}") }
+    let locks = ["${d.x},${d.y} ${if !d.key.is_empty() { "wants ${d.key}" } else { "only towards the ${gen.SIDES[(d.way - 1).to_u64()].0}" }}" for d in l.doors if !d.key.is_empty() || d.way != 0]
+    if !locks.is_empty() { say("locked doors: ${std.text.join(locks, "; ")}") }
+    for x in l.left_out { say("left out, $x") }
+    if l.proof.ok {
+        if l.side { say("to win, ${two(l.proof.presses.len().to_f32() / 60.0)} s: ${presses(l.proof.presses)}   (each with its ticks of 1/60 s)") } else {
+            let steps = l.steps([l.start])[(l.goal.1 * l.w + l.goal.0).to_u64()]
+            say("to win: ${std.text.join([(if s.what == "goal" { "reach the goal at ${s.x},${s.y}" } else { "${s.what} ${if s.name.is_empty() { "the one-way door" } else { s.name }} at ${s.x},${s.y}" }) for s in l.proof.steps], ", ")}; the goal is $steps steps from the start when all doors are open")
+        }
+    } else { for f in l.proof.faults { say("fault: $f") } }
+    for n in l.proof.notes { say("note: $n") }
+    save(w.to, png(level_picture(t, l))?)?
+    l.ok
+}
+
+/// Colours by what is in the name of a kind, before those by what it does.
+const COLOURS: [(str, u32); 26] = [
+    ("water", 0x3f7fb0), ("sea", 0x2f6a9c), ("lake", 0x3f7fb0), ("ice", 0xa8d4e6), ("lava", 0xe0592a), ("fire", 0xe0592a), ("acid", 0x8fc93a), ("grass", 0x7fa65a), ("soil", 0x8d6a48), ("sand", 0xd9c48c)
+    ("road", 0xc2a878), ("path", 0xc2a878), ("snow", 0xe8eef2), ("wood", 0x3f6b3c), ("tree", 0x3f6b3c), ("bush", 0x55853f), ("mountain", 0x857a72), ("rock", 0x55525e), ("stone", 0x77747f), ("house", 0x9c5444)
+    ("fence", 0x7d5a3a), ("rubble", 0x9a9184), ("air", 0xbfd8e8), ("sky", 0xbfd8e8), ("plank", 0xb07a44), ("bridge", 0xb07a44)
+]
+fn colour_of(k: gen.Kind, side: bool) -> u32 {
+    for c in COLOURS { if std.text.ascii_lower_str(k.name).contains(c.0) { return c.1 } }
+    if k.flags & gen.HURTS != 0 { 0xd2403a } else if k.flags & gen.DOOR != 0 { 0xc08038 } else if k.flags & gen.SOLID != 0 { if side { 0x5d5148 } else { 0x474c5c } } else if k.flags & gen.TOP != 0 { 0xb07a44 } else if k.flags & gen.SLOW != 0 { 0x9db8a4 } else if side { 0xbfd8e8 } else { 0xd8d2c4 }
+}
+/// The map with the way that wins it, rooms by name and things by the first letter of their names.
+fn level_picture(t: Text, l: gen.Level) -> sprite.Art {
+    // A long level is cut into strips that lie one below the other.
+    let strips = if l.side { std.num.clamp((l.w + 40) / 90, 1, 12) } else { 1 }
+    let c = std.num.clamp(1600 / ((l.w + strips - 1) / strips), 5, 24)
+    let a = sprite.Art.new(l.w * c, l.h * c)
+    let base = [colour_of(k, l.side) for k in l.kinds]
+    for y in 0..l.h { for x in 0..l.w {
+        let letter = l.at(x, y)
+        let k: u32 = 0x202020
+        for i in 0..l.kinds.len() { if l.kinds[i].letter == letter { k = base[i] } }
+        let m = l.means(letter)
+        let q = ui.rgb(k)
+        // What is solid has its top in the light where something open lies above it.
+        a.rect(x * c, y * c, c, if m & gen.TOP != 0 { c / 3 + 1 } else { c }, if (x + y) % 2 == 0 { q } else { q.darker(0.035) })
+        if m & gen.TOP != 0 { a.rect(x * c, y * c + c / 3 + 1, c, c - c / 3 - 1, ui.rgb(0xbfd8e8)) }
+        if m & gen.SOLID != 0 && l.open(x, y - 1) { a.rect(x * c, y * c, c, std.num.max(c / 6, 1), q.mix(ui.WHITE, 0.35)) }
+        if m & gen.SOLID != 0 && l.open(x, y + 1) { a.rect(x * c, y * c + c - std.num.max(c / 5, 1), c, std.num.max(c / 5, 1), q.darker(0.4)) }
+    } }
+    let way = ui.rgb(if l.side { 0xd0267a } else { 0xe8a400 })
+    if l.proof.ok {
+        if l.side {
+            let h = t.body.hero()
+            h.enter(l)
+            h.stand(l.start.0, l.start.1)
+            for _ in 0..240u32 { if h.pose().ground { break }; h.step(0) }
+            let was = h.pose()
+            for p in l.proof.presses {
+                h.step(p)
+                let q = h.pose()
+                let up = q.h * 0.5
+                thick(mut a, was.x * c.to_f32(), (was.y - up) * c.to_f32(), q.x * c.to_f32(), (q.y - up) * c.to_f32(), way)
+                was = q
+            }
+        } else {
+            // Doors stay shut until the steps open them, so the line is a way that one can go.
+            let (shut, at, wall) = (l.clone(), l.start, 0u8)
+            for k in l.kinds { if k.flags & gen.SOLID != 0 && wall == 0 { wall = k.letter } }
+            for d in l.doors { if !d.key.is_empty() || d.way != 0 { shut.put(d.x, d.y, wall) } }
+            for s in l.proof.steps {
+                if s.what == "open" { shut.put(s.x, s.y, l.at(s.x, s.y)) }
+                let line = shut.way_back(shut.steps([at]), s.x, s.y)
+                for i in 1..line.len() { thick(mut a, mid(line[i - 1].0, c), mid(line[i - 1].1, c), mid(line[i].0, c), mid(line[i].1, c), way) }
+                at = (s.x, s.y)
+            }
+        }
+    }
+    let k = std.num.max(c / 8, 1)
+    for q in l.rooms {
+        let name = if q.name.is_empty() { q.role.clone() } else { q.name.clone() }
+        let e = ui.rgba(0xffffff, 0.45)
+        for x in q.x * c..(q.x + q.w) * c { if x % 4 < 2 { a.blend(x, q.y * c, e); a.blend(x, (q.y + q.h) * c - 1, e) } }
+        for y in q.y * c..(q.y + q.h) * c { if y % 4 < 2 { a.blend(q.x * c, y, e); a.blend((q.x + q.w) * c - 1, y, e) } }
+        plate(mut a, q.x * c + 1, q.y * c + 1, k, name, ui.rgba(0x101418, 0.7), ui.WHITE)
+    }
+    for s in l.spots { badge(mut a, s.x, s.y, c, s.name, ui.rgb(match s.role { "foe" => 0xc8322e, "light" => 0xf2c14e, "item" => 0x2f7fd0, "loot" | "coin" => 0xd99a1c, "hero" => 0x2f9e5a, _ => 0x7a55c0 })) }
+    for d in l.doors { if !d.key.is_empty() || d.way != 0 { badge(mut a, d.x, d.y, c, if d.key.is_empty() { ["", "N", "E", "S", "W"][d.way.to_u64()].clone() } else { d.key }, ui.rgb(0x101418)) } }
+    badge(mut a, l.start.0, l.start.1, c, "@", ui.rgb(0x2f9e5a))
+    badge(mut a, l.goal.0, l.goal.1, c, "X", ui.rgb(0xb0267a))
+    if strips == 1 { return a }
+    // Without the sky that all of it has above it.
+    let (top, wide) = (0i32, (l.w + strips - 1) / strips)
+    while top < l.h - 8 && ![x for x in 0..l.w].any({ x => l.at(x, top + 3) != l.kinds[0].letter || l.spots.any({ s => s.y == top + 3 }) }) { top += 1 }
+    let high = (l.h - top) * c + 10
+    let b = sprite.Art.new(wide * c, strips * high - 10)
+    for i in 0..strips { for y in 0..high - 10 { for x in 0..wide * c { if i * wide * c + x < a.w { b.set(x, i * high + y, a.get(i * wide * c + x, top * c + y)) } } } }
+    b
+}
+fn mid(x: i32, c: i32) -> f32 { (x.to_f32() + 0.5) * c.to_f32() }
+fn thick(mut a: sprite.Art, x0: f32, y0: f32, x1: f32, y1: f32, c: ui.Color) { for d in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0)] { a.line(x0 + d.0, y0 + d.1, x1 + d.0, y1 + d.1, c) } }
+fn plate(mut a: sprite.Art, x: i32, y: i32, k: i32, t: str, back: ui.Color, c: ui.Color) {
+    for j in y..y + 7 * k { for i in x..x + width(t, k) + k { a.blend(i, j, back) } }
+    let _ = write(mut a, x + k, y + k, k, t, c)
+}
+/// A disc in a cell, a little larger than it when cells are small, with the first letter of a name.
+fn badge(mut a: sprite.Art, x: i32, y: i32, c: i32, name: str, colour: ui.Color) {
+    let (r, px, py) = (std.num.max(c, 9).to_f32() * 0.5, x.to_f32() * c.to_f32() + c.to_f32() * 0.5, y.to_f32() * c.to_f32() + c.to_f32() * 0.5)
+    a.disc(px, py, r, r, ui.WHITE)
+    a.disc(px, py, r - 1.0, r - 1.0, colour)
+    let k = std.num.max(c / 8, 1)
+    if !name.is_empty() { let _ = write(mut a, px.to_i32() - 3 * k / 2, py.to_i32() - 5 * k / 2, k, std.text.from_utf8([name.byte(0)]) ?? "", ui.WHITE) }
+}
+/// `seed=3 out=x.png` among the words.
+fn word_of(a: [str], name: str, other: str) -> str { for w in a { if w.starts_with("$name=") { return w[name.len() + 1..w.len()].clone() } }; other.clone() }
+fn level_run(a: [str]) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Failed } {
+    if a.len() < 3 { fail Failed { why: LEVEL_HELP.trim().clone() } }
+    let q = Asked { path: a[2].clone(), hero: word_of(a[3..a.len()], "hero", ""), picks: word_of(a[3..a.len()], "pick", "") }
+    match a[1] {
+        "check" => level_check(q)?
+        "show" => level_show(q, Wanted { seed: word_of(a, "seed", "1"), to: word_of(a, "out", "level.png") })?
+        "many" => level_many(q, std.num.clamp(std.num.parse_u64(word_of(a, "seeds", "200")) ?? 200, 1, 100000))?
+        "text" => {
+            for r in READY { if r.0 == a[2] || r.1.split(" ").contains(a[2]) { say(r.2.trim()); return true } }
+            let known: Vec<str> = []
+            for r in READY { known.push(r.0.clone()) }
+            fail Failed { why: "there is no text '${a[2]}'${gen.closest(a[2], known)}" }
+        }
+        _ => fail Failed { why: LEVEL_HELP.trim().clone() }
+    }
+}

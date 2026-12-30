@@ -1,0 +1,12 @@
+/// `isle_demo`: one seed, one finite island: beach, village, road, crypt. The example for `engine/worlds`: places are planned first, and the land is made to fit.
+Package {
+    name: "isle_demo"
+    entry: "isle_demo.main"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "worlds", caps: [.Scheduler], allow_ffi: true }, Dep { name: "seed" }, Dep { name: "kit", caps: [.Scheduler] }, Dep { name: "phys", caps: [.Scheduler] }, Dep { name: "cast", caps: [.Scheduler] }, Dep { name: "par", caps: [.Scheduler] }, Dep { name: "nav", caps: [.Scheduler] }
+        Dep { name: "terrain", caps: [.Scheduler] }, Dep { name: "foliage", caps: [.Scheduler] }, Dep { name: "water" }, Dep { name: "town" }, Dep { name: "dungeon" }
+        Dep { name: "image", source: .Blood }, Dep { name: "app" }, Dep { name: "geo" }, Dep { name: "gfx" }, Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bones_start", "bones_frame", "isle_run"] }
+}

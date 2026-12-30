@@ -1,0 +1,132 @@
+namespace draw
+
+fn print_of(p: Picture) -> u32 {
+    let n = 0x811c9dc5u32
+    for v in p.px { n = (n ^ v.to_u32()).wrapping_mul(0x01000193) }
+    n
+}
+
+test "a drawing without paint still has the bytes from before finishes" {
+    let t = """
+        picture p view=(64,64)
+        style seed=2.5
+        group ring at=(32,32) turn=41
+          gem: star 7 27 15 round=2 linear(15,red,blue) stroke=#213243 width=1.7
+          cut gem: circle 4
+          arc: arc 19 from=3 to=201 stroke=white width=2
+        """
+    assert print_of(drawn(t, "").pictures[0]) == 0xe84f5a5f
+    // New words can already be names of settings, or of a shape of one's own.
+    let old = "picture page view=20\nshape leaf seed=2 form=3 finish=4 light=5 taper=6\n  a: circle seed at=(form,finish) red\na: leaf seed=4 form=7 finish=8 light=3 taper=99"
+    assert drawn(old, "").pictures[0].px == drawn("picture page view=20\na: circle 4 at=(7,8) red", "").pictures[0].px
+}
+
+const FRUIT: str = """
+    group fruit fuse=1.5 main stroke=ink width=1.5
+      left: ellipse (16,20) at=(22,36)
+      right: ellipse (16,20) at=(41,36)
+    tip: leaf (14,26) at=(39,13) turn=52 bend=3 second
+    bite: line [(11,32),(14,26),(23,22)] smooth=1 paper taper=(0,1,0) width=3
+    """
+test "six finishes in three sizes have the same bytes on every machine and keep the edge smooth" {
+    let prints: Vec<(str, [u32; 3])> = [
+        ("gouache", [0xb75c5b3d, 0xcae0272c, 0xa3d6bc18]),
+        ("ink", [0x645b48f, 0xde13bf19, 0x767aca8a]),
+        ("watercolour", [0x175d3838, 0x4011e88d, 0x341f1fae]),
+        ("pencil", [0x6a50a101, 0xcb85b9f2, 0x371d6aa6]),
+        ("paper", [0xc74061ef, 0x4f3178aa, 0x2633d059]),
+        ("enamel", [0x431df594, 0xe97e10dd, 0xc100d80b])
+    ]
+    for pair in prints {
+        let recipe = "picture sample view=(64,64) seed=931 finish=${pair.0} palette=orchard light=(-2,-1)\n$FRUIT"
+        let sizes: [i32; 3] = [32, 64, 128]
+        let share = 0.0f64
+        for j in 0..3u64 {
+            let p = drawn(recipe, "size=${sizes[j]}").pictures[0].clone()
+            assert print_of(p) == pair.1[j]
+            let levels: Vec<u8> = []
+            for i in 0..p.px.len() / 4 {
+                let v = p.px[i * 4 + 3]
+                if v > 0 && v < 255 && !levels.contains(v) { levels.push(v) }
+            }
+            assert levels.len() > 20
+            if j > 0 { assert (share - covered(p)).abs() < 0.025 }
+            share = covered(p)
+        }
+        assert print_of(drawn(recipe.replace("931", "932"), "").pictures[0]) != pair.1[1]
+    }
+}
+test "paint stays on a moving part even when another part appears before it" {
+    for name in MEDIA.split(" ") {
+        let t = """
+            picture turn view=96 finish=$name light=(-2,-1)
+            shape hat
+              bell: curve [(-18,8),(-11,-13),(13,-10),(18,10)] #639589 seed=33
+              plume: petal (8,19) at=(10,-16) turn=32 gold
+            frame one
+              top: hat at=(30,42)
+            frame two
+              speck: circle 2 at=(5,5) red
+              top: hat at=(55,60)
+            """
+        let d = drawn(t, "")
+        for y in 9..65i32 { for x in 5..56i32 {
+            assert d.pictures[0].at(x, y) == d.pictures[1].at(x + 25, y + 18)
+        } }
+    }
+}
+test "light warms the near cheek and casts only on what lies underneath" {
+    let t = "picture face view=100 light=(-1,0)\nball: circle 27 at=(50,50) #888888"
+    let d = drawn(t, "")
+    let p = d.pictures[0]
+    let (left, right) = (p.at(29, 50), p.at(70, 50))
+    assert left[0] > right[0] && left[0] > left[2] && right[2] > right[0]
+    assert p.at(77, 50)[3] == 0
+    let q = drawn(t.replace("view=100", "view=100 back=#ffffff"), "")
+    assert q.pictures[0].at(77, 50)[0] < 219 && q.pictures[0].at(90, 50)[0] == 255
+}
+test "one rule around the union and no rule on the seam" {
+    let t = "picture a view=100\ngroup one fuse=2 #ffffff stroke=#000000 width=3\n  a: circle 27 at=(33,50)\n  b: circle 27 at=(67,50)"
+    let d = drawn(t, "")
+    let p = d.pictures[0]
+    assert p.at(8, 50)[0] < 20 && p.at(91, 50)[0] < 20
+    for x in 12..88i32 { assert p.at(x, 50)[0] == 255 }
+    assert refused(t.replace("b: circle", "b: circle red")).contains("solid fill")
+}
+test "a straight stroke has pressure between its endpoints and a fringe varies with seed" {
+    let t = "picture a view=100\nl: line [(10,50),(90,50)] width=20 taper=(0,1,0)"
+    let d = drawn(t, "")
+    let p = d.pictures[0]
+    assert p.at(12, 55)[3] == 0 && p.at(50, 55)[3] == 255 && p.at(87, 55)[3] == 0
+    for edge in ["fur", "feather"] {
+        let q = "picture a view=100\na: ellipse (26,35) at=(50,50) $edge=4 seed=7"
+        let a = drawn(q, "")
+        assert covered(a.pictures[0]) > 0.28
+        assert a.pictures[0].px != drawn(q.replace("seed=7", "seed=4"), "").pictures[0].px
+    }
+}
+test "a bad finish or a broken shape is a recipe fault on its own line" {
+    let line = "picture a view=64\na: circle 20 at=(32,32) "
+    for key in ["finish=goo", "finish=(1,2)", "light=1", "light=(2,3,4)", "seed=-1", "fur=0", "feather=0.00001", "taper=-1", "form=oops"] {
+        assert refused("$line$key").starts_with("line 2:")
+    }
+    assert refused("picture a view=64 palette=mud").contains("palette")
+    assert refused("picture a view=64\na: curve [(0,0),(1,1)]").contains("three points")
+}
+test "a drawing from the library and one beside the recipe" {
+    let root = "picture p view=20\nuse brush\ns: mark"
+    let a = "shape mark\n  dot: circle 5 at=(10,10) #ff0000"
+    let lib = ("library/drawings/brush.draw", a.clone())
+    assert from([("d/p.draw", root.clone()), lib.clone()], "").pictures[0].at(10, 10) == RED
+    assert from([("d/p.draw", root.clone()), lib.clone(), ("d/brush.draw", a.replace("ff0000", "0000ff"))], "").pictures[0].at(10, 10) == BLUE
+}
+
+test "a long glossy stroke has no false rims at joins between pen segments" {
+    let d = drawn("picture arc view=(100,50) size=400\ns: line [(5,15),(28,20),(53,16),(97,6)] smooth=1 width=6 #efaf49 finish=enamel light=(-1,-2)", "")
+    // Along the middle of the almost horizontal part of the curve.
+    let p = d.pictures[0]
+    for x in 68..160i32 {
+        assert p.at(x, 76)[3] >= 253
+        assert (p.at(x, 76)[1].to_i32() - p.at(x - 1, 76)[1].to_i32()).abs() < 10
+    }
+}

@@ -1,0 +1,56 @@
+namespace gputest
+
+/// Sixty leaning boards one behind the other, the far ones drawn first, so that every one of them would be lit in vain.
+const BOARDS: str = """
+struct O { @invariant @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) @interpolate(flat) n: vec3f, @location(2) @interpolate(flat) k: u32 };
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> O {
+  let q = vec2f(f32((0x1cu >> i) & 1u), f32((0x32u >> i) & 1u)) - 0.5; let a = f32(k) * 1.7; let t = 0.5 * sin(a * 3.1);
+  let x = vec3f(cos(t), 0, sin(t)); let w = vec3f(1.2 * sin(a), 0.9 * cos(a * 1.3), -3.0 + 0.07 * f32(k)) + x * q.x * 1.1 + vec3f(0, 1, 0) * q.y * 1.3;
+  return O(bones.vp * vec4f(w, 1), w, cross(x, vec3f(0, 1, 0)), k);
+}
+"""
+const BOARDS_LIT: str = """
+@fragment fn fs(i: O) -> @location(0) vec4f { let n = select(-i.n, i.n, dot(i.n, bones.eye.xyz - i.w) >= 0.0); let s = bones_surface(vec3f(fract(f32(i.k) * 0.37), 0.4, fract(f32(i.k) * 0.71)), n, 0.4, 0.0); return bones_weigh(bones_light(s, i.w, i.p.xy)); }
+"""
+const BOARDS_LABEL: str = """
+@fragment fn fs(i: O) -> BonesLabel { return bones_label(i.p, i.n, 100u + i.k, BONES_BUILDING, vec4f(i.w, 1)); }
+"""
+/// The boards in one picture, drawn at once or depth first: what one sees, and what the labels say.
+fn boards(first: bool) -> (Vec<u8>, gfx.Shot) needs { rhi.Host } {
+    let f = plain()
+    let s = rhi.shader("${gfx.PRELUDE}${BOARDS}${BOARDS_LIT}")
+    let desc = rhi.PipelineDesc { vs: s, fs: s, layouts: [f.layout], cull: .None, depth_format: gfx.DEPTH, samples: gfx.SAMPLES, targets: [rhi.Target { format: gfx.HDR }] }
+    let once = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, layouts: [f.layout], cull: .None, depth_format: gfx.DEPTH, samples: gfx.SAMPLES, targets: [rhi.Target { format: gfx.HDR }] })
+    let twice = gfx.DepthFirst.new(desc)
+    f.labels(gfx.Layers.ALL, SIDE, SIDE, 1)
+    f.begin(SIDE, SIDE, 0.0, gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 4.0) }, dim(), [gfx.Light { pos: math.Vec3.new(0.5, 1.0, 3.0), color: math.Vec3.new(9.0, 7.0, 5.0), range: 9.0 }])
+    let c = rhi.Cmd.new()
+    f.begin_opaque(mut c)
+    let from: u64 = 0
+    if first { from = twice.begin(mut c) } else { c.pipeline(once) }
+    gfx.twin(mut c, if first { twice.light } else { once }) { rhi.Twin { still: true, wgsl: "${BOARDS}${BOARDS_LABEL}", desc: rhi.PipelineDesc { vs: rhi.Shader {}, cull: .None } } }
+    c.draw_range(6, 30, 0, 0)
+    c.draw_range(6, 30, 0, 30)
+    if first { twice.end(mut c, from) }
+    c.end()
+    f.begin_late(mut c)
+    c.end()
+    f.finish(mut c)
+    assert c.submit()
+    let told = f.take_labels(true)
+    assert rhi.take_error() == ""
+    twice.destroy()
+    (rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true), told ?? gfx.Shot { w: 0, h: 0, tick: 0, camera: gfx.CameraPose { pos: math.Vec3.ZERO, rot: math.Quat.IDENTITY, k: [0.0, 0.0, 0.0, 0.0], near: 0.0 } })
+}
+test "depth first: the picture and its labels are the same as when all is lit" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let (plain, sorted) = (boards(false), boards(true))
+        let seen: Vec<u32> = []
+        for i in plain.1.ids { if i >= 100 && !seen.contains(i) { seen.push(i) } }
+        dbg((seen.len(), widest(plain.0, sorted.0)))
+        assert seen.len() > 12
+        assert plain.0 == sorted.0
+        assert plain.1.ids == sorted.1.ids && plain.1.depth == sorted.1.depth
+    }
+}

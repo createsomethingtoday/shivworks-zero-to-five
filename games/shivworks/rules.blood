@@ -1,0 +1,2270 @@
+/// Pure 60Hz ShivWorks close-quarters self-defense rules, physiology, AI, and 5-pillar AAR grading.
+/// Coordinates are in real-world metres (1 m = 3.28084 ft; 5 ft ECQC = 1.524 m; 10 ft = 3.048 m; 21 ft = 6.40 m).
+namespace shivworks
+
+pub const DT: f32 = 0.016666668
+pub const FT_PER_M: f32 = 3.28084
+pub const STAGE_COUNT: u64 = 7
+pub const PI: f32 = 3.14159265
+pub const TWO_PI: f32 = 6.2831853
+/// Solid standing body-to-body torso separation floor (metres) preventing chest/head clipping
+/// during close clinch/lunge while keeping authentic chest-to-chest grappling & ECQC range intact.
+pub const MIN_BODY_SEP: f32 = 0.72
+
+@derive(Copy, Eq)
+pub enum Posture {
+    Neutral
+    Fence
+    DefaultGuard
+    Frame2on1
+    GroundedGuard
+    OcReady
+    Retention2
+}
+
+@derive(Copy, Eq)
+pub enum VerbalLevel {
+    Silent
+    Calm
+    Firm
+    Loud
+}
+
+@derive(Copy, Eq)
+pub enum Archetype {
+    BenignTraveler
+    PushyPanhandler
+    SuckerPunchAmbush
+    ClinchGrappler
+    EdgedWeaponPredator
+    EcqcArmedAssailant
+    GroundMountAttacker
+    FlankDistractor
+    FlankPincher
+}
+
+@derive(Copy, Eq)
+pub enum ContactPhase {
+    Approaching
+    Interviewing
+    TargetGlance
+    BladingLoad
+    WaistCheck
+    TelegraphStrike
+    LungeClinch
+    ClinchGrapple
+    BladeDrawn
+    BladeThrust
+    GroundMount
+    Disrupted
+    Complying
+    Retreating
+    Incapacitated
+}
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    InProgress
+    ResolvedCleanly
+    DisengagedSafely
+    ThreatStopped
+    KnockedOut
+    SevereBladeTrauma
+    PinnedOverwhelmed
+    UnjustifiedForce
+}
+
+/// One-tick events emitted from pure rules for audio, particles, and camera trauma.
+@derive(Copy)
+pub struct FrameEvents {
+    pub blunt_hit: bool = false
+    pub default_absorb: bool = false
+    pub blade_hit: bool = false
+    pub blade_block: bool = false
+    pub blade_drawn: bool = false
+    pub blade_dropped: bool = false
+    pub dropped_contact: u64 = 0
+    pub oc_fired: bool = false
+    pub oc_hit: bool = false
+    pub retention_fired: bool = false
+    pub floating_miss: bool = false
+    pub barrier_slam: bool = false
+    pub verbal_shout: bool = false
+    pub disrupted: bool = false
+    pub landed: bool = false
+    pub standup: bool = false
+    pub won: bool = false
+    pub lost: bool = false
+    pub contact_step: bool = false
+    pub step_pos: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub event_pos: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub struct StageSpec {
+    pub idx: u64
+    pub code: str
+    pub title: str
+    pub curriculum: str
+    pub sky_look: str
+    pub origin: math.Vec3
+    pub player_spawn: math.Vec3
+    pub player_yaw: f32
+    pub exit_pos: math.Vec3
+    pub exit_radius: f32
+    pub half_w: f32
+    pub half_d: f32
+    pub brief: str
+    pub principle: str
+    pub tactical_goal: str
+    pub binary_options: str
+}
+
+pub struct ContactState {
+    pub body: Body
+    pub id: u64
+    pub name: str
+    pub archetype: Archetype
+    pub phase: ContactPhase
+    pub pos: math.Vec3
+    pub yaw: f32
+    pub speed: f32
+    pub phase_t: f32
+    pub anim_t: f32
+    pub has_blade: bool
+    pub blade_visible: bool
+    pub lethal_intent: bool
+    pub aggression: f32
+    pub compliance: f32
+    pub disruption: f32
+    pub oc_blind_t: f32
+    pub weapon_controlled: bool
+    pub spotted: bool
+    pub last_seen_t: f32
+    pub cue_logged: bool
+    pub last_line: str
+    pub line_timer: f32
+    pub interview_beat: u8
+    pub pending_move: str
+    pub pending_stance: str
+    pub step_timer: f32
+    pub recipe_id: u64
+}
+
+/// Axis-aligned solid obstacle footprint in world metres (matches cars, pumps, pillars, walls in urban.scene).
+@derive(Copy)
+pub struct Barrier {
+    pub cx: f32
+    pub cz: f32
+    pub hw: f32
+    pub hd: f32
+}
+
+pub fn stage_barriers(idx: u64) -> Vec<Barrier> {
+    let bs: Vec<Barrier> = []
+    match idx {
+        0 => {
+            // Gas pumps, canopy posts, parked sedan
+            bs.push(Barrier { cx: -2.6, cz: -1.8, hw: 0.72, hd: 0.50 })
+            bs.push(Barrier { cx: 3.4, cz: -2.4, hw: 0.72, hd: 0.50 })
+            bs.push(Barrier { cx: -2.6, cz: -4.4, hw: 0.30, hd: 0.30 })
+            bs.push(Barrier { cx: 3.4, cz: -4.4, hw: 0.30, hd: 0.30 })
+            bs.push(Barrier { cx: -2.6, cz: 2.2, hw: 0.30, hd: 0.30 })
+            bs.push(Barrier { cx: 3.4, cz: 2.2, hw: 0.30, hd: 0.30 })
+            bs.push(Barrier { cx: -6.2, cz: 1.0, hw: 1.15, hd: 2.40 })
+        }
+        1 => {
+            // ATM kiosk + recessed brick walls
+            bs.push(Barrier { cx: 30.4, cz: 0.4, hw: 0.65, hd: 0.65 })
+            bs.push(Barrier { cx: 39.2, cz: -3.2, hw: 1.15, hd: 3.30 })
+            bs.push(Barrier { cx: 28.2, cz: -3.5, hw: 0.75, hd: 3.50 })
+            bs.push(Barrier { cx: 32.8, cz: 6.2, hw: 0.45, hd: 0.45 })
+        }
+        2 => {
+            // Concrete garage pillars & parked SUVs
+            bs.push(Barrier { cx: 64.8, cz: -1.2, hw: 0.65, hd: 0.65 })
+            bs.push(Barrier { cx: 71.4, cz: -1.5, hw: 0.65, hd: 0.65 })
+            bs.push(Barrier { cx: 68.0, cz: 6.2, hw: 0.70, hd: 0.70 })
+            bs.push(Barrier { cx: 61.4, cz: -4.5, hw: 1.25, hd: 2.55 })
+            bs.push(Barrier { cx: 74.8, cz: -4.8, hw: 1.15, hd: 2.40 })
+        }
+        3 => {
+            // Urban alley dumpster & crates
+            bs.push(Barrier { cx: -2.7, cz: -39.5, hw: 0.95, hd: 1.35 })
+            bs.push(Barrier { cx: 2.8, cz: -42.5, hw: 0.65, hd: 0.65 })
+        }
+        4 => {
+            // Convenience lot pickup truck, sedan, lamp post
+            bs.push(Barrier { cx: 28.2, cz: -38.5, hw: 1.25, hd: 2.75 })
+            bs.push(Barrier { cx: 40.2, cz: -38.5, hw: 1.15, hd: 2.40 })
+            bs.push(Barrier { cx: 37.0, cz: -39.5, hw: 0.35, hd: 0.35 })
+        }
+        5 => {
+            // Loading dock hazard pillar, barrel, box truck
+            bs.push(Barrier { cx: 72.5, cz: -38.0, hw: 0.60, hd: 0.60 })
+            bs.push(Barrier { cx: 63.2, cz: -38.2, hw: 0.48, hd: 0.48 })
+            bs.push(Barrier { cx: 61.0, cz: -32.5, hw: 1.30, hd: 2.80 })
+        }
+        _ => {
+            // Stage 7 VCAST: Your sedan right beside you + parked sports car!
+            bs.push(Barrier { cx: 31.0, cz: -72.8, hw: 1.12, hd: 2.38 })
+            bs.push(Barrier { cx: 41.2, cz: -77.5, hw: 1.12, hd: 2.35 })
+        }
+    }
+    bs
+}
+
+pub fn hits_barrier(bs: [Barrier], x: f32, z: f32, rad: f32) -> bool {
+    for b in bs {
+        if x >= b.cx - b.hw - rad && x <= b.cx + b.hw + rad && z >= b.cz - b.hd - rad && z <= b.cz + b.hd + rad {
+            return true
+        }
+    }
+    false
+}
+
+pub fn barrier_between(bs: [Barrier], a: math.Vec3, b: math.Vec3) -> bool {
+    let steps: u64 = 10
+    for k in 1..steps {
+        let t = k.to_f32() / steps.to_f32()
+        let px = a.x + (b.x - a.x) * t
+        let pz = a.z + (b.z - a.z) * t
+        if hits_barrier(bs, px, pz, 0.12) { return true }
+    }
+    false
+}
+
+/// Returns cardinal compass label for Bones yaw (0 = N/-Z, -PI/2 = E/+X, PI = S/+Z, +PI/2 = W/-X).
+pub fn heading_compass(yaw: f32) -> str {
+    let deg = (-wrap_rad(yaw) * 57.29578 + 360.0) % 360.0
+    if deg < 22.5 || deg >= 337.5 { "N  000°" }
+    else if deg < 67.5 { "NE 045°" }
+    else if deg < 112.5 { "E  090°" }
+    else if deg < 157.5 { "SE 135°" }
+    else if deg < 202.5 { "S  180°" }
+    else if deg < 247.5 { "SW 225°" }
+    else if deg < 292.5 { "W  270°" }
+    else { "NW 315°" }
+}
+
+/// Returns relative bearing text from player to exit corridor (e.g. "AHEAD", "LEFT", "RIGHT", "BEHIND").
+pub fn exit_bearing_label(player_pos: math.Vec3, player_yaw: f32, exit_pos: math.Vec3) -> str {
+    let dx = exit_pos.x - player_pos.x
+    let dz = exit_pos.z - player_pos.z
+    let dist = (dx * dx + dz * dz).sqrt()
+    if dist < 0.2 { return "HERE" }
+    let fwd_x = -player_yaw.sin()
+    let fwd_z = -player_yaw.cos()
+    let right_x = player_yaw.cos()
+    let right_z = -player_yaw.sin()
+    let f = (dx * fwd_x + dz * fwd_z) / dist
+    let rt = (dx * right_x + dz * right_z) / dist
+    if f > 0.65 { "AHEAD" }
+    else if f < -0.65 { "BEHIND" }
+    else if rt > 0.0 { if f > 0.15 { "FRONT-RIGHT" } else if f < -0.15 { "REAR-RIGHT" } else { "RIGHT" } }
+    else { if f > 0.15 { "FRONT-LEFT" } else if f < -0.15 { "REAR-LEFT" } else { "LEFT" } }
+}
+
+@derive(Copy)
+pub struct Metrics {
+    pub early_verbal: bool = false
+    pub firm_boundary: bool = false
+    pub early_fence: bool = false
+    pub used_cover: bool = false
+    pub default_absorbs: u32 = 0
+    pub unprotected_hits: u32 = 0
+    pub blade_hits: u32 = 0
+    pub two_on_one_blocks: u32 = 0
+    pub disruptions: u32 = 0
+    pub angle_cuts: u32 = 0
+    pub corner_cuts: u32 = 0
+    pub pinched_ticks: u32 = 0
+    pub stacked_contacts: bool = false
+    pub panicked_exits: u32 = 0
+    pub dual_monologues: u32 = 0
+    pub raised_temp_fast: bool = false
+    pub floating_index_misses: u32 = 0
+    pub oc_uses_fired: u32 = 0
+    pub retention_shots: u32 = 0
+    pub lethal_confirmed: bool = false
+    pub physical_confirmed: bool = false
+    pub unjustified: bool = false
+    pub stood_up: bool = false
+    pub flanker_spotted_early: bool = false
+    pub weapon_fouled_once: bool = false
+    pub post_scan_completed: bool = false
+    pub min_dist_m: f32 = 99.0
+    pub peak_bpm: f32 = 78.0
+}
+
+pub struct AarScore {
+    pub outcome: Outcome
+    pub headline: str
+    pub coaching: str
+    pub critical_question: str
+    pub keep_note: str
+    pub alter_note: str
+    pub next_rep: str
+    pub dist_score: u64
+    pub muc_score: u64
+    pub rec_score: u64
+    pub struct_score: u64
+    pub legal_score: u64
+    pub total: u64
+    pub grade: str
+}
+
+pub struct Rules {
+    pub body: Body = Body {}
+    pub travel: math.Vec3 = math.Vec3.ZERO
+    pub stage_idx: u64 = 0
+    pub blind_drill: bool = false
+    pub seed: u64 = 4242
+    pub time: f32 = 0.0
+    pub player_pos: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 5.0 }
+    pub player_yaw: f32 = 0.0
+    pub posture: Posture = .Neutral
+    pub verbal: VerbalLevel = .Silent
+    pub grounded: bool = false
+    pub motion: PlayerMotion = PlayerMotion {}
+    pub clinched: bool = false
+    pub heart_rate: f32 = 76.0
+    pub tunnel_vision: f32 = 0.0
+    pub consciousness: f32 = 100.0
+    pub integrity: f32 = 100.0
+    pub balance: f32 = 100.0
+    pub stamina: f32 = 100.0
+    pub clearance: f32 = 1.0
+    pub oc_left: u32 = 2
+    pub action_cd: f32 = 0.0
+    pub impact_flash: f32 = 0.0
+    pub oc_fx: f32 = 0.0
+    pub muzzle_fx: f32 = 0.0
+    pub scan_left: bool = false
+    pub scan_right: bool = false
+    pub weapon_fouled: bool = false
+    pub post_scan_active: bool = false
+    pub post_scan_t: f32 = 0.0
+    pub post_scan_base_yaw: f32 = 0.0
+    pub post_scan_l: bool = false
+    pub post_scan_r: bool = false
+    pub contacts: Vec<ContactState> = []
+    pub barriers: Vec<Barrier> = []
+    pub metrics: Metrics = Metrics {}
+    pub outcome: Outcome = .InProgress
+    pub player_line: str = ""
+    pub player_line_t: f32 = 0.0
+    pub alert: str = ""
+    pub alert_t: f32 = 0.0
+    pub last_verbal_t: f32 = -10.0
+    pub log: Vec<str> = []
+}
+
+pub fn stage_spec(idx: u64) -> StageSpec {
+    match idx {
+        0 => StageSpec {
+            idx: 0
+            code: "STAGE 01 · MUC"
+            title: "The Gas Station Interview"
+            curriculum: "Managing Unknown Contacts"
+            sky_look: "moonlit"
+            origin: math.Vec3.new(0.0, 0.0, 0.0)
+            player_spawn: math.Vec3.new(0.2, 0.0, 5.2)
+            player_yaw: 0.0
+            exit_pos: math.Vec3.new(-7.5, 0.0, 7.5)
+            exit_radius: 2.0
+            half_w: 11.0
+            half_d: 10.5
+            brief: "Unknown contact approaches across the forecourt. Use Qualified Cooperation (1), keep hands High & Compressed (F), and receive before responding (no dual monologuing)."
+            principle: "Distance = Time. Stop inviting people in; distinguish an invitation from a boundary."
+            tactical_goal: "Set a conditional boundary and watch for a clear exit."
+            binary_options: "PRIMARY: Qualified Cooperation (1) + lateral arc | SECONDARY: Stack pump cover & exit (T)"
+        }
+        1 => StageSpec {
+            idx: 1
+            code: "STAGE 02 · MUC -> PCC"
+            title: "The ATM Sucker-Punch Ambush"
+            curriculum: "Physical Confrontation Confirmed"
+            sky_look: "moonlit"
+            origin: math.Vec3.new(34.0, 0.0, 0.0)
+            player_spawn: math.Vec3.new(33.2, 0.0, 4.4)
+            player_yaw: 0.0
+            exit_pos: math.Vec3.new(28.0, 0.0, 7.8)
+            exit_radius: 2.0
+            half_w: 9.0
+            half_d: 9.5
+            brief: "Subject uses a distraction ruse around the ATM corner before loading a sudden haymaker. Snap to Default Position (Space) for the critical quarter-second, stay conscious & mobile, then move first (X) or OC (C)."
+            principle: "Default Position keeps you conscious and mobile long enough to get in or get out."
+            tactical_goal: "Stay conscious and mobile — move first when cues appear."
+            binary_options: "PRIMARY: Default (Space) -> Move First (X) | SECONDARY: Frame (G) -> OC (C) & Exit (T)"
+        }
+        2 => StageSpec {
+            idx: 2
+            code: "STAGE 03 · PUC"
+            title: "Parking Garage Clinch & Wall Pin"
+            curriculum: "Practical Unarmed Combat"
+            sky_look: "misty_night"
+            origin: math.Vec3.new(68.0, 0.0, 0.0)
+            player_spawn: math.Vec3.new(68.0, 0.0, 4.0)
+            player_yaw: 0.0
+            exit_pos: math.Vec3.new(74.5, 0.0, 6.8)
+            exit_radius: 2.0
+            half_w: 9.0
+            half_d: 9.5
+            brief: "Assailant ignores boundaries and crashes inside 5 ft. Run the Vertical Fight OS (Pressure, Posture, Position), cut the corner to the flank (A/D), control hooks & ties (G), and exit cleanly."
+            principle: "Tactical wrestling serves 4 goals: Exit, Stay Upright, Keep Weapons Out, Get Weapons In."
+            tactical_goal: "Cut the corner, keep posture, and exit the clinch."
+            binary_options: "PRIMARY: Cut the Corner + Frame/Tie (G) | SECONDARY: Disrupt (X) -> Break Contact (T)"
+        }
+        3 => StageSpec {
+            idx: 3
+            code: "STAGE 04 · EWO"
+            title: "The Concealed Blade"
+            curriculum: "Edged Weapons Overview"
+            sky_look: "misty_night"
+            origin: math.Vec3.new(0.0, 0.0, -36.0)
+            player_spawn: math.Vec3.new(0.0, 0.0, -31.5)
+            player_yaw: 0.0
+            exit_pos: math.Vec3.new(0.0, 0.0, -28.0)
+            exit_radius: 2.0
+            half_w: 4.0
+            half_d: 10.5
+            brief: "Narrow rain-slick alley. Stranger uses 'got the time?' setup while checking his waistband. Never back straight up in front of a blade: lock 2-on-1 wrist/bicep control (G) first."
+            principle: "Don't run straight back from a knife — tie up the weapon arm (2-on-1) or hold insurmountable distance."
+            tactical_goal: "Watch the contact's hands and control the weapon arm."
+            binary_options: "PRIMARY: 2-on-1 Weapon Arm (G) -> Disrupt (X) | SECONDARY: Satisfy Timing (>=72%) -> TPI (R)"
+        }
+        4 => StageSpec {
+            idx: 4
+            code: "STAGE 05 · ECQC"
+            title: "Zero-to-Five Feet Retention"
+            curriculum: "Extreme Close Quarters Concepts"
+            sky_look: "night"
+            origin: math.Vec3.new(34.0, 0.0, -36.0)
+            player_spawn: math.Vec3.new(34.0, 0.0, -32.2)
+            player_yaw: 0.0
+            exit_pos: math.Vec3.new(26.5, 0.0, -29.0)
+            exit_radius: 2.0
+            half_w: 10.0
+            half_d: 10.0
+            brief: "Violent armed assailant closes inside 0-5 ft. Satisfy the IFWA Timing Rule (control near-side limb via G >=72%) before drawing to Thumb Pectoral Index (R) — never float the gun into his hands."
+            principle: "Timing Rule first, then Thumb Pectoral Index (locked wrist, high elbow, flagged thumb) -> Appropriate Extension."
+            tactical_goal: "Control the near-side limb before accessing your tool."
+            binary_options: "PRIMARY: Timing Rule (G >=72%) -> TPI (R) | SECONDARY: Strip Foul (G) -> Disrupt (X)"
+        }
+        5 => StageSpec {
+            idx: 5
+            code: "STAGE 06 · ECQC GROUNDED"
+            title: "The Horizontal Entangled Mess"
+            curriculum: "Grounded Defense & Technical Standup"
+            sky_look: "rainy_dusk"
+            origin: math.Vec3.new(68.0, 0.0, -36.0)
+            player_spawn: math.Vec3.new(68.0, 0.0, -34.0)
+            player_yaw: 0.0
+            exit_pos: math.Vec3.new(75.0, 0.0, -29.5)
+            exit_radius: 2.0
+            half_w: 9.5
+            half_d: 9.5
+            brief: "Worst-case ECQC drill: on your back on wet asphalt beneath an armed assailant. Monitor Head & Hand, Hip Escape (G) to stay off your flat back, then Modified Turkish Get-Up (X) or grounded TPI (R)."
+            principle: "Never accept the ground. Frame Head & Hand, hip escape, rise upright via Modified Turkish Get-Up, or rotate like a tank turret for TPI."
+            tactical_goal: "Frame head & hand, make space, and get up upright."
+            binary_options: "PRIMARY: Head/Hand Frame & Hip Escape (G) -> Get-Up (X) | SECONDARY: Grounded IFWA -> TPI (R)"
+        }
+        _ => StageSpec {
+            idx: 6
+            code: "STAGE 07 · VCAST + MULTI"
+            title: "The Parking Lot Pinch"
+            curriculum: "Vehicle Combatives & Flanking Contacts"
+            sky_look: "dark_night"
+            origin: math.Vec3.new(34.0, 0.0, -72.0)
+            player_spawn: math.Vec3.new(33.2, 0.0, -72.0)
+            player_yaw: 0.0
+            exit_pos: math.Vec3.new(25.5, 0.0, -65.5)
+            exit_radius: 2.2
+            half_w: 11.5
+            half_d: 11.0
+            brief: "Unlocking your sedan at night. Contact A distracts ahead while Contact B arcs into your blind spot. Never stay caught between two attackers — scan 360°, improve position, and stack both behind the car."
+            principle: "Angle Dynamics: never trade shots between two attackers — improve position and stack contacts behind cover."
+            tactical_goal: "Scan both sides — never stay between two contacts."
+            binary_options: "PRIMARY: 360° Scan + Improve Position -> Exit (T) | SECONDARY: Stack 1-on-1 -> TPI / Extension (R)"
+        }
+    }
+}
+
+pub fn next_rand(mut seed: u64) -> f32 {
+    let s = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    seed = s
+    ((s >> 40) & 0xFFFFFFu64).to_f32() / 16777215.0
+}
+
+pub fn wrap_rad(a: f32) -> f32 {
+    let r = a
+    while r > PI { r -= TWO_PI }
+    while r < -PI { r += TWO_PI }
+    r
+}
+
+pub fn fmt_ft(meters: f32) -> str {
+    let ft = (if meters < 0.0 { 0.0 } else { meters }) * FT_PER_M
+    let tenths = (ft * 10.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn posture_name(p: Posture) -> str {
+    match p {
+        .Neutral => "NEUTRAL (HANDS DOWN)"
+        .Fence => "FENCE (HIGH & COMPRESSED)"
+        .DefaultGuard => "DEFAULT POSITION (CRITICAL 1/4 SEC)"
+        .Frame2on1 => "HEAD/HAND FRAME & 2-ON-1"
+        .GroundedGuard => "GROUNDED GUARD (HEAD & HAND)"
+        .OcReady => "OC SPRAY (NON-LETHAL)"
+        .Retention2 => "THUMB PECTORAL INDEX (TPI)"
+    }
+}
+
+pub fn phase_name(p: ContactPhase) -> str {
+    match p {
+        .Approaching => "APPROACHING"
+        .Interviewing => "SOCIAL INTERVIEW"
+        .TargetGlance => "PRE-ASSAULT: TARGET GLANCE"
+        .BladingLoad => "PRE-ASSAULT: BLADING / WEIGHT LOAD"
+        .WaistCheck => "PRE-ASSAULT: BELT / WAIST CHECK"
+        .TelegraphStrike => "IMMINENT STRIKE TELEGRAPH"
+        .LungeClinch => "CLOSING / LUNGE"
+        .ClinchGrapple => "ENTANGLED CLINCH"
+        .BladeDrawn => "LETHAL: EDGED WEAPON"
+        .BladeThrust => "LETHAL: BLADE ASSAULT"
+        .GroundMount => "GROUND ENTANGLEMENT"
+        .Disrupted => "DISRUPTED / STAGGERED"
+        .Complying => "COMPLYING / HALTED"
+        .Retreating => "DISENGAGING"
+        .Incapacitated => "THREAT STOPPED"
+    }
+}
+
+priv fn make_contact(
+    id: u64,
+    name: str,
+    archetype: Archetype,
+    pos: math.Vec3,
+    yaw: f32,
+    has_blade: bool,
+    lethal: bool,
+    aggression: f32,
+    line: str,
+    recipe_id: u64,
+) -> ContactState {
+    ContactState {
+        body: build_body(recipe_id)
+        id
+        name: name.clone()
+        archetype
+        phase: .Approaching
+        pos
+        yaw
+        speed: 0.0
+        phase_t: 0.0
+        anim_t: 0.0
+        has_blade
+        blade_visible: false
+        lethal_intent: lethal
+        aggression
+        compliance: 1.0 - aggression
+        disruption: 0.0
+        oc_blind_t: 0.0
+        weapon_controlled: false
+        spotted: true
+        last_seen_t: 0.0
+        cue_logged: false
+        last_line: line.clone()
+        line_timer: 5.0
+        interview_beat: 0u8
+        pending_move: ""
+        pending_stance: ""
+        step_timer: 0.0
+        recipe_id
+    }
+}
+
+pub fn Rules.load_stage(mut r: Rules, idx: u64) {
+    let clamped = if idx >= STAGE_COUNT { 0 } else { idx }
+    let sp = stage_spec(clamped)
+    r.stage_idx = clamped
+    r.blind_drill = false
+    r.time = 0.0
+    r.body = Body {}
+    r.travel = math.Vec3.ZERO
+    r.player_pos = sp.player_spawn
+    r.player_yaw = sp.player_yaw
+    r.grounded = clamped == 5
+    r.motion = PlayerMotion { low: if r.grounded { 1.0 } else { 0.0 } }
+    r.clinched = clamped == 5
+    r.posture = if r.grounded { .GroundedGuard } else { .Neutral }
+    r.verbal = .Silent
+    r.heart_rate = if r.grounded { 138.0 } else { 76.0 }
+    r.tunnel_vision = if r.grounded { 0.35 } else { 0.0 }
+    r.consciousness = 100.0
+    r.integrity = 100.0
+    r.balance = if r.grounded { 45.0 } else { 100.0 }
+    r.stamina = 100.0
+    r.clearance = if r.grounded { 0.16 } else { 1.0 }
+    r.oc_left = 2
+    r.action_cd = 0.0
+    r.impact_flash = 0.0
+    r.oc_fx = 0.0
+    r.muzzle_fx = 0.0
+    r.scan_left = false
+    r.scan_right = false
+    r.weapon_fouled = false
+    r.post_scan_active = false
+    r.post_scan_t = 0.0
+    r.post_scan_base_yaw = sp.player_yaw
+    r.post_scan_l = false
+    r.post_scan_r = false
+    r.outcome = .InProgress
+    r.metrics = Metrics {}
+    if clamped == 5 {
+        r.metrics.physical_confirmed = true
+        r.metrics.lethal_confirmed = true
+    }
+    r.player_line = ""
+    r.player_line_t = 0.0
+    r.last_verbal_t = -10.0
+    r.alert = "${sp.tactical_goal}"
+    r.alert_t = 4.2
+    r.log = []
+    r.contacts = []
+    r.barriers = stage_barriers(clamped)
+
+    r.seed = r.seed.wrapping_add(7919)
+    let sd = r.seed
+    let roll = next_rand(mut sd)
+    r.seed = sd
+
+    match clamped {
+        0 => {
+            if roll < 0.38 {
+                r.contacts.push(make_contact(
+                    1, "Stranger", .BenignTraveler,
+                    math.Vec3.new(1.1, 0.0, -4.4), PI,
+                    false, false, 0.12,
+                    "Hey excuse me man, my phone died — is I-35 north up this road?",
+                    0,
+                ))
+            } else {
+                r.contacts.push(make_contact(
+                    1, "Unknown Contact", .PushyPanhandler,
+                    math.Vec3.new(1.2, 0.0, -4.2), PI,
+                    false, false, 0.52,
+                    "Hey man, got two bucks for gas? My car's sitting right over there on empty.",
+                    1,
+                ))
+            }
+        }
+        1 => {
+            r.contacts.push(make_contact(
+                1, "Corner Subject", .SuckerPunchAmbush,
+                math.Vec3.new(36.2, 0.0, -2.4), PI,
+                false, false, 0.85,
+                "Hey man wait up — I think you dropped a twenty back there...",
+                2,
+            ))
+        }
+        2 => {
+            r.contacts.push(make_contact(
+                1, "Garage Subject", .ClinchGrappler,
+                math.Vec3.new(69.2, 0.0, -2.2), PI,
+                false, false, 0.88,
+                "Hey man, elevator's out on level two — you heading up to three?",
+                3,
+            ))
+        }
+        3 => {
+            r.contacts.push(make_contact(
+                1, "Alley Subject", .EdgedWeaponPredator,
+                math.Vec3.new(0.8, 0.0, -39.4), PI,
+                true, true, 0.94,
+                "Hey bud, my buddy's battery died behind that dumpster — got cables?",
+                4,
+            ))
+        }
+        4 => {
+            r.contacts.push(make_contact(
+                1, "Lot Subject", .EcqcArmedAssailant,
+                math.Vec3.new(34.4, 0.0, -36.8), PI,
+                true, true, 0.96,
+                "Hold up man — you just clipped my bumper pulling in! Come look at this!",
+                5,
+            ))
+        }
+        5 => {
+            let c = make_contact(
+                1, "Mounting Assailant", .GroundMountAttacker,
+                math.Vec3.new(68.0, 0.0, -35.6), PI,
+                true, true, 0.98,
+                "Stay down! Stop fighting me!",
+                5,
+            )
+            c.phase = .GroundMount
+            c.blade_visible = true
+            r.contacts.push(move c)
+        }
+        _ => {
+            r.contacts.push(make_contact(
+                1, "Contact A (Front)", .FlankDistractor,
+                math.Vec3.new(34.8, 0.0, -78.6), PI,
+                false, false, 0.72,
+                "Hey man, something's hanging under your front tire — step up here and look!",
+                1,
+            ))
+            let fl = make_contact(
+                2, "Contact B (Flanker)", .FlankPincher,
+                math.Vec3.new(39.6, 0.0, -70.6), -1.5,
+                true, true, 0.95,
+                "",
+                4,
+            )
+            fl.spotted = false
+            fl.last_seen_t = -99.0
+            r.contacts.push(move fl)
+        }
+    }
+}
+
+/// Launches a Blind Unknown Contact Stress Drill: picks an urban site (Gas Station, ATM, Convenience Lot, or Parking Lot)
+/// and spawns an undisclosed archetype (Benign, Pushy, Sucker-Punch, Concealed Blade, or Two-Man Pinch) with zero spoilers!
+pub fn Rules.load_blind_drill(mut r: Rules) {
+    r.seed = r.seed.wrapping_add(104729)
+    let sd = r.seed
+    let site_roll = next_rand(mut sd)
+    let arch_roll = next_rand(mut sd)
+    r.seed = sd
+
+    let site_idx: u64 = if site_roll < 0.25 { 0 } else if site_roll < 0.50 { 1 } else if site_roll < 0.75 { 4 } else { 6 }
+    r.load_stage(site_idx)
+    r.blind_drill = true
+    r.alert = "Observe the contact and decide how to respond."
+    r.alert_t = 3.4
+    r.contacts = []
+
+    let sp = stage_spec(site_idx)
+    let front_pos = sp.player_spawn.add(math.Vec3.new(0.8, 0.0, -7.2))
+    if arch_roll < 0.22 {
+        r.contacts.push(make_contact(
+            1, "Unknown Contact", .BenignTraveler,
+            front_pos, PI, false, false, 0.10,
+            "Excuse me man, my phone died — is the highway entrance north of here?",
+            0,
+        ))
+    } else if arch_roll < 0.44 {
+        r.contacts.push(make_contact(
+            1, "Unknown Contact", .PushyPanhandler,
+            front_pos, PI, false, false, 0.56,
+            "Yo hold up bro — you got a lighter or five bucks on you?",
+            1,
+        ))
+    } else if arch_roll < 0.66 {
+        r.contacts.push(make_contact(
+            1, "Unknown Contact", .SuckerPunchAmbush,
+            front_pos, PI, false, false, 0.86,
+            "Hey wait up — I think you dropped a twenty right behind you...",
+            2,
+        ))
+    } else if arch_roll < 0.86 {
+        r.contacts.push(make_contact(
+            1, "Unknown Contact", .EdgedWeaponPredator,
+            front_pos, PI, true, true, 0.94,
+            "Hey buddy, you got the time? Come here a sec...",
+            4,
+        ))
+    } else {
+        r.contacts.push(make_contact(
+            1, "Unknown Contact A", .FlankDistractor,
+            front_pos, PI, false, false, 0.74,
+            "Hey man, something's hanging under your bumper — come look!",
+            1,
+        ))
+        let fl = make_contact(
+            2, "Unknown Contact B", .FlankPincher,
+            sp.player_spawn.add(math.Vec3.new(6.0, 0.0, 1.2)), -1.5,
+            true, true, 0.95,
+            "",
+            4,
+        )
+        fl.spotted = false
+        fl.last_seen_t = -99.0
+        r.contacts.push(move fl)
+    }
+}
+
+pub fn grade_for_score(score: u64) -> str {
+    if score == 0 { "—" }
+    else if score >= 92 { "S" }
+    else if score >= 82 { "A" }
+    else if score >= 72 { "B" }
+    else if score >= 60 { "C" }
+    else { "D" }
+}
+
+/// Encodes career best scores & total runs as compact ASCII CSV for cross-session persistence.
+pub fn encode_career(scores: [u64], runs: u64) -> str {
+    let out = "$runs"
+    for i in 0..STAGE_COUNT {
+        let v = if i < scores.len() { scores[i] } else { 0 }
+        out.push(",$v")
+    }
+    out
+}
+
+/// Decodes career best scores & total runs from compact ASCII CSV.
+pub fn decode_career(text: str) -> (Vec<u64>, u64) {
+    let parts = text.split(",")
+    let runs: u64 = if parts.len() > 0 { std.num.parse_u64(parts[0].trim()) ?? 0 } else { 0 }
+    let scores: Vec<u64> = []
+    for i in 0..STAGE_COUNT {
+        let raw_v: u64 = if i + 1 < parts.len() { std.num.parse_u64(parts[i + 1].trim()) ?? 0 } else { 0 }
+        let v: u64 = if raw_v > 100 { 100 } else { raw_v }
+        scores.push(v)
+    }
+    (scores, runs)
+}
+
+pub fn Rules.nearest_dist(r: Rules) -> f32 {
+    let best: f32 = 99.0
+    for c in r.contacts {
+        let d = math.Vec3.new(c.pos.x - r.player_pos.x, 0.0, c.pos.z - r.player_pos.z).length()
+        if d < best { best = d }
+    }
+    best
+}
+
+pub fn Rules.active_threat(r: Rules) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_d: f32 = 999.0
+    for i in 0..r.contacts.len() {
+        if r.contacts[i].phase is .Incapacitated | .Retreating { continue }
+        let d = math.Vec3.new(r.contacts[i].pos.x - r.player_pos.x, 0.0, r.contacts[i].pos.z - r.player_pos.z).length()
+        if d < best_d {
+            best_d = d
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Checks if contact is within player's current field of view (Bones yaw=0 looks along -Z).
+pub fn in_player_fov(player_pos: math.Vec3, player_yaw: f32, tunnel_vision: f32, target: math.Vec3) -> bool {
+    let dx = target.x - player_pos.x
+    let dz = target.z - player_pos.z
+    let dist = (dx * dx + dz * dz).sqrt()
+    if dist < 0.9 { return true }
+    let fwd_x = -player_yaw.sin()
+    let fwd_z = -player_yaw.cos()
+    let dot = (dx * fwd_x + dz * fwd_z) / dist
+    // Half FOV narrows from ~56 deg down to ~32 deg under heavy tunnel vision
+    let half_fov = (56.0 - tunnel_vision * 24.0) * 0.017453292
+    dot >= half_fov.cos()
+}
+
+pub fn Rules.verbal_cmd(mut r: Rules, level: VerbalLevel, mut ev: FrameEvents) {
+    if !(r.outcome is .InProgress) { return }
+    let prev_verbal = r.verbal
+    if r.time - r.last_verbal_t < 0.85 {
+        r.metrics.dual_monologues += 1
+        r.alert = "DUAL MONOLOGUE — If both are sending, no one is receiving!"
+        r.alert_t = 2.0
+        r.log.push("Dual monologue: both sending, no one receiving")
+    }
+    r.last_verbal_t = r.time
+    r.verbal = level
+    ev.verbal_shout = true
+    let d = r.nearest_dist()
+    match level {
+        .Calm => {
+            r.player_line = "\"Sure man, stay right over there and we'll talk.\""
+            r.player_line_t = 3.2
+            if d >= 2.4 { r.metrics.early_verbal = true }
+            r.log.push("Qualified Cooperation set at ${fmt_ft(d)} ft")
+            for i in 0..r.contacts.len() {
+                if r.contacts[i].archetype is .BenignTraveler {
+                    r.contacts[i].compliance = 1.0
+                    r.contacts[i].phase = .Complying
+                    r.contacts[i].pending_move = "wave"
+                    r.contacts[i].last_line = "No problem at all man, sorry to bother you. Have a safe night."
+                    r.contacts[i].line_timer = 4.2
+                } else if r.contacts[i].archetype is .PushyPanhandler {
+                    r.contacts[i].compliance = (r.contacts[i].compliance + 0.34).min(1.0)
+                    r.contacts[i].last_line = "Come on man, help me out, just two bucks for food..."
+                    r.contacts[i].line_timer = 3.2
+                }
+            }
+        }
+        .Firm => {
+            r.player_line = "\"Hey dude, I told you I'd talk — stay over there!\""
+            r.player_line_t = 3.2
+            if d >= 2.0 {
+                r.metrics.early_verbal = true
+                r.metrics.firm_boundary = true
+            }
+            r.log.push("Reinforced conditional boundary at ${fmt_ft(d)} ft")
+            for i in 0..r.contacts.len() {
+                if r.contacts[i].archetype is .BenignTraveler | .PushyPanhandler {
+                    let gain: f32 = if r.posture is .Fence { 0.50 } else { 0.30 }
+                    r.contacts[i].compliance = (r.contacts[i].compliance + gain).min(1.0)
+                    if r.contacts[i].compliance >= 0.72 {
+                        r.contacts[i].phase = .Complying
+                        r.contacts[i].pending_move = "wave"
+                        r.contacts[i].last_line = "Alright, alright! Calm down, I'm backing off."
+                        r.contacts[i].line_timer = 4.0
+                    } else {
+                        r.contacts[i].last_line = "Why you tripping? I'm not gonna hit you, I just need cash..."
+                        r.contacts[i].line_timer = 3.0
+                    }
+                } else if r.contacts[i].phase is .Approaching | .Interviewing {
+                    // Realistic social friction: asserting a boundary with Fence stalls opportunistic approach slightly
+                    if r.posture is .Fence { r.contacts[i].phase_t = (r.contacts[i].phase_t - 0.55).max(0.0) }
+                    r.contacts[i].last_line = "Relax man, I'm just talking — why you getting weird?"
+                    r.contacts[i].line_timer = 2.8
+                }
+            }
+        }
+        .Loud => {
+            r.player_line = "\"BACK OFF! DO NOT TAKE ANOTHER STEP!\""
+            r.player_line_t = 3.2
+            r.metrics.firm_boundary = true
+            // Catch raising the temperature prematurely without a soft boundary first on non-assaultive contact
+            if (prev_verbal is .Silent) && !r.metrics.physical_confirmed {
+                for c in r.contacts {
+                    if c.archetype is .BenignTraveler | .PushyPanhandler {
+                        r.metrics.raised_temp_fast = true
+                        r.alert = "RAISED TEMP FAST — Persistent is not assaultive; try Calm (1) -> Firm (2) first!"
+                        r.alert_t = 2.4
+                        r.log.push("Raised verbal temperature rapidly without pre-assault cues")
+                    }
+                }
+            }
+            r.log.push("Loud command at ${fmt_ft(d)} ft")
+            for i in 0..r.contacts.len() {
+                if r.contacts[i].archetype is .BenignTraveler {
+                    r.contacts[i].phase = .Retreating
+                    r.contacts[i].compliance = 1.0
+                    r.contacts[i].last_line = "Whoa! Sorry man, I'm leaving!"
+                    r.contacts[i].line_timer = 3.5
+                } else if r.contacts[i].archetype is .PushyPanhandler {
+                    if d >= 1.9 && (r.posture is .Fence) {
+                        r.contacts[i].phase = .Complying
+                        r.contacts[i].compliance = 0.95
+                        r.contacts[i].last_line = "Relax bro, I'm out — didn't mean nothing by it."
+                        r.contacts[i].line_timer = 3.5
+                    } else {
+                        r.contacts[i].aggression = (r.contacts[i].aggression + 0.15).min(1.0)
+                    }
+                } else {
+                    r.contacts[i].disruption = (r.contacts[i].disruption + 0.15).min(1.0)
+                }
+            }
+        }
+        .Silent => ()
+    }
+}
+
+pub fn Rules.set_fence(mut r: Rules) {
+    if !(r.outcome is .InProgress) || r.grounded { return }
+    r.posture = .Fence
+    let d = r.nearest_dist()
+    if d >= 2.1 && !r.metrics.early_fence {
+        r.metrics.early_fence = true
+        r.log.push("Fence raised at ${fmt_ft(d)} ft")
+    }
+}
+
+pub fn Rules.set_default(mut r: Rules) {
+    if !(r.outcome is .InProgress) || r.motion.busy() { return }
+    r.posture = .DefaultGuard
+    r.alert = "DEFAULT POSITION — Stay conscious & mobile"
+    r.alert_t = 1.4
+}
+
+pub fn Rules.frame_or_shrimp(mut r: Rules, mut ev: FrameEvents) {
+    if !(r.outcome is .InProgress) || r.motion.busy() || r.action_cd > 0.0 { return }
+    r.action_cd = 0.35
+    r.stamina = (r.stamina - 8.0).max(0.0)
+
+    if r.grounded {
+        r.posture = .Frame2on1
+        r.clearance = (r.clearance + 0.28 * r.body.mobility()).min(1.0)
+        r.balance = (r.balance + 14.0).min(100.0)
+        r.alert = "Head/Hand frame · Hip escape"
+        r.alert_t = 1.8
+        for i in 0..r.contacts.len() {
+            if r.contacts[i].phase is .GroundMount && !barrier_between(r.barriers, r.player_pos, r.contacts[i].pos) {
+                r.contacts[i].disruption = (r.contacts[i].disruption + 0.28).min(1.0)
+                if r.contacts[i].blade_visible {
+                    r.contacts[i].weapon_controlled = true
+                    r.metrics.two_on_one_blocks += 1
+                    ev.blade_block = true
+                }
+            }
+        }
+        return
+    }
+
+    r.posture = .Frame2on1
+    if r.weapon_fouled {
+        r.weapon_fouled = false
+        r.clearance = (r.clearance + 0.35 * r.body.hold_strength()).min(1.0)
+        r.alert = "GRIP STRIPPED — Weapon cleared! Press R to deploy from Retention #2!"
+        r.alert_t = 1.8
+        r.log.push("Stripped attacker's wrist foul cleanly")
+    }
+    let .Some(ti) = r.active_threat() else { return }
+    let off = math.Vec3.new(r.contacts[ti].pos.x - r.player_pos.x, 0.0, r.contacts[ti].pos.z - r.player_pos.z)
+    let d = off.length()
+    if d <= 2.1 && !barrier_between(r.barriers, r.player_pos, r.contacts[ti].pos) {
+        r.clearance = (r.clearance + 0.35 * r.body.hold_strength()).min(1.0)
+        r.balance = (r.balance + 12.0).min(100.0)
+        r.contacts[ti].disruption = (r.contacts[ti].disruption + 0.32).min(1.0)
+        if r.contacts[ti].blade_visible {
+            r.contacts[ti].weapon_controlled = true
+            r.metrics.two_on_one_blocks += 1
+            ev.blade_block = true
+            if r.contacts[ti].disruption >= 0.90 && r.clearance >= 0.72 {
+                r.contacts[ti].blade_visible = false
+                r.contacts[ti].weapon_controlled = false
+                ev.blade_dropped = true
+                ev.dropped_contact = ti
+                ev.event_pos = r.contacts[ti].pos
+                r.alert = "2-ON-1 STRIP — BLADE DISARMED & DROPPED!"
+                r.alert_t = 2.0
+                r.log.push("2-on-1 weapon control stripped blade to asphalt at ${fmt_ft(d)} ft")
+            } else {
+                r.alert = "2-ON-1 BLADE CONTROL — Clearance ${(r.clearance * 100.0).to_u64()}%"
+                r.alert_t = 1.8
+                r.log.push("2-on-1 limb control locked at ${fmt_ft(d)} ft")
+            }
+        } else {
+            r.alert = "HEAD POSITION & FRAME — Clearance ${(r.clearance * 100.0).to_u64()}%"
+            r.alert_t = 1.5
+        }
+        if d > 0.05 {
+            let zone: Region = if r.contacts[ti].blade_visible || ev.blade_dropped { .RightArm } else { .Trunk }
+            push_contact(mut r, ti, off, zone, 46.0, 0.002)
+        }
+        if r.clinched && r.clearance >= 0.78 {
+            r.clinched = false
+            r.contacts[ti].phase = .Disrupted
+            r.contacts[ti].phase_t = 0.0
+            r.contacts[ti].pending_move = "hit"
+            ev.disrupted = true
+            r.log.push("Stripped clinch grips cleanly")
+        }
+    } else {
+        r.alert = "Range ${fmt_ft(d)} ft — Frame / 2-on-1 engages inside 6.5 ft"
+        r.alert_t = 1.3
+    }
+}
+
+pub const STAND_SPACE: f32 = 0.58
+
+pub fn Rules.disrupt_or_standup(mut r: Rules, mut ev: FrameEvents) {
+    if !(r.outcome is .InProgress) || r.motion.busy() || r.action_cd > 0.0 { return }
+
+    if r.grounded {
+        if r.clearance >= STAND_SPACE {
+            r.motion = PlayerMotion { low: 1.0, rising: true }
+            r.stamina = (r.stamina - 12.0).max(0.0)
+            r.clinched = false
+            r.posture = .GroundedGuard
+            r.alert = "STANDING UP"
+            r.alert_t = 1.7
+            for i in 0..r.contacts.len() {
+                if r.contacts[i].phase is .GroundMount {
+                    r.contacts[i].phase = .Disrupted
+                    r.contacts[i].phase_t = 0.0
+                    r.contacts[i].pending_move = "hit"
+                }
+            }
+        } else {
+            r.alert = "Pinned. Make more space first."
+            r.alert_t = 1.6
+        }
+        return
+    }
+
+    let .Some(ti) = r.active_threat() else { return }
+    if (r.contacts[ti].archetype is .BenignTraveler) || (r.contacts[ti].phase is .Complying) {
+        r.metrics.unjustified = true
+        r.outcome = .UnjustifiedForce
+        ev.lost = true
+        r.log.push("VIOLATION: Struck non-threatening contact")
+        return
+    }
+
+    let off = math.Vec3.new(r.contacts[ti].pos.x - r.player_pos.x, 0.0, r.contacts[ti].pos.z - r.player_pos.z)
+    let d = off.length()
+    if d <= 2.1 && !barrier_between(r.barriers, r.player_pos, r.contacts[ti].pos) {
+        let cue_active = r.contacts[ti].phase is .TargetGlance | .BladingLoad | .WaistCheck | .TelegraphStrike | .LungeClinch | .ClinchGrapple | .BladeDrawn | .BladeThrust
+        if !cue_active && !r.metrics.physical_confirmed {
+            r.alert = "Confirm physical breach or pre-assault cue before striking!"
+            r.alert_t = 1.5
+            return
+        }
+        r.action_cd = 0.45
+        r.stamina = (r.stamina - 12.0).max(0.0)
+        r.posture = .Frame2on1
+        r.metrics.disruptions += 1
+        r.metrics.physical_confirmed = true
+        r.contacts[ti].disruption = 0.85
+        r.contacts[ti].phase = .Disrupted
+        r.contacts[ti].phase_t = 0.0
+        r.contacts[ti].pending_move = "hit"
+        r.clinched = false
+        r.clearance = (r.clearance + 0.42).min(1.0)
+        if d > 0.05 {
+            push_contact(mut r, ti, off, .Head, 82.0, 0.006)
+        }
+        ev.disrupted = true
+        ev.event_pos = r.contacts[ti].pos
+        r.alert = "PROACTIVE DISRUPTION — Eye-jab / palm-heel wedge stunned threat!"
+        r.alert_t = 1.8
+        r.log.push("Proactive disruption at ${fmt_ft(d)} ft")
+    } else {
+        r.alert = "Range ${fmt_ft(d)} ft — Disruption engages inside 6.5 ft"
+        r.alert_t = 1.2
+    }
+}
+
+pub fn Rules.deploy_oc(mut r: Rules, mut ev: FrameEvents) {
+    if !(r.outcome is .InProgress) || r.motion.busy() { return }
+    if r.oc_left == 0 {
+        r.alert = "OC canister empty!"
+        r.alert_t = 1.4
+        return
+    }
+    if r.clinched && r.clearance < 0.45 {
+        r.alert = "ARMS ENTANGLED — Create space with G (Frame) before OC!"
+        r.alert_t = 1.6
+        return
+    }
+    let .Some(ti) = r.active_threat() else { return }
+    if (r.contacts[ti].archetype is .BenignTraveler) || (r.contacts[ti].phase is .Complying) {
+        r.metrics.unjustified = true
+        r.outcome = .UnjustifiedForce
+        ev.lost = true
+        r.log.push("VIOLATION: OC deployed on compliant contact")
+        return
+    }
+    r.posture = .OcReady
+    r.oc_left -= 1
+    r.oc_fx = 1.0
+    r.metrics.oc_uses_fired += 1
+    ev.oc_fired = true
+
+    let d = math.Vec3.new(r.contacts[ti].pos.x - r.player_pos.x, 0.0, r.contacts[ti].pos.z - r.player_pos.z).length()
+    if d <= 4.2 && !barrier_between(r.barriers, r.player_pos, r.contacts[ti].pos) && in_player_fov(r.player_pos, r.player_yaw, r.tunnel_vision, r.contacts[ti].pos) {
+        r.contacts[ti].oc_blind_t = 5.5
+        r.contacts[ti].disruption = 1.0
+        r.contacts[ti].pending_move = "cower"
+        ev.oc_hit = true
+        ev.event_pos = r.contacts[ti].pos
+        if !r.contacts[ti].lethal_intent {
+            r.contacts[ti].phase = .Retreating
+            r.contacts[ti].last_line = "AGH! My eyes!! I'm out — forget this!"
+            r.contacts[ti].line_timer = 4.0
+            r.alert = "OC EFFECTIVE — Assailant blinded and disengaging!"
+            r.alert_t = 2.0
+            r.log.push("OC stopped non-lethal aggressor at ${fmt_ft(d)} ft")
+        } else {
+            r.contacts[ti].phase = .Disrupted
+            r.contacts[ti].phase_t = 0.0
+            r.contacts[ti].last_line = "AGH! Damn it!"
+            r.contacts[ti].line_timer = 2.5
+            r.alert = "OC DISRUPTED LETHAL THREAT — Break contact (T) or transition!"
+            r.alert_t = 2.0
+            r.log.push("OC disrupted lethal attacker at ${fmt_ft(d)} ft")
+        }
+    } else {
+        r.alert = "OC MISSED — Orient toward target within 13 ft!"
+        r.alert_t = 1.4
+    }
+}
+
+pub fn Rules.ifwa_retention(mut r: Rules, mut ev: FrameEvents) {
+    if !(r.outcome is .InProgress) || r.motion.busy() { return }
+    let .Some(ti) = r.active_threat() else { return }
+    let lethal_now = r.metrics.lethal_confirmed || r.contacts[ti].blade_visible || (r.contacts[ti].phase is .BladeDrawn | .BladeThrust | .GroundMount)
+    if !lethal_now {
+        r.metrics.unjustified = true
+        r.outcome = .UnjustifiedForce
+        ev.lost = true
+        r.log.push("VIOLATION: Accessed lethal force without deadly threat")
+        return
+    }
+    if (r.clinched || r.grounded) && r.clearance < 0.55 {
+        r.alert = "TIMING ERROR — Near-side limb still free! Control limb [G] >= 55% first!"
+        r.alert_t = 2.0
+        return
+    }
+    if !(r.posture is .Retention2) {
+        r.posture = .Retention2
+        let d_now = math.Vec3.new(r.contacts[ti].pos.x - r.player_pos.x, 0.0, r.contacts[ti].pos.z - r.player_pos.z).length()
+        if d_now > 1.70 {
+            r.alert = "APPROPRIATE EXTENSION — Outside wingspan; visually referenced [R]"
+            r.log.push("IFWA: Appropriate Extension acquired at ${fmt_ft(d_now)} ft")
+        } else {
+            r.alert = "THUMB PECTORAL INDEX — Locked wrist, high elbow, flagged thumb [R]"
+            r.log.push("IFWA: Thumb Pectoral Index anchored at ${fmt_ft(d_now)} ft")
+        }
+        r.alert_t = 2.0
+        return
+    }
+    if barrier_between(r.barriers, r.player_pos, r.contacts[ti].pos) || !in_player_fov(r.player_pos, r.player_yaw, r.tunnel_vision, r.contacts[ti].pos) {
+        r.alert = if r.grounded {
+            "ROTATE HIPS INTO SHOT (Tank Turret) — Never float the gun!"
+        } else {
+            "OFF ANGLE — Rotate torso toward lethal threat!"
+        }
+        r.alert_t = 1.6
+        return
+    }
+    if r.weapon_fouled {
+        r.alert = "TIMING ERROR: TOOL CONTESTED — Strip wrist grip with [G] or [X]!"
+        r.alert_t = 2.0
+        return
+    }
+    let d = math.Vec3.new(r.contacts[ti].pos.x - r.player_pos.x, 0.0, r.contacts[ti].pos.z - r.player_pos.z).length()
+    // IFWA Rule 1 — Timing Error: drawing inside wingspan while near-side limb is uncontrolled (<62%)
+    if d < 1.38 && r.clearance < 0.62 && !(r.contacts[ti].phase is .Disrupted) && !r.metrics.weapon_fouled_once {
+        r.weapon_fouled = true
+        r.metrics.weapon_fouled_once = true
+        r.clearance = (r.clearance - 0.15).max(0.25)
+        r.alert = "TIMING ERROR AT ${fmt_ft(d)} FT — Near-side limb fouled draw! Strip grip [G/X]"
+        r.alert_t = 2.6
+        r.log.push("IFWA Timing Error at ${fmt_ft(d)} ft — near-side limb contested weapon")
+        return
+    }
+    // IFWA Rule 2 — Don't Float the Gun: breaking Thumb Pectoral Index inside wingspan (<72% structural dominance)
+    if d < 1.70 && r.clearance < 0.72 && !(r.contacts[ti].phase is .Disrupted) && r.metrics.floating_index_misses == 0 {
+        r.muzzle_fx = 0.85
+        r.metrics.floating_index_misses += 1
+        ev.retention_fired = true
+        ev.floating_miss = true
+        ev.event_pos = r.contacts[ti].pos
+        r.alert = "FLOATED THE GUN AT ${fmt_ft(d)} FT — Lock Thumb Pectoral Index (>=72% [G])!"
+        r.alert_t = 2.5
+        r.log.push("IFWA Floating the Gun miss at ${fmt_ft(d)} ft — maintain Thumb Pectoral Index")
+        return
+    }
+    r.muzzle_fx = 1.0
+    r.metrics.retention_shots += 1
+    // Loss of structural support with realistic rearward + downward torso impulse.
+    let shot_dir = math.Vec3.new(r.contacts[ti].pos.x - r.player_pos.x, 0.0, r.contacts[ti].pos.z - r.player_pos.z).normalize_or_zero()
+    let drop_j = shot_dir.scale(14.0).add(math.Vec3.new(0.0, -5.5, 0.0))
+    let _ = r.contacts[ti].body.receive(.Trunk, drop_j, 5.0)
+    r.contacts[ti].phase = .Incapacitated
+    if r.contacts[ti].blade_visible {
+        ev.blade_dropped = true
+        ev.dropped_contact = ti
+        r.contacts[ti].blade_visible = false
+    }
+    r.contacts[ti].pending_move = "death_front"
+    r.contacts[ti].last_line = ""
+    r.clinched = false
+    ev.retention_fired = true
+    ev.event_pos = r.contacts[ti].pos
+    r.alert = "LETHAL THREAT STOPPED at ${fmt_ft(d)} ft — ASSESS & SCAN 360° (Q/E or Mouse Left + Right)!"
+    r.alert_t = 3.2
+    r.log.push("IFWA Thumb Pectoral Index stopped lethal threat at ${fmt_ft(d)} ft")
+}
+
+/// Computes horizontal angle in degrees (0..180) between two contacts relative to the defender.
+/// >= 110 deg means pinched between both attackers; <= 45 deg means contacts are stacked on one line.
+pub fn multi_contact_angle(pos: math.Vec3, a: math.Vec3, b: math.Vec3) -> f32 {
+    let va = math.Vec3.new(a.x - pos.x, 0.0, a.z - pos.z).normalize_or_zero()
+    let vb = math.Vec3.new(b.x - pos.x, 0.0, b.z - pos.z).normalize_or_zero()
+    if va.length() < 0.01 || vb.length() < 0.01 { return 0.0 }
+    let d = va.dot(vb).clamp(-1.0, 1.0)
+    d.acos() * 57.29578
+}
+
+pub fn Rules.try_break_contact(mut r: Rules, mut ev: FrameEvents) -> bool {
+    if !(r.outcome is .InProgress) || r.motion.busy() { return false }
+    if r.grounded || r.clinched {
+        r.alert = "CANNOT DISENGAGE — Strip clinch / stand up first (G then X)!"
+        r.alert_t = 1.6
+        return false
+    }
+    let sp = stage_spec(r.stage_idx)
+    let exit_d = math.Vec3.new(sp.exit_pos.x - r.player_pos.x, 0.0, sp.exit_pos.z - r.player_pos.z).length()
+    let near_d = r.nearest_dist()
+    if exit_d <= sp.exit_radius + 1.4 || near_d >= 6.8 {
+        r.outcome = .DisengagedSafely
+        ev.won = true
+        r.log.push("Broke contact cleanly to exit corridor")
+        return true
+    }
+    r.alert = "Move to the glowing green EXIT zone (${fmt_ft(exit_d)} ft away)!"
+    r.alert_t = 1.6
+    false
+}
+
+/// Advances pure rules one 60Hz tick.
+pub fn Rules.tick(mut r: Rules, pos: math.Vec3, yaw: f32, strafing: bool, retreating_straight: bool) -> FrameEvents {
+    let ev = FrameEvents {}
+    if !(r.outcome is .InProgress) { return ev }
+    r.time += DT
+    r.body.advance()
+    advance_motion(mut r, mut ev)
+    r.travel = pos.sub(r.player_pos).scale(1.0 / DT)
+    r.player_pos = pos
+    r.player_yaw = yaw
+    if strafing {
+        r.metrics.angle_cuts += 1
+        // ShivWorks Vertical Fight OS — Position: "Cutting the corner" onto the adversary's flank inside 8 ft
+        for c in r.contacts {
+            if c.phase is .Incapacitated | .Retreating | .Complying { continue }
+            let to_p = math.Vec3.new(pos.x - c.pos.x, 0.0, pos.z - c.pos.z)
+            let d_c = to_p.length()
+            if d_c > 0.2 && d_c <= 2.45 {
+                let c_fwd = math.Vec3.new(-c.yaw.sin(), 0.0, -c.yaw.cos())
+                let align = (to_p.x * c_fwd.x + to_p.z * c_fwd.z) / d_c
+                if align < 0.88 {
+                    r.metrics.corner_cuts += 1
+                    r.clearance = (r.clearance + DT * 0.14).min(1.0)
+                    r.balance = (r.balance + DT * 8.0).min(100.0)
+                    if r.metrics.corner_cuts == 12 {
+                        r.alert = "CUTTING THE CORNER — Dominant flank position!"
+                        r.alert_t = 1.8
+                        r.log.push("Cut the corner onto adversary's flank at ${fmt_ft(d_c)} ft")
+                    }
+                    break
+                }
+            }
+        }
+    }
+    // ShivWorks Multiple Attacker Angle Dynamics: detect pinched (>=110 deg) vs stacked (<=45 deg) geometry
+    if r.contacts.len() >= 2 {
+        let a = r.contacts[0]
+        let b = r.contacts[1]
+        if !(a.phase is .Incapacitated | .Retreating) && !(b.phase is .Incapacitated | .Retreating) {
+            let da = math.Vec3.new(a.pos.x - pos.x, 0.0, a.pos.z - pos.z).length()
+            let db = math.Vec3.new(b.pos.x - pos.x, 0.0, b.pos.z - pos.z).length()
+            if da <= 11.0 && db <= 11.0 {
+                let ang = multi_contact_angle(pos, a.pos, b.pos)
+                if ang >= 110.0 {
+                    r.metrics.pinched_ticks += 1
+                    if r.metrics.pinched_ticks == 18 {
+                        r.alert = "PINCHED BETWEEN TWO CONTACTS — Move off-line & stack them!"
+                        r.alert_t = 2.2
+                        r.log.push("Angle Dynamics warning: caught between two contacts (${ang.to_u64()} deg)")
+                    }
+                } else if ang <= 45.0 && !r.metrics.stacked_contacts {
+                    r.metrics.stacked_contacts = true
+                    r.alert = "CONTACTS STACKED — Dominant angle!"
+                    r.alert_t = 1.8
+                    r.log.push("Angle Dynamics: stacked both contacts on one line (${ang.to_u64()} deg)")
+                }
+            }
+        }
+    }
+    if retreating_straight && !r.grounded && !(r.posture is .Frame2on1) {
+        for c in r.contacts {
+            if c.phase is .TelegraphStrike | .LungeClinch | .ClinchGrapple | .BladeDrawn | .BladeThrust {
+                let cd = math.Vec3.new(c.pos.x - pos.x, 0.0, c.pos.z - pos.z).length()
+                if cd <= 1.75 {
+                    r.metrics.panicked_exits += 1
+                    if r.metrics.panicked_exits == 1 || r.metrics.panicked_exits == 25 {
+                        r.alert = "DO NOT PANIC-EXIT IN FRONT OF HANDS! Frame (G) or arc laterally (A/D)!"
+                        r.alert_t = 2.2
+                        r.log.push("Panicked straight-back exit in front of hands at ${fmt_ft(cd)} ft")
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if wrap_rad(yaw) < -0.55 { r.scan_left = true }
+    if wrap_rad(yaw) > 0.55 { r.scan_right = true }
+
+    if r.action_cd > 0.0 { r.action_cd = (r.action_cd - DT).max(0.0) }
+    if r.player_line_t > 0.0 { r.player_line_t = (r.player_line_t - DT).max(0.0) }
+    if r.alert_t > 0.0 { r.alert_t = (r.alert_t - DT).max(0.0) }
+    if r.impact_flash > 0.0 { r.impact_flash = (r.impact_flash - DT * 2.6).max(0.0) }
+    if r.oc_fx > 0.0 { r.oc_fx = (r.oc_fx - DT * 2.2).max(0.0) }
+    if r.muzzle_fx > 0.0 { r.muzzle_fx = (r.muzzle_fx - DT * 7.0).max(0.0) }
+
+    let sp = stage_spec(r.stage_idx)
+    let active_hostiles: u64 = 0
+    let resolved_count: u64 = 0
+    let nearest: f32 = 99.0
+
+    for i in 0..r.contacts.len() {
+        tick_contact(mut r, i, sp, mut ev)
+        if !r.grounded && !(r.contacts[i].phase is .Incapacitated | .GroundMount) {
+            enforce_body_separation(mut r, i, sp)
+        }
+        let d = math.Vec3.new(r.contacts[i].pos.x - r.player_pos.x, 0.0, r.contacts[i].pos.z - r.player_pos.z).length()
+        if d < nearest { nearest = d }
+        if r.contacts[i].phase is .Complying | .Retreating | .Incapacitated {
+            resolved_count += 1
+        } else {
+            active_hostiles += 1
+        }
+    }
+    if nearest < r.metrics.min_dist_m { r.metrics.min_dist_m = nearest }
+
+    // Real physiological stress response (BPM -> Tunnel Vision -> Stamina)
+    let hr_target: f32 = 76.0
+    if nearest < 6.0 { hr_target += (6.0 - nearest) * 7.2 }
+    if r.metrics.physical_confirmed { hr_target += 26.0 }
+    if r.metrics.lethal_confirmed { hr_target += 34.0 }
+    if r.clinched || r.grounded { hr_target += 24.0 }
+    hr_target = hr_target.clamp(72.0, 186.0)
+    let rate: f32 = if hr_target > r.heart_rate { 1.4 } else { 0.45 }
+    r.heart_rate = r.heart_rate + (hr_target - r.heart_rate) * (DT * rate).min(1.0)
+    if r.heart_rate > r.metrics.peak_bpm { r.metrics.peak_bpm = r.heart_rate }
+
+    let tv_target = ((r.heart_rate - 110.0) / 72.0).clamp(0.0, 0.90)
+    r.tunnel_vision = r.tunnel_vision + (tv_target - r.tunnel_vision) * (DT * 2.4).min(1.0)
+
+    if !r.clinched && !r.grounded {
+        r.stamina = (r.stamina + DT * 4.5 * (1.0 - r.body.trunk * 0.5)).min(100.0)
+        r.balance = (r.balance + DT * 6.0 * r.body.mobility()).min(100.0)
+    } else {
+        r.stamina = (r.stamina - DT * 3.0).max(0.0)
+    }
+
+    // Failure checks
+    if r.consciousness <= 0.0 {
+        r.outcome = .KnockedOut
+        ev.lost = true
+        return ev
+    }
+    if r.integrity <= 0.0 {
+        r.outcome = .SevereBladeTrauma
+        ev.lost = true
+        return ev
+    }
+    if r.balance <= 0.0 && r.grounded && r.stamina <= 5.0 {
+        r.outcome = .PinnedOverwhelmed
+        ev.lost = true
+        return ev
+    }
+
+    // Safe exit zone check
+    let exit_d = math.Vec3.new(sp.exit_pos.x - r.player_pos.x, 0.0, sp.exit_pos.z - r.player_pos.z).length()
+    if exit_d <= sp.exit_radius && !r.clinched && !r.grounded && r.time > 1.2 {
+        r.outcome = .DisengagedSafely
+        ev.won = true
+        return ev
+    }
+
+    // All contacts resolved/stopped — trigger authentic ECQC Post-Incident 360° Assess & Scan after lethal deployment!
+    if active_hostiles == 0 && resolved_count == r.contacts.len() && r.time > 1.8 {
+        if r.metrics.retention_shots > 0 {
+            if !r.post_scan_active {
+                r.post_scan_active = true
+                r.post_scan_t = 0.0
+                r.post_scan_base_yaw = r.player_yaw
+                r.post_scan_l = false
+                r.post_scan_r = false
+                r.alert = "POST-INCIDENT ASSESS: Scan LEFT & RIGHT (Q/E or Mouse) for secondary threats!"
+                r.alert_t = 4.5
+            } else {
+                r.post_scan_t += DT
+                let dyaw = wrap_rad(r.player_yaw - r.post_scan_base_yaw)
+                if dyaw > 0.65 { r.post_scan_l = true }
+                if dyaw < -0.65 { r.post_scan_r = true }
+                if r.post_scan_l && r.post_scan_r {
+                    r.metrics.post_scan_completed = true
+                    r.outcome = .ThreatStopped
+                    ev.won = true
+                    r.log.push("Completed 360° post-incident Assess & Scan cleanly")
+                } else if r.post_scan_t >= 4.8 {
+                    r.outcome = .ThreatStopped
+                    ev.won = true
+                    r.log.push("Post-incident scan window elapsed (tunnel vision risk)")
+                }
+            }
+        } else {
+            r.outcome = .ResolvedCleanly
+            ev.won = true
+        }
+    }
+    ev
+}
+
+priv fn tick_contact(mut r: Rules, i: u64, sp: StageSpec, mut ev: FrameEvents) {
+    drift_contact(mut r, i, sp, mut ev)
+    r.contacts[i].anim_t += DT
+    r.contacts[i].phase_t += DT
+    r.contacts[i].speed = 0.0
+    if r.contacts[i].line_timer > 0.0 { r.contacts[i].line_timer = (r.contacts[i].line_timer - DT).max(0.0) }
+    if r.contacts[i].oc_blind_t > 0.0 { r.contacts[i].oc_blind_t = (r.contacts[i].oc_blind_t - DT).max(0.0) }
+    if r.contacts[i].disruption > 0.0 { r.contacts[i].disruption = (r.contacts[i].disruption - DT * 0.25).max(0.0) }
+
+    let dx = r.player_pos.x - r.contacts[i].pos.x
+    let dz = r.player_pos.z - r.contacts[i].pos.z
+    let dist = (dx * dx + dz * dz).sqrt()
+    let blocked_by_cover = barrier_between(r.barriers, r.contacts[i].pos, r.player_pos)
+    if blocked_by_cover && dist < 5.5 && !(r.contacts[i].phase is .Complying | .Retreating | .Incapacitated) {
+        r.metrics.used_cover = true
+    }
+    let seen = !blocked_by_cover && in_player_fov(r.player_pos, r.player_yaw, r.tunnel_vision, r.contacts[i].pos)
+    if seen {
+        if !r.contacts[i].spotted && (r.contacts[i].archetype is .FlankPincher) {
+            if dist >= 2.0 {
+                r.metrics.flanker_spotted_early = true
+                r.alert = "360° SCAN: Flanking accomplice spotted at ${fmt_ft(dist)} ft — stack behind car!"
+                r.alert_t = 2.6
+                r.log.push("Spotted flanker early at ${fmt_ft(dist)} ft")
+            }
+        }
+        r.contacts[i].spotted = true
+        r.contacts[i].last_seen_t = r.time
+    }
+
+    // Bones cast.Actor faces -Z at yaw=0, so atan2(-dx, -dz) faces straight toward the player!
+    let to_player_yaw = std.f32.atan2(-dx, -dz)
+
+    if !(r.contacts[i].phase is .Retreating | .Incapacitated) {
+        r.contacts[i].yaw = to_player_yaw
+    }
+
+    match r.contacts[i].phase {
+        .Incapacitated => ()
+        .Complying => {
+            if dist < 5.5 && dist > 0.1 {
+                step_contact_pos(mut r, i, -dx / dist, -dz / dist, 1.1, sp)
+            }
+        }
+        .Retreating => {
+            r.contacts[i].yaw = wrap_rad(to_player_yaw + PI)
+            if dist > 0.1 {
+                step_contact_pos(mut r, i, -dx / dist, -dz / dist, 2.2, sp)
+            }
+        }
+        .Disrupted => {
+            if r.contacts[i].oc_blind_t <= 0.0 && r.contacts[i].phase_t >= 1.6 {
+                r.contacts[i].weapon_controlled = false
+                r.contacts[i].phase = if r.contacts[i].blade_visible { .BladeDrawn } else if r.contacts[i].archetype is .ClinchGrappler { .LungeClinch } else { .Approaching }
+                r.contacts[i].phase_t = 0.0
+            }
+        }
+        .Approaching => {
+            let spd: f32 = match r.contacts[i].archetype {
+                .BenignTraveler => 1.15
+                .PushyPanhandler => 1.30
+                .FlankPincher => 1.65
+                .ClinchGrappler => 2.15
+                .EcqcArmedAssailant => 2.25
+                _ => 1.55
+            }
+            if r.contacts[i].archetype is .FlankPincher {
+                if dist > 2.3 {
+                    let nx = dx / dist.max(0.1)
+                    let nz = dz / dist.max(0.1)
+                    // Arc around the right/rear flank
+                    let mx = nx * 0.65 - nz * 0.72
+                    let mz = nz * 0.65 + nx * 0.72
+                    step_contact_pos(mut r, i, mx, mz, spd, sp)
+                } else {
+                    r.contacts[i].phase = .WaistCheck
+                    r.contacts[i].phase_t = 0.0
+                    r.contacts[i].pending_stance = "belt"
+                }
+            } else {
+                let stop_m: f32 = match r.contacts[i].archetype {
+                    .BenignTraveler => 3.5
+                    .PushyPanhandler => 2.5
+                    .ClinchGrappler => 2.0
+                    .EcqcArmedAssailant => 2.1
+                    _ => 2.9
+                }
+                if dist > stop_m {
+                    let nx = dx / dist.max(0.1)
+                    let nz = dz / dist.max(0.1)
+                    // Real criminal assault paradigm: predators angle-cut subtly off centerline toward blind shoulder
+                    let oblique: f32 = match r.contacts[i].archetype {
+                        .SuckerPunchAmbush | .ClinchGrappler => 0.34
+                        .EdgedWeaponPredator | .EcqcArmedAssailant => -0.28
+                        _ => 0.0
+                    }
+                    let mx = nx - nz * oblique
+                    let mz = nz + nx * oblique
+                    step_contact_pos(mut r, i, mx, mz, spd, sp)
+                } else {
+                    r.contacts[i].phase = .Interviewing
+                    r.contacts[i].phase_t = 0.0
+                    r.contacts[i].pending_move = "talk"
+                }
+            }
+        }
+        .Interviewing => {
+            match r.contacts[i].archetype {
+                .BenignTraveler => {
+                    if r.contacts[i].phase_t > 5.0 {
+                        r.contacts[i].phase = .Complying
+                        r.contacts[i].pending_move = "wave"
+                        r.contacts[i].last_line = "Alright I'll check inside, thanks anyway!"
+                        r.contacts[i].line_timer = 3.5
+                    }
+                }
+                .PushyPanhandler => {
+                    // Only creeps closer if player stays silent & unframed; backs off if player holds cover/Fence + boundary!
+                    if (r.verbal is .Silent) && (r.posture is .Neutral) && dist > 1.7 {
+                        step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 0.65, sp)
+                    }
+                    if r.contacts[i].interview_beat == 0u8 && r.contacts[i].phase_t > 1.3 {
+                        r.contacts[i].interview_beat = 1u8
+                        r.contacts[i].last_line = "Come on bro, don't act like that — I'm just asking for two bucks..."
+                        r.contacts[i].line_timer = 3.2
+                    }
+                    if r.contacts[i].phase_t > 3.2 {
+                        if blocked_by_cover || !(r.verbal is .Silent) || !(r.posture is .Neutral) {
+                            r.contacts[i].phase = .Complying
+                            r.contacts[i].last_line = "Whatever man, keep your change."
+                            r.contacts[i].line_timer = 3.4
+                        } else {
+                            r.contacts[i].phase = .TargetGlance
+                            r.contacts[i].phase_t = 0.0
+                        }
+                    }
+                }
+                .FlankDistractor => {
+                    if dist > 2.9 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 0.85, sp) }
+                    if r.contacts[i].interview_beat == 0u8 && r.contacts[i].phase_t > 1.8 {
+                        r.contacts[i].interview_beat = 1u8
+                        r.contacts[i].last_line = "No seriously, step around the front here — it's dragging!"
+                        r.contacts[i].line_timer = 3.2
+                    }
+                    if r.contacts[i].phase_t > 4.2 {
+                        r.contacts[i].phase = .BladingLoad
+                        r.contacts[i].phase_t = 0.0
+                    }
+                }
+                _ => {
+                    // Close obliquely inside the reactionary gap while keeping the social pretext rolling
+                    if dist > 1.85 {
+                        let nx = dx / dist.max(0.1)
+                        let nz = dz / dist.max(0.1)
+                        step_contact_pos(mut r, i, nx - nz * 0.25, nz + nx * 0.25, 1.0, sp)
+                    }
+                    if r.contacts[i].interview_beat == 0u8 && r.contacts[i].phase_t > 0.9 {
+                        r.contacts[i].interview_beat = 1u8
+                        r.contacts[i].last_line = match r.contacts[i].archetype {
+                            .ClinchGrappler => "Hey don't walk past me — I'm talking to you!"
+                            .EdgedWeaponPredator => "Come around the dumpster real quick, it'll take two seconds..."
+                            .EcqcArmedAssailant => "Don't walk away! Look at my bumper right here!"
+                            _ => "Wait up man, right behind you!"
+                        }
+                        r.contacts[i].line_timer = 3.0
+                    }
+                    if r.contacts[i].phase_t > 1.85 {
+                        r.contacts[i].phase = .TargetGlance
+                        r.contacts[i].phase_t = 0.0
+                    }
+                }
+            }
+        }
+        .TargetGlance => {
+            // Read the 3D head-snap Target Glance visually — no flashing arcade spoiler banner!
+            if !r.contacts[i].cue_logged && seen {
+                r.contacts[i].cue_logged = true
+                r.log.push("Target glance observed at ${fmt_ft(dist)} ft")
+            }
+            if dist > 1.75 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 0.95, sp) }
+            if r.contacts[i].phase_t >= 1.55 {
+                if r.contacts[i].has_blade {
+                    r.contacts[i].phase = .WaistCheck
+                    r.contacts[i].pending_stance = "belt"
+                } else {
+                    r.contacts[i].phase = .BladingLoad
+                    r.contacts[i].pending_stance = "hip"
+                }
+                r.contacts[i].phase_t = 0.0
+            }
+        }
+        .BladingLoad => {
+            // Read the 3D hip-blade & chambered rear hand visually — no arcade spoiler!
+            if dist > 1.40 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 1.45, sp) }
+            if r.contacts[i].phase_t >= 1.05 {
+                if r.contacts[i].archetype is .PushyPanhandler {
+                    if dist < 1.8 && (r.posture is .Neutral) {
+                        r.contacts[i].phase = .TelegraphStrike
+                        r.contacts[i].pending_move = "punch"
+                        r.metrics.physical_confirmed = true
+                    } else {
+                        r.contacts[i].phase = .Complying
+                        r.contacts[i].last_line = "Whatever man, you ain't worth it."
+                        r.contacts[i].line_timer = 3.5
+                    }
+                } else if r.contacts[i].archetype is .ClinchGrappler {
+                    r.contacts[i].phase = .LungeClinch
+                    r.contacts[i].pending_move = "push"
+                    r.metrics.physical_confirmed = true
+                } else {
+                    r.contacts[i].phase = .TelegraphStrike
+                    r.contacts[i].pending_move = "punch"
+                    r.metrics.physical_confirmed = true
+                }
+                r.contacts[i].phase_t = 0.0
+            }
+        }
+        .WaistCheck => {
+            if r.contacts[i].phase_t < 0.12 && seen {
+                r.log.push("Waistband check at ${fmt_ft(dist)} ft")
+            }
+            if dist > 1.50 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 1.45, sp) }
+            if r.contacts[i].phase_t >= 1.20 {
+                r.contacts[i].blade_visible = true
+                r.contacts[i].phase = .BladeDrawn
+                r.contacts[i].phase_t = 0.0
+                r.metrics.physical_confirmed = true
+                r.metrics.lethal_confirmed = true
+                ev.blade_drawn = true
+                ev.event_pos = r.contacts[i].pos
+                r.contacts[i].last_line = "Give me everything you got right now!"
+                r.contacts[i].line_timer = 2.8
+                r.alert = "BLADE DRAWN — Control weapon limb (G) or create space"
+                r.alert_t = 2.2
+                r.log.push("LETHAL: Blade drawn at ${fmt_ft(dist)} ft")
+            }
+        }
+        .TelegraphStrike => {
+            if dist > 1.25 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 2.1, sp) }
+            if r.contacts[i].phase_t >= 0.62 {
+                if dist <= 1.75 && !blocked_by_cover {
+                    apply_blunt_impact(mut r, i, mut ev)
+                }
+                r.contacts[i].phase = if r.contacts[i].archetype is .EcqcArmedAssailant { .WaistCheck } else { .LungeClinch }
+                if r.contacts[i].phase is .WaistCheck { r.contacts[i].pending_stance = "belt" }
+                r.contacts[i].phase_t = 0.0
+            }
+        }
+        .LungeClinch => {
+            if dist > 0.74 {
+                step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 2.35, sp)
+            } else if !blocked_by_cover {
+                r.contacts[i].phase = .ClinchGrapple
+                r.contacts[i].phase_t = 0.0
+                r.contacts[i].pending_move = "push"
+                r.clinched = true
+                r.clearance = r.clearance.min(0.28)
+                r.metrics.physical_confirmed = true
+                r.alert = "CLINCH ENTANGLED (0-3 FT) — Drive Frame (G) to build clearance!"
+                r.alert_t = 2.0
+            }
+        }
+        .ClinchGrapple => {
+            if blocked_by_cover || dist > 1.65 {
+                r.clinched = false
+                r.contacts[i].phase = .LungeClinch
+                r.contacts[i].phase_t = 0.0
+                return
+            }
+            if dist > 0.74 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 1.9, sp) }
+            if !r.clinched && dist > 1.5 {
+                r.contacts[i].phase = .LungeClinch
+                r.contacts[i].phase_t = 0.0
+                return
+            }
+            r.clearance = (r.clearance - DT * 0.13).max(0.0)
+            r.balance = (r.balance - DT * 9.0).max(0.0)
+            if r.contacts[i].phase_t >= 1.35 {
+                r.contacts[i].phase_t = 0.0
+                r.contacts[i].pending_move = "jab"
+                apply_blunt_impact(mut r, i, mut ev)
+                if r.balance <= 22.0 && !r.grounded {
+                    let (_, _, left) = incoming(r, i)
+                    let landing: Region = if left { .LeftLeg } else { .RightLeg }
+                    r.motion = PlayerMotion { falling: true, landing }
+                    r.grounded = true
+                    r.posture = .GroundedGuard
+                    r.clearance = 0.15
+                    r.contacts[i].phase = .GroundMount
+                    r.alert = "LOSING BALANCE"
+                    r.alert_t = 2.4
+                }
+            }
+        }
+        .BladeDrawn => {
+            r.contacts[i].blade_visible = true
+            r.metrics.lethal_confirmed = true
+            if dist > 1.25 {
+                step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 2.1, sp)
+            } else if !blocked_by_cover {
+                r.contacts[i].phase = .BladeThrust
+                r.contacts[i].phase_t = 0.0
+                r.contacts[i].pending_move = "jab"
+            }
+        }
+        .BladeThrust => {
+            r.contacts[i].blade_visible = true
+            if dist > 1.35 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 2.0, sp) }
+            if r.contacts[i].phase_t >= 0.60 {
+                r.contacts[i].phase_t = 0.0
+                r.contacts[i].pending_move = "jab"
+                if dist <= 1.65 && !blocked_by_cover {
+                    apply_blade_impact(mut r, i, mut ev)
+                }
+            }
+        }
+        .GroundMount => {
+            if blocked_by_cover || dist > 1.65 {
+                r.clinched = false
+                r.contacts[i].phase = .LungeClinch
+                r.contacts[i].phase_t = 0.0
+                return
+            }
+            r.grounded = true
+            r.clinched = true
+            if dist > 1.05 { step_contact_pos(mut r, i, dx / dist.max(0.1), dz / dist.max(0.1), 1.8, sp) }
+            r.clearance = (r.clearance - DT * 0.11).max(0.0)
+            if r.contacts[i].phase_t >= 1.2 {
+                r.contacts[i].phase_t = 0.0
+                r.contacts[i].pending_move = "punch"
+                if r.contacts[i].blade_visible {
+                    apply_blade_impact(mut r, i, mut ev)
+                } else {
+                    apply_blunt_impact(mut r, i, mut ev)
+                }
+            }
+        }
+    }
+    if r.contacts[i].speed > 0.35 && !(r.contacts[i].phase is .Incapacitated) {
+        r.contacts[i].step_timer += DT * (r.contacts[i].speed / 1.35).clamp(0.65, 1.85)
+        if r.contacts[i].step_timer >= 0.48 {
+            r.contacts[i].step_timer = 0.0
+            ev.contact_step = true
+            ev.step_pos = r.contacts[i].pos
+        }
+    }
+}
+
+priv fn step_contact_pos(mut r: Rules, i: u64, dx: f32, dz: f32, speed: f32, sp: StageSpec) {
+    let len = (dx * dx + dz * dz).sqrt()
+    if len < 0.001 { return }
+    let nx = dx / len
+    let nz = dz / len
+    let cur = r.contacts[i].pos
+    let speed = speed * r.contacts[i].body.mobility()
+    let step = speed * DT
+    let tx = (cur.x + nx * step).clamp(sp.origin.x - sp.half_w, sp.origin.x + sp.half_w)
+    let tz = (cur.z + nz * step).clamp(sp.origin.z - sp.half_d, sp.origin.z + sp.half_d)
+    if !r.grounded && !(r.contacts[i].phase is .Incapacitated | .GroundMount) {
+        let cur_d = math.Vec3.new(cur.x - r.player_pos.x, 0.0, cur.z - r.player_pos.z).length()
+        let next_d = math.Vec3.new(tx - r.player_pos.x, 0.0, tz - r.player_pos.z).length()
+        if next_d < MIN_BODY_SEP && next_d < cur_d {
+            let ox = tx - r.player_pos.x
+            let oz = tz - r.player_pos.z
+            let d = (ox * ox + oz * oz).sqrt()
+            if d > 0.001 {
+                tx = (r.player_pos.x + (ox / d) * MIN_BODY_SEP).clamp(sp.origin.x - sp.half_w, sp.origin.x + sp.half_w)
+                tz = (r.player_pos.z + (oz / d) * MIN_BODY_SEP).clamp(sp.origin.z - sp.half_d, sp.origin.z + sp.half_d)
+            }
+        }
+    }
+    let rad: f32 = 0.34
+    if !hits_barrier(r.barriers, tx, tz, rad) {
+        r.contacts[i].pos = math.Vec3.new(tx, 0.0, tz)
+        r.contacts[i].speed = speed
+    } else if !hits_barrier(r.barriers, tx, cur.z, rad) {
+        r.contacts[i].pos = math.Vec3.new(tx, 0.0, cur.z)
+        r.contacts[i].speed = speed * 0.75
+    } else if !hits_barrier(r.barriers, cur.x, tz, rad) {
+        r.contacts[i].pos = math.Vec3.new(cur.x, 0.0, tz)
+        r.contacts[i].speed = speed * 0.75
+    } else {
+        // Tangential slide around car / gas pump / concrete pillar
+        let sx = (cur.x - nz * step).clamp(sp.origin.x - sp.half_w, sp.origin.x + sp.half_w)
+        let sz = (cur.z + nx * step).clamp(sp.origin.z - sp.half_d, sp.origin.z + sp.half_d)
+        if !hits_barrier(r.barriers, sx, sz, rad) {
+            r.contacts[i].pos = math.Vec3.new(sx, 0.0, sz)
+            r.contacts[i].speed = speed * 0.70
+        }
+    }
+}
+
+priv fn enforce_body_separation(mut r: Rules, i: u64, sp: StageSpec) {
+    let cur = r.contacts[i].pos
+    let ox = cur.x - r.player_pos.x
+    let oz = cur.z - r.player_pos.z
+    let d = (ox * ox + oz * oz).sqrt()
+    if d >= MIN_BODY_SEP { return }
+    let (nx, nz) = if d > 0.001 {
+        (ox / d, oz / d)
+    } else {
+        (-r.player_yaw.sin(), -r.player_yaw.cos())
+    }
+    let tx = (r.player_pos.x + nx * MIN_BODY_SEP).clamp(sp.origin.x - sp.half_w, sp.origin.x + sp.half_w)
+    let tz = (r.player_pos.z + nz * MIN_BODY_SEP).clamp(sp.origin.z - sp.half_d, sp.origin.z + sp.half_d)
+    let rad: f32 = 0.34
+    if !hits_barrier(r.barriers, tx, tz, rad) {
+        r.contacts[i].pos = math.Vec3.new(tx, 0.0, tz)
+    } else if !hits_barrier(r.barriers, tx, cur.z, rad) {
+        r.contacts[i].pos = math.Vec3.new(tx, 0.0, cur.z)
+    } else if !hits_barrier(r.barriers, cur.x, tz, rad) {
+        r.contacts[i].pos = math.Vec3.new(cur.x, 0.0, tz)
+    }
+}
+
+pub fn Rules.score_aar(r: Rules) -> AarScore {
+    let survived = r.outcome is .ResolvedCleanly | .DisengagedSafely | .ThreatStopped
+    let m = r.metrics
+    let ds: i64 = 55 + (if m.angle_cuts >= 10 { 20 } else if m.angle_cuts >= 3 { 12 } else { 0 }) + (if m.corner_cuts >= 6 { 10 } else { 0 }) + (if m.stacked_contacts { 10 } else { 0 }) + (if m.used_cover { 12 } else { 0 }) + (if m.min_dist_m >= 2.2 { 15 } else if m.min_dist_m >= 1.4 { 8 } else { 0 }) - (if m.pinched_ticks >= 45 { 10 } else { 0 }) - (if m.panicked_exits >= 12 { 14 } else { 0 }) - (if !survived { 20 } else { 0 })
+    let ms: i64 = if r.stage_idx == 5 { 80 } else { 45 + (if m.early_verbal { 22 } else { 0 }) + (if m.firm_boundary { 13 } else { 0 }) + (if m.early_fence { 20 } else { 0 }) - (if m.dual_monologues > 0 { 10 } else { 0 }) - (if m.raised_temp_fast { 12 } else { 0 }) }
+    let rs: i64 = 60 + (if m.unprotected_hits == 0 { 18 } else { -(m.unprotected_hits.to_i64() * 18) }) + (if m.flanker_spotted_early { 18 } else { 0 }) + (if m.post_scan_completed { 14 } else { 0 }) + (if r.scan_left || r.scan_right { 10 } else { 0 })
+    let ss: i64 = 65 + (m.default_absorbs.to_i64() * 12) + (m.two_on_one_blocks.to_i64() * 15) + (if m.stood_up { 20 } else { 0 }) + (if m.retention_shots > 0 && m.lethal_confirmed { 15 } else { 0 }) - (m.blade_hits.to_i64() * 22) - (if m.floating_index_misses > 0 { 10 } else { 0 }) - (if !survived { 25 } else { 0 })
+    let ls: i64 = if m.unjustified { 0 } else { 100 }
+
+    let dist_score = clamp_u64(ds)
+    let muc_score = clamp_u64(ms)
+    let rec_score = clamp_u64(rs)
+    let struct_score = clamp_u64(ss)
+    let legal_score = clamp_u64(ls)
+    let total = if m.unjustified { (dist_score + muc_score + rec_score + struct_score) / 10 } else { (dist_score + muc_score + rec_score + struct_score + legal_score) / 5 }
+    let grade = if !survived || m.unjustified { "F" } else if total >= 92 { "S" } else if total >= 82 { "A" } else if total >= 72 { "B" } else if total >= 60 { "C" } else { "D" }
+
+    let headline = match r.outcome {
+        .ResolvedCleanly => "Conversation resolved"
+        .DisengagedSafely => "Contact broken"
+        .ThreatStopped => "Threat stopped"
+        .KnockedOut => "Knocked out"
+        .SevereBladeTrauma => "Blade injury"
+        .PinnedOverwhelmed => "Pinned on the ground"
+        .UnjustifiedForce => "Unjustified force"
+        .InProgress => "IN PROGRESS"
+    }
+
+    // ShivWorks 6-Step Deliberate Reflection: objective, ego-free data -> Keep / Discard-Alter / Next Rep Change
+    let critical_question = if m.unjustified {
+        "CAN YOU JUSTIFY THE DRAW? (Persistent is not assaultive — no overt lethal cues)"
+    } else if m.weapon_fouled_once {
+        "WHAT IF THEY TAKE YOUR TOOL? (Stabilize posture & clearance before IFWA)"
+    } else if m.floating_index_misses > 0 {
+        "DID YOU FLOAT THE GUN AT CONTACT? (Anchor tight at #2 Pectoral Index)"
+    } else if m.panicked_exits >= 12 {
+        "DID YOU PANIC-EXIT IN FRONT OF HANDS? (Stabilize & arc behind the line)"
+    } else if m.dual_monologues > 0 || m.raised_temp_fast {
+        "DID YOU RECEIVE, ACKNOWLEDGE, INTERPRET — OR RAISE THE TEMP TOO FAST?"
+    } else if m.blade_hits > 0 {
+        "DID YOU CONTROL THE WEAPON LIMB FIRST? (2-on-1 beats Default against steel)"
+    } else if r.metrics.retention_shots > 0 && !m.post_scan_completed {
+        "WHO ELSE IS IN THE PARKING LOT? (Break tunnel vision & scan 360° immediately)"
+    } else {
+        "REDUCTIVE · CONGRUENT · BINARY — Did your movement get you from zero to get home?"
+    }
+
+    let keep_note = if m.post_scan_completed {
+        "Clean Retention #2 stop followed immediately by 360° Assess & Scan."
+    } else if m.stood_up {
+        "Won hip clearance with Shrimp (G) and regained feet via Technical Standup (X)."
+    } else if m.flanker_spotted_early && m.used_cover {
+        "Spotted flanking accomplice early and stacked contacts behind environmental cover."
+    } else if m.two_on_one_blocks > 0 {
+        "Locked 2-on-1 weapon-arm control (G) instead of trading blows with steel."
+    } else if m.default_absorbs > 0 {
+        "Absorbed unequal-initiative ambush in Default Position (Space) without losing consciousness."
+    } else if m.early_fence && m.early_verbal && m.angle_cuts >= 6 {
+        "Raised compressed Fence (F), moved in an arc, and set clear verbal boundaries."
+    } else if m.used_cover {
+        "Stacked environmental barrier between yourself and the unknown contact."
+    } else {
+        "Maintained composure under ${m.peak_bpm.to_u64()} BPM stress; captured clean evolution data."
+    }
+
+    let alter_note = if m.unjustified {
+        "Force deployed before verified assault/deadly cues — hard to defend legally."
+    } else if m.blade_hits > 0 {
+        "Took edged trauma; Default does not stop steel — clamp weapon arm (G) first."
+    } else if m.unprotected_hits > 0 {
+        "Ate unprotected head impact; compress hands to Default (Space) when hips blade."
+    } else if m.panicked_exits >= 12 {
+        "Backed straight away in front of active hands/blade — move in an arc or frame (G)."
+    } else if m.floating_index_misses > 0 {
+        "Floated the gun at contact distance (<72% clearance) — caused an avoidable miss."
+    } else if m.weapon_fouled_once {
+        "Tool contested inside 4.5 ft — build structural dominance (G) before drawing."
+    } else if m.dual_monologues > 0 {
+        "Dual monologuing shut down communication — pause and interpret between boundaries."
+    } else if m.raised_temp_fast {
+        "Jumped straight to loud escalation before testing a soft boundary."
+    } else if r.metrics.retention_shots > 0 && !m.post_scan_completed {
+        "Lingered in tunnel vision after stop — sweep left & right (Q/E) before standing down."
+    } else if !m.early_fence && r.stage_idx != 5 {
+        "Hands stayed low inside 10 ft — bring compressed Fence (F) up early."
+    } else {
+        "No critical structural breakdowns observed — test speed & Blind Drill [M] next."
+    }
+
+    let next_rep = if m.unjustified {
+        "No lethal threat confirmed (Moral/Legal).\nUse Qualified Cooperation [1] before force."
+    } else if m.blade_hits > 0 {
+        "Don't trade or back up in front of steel.\nControl the weapon limb 2-on-1 [G] first."
+    } else if m.panicked_exits >= 12 {
+        "Never backpedal straight in front of hands.\nCut the corner on an arc or frame [G]."
+    } else if m.weapon_fouled_once {
+        "IFWA Timing Error: near-side limb was free.\nControl the limb [G] before accessing tool."
+    } else if m.floating_index_misses > 0 {
+        "Floated the gun inside wingspan.\nLock Thumb Pectoral Index [R] tight to chest."
+    } else if m.dual_monologues > 0 {
+        "If both are sending, no one is receiving.\nPause and interpret between boundaries."
+    } else if m.raised_temp_fast {
+        "Persistent does not mean assaultive.\nStart with Qualified Cooperation [1] first."
+    } else if r.metrics.retention_shots > 0 && !m.post_scan_completed {
+        "Break tunnel vision after stopping threat.\nScan 360° [Q/E] and improve position."
+    } else if !survived {
+        "Protect consciousness in the quarter-second.\nUse Default [Space], Head/Hand [G], or arc."
+    } else {
+        "Clean Moral, Legal & Technical rep.\nTest speed and Blind Drill [M] next."
+    }
+
+    let coaching = "$critical_question | KEEP $keep_note | ALTER $alter_note"
+    AarScore {
+        outcome: r.outcome, headline, coaching, critical_question, keep_note, alter_note, next_rep,
+        dist_score, muc_score, rec_score, struct_score, legal_score, total, grade,
+    }
+}
+
+priv fn clamp_u64(v: i64) -> u64 {
+    if v < 0 { 0 } else if v > 100 { 100 } else { v.to_u64() }
+}
+
+test "all 7 ShivWorks stages initialize with valid spawns and contacts" {
+    let r = Rules {}
+    for idx in 0..STAGE_COUNT {
+        r.load_stage(idx)
+        assert r.contacts.len() >= 1
+    }
+}
+
+test "legal proportionality catches unjustified lethal draw in Stage 1" {
+    let r = Rules {}
+    r.load_stage(0)
+    let ev = FrameEvents {}
+    r.ifwa_retention(mut ev)
+    assert r.outcome is .UnjustifiedForce
+    assert r.score_aar().legal_score == 0
+}
+
+test "Default Position mitigates ambush strike vs Neutral" {
+    let r1 = Rules {}
+    r1.load_stage(1)
+    r1.contacts[0].pos = r1.player_pos.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r1.contacts[0].phase = .TelegraphStrike
+    r1.contacts[0].phase_t = 0.61
+    let p1 = r1.player_pos
+    let _ = r1.tick(p1, 0.0, false, false)
+
+    let r2 = Rules {}
+    r2.load_stage(1)
+    r2.set_default()
+    r2.contacts[0].pos = r2.player_pos.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r2.contacts[0].phase = .TelegraphStrike
+    r2.contacts[0].phase_t = 0.61
+    let p2 = r2.player_pos
+    let _ = r2.tick(p2, 0.0, false, false)
+
+    assert r2.consciousness > r1.consciousness + 20.0
+    assert r2.metrics.default_absorbs == 1
+}
+
+test "EWO 2-on-1 blocks concealed blade thrust and ECQC IFWA gates on clearance" {
+    let r = Rules {}
+    r.load_stage(4)
+    r.metrics.lethal_confirmed = true
+    r.contacts[0].blade_visible = true
+    r.contacts[0].pos = r.player_pos.add(math.Vec3.new(0.0, 0.0, -1.1))
+    r.clinched = true
+    r.clearance = 0.25
+    let ev = FrameEvents {}
+    r.ifwa_retention(mut ev)
+    assert !(r.posture is .Retention2)
+
+    r.frame_or_shrimp(mut ev)
+    assert r.contacts[0].weapon_controlled
+    r.clearance = 0.78
+    r.ifwa_retention(mut ev)
+    assert r.posture is .Retention2
+    r.ifwa_retention(mut ev)
+    assert r.contacts[0].phase is .Incapacitated
+}
+
+test "ECQC weapon foul inside 4.5 ft without >=72% clearance and grip-strip recovery" {
+    let r = Rules {}
+    r.load_stage(4)
+    r.metrics.lethal_confirmed = true
+    r.contacts[0].blade_visible = true
+    r.contacts[0].pos = r.player_pos.add(math.Vec3.new(0.0, 0.0, -1.1))
+    r.clearance = 0.60
+    let ev = FrameEvents {}
+    r.ifwa_retention(mut ev)
+    assert r.posture is .Retention2
+    // Attempt to fire inside 4.5 ft with low clearance -> realistic wrist foul!
+    r.ifwa_retention(mut ev)
+    assert r.weapon_fouled
+    assert !(r.contacts[0].phase is .Incapacitated)
+    // Strip grip via Frame (G), then Retention #2 fires cleanly!
+    r.frame_or_shrimp(mut ev)
+    assert !r.weapon_fouled
+    r.posture = .Retention2
+    r.ifwa_retention(mut ev)
+    assert r.contacts[0].phase is .Incapacitated
+}
+
+test "Post-incident 360 Assess & Scan completes lethal encounter cleanly" {
+    let r = Rules {}
+    r.load_stage(4)
+    r.time = 2.5
+    r.metrics.lethal_confirmed = true
+    r.metrics.retention_shots = 1
+    r.contacts[0].phase = .Incapacitated
+    let p = r.player_pos
+    let _ = r.tick(p, 0.0, false, false)
+    assert r.post_scan_active
+    assert r.outcome is .InProgress
+    let _ = r.tick(p, 0.85, false, false)
+    let _ = r.tick(p, -0.85, false, false)
+    assert r.metrics.post_scan_completed
+    assert r.outcome is .ThreatStopped
+}
+
+test "Blind Unknown Contact drill spawns valid encounters and career save round-trips" {
+    let r = Rules {}
+    for _k in 0..6u64 {
+        r.load_blind_drill()
+        assert r.blind_drill
+        assert r.contacts.len() >= 1
+    }
+    let enc = encode_career([94, 86, 75, 0, 88, 0, 91], 14)
+    let (dec, runs) = decode_career(enc)
+    assert runs == 14
+    assert dec.len() == STAGE_COUNT
+    assert dec[0] == 94 && dec[2] == 75 && dec[6] == 91
+}
+
+test "Grounded Stage 6 shrimp enables Technical Standup" {
+    let r = Rules {}
+    r.load_stage(5)
+    assert r.grounded
+    let ev = FrameEvents {}
+    r.disrupt_or_standup(mut ev)
+    assert r.grounded
+    r.frame_or_shrimp(mut ev)
+    r.action_cd = 0.0
+    r.frame_or_shrimp(mut ev)
+    // A valid rise releases the mount, but completion waits for foot support.
+    r.action_cd = 0.0
+    r.disrupt_or_standup(mut ev)
+    assert r.motion.rising && r.grounded && !r.metrics.stood_up
+    assert r.contacts[0].phase is .Disrupted
+    let p = r.player_pos
+    for _ in 0..45 { let _ = r.tick(p, 0.0, false, false) }
+    assert !r.grounded
+    assert r.metrics.stood_up
+}
+
+test "Environmental barrier stacking blocks strikes through gas pump or vehicle" {
+    let r = Rules {}
+    r.load_stage(0)
+    // Player on one side of gas pump (-2.6, -1.8), contact on opposite side
+    r.player_pos = math.Vec3.new(-2.6, 0.0, -0.9)
+    r.contacts[0].pos = math.Vec3.new(-2.6, 0.0, -2.5)
+    r.contacts[0].phase = .TelegraphStrike
+    r.contacts[0].phase_t = 0.61
+    let p = r.player_pos
+    let _ = r.tick(p, 0.0, false, false)
+    assert r.metrics.used_cover
+    assert r.consciousness == 100.0
+}
+
+test "Dual monologuing and rapid verbal escalation are flagged in Deliberate Reflection" {
+    let r = Rules {}
+    r.load_stage(0)
+    r.contacts[0].archetype = .PushyPanhandler
+    let ev = FrameEvents {}
+    r.verbal_cmd(.Loud, mut ev)
+    assert r.metrics.raised_temp_fast
+    r.time = 0.2
+    r.verbal_cmd(.Firm, mut ev)
+    assert r.metrics.dual_monologues == 1
+    let aar = r.score_aar()
+    assert !aar.critical_question.is_empty() && !aar.keep_note.is_empty() && !aar.next_rep.is_empty()
+}
+
+test "Panicked straight-back exit in front of active hands is flagged" {
+    let r = Rules {}
+    r.load_stage(3)
+    r.contacts[0].pos = r.player_pos.add(math.Vec3.new(0.0, 0.0, -1.2))
+    r.contacts[0].phase = .BladeDrawn
+    let p = r.player_pos
+    let _ = r.tick(p, 0.0, false, true)
+    assert r.metrics.panicked_exits == 1
+}
+
+test "Floating magazine index misses at contact distance when clearance is 62-71%" {
+    let r = Rules {}
+    r.load_stage(4)
+    r.metrics.lethal_confirmed = true
+    r.contacts[0].blade_visible = true
+    r.contacts[0].pos = r.player_pos.add(math.Vec3.new(0.0, 0.0, -1.45))
+    r.clearance = 0.66
+    let ev = FrameEvents {}
+    r.ifwa_retention(mut ev)
+    assert r.posture is .Retention2
+    // First contact-distance shot with 66% clearance -> floating index miss!
+    r.ifwa_retention(mut ev)
+    assert r.metrics.floating_index_misses == 1
+    assert !(r.contacts[0].phase is .Incapacitated)
+    // Build structural dominance (>=72%) via Frame -> clean Thumb Pectoral Index stop!
+    r.clearance = 0.80
+    r.ifwa_retention(mut ev)
+    assert r.contacts[0].phase is .Incapacitated
+}
+
+test "Appropriate Extension outside wingspan fires cleanly without Floating the Gun penalty" {
+    let r = Rules {}
+    r.load_stage(4)
+    r.metrics.lethal_confirmed = true
+    r.contacts[0].blade_visible = true
+    // Outside adversary's wingspan (> 1.70 m / 5.5 ft) -> Appropriate Extension, no floating-gun miss
+    r.contacts[0].pos = r.player_pos.add(math.Vec3.new(0.0, 0.0, -2.4))
+    r.clearance = 0.66
+    let ev = FrameEvents {}
+    r.ifwa_retention(mut ev)
+    assert r.posture is .Retention2
+    assert r.alert.starts_with("APPROPRIATE EXTENSION")
+    r.ifwa_retention(mut ev)
+    assert r.metrics.floating_index_misses == 0
+    assert r.contacts[0].phase is .Incapacitated
+}
+
+test "Cutting the corner on an adversary flank awards corner_cuts and builds clearance" {
+    let r = Rules {}
+    r.load_stage(2)
+    r.clinched = true
+    r.clearance = 0.40
+    // Place defender on attacker's right flank (off attacker's +Z facing centerline) within 2 m
+    r.contacts[0].pos = math.Vec3.new(68.0, 0.0, 2.0)
+    r.contacts[0].yaw = PI
+    let flank_pos = math.Vec3.new(69.4, 0.0, 2.2)
+    let _ = r.tick(flank_pos, 0.0, true, false)
+    assert r.metrics.corner_cuts == 1
+    assert r.clearance > 0.40
+}
+
+test "Multiple attacker angle dynamics detects pinched vs stacked geometry" {
+    let center = math.Vec3.new(34.0, 0.0, -72.0)
+    let front = math.Vec3.new(34.0, 0.0, -78.0)
+    let behind_right = math.Vec3.new(36.0, 0.0, -66.5)
+    let stacked = math.Vec3.new(35.0, 0.0, -80.0)
+    assert multi_contact_angle(center, front, behind_right) > 130.0
+    assert multi_contact_angle(center, front, stacked) < 20.0
+
+    let r = Rules {}
+    r.load_stage(6)
+    r.contacts[0].pos = front
+    r.contacts[1].pos = stacked
+    let _ = r.tick(center, 0.0, false, false)
+    assert r.metrics.stacked_contacts
+}

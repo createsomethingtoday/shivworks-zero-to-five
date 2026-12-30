@@ -1,0 +1,191 @@
+namespace gfx
+
+// Thousands of copies that are somewhere else in every frame. What is pushed is worked out in two halves: a push only writes down where and in which colour, and `upload` does the
+// rest for all together, in a browser on several threads. Both halves fill the same 16 words, so nothing is kept twice.
+
+/// So many copies of one part in a row are pushed as ever: a few are not worth a second look.
+const ROUGH_FROM: u64 = 64
+/// Copies that one thread takes at a time: whole chunks.
+const ROUGH_TURN: u64 = CHUNK * 8
+
+/// Copies that are only written down so far, from slot `from` up to `to`: three rows of a matrix without `Part.local`, and four floats of colour. Their row of the same part began at `first`.
+@derive(Copy) struct Rough { first: u64, from: u64, to: u64 }
+/// What `upload` knows already of the copies from slot `first` on: their chunks, as `add_run` would make them.
+struct Grouped { first: u64, count: u64, chunks: Vec<(Ball, (f32, f32))> }
+/// Of a part what its items need.
+@derive(Copy) struct Shape { home: bool, local: math.Mat4, material: u32, centre: math.Vec3, radius: f32 }
+/// Where a copy stands that was written down at word `o`.
+@inline(always) fn Shape.place(s: Shape, w: [u32], o: u64) -> math.Mat4 {
+    let r = w[o..o + 12]
+    let m = math.Mat4.from_cols(column(r[0], r[4], r[8], 0.0), column(r[1], r[5], r[9], 0.0), column(r[2], r[6], r[10], 0.0), column(r[3], r[7], r[11], 1.0))
+    if s.home { m } else { m.mul(s.local) }
+}
+@inline(always) fn column(x: u32, y: u32, z: u32, w: f32) -> math.Vec4 { math.Vec4.new(std.f32.from_bits(x), std.f32.from_bits(y), std.f32.from_bits(z), w) }
+@inline(always) fn rough_words(mut w: [u32], m: math.Mat4, tint: math.Vec4) { pack_words(mut w, m, tint.x.to_bits(), tint.y.to_bits(), (tint.z.to_bits(), tint.w.to_bits())) }
+
+/// The ball around it. A mirror image is told by a radius below nothing.
+@inline(always) fn Shape.ball(s: Shape, w: [u32], o: u64) -> Ball {
+    let m = s.place(w, o)
+    let radius = s.radius * largest_scale(m)
+    Ball { at: m.transform_point3(s.centre), radius: if mirrors(m) { 0.0 - radius } else { radius } }
+}
+/// Its words as the card wants them, in place of what was written down.
+@inline(always) fn Shape.finish(s: Shape, mut w: [u32], o: u64) {
+    let c = w[o + 12..o + 16]
+    let tint = (half2(std.f32.from_bits(c[0]), std.f32.from_bits(c[1])), half2(std.f32.from_bits(c[2]), std.f32.from_bits(c[3])))
+    if !s.home {
+        let m = s.place(w, o)
+        pack_item(mut w, o, m, 0, s.material, tint)
+        return
+    }
+    // The matrix stands there already as the card wants it.
+    w[o + 12] = 0
+    w[o + 13] = s.material
+    w[o + 14] = tint.0
+    w[o + 15] = tint.1
+}
+/// Whether copies of a part may be written down first. How thick glass is depends on its size, and what bends has more to say than where it is.
+@inline(always) fn Part.plain(p: Part) -> bool { p.kind == RIGID && p.look != 3 && p.count > 0 }
+/// The slots from `from` up to `to` are only written down.
+@inline(never) fn Batch.roughen(mut b: Batch, from: u64, to: u64) {
+    let last = b.rough.len()
+    if last > 0 && b.rough[last - 1].to == from && b.rough[last - 1].first == b.since { b.rough[last - 1].to = to } else { b.rough.push(Rough { first: b.since, from, to }) }
+}
+/// Looks whether the next copy of a model, which comes in a long row, only has to be written down, and makes room for it.
+@inline(never) fn Batch.open_row(mut b: Batch, model: u32) {
+    b.again = NONE
+    let m = model.to_u64()
+    if b.ladder_of[m] != NONE || b.models[m].len() != 1 || b.models[m][0] != b.latest || !b.parts[b.latest.to_u64()].plain() { return }
+    if b.count == b.part_of.len() { b.widen(b.count + 1) }
+    b.roughen(b.count, b.count)
+    b.again = model
+}
+/// Works out all that was only written down: its balls, their chunks, and the words as the card wants them.
+fn Batch.finish(mut b: Batch) { provide { par.Web } { b.pack_rough() } }
+fn Batch.pack_rough(mut b: Batch) needs { std.tasks.Tasks } {
+    b.again = NONE
+    if b.rough.len() == 0 { return }
+    let rough = std.mem.take(mut b.rough)
+    let (words, balls) = (std.mem.take(mut b.words), std.mem.take(mut b.balls))
+    for r in rough {
+        let part = b.part_of[r.first].to_u64()
+        let q = b.parts[part]
+        let s = Shape { home: q.home, local: q.local, material: q.material, centre: q.centre, radius: q.radius }
+        let raw = words.view_of()
+        par.chunks(mut balls.items.slice_mut(r.from, r.to), ROUGH_TURN) { i, mut row => for k in 0..row.len() { row[k] = s.ball(raw, (r.from + i * ROUGH_TURN + k) * 16) } }
+        let mirrored = false
+        for i in r.from..r.to { if balls[i].radius < 0.0 {
+            balls[i].radius = 0.0 - balls[i].radius
+            mirrored = true
+        } }
+        if mirrored {
+            b.parts[part].mirrored = true
+            b.mirrors = true
+        }
+        let known = Grouped { first: r.first, count: r.to - r.first, chunks: Vec.filled((r.to - r.first - 1) / CHUNK + 1, (Ball { at: math.Vec3.ZERO, radius: 0.0 }, (0.0, 0.0))) }
+        let all = balls[r.first..r.to]
+        let chunks = known.chunks.len()
+        par.chunks(mut known.chunks.items.slice_mut(0, chunks), ROUGH_TURN / CHUNK) { i, mut row => for k in 0..row.len() {
+            let from = i * ROUGH_TURN + k * CHUNK
+            row[k] = group_of(all[from..std.num.min(from + CHUNK, all.len())])
+        } }
+        b.grouped.push(known)
+        par.chunks(mut words.items.slice_mut(r.from * 16, r.to * 16), ROUGH_TURN * 16) { _, mut row => for k in 0..row.len() / 16 { s.finish(mut row, k * 16) } }
+    }
+    b.words = words
+    b.balls = balls
+    rough.clear()
+    b.rough = rough
+}
+
+/// Pushes copies of a model on one of several threads, see `Batch.push_all`.
+pub struct Copies {
+    /// The numbers it is to push: `from` and on, below `to`. It may push one copy for each, or none.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    words: Vec<u32> = []
+    held: u64 = 0
+    /// Nothing. The pens of all threads lie side by side in one list, and `held` goes up with every copy. Processors hand memory to each other in lines of 64 bytes,
+    /// Apple's of 128: two threads that write to one line, though each to bytes of its own, take it from each other every time, which made 20,000 copies a sixth of a
+    /// millisecond slower. Whether two pens share one depends on where the list begins, thus on whatever asked for memory before. So much room parts them wherever that is.
+    apart: [u64; 16] = [0u64; 16]
+}
+/// Like `Batch.push_tinted`.
+pub fn Copies.put(mut p: Copies, m: math.Mat4, tint: math.Vec4) {
+    let i = p.held
+    if i == p.to - p.from { return }
+    p.held = i + 1
+    rough_words(mut p.words[i * 16..i * 16 + 16], m, tint)
+}
+/// Pushes up to `count` copies of a model, for thousands that move: several threads work out where they are, each with `Copies` of its own for the numbers from `from` to
+/// `to`. The picture is the same as if one thread had pushed them in the order of their numbers. In a browser `provide { par.Web }` gives the threads.
+///
+/// ```
+/// provide { par.Web } { b.push_all(fish, all.len()) { _, mut p => for i in p[0].from..p[0].to { p[0].put(all[i].placed(time), all[i].tint) } } }
+/// ```
+pub fn Batch.push_all(mut b: Batch, model: u32, count: u64, f: |u64, mut [Copies]| -> () from {}) needs { std.tasks.Tasks } {
+    if count == 0 { return }
+    // Whole chunks, and so many turns that the threads end together.
+    let each = std.num.max(((count - 1) / 16 / CHUNK + 1) * CHUNK, CHUNK * 16)
+    let n = (count - 1) / each + 1
+    let pens = std.mem.take(mut b.pens)
+    while pens.len() < n { pens.push(Copies {}) }
+    for i in 0..n {
+        pens[i].from = i * each
+        pens[i].to = std.num.min((i + 1) * each, count)
+        pens[i].held = 0
+        let words = (pens[i].to - pens[i].from) * 16
+        if pens[i].words.len() < words { pens[i].words = Vec.filled(words, 0u32) }
+    }
+    par.chunks(mut pens.items.slice_mut(0, n), 1, f)
+    let total: u64 = 0
+    for i in 0..n { total += pens[i].held }
+    let parts = b.models[model.to_u64()].clone()
+    if b.ladder_of[model.to_u64()] != NONE || !parts.all({ p => b.parts[p.to_u64()].plain() }) {
+        let as_is = Shape { home: true, local: math.Mat4.IDENTITY, material: 0, centre: math.Vec3.ZERO, radius: 0.0 }
+        for i in 0..n { for k in 0..pens[i].held {
+            let c = pens[i].words[k * 16 + 12..k * 16 + 16]
+            let tint = math.Vec4.new(std.f32.from_bits(c[0]), std.f32.from_bits(c[1]), std.f32.from_bits(c[2]), std.f32.from_bits(c[3]))
+            b.push_tinted(model, as_is.place(pens[i].words, k * 16), tint)
+        } }
+    } else if total > 0 { for p in parts {
+        let first = b.enroll(p, total)
+        let words = std.mem.take(mut b.words)
+        // Where all have pushed as many as they could, everybody knows where theirs go. Else one after the other.
+        if total == count { par.chunks(mut words.items.slice_mut(first * 16, (first + total) * 16), each * 16) { i, mut row => { let _ = std.slice.copy_from(mut row, pens[i].words[0..row.len()]) } } } else {
+            let at = first * 16
+            for i in 0..n {
+                let to = at + pens[i].held * 16
+                let _ = std.slice.copy_from(mut words.items.slice_mut(at, to), pens[i].words[0..to - at])
+                at = to
+            }
+        }
+        b.words = words
+        b.roughen(first, first + total)
+    } }
+    b.pens = pens
+    // Natively only who pushes has threads to give, and `upload` would do it alone: 1.0 ms and not 0.3 for 20,000 copies.
+    if !(std.os.target() is .Wasm) && total >= ROUGH_TURN { b.pack_rough() }
+}
+
+test "no two threads that push copies write to one line of memory" {
+    // What a pen needs, and a whole line of the widest kind more.
+    assert std.mem.size_of<Copies>() >= 8 * 3 + 24 + 128
+}
+
+test "a copy that is written down first ends as one that is worked out at once" {
+    for i in 0..60u32 {
+        let k = i.to_f32()
+        let m = math.Mat4.from_scale_rotation_translation(math.Vec3.new(if i % 5 == 1 { -0.7 } else { 0.7 }, 1.0 + k * 0.1, 0.4), math.Quat.from_rotation_y(k * 0.7), math.Vec3.new(k * 3.1 - 40.0, k * 0.3, 7.0 - k))
+        let tint = math.Vec4.new(k * 0.013, 1.0, 0.0, 3.7 - k * 0.1)
+        let s = Shape { home: i % 2 == 0, local: math.Mat4.from_rotation_x(0.9).mul(math.Mat4.from_translation(math.Vec3.new(0.2, 1.5, -0.3))), material: 1000 + i, centre: math.Vec3.new(0.1, 0.6, -0.2), radius: 1.3 }
+        let at = if s.home { m } else { m.mul(s.local) }
+        let (first, once): (Vec<u32>, Vec<u32>) = (Vec.filled(32, 0u32), Vec.filled(32, 0u32))
+        pack_item(mut once, 16, at, 0, s.material, (half2(tint.x, tint.y), half2(tint.z, tint.w)))
+        rough_words(mut first[16..32], m, tint)
+        let ball = s.ball(first, 16)
+        s.finish(mut first, 16)
+        assert first == once
+        assert ball.at == at.transform_point3(s.centre) && ball.radius.abs() == s.radius * largest_scale(at) && (ball.radius < 0.0) == mirrors(at) && mirrors(at) == (i % 5 == 1)
+    }
+}

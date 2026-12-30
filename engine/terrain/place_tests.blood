@@ -1,0 +1,78 @@
+namespace terrain
+
+fn made(text: str) -> Map needs { std.tasks.Tasks } fails { Bad } { build(Recipe.parse(text)?)? }
+
+test "mountains stand where they are asked for, and along their angle" {
+    provide { std.tasks.PoolTasks } {
+        let m = made("terrain size=1200 samples=121 seed=3 sea=-9999\nlevel height=10\nmountains height=200 scale=500 x=-300 z=200 reach=140 long=2 angle=90\n")?
+        let (top, at) = (-1.0e9f32, (0.0f32, 0.0f32))
+        for j in 0..121u32 { for i in 0..121u32 {
+            let (x, z) = (i.to_f32() * 10.0 - 600.0, j.to_f32() * 10.0 - 600.0)
+            let h = m.heights.height(x, z)
+            if h > top {
+                top = h
+                at = (x, z)
+            }
+            // Its foot frays, but the rest of the land stays level.
+            if (x + 300.0).hypot((z - 200.0) * 0.5) > 200.0 { assert (h - 10.0).abs() < 0.01 }
+        } }
+        assert top > 90.0 && (at.0 + 300.0).abs() < 110.0 && (at.1 - 200.0).abs() < 220.0
+        // Drawn out along z.
+        assert m.heights.height(-300.0, 360.0) > m.heights.height(-140.0, 200.0)
+    }
+}
+test "a recipe without the new fields prints as it always did" {
+    let r = Recipe.parse("terrain size=512\nmountains height=300\nflatten x=10 radius=30\n")?
+    let text = r.print()
+    assert !text.contains("reach=") && !text.contains("long=") && !text.contains(" over=")
+    let q = Recipe.parse("terrain size=512\nmountains height=300 x=-40 reach=90 long=3 angle=20\nflatten x=10 radius=30 over=1.5\n")?
+    let again = Recipe.parse(q.print())?
+    assert again.print() == q.print() && q.print().contains("reach=90") && q.print().contains(" over=1.5")
+}
+test "a pad beside a river lies dry and leaves the bed alone" {
+    let river = "terrain size=600 samples=301 seed=5 sea=-9999\nlevel height=20\nslope rise=8 angle=0\nriver path=0,-300,0,300 width=12 depth=3\n"
+    provide { std.tasks.PoolTasks } {
+        let bare = made(river)?
+        let m = made("${river}flatten x=22 z=0 radius=24 blend=16 over=1\n")?
+        let wet: f32 = std.f32.NEG_INFINITY
+        for r in m.water.rivers { for p in r.points { if p.x.hypot(p.z) < 30.0 {
+            wet = wet.max(p.y)
+            assert (m.heights.height(p.x, p.z) - bare.heights.height(p.x, p.z)).abs() < 0.01
+        } } }
+        let y = m.heights.height(30.0, 0.0)
+        assert wet > 0.0 && y >= wet + 0.99
+        for k in 0..8u32 { assert (m.heights.height(28.0 + k.to_f32() * 2.0, 6.0) - y).abs() < 0.02 }
+    }
+}
+test "a land too small for its rivers says so, before and after" {
+    provide { std.tasks.PoolTasks } {
+        let text = "terrain size=500 samples=129 seed=2\nisland radius=180 height=30\nnoise height=10 scale=200\nrivers catchment="
+        let r = Recipe.parse("${text}1\n")?
+        assert r.doubts().len() == 1 && r.doubts()[0].contains("write `rivers catchment=")
+        let m = build(r)?
+        assert m.water.rivers.len() == 0 && m.left_out.len() == 1 && m.left_out[0].contains("there is no river")
+        // What it says to write gives one.
+        let said = m.left_out[0].split("catchment=")
+        let n = said[said.len() - 1].split("`")[0].clone()
+        let q = made("$text$n\n")?
+        assert q.water.rivers.len() > 0 && q.left_out.len() == 0
+        assert made("terrain size=500 samples=65\nlevel height=5\n")?.left_out.len() == 0
+    }
+}
+test "land made in small pieces is the same land" {
+    provide { std.tasks.PoolTasks } {
+        let r = Recipe.parse("terrain size=900 samples=150 seed=9 sea=0 rain=0.9\nlevel height=6\nnoise height=20 scale=300\nisland radius=400 height=20 depth=20\nmountains height=120 x=-90 z=40 reach=130 long=1.6\nerode amount=0.3\nrivers catchment=0.03\nflatten x=60 z=60 radius=40 over=1\nshore width=60\nground kind=grass\nground kind=rock slope=35..91~6\n")?
+        let whole = build(r)?.apart().1
+        for samples in [1u32, 5000, 100000] {
+            let b = Builder.new(r, [])?
+            let n: u32 = 0
+            while !b.part(samples)? {
+                n += 1
+                // A step in between does no harm.
+                if n == 3 { let _ = b.step()? }
+            }
+            assert kept.write(b.finish()?.apart().1) == kept.write(whole)
+            if samples == 1 { assert n > 150 }
+        }
+    }
+}

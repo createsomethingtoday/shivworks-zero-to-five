@@ -1,0 +1,162 @@
+namespace ui
+
+/// What the canvas holds, as far as these tests ask: middle, size, how far the edge is moved, turn and flags of each shape.
+@derive(Copy) priv struct Put { x: f32, y: f32, w: f32, h: f32, wide: f32, turn: f32, flags: u32 }
+fn Canvas.shapes(c: Canvas) -> Vec<Put> {
+    let out: Vec<Put> = []
+    for i in 0..c.n {
+        let at = i * WORDS
+        let f = [std.f32.from_bits(c.items[at + k]) for k in 0..20u64]
+        out.push(Put { x: f[0] + f[2] * 0.5, y: f[1] + f[3] * 0.5, w: f[2], h: f[3], wide: f[16], turn: f[18], flags: c.items[at + 23] })
+    }
+    out
+}
+fn fresh() -> Canvas {
+    let c = Canvas.new()
+    c.begin(1000.0, 1000.0)
+    c
+}
+const LOUD: TextStyle = TextStyle { font: BOLD, size: 60.0, align: .Center }
+test "text set free stands where its box says, however it is turned and bent" {
+    for turn in [0.0f32, 0.7, -2.0] { for bend in [0.0f32, 1.5, -3.0] { for align in [Align.Left, Align.Center, Align.Right] {
+        let c = fresh()
+        let f = Free { style: TextStyle { align, ..LOUD }, turn, bend }
+        let b = c.free_box("HEROES", f).shift(500.0, 500.0)
+        c.free("HEROES", 500.0, 500.0, f)
+        let all = c.shapes()
+        assert all.len() == 6
+        for s in all { assert s.flags & 255 == K_FREE && b.inset(-6.0).has(s.x, s.y) }
+        // The first and the last letter lean apart by the bend.
+        assert near(all[5].turn - all[0].turn, bend * 0.85, bend.abs() * 0.12 + 0.001)
+        assert near((all[0].turn + all[5].turn) * 0.5, turn + (if align is .Center { 0.0 } else if align is .Left { bend * 0.5 } else { -bend * 0.5 }), 0.1)
+    } } }
+}
+test "letters keep to their way and take the share of it they are asked for" {
+    let c = fresh()
+    c.along("MMMMM", [100.0, 300.0, 300.0, 300.0, 500.0, 300.0], Free { style: LOUD, fit: 0.9 })
+    let all = c.shapes()
+    let wide = c.fonts.faces[BOLD.to_u64()].advance(c.fonts.find(BOLD, 'M').1) * 60.0
+    assert all.len() == 5 && near(all[4].x - all[0].x, 360.0 - wide, 1.0) && near((all[0].x + all[4].x) * 0.5, 300.0, 1.0)
+    for i in 0..5u64 { assert near(all[i].turn, 0.0, 0.01) && near(all[i].y, 300.0, 3.0) }
+    // Down a wall: turned by a quarter, one below the other.
+    let d = fresh()
+    d.along("MMM", [200.0, 100.0, 200.0, 500.0], Free { style: LOUD })
+    for s in d.shapes() { assert near(s.turn, std.f32.PI * 0.5, 0.01) && near(s.x, 200.0, 3.0) }
+    d.along("M", [1.0, 1.0], Free {})
+    assert d.count() == 3
+}
+test "a letter does what it is told: moves, turns, grows, hides" {
+    let c = fresh()
+    c.letters("AAA", 500.0, 500.0, Free { style: LOUD }) { l => if l.i == 1 { Hop { y: -1.0, turn: 0.5, size: 2.0 } } else if l.i == 2 { Hop { alpha: 0.0 } } else { Hop {} } }
+    let all = c.shapes()
+    assert all.len() == 2 && near(all[0].turn, 0.0, 0.001) && near(all[1].turn, 0.5, 0.001) && near(all[0].y - all[1].y, 60.0, 4.0)
+    assert all[1].h > all[0].h * 1.8
+    for d in [Dance.None, Dance.Hop, Dance.Wave, Dance.Swing, Dance.Shake, Dance.Arrive] { for k in 0..200u32 {
+        let h = d.hop(Letter { i: k % 9, n: 9, at: 0.5 }, k.to_f32() * 0.05)
+        assert h.x.abs() < 0.2 && h.y.abs() < 0.2 && h.turn.abs() < 0.3 && h.size >= 0.9 && h.size <= 2.5 && h.alpha >= 0.0 && h.alpha <= 1.0
+    } }
+    assert Dance.Arrive.hop(Letter { i: 0, n: 1, at: 0.5 }, 9.0).size == 1.0
+}
+test "rims lie behind all letters, the outer first, then the shadow is under them" {
+    let c = fresh()
+    c.free("AB", 500.0, 500.0, Free { style: TextStyle { outline: 6.0, ..LOUD }, rim: 10.0, shade_y: 5.0 })
+    let wide = [s.wide for s in c.shapes()]
+    assert wide == [16.0f32, 16.0, 16.0, 16.0, 6.0, 6.0, 0.0, 0.0]
+}
+test "plain text is drawn as ever; only a rim too thick for the small picture takes the large one" {
+    let c = fresh()
+    c.text("Aa", 10.0, 10.0, TextStyle { size: 20.0, outline: 2.8, glow: 0.5 }, 0.0)
+    for s in c.shapes() { assert s.flags == K_GLYPH }
+    assert c.count() == 6 && c.fonts.slots.len() == 4
+    c.text("Aa", 10.0, 10.0, TextStyle { size: 20.0, outline: 9.0 }, 0.0)
+    let all = c.shapes()
+    assert c.count() == 10 && c.fonts.slots.len() == 6
+    assert all[6].flags == (K_FREE | 2 << 12) && all[6].wide == 9.0 && all[8].flags == K_GLYPH
+    // The bit for the large picture is that of a blurred panel, but these letters are none.
+    assert c.panes.len() == 0
+    // Both stand in the same place.
+    assert near(all[6].x, all[8].x, 1.0) && near(all[6].y, all[8].y, 1.0)
+}
+/// How deep inside the letter the texel `x` of the middle row of its large picture lies, in texels.
+fn Fonts.depth(f: Fonts, s: Slot, x: u64) -> f32 {
+    let at = (s.v.to_u64() + s.h.to_u64() / 2) * ATLAS.to_u64() + s.u.to_u64() + x
+    ((f.pixels[at].to_u32() * 256 + f.pixels[at + s.w.to_u64() + 1].to_u32()).to_f32() / 65535.0 * 2.0 - 1.0) * s.spread
+}
+test "the large picture of a letter tells distances to half its size" {
+    let f = Fonts.new()
+    let .Ok(n) = f.add("box", base64(TINY_OTF)) else { assert false; return }
+    let g = f.find(n, 'A').1
+    let s = f.slots[f.slot(n, g, FAR).to_u64()]
+    // The box begins 25 texels from the edge of its picture.
+    for x in 2..24u64 { assert near(f.depth(s, x), x.to_f32() + 0.5 - 25.0, 1.01) && near(f.depth(s, x) - f.depth(s, x - 1), 1.0, 0.02) }
+    assert f.slot(n, g, FAR) == 2 && f.slots.len() == 3
+}
+test "a face of points takes the nearest size of whole pixels, in a scaled interface too" {
+    let c = fresh()
+    let .Ok(n) = c.fonts.add("box", base64(TINY_OTF)) else { assert false; return }
+    c.fonts.pointed(n, 8)
+    let s = TextStyle { font: n, size: 19.0 }
+    assert c.whole(s).size == 16.0 && c.whole(TextStyle { size: 3.0, ..s }).size == 8.0 && c.whole(LOUD).size == 60.0
+    assert c.measure("AAA", s, 0.0) == c.measure("AAA", TextStyle { size: 16.0, ..s }, 0.0)
+    c.push(0.3, 0.4, 1.5, 1.0)
+    // 19 units are 28.5 pixels, and 32 are nearer than 24.
+    assert near(c.whole(s).size, 32.0 / 1.5, 0.001)
+    c.text("AA", 10.3, 10.0, s, 0.0)
+    for q in c.shapes() {
+        assert q.flags == (K_FREE | 1 << 12)
+        let x = q.x - q.w * 0.5
+        assert x == x.floor() && (q.y - q.h * 0.5).fract() == 0.0 && near(q.w / 4.0, (q.w / 4.0).round(), 0.001)
+    }
+}
+test "a title in a panel takes its room, shrinks when there is less, and stands still for who wants that" {
+    for w in [600.0f32, 150.0] {
+        let u = Ui.new()
+        for still in [true, false] {
+            u.set_look(Theme {}, Access { reduced_motion: still })
+            for _ in 0..3u32 {
+                u.begin(app.Input.new(), Pad.new(), 1280, 720, 0.1)
+                u.open("box", Area { anchor: .Center, w: .Px(w), pad: 10.0, look: .Panel, align: .Some(.Center) })
+                u.free("VICTORY", Free { style: LOUD, rim: 12.0, rim_color: BLACK, dance: .Hop })
+                u.close()
+                u.finish()
+            }
+            assert u.check().len() == 0
+            let .Some(r) = u.rect_of("VICTORY") else { assert false; return }
+            assert r.w <= w
+            let all = u.canvas.shapes().filter { s => s.flags & 255 == K_FREE }
+            assert all.len() == 14
+            for s in all { assert s.x > r.x && s.x < r.right() && s.y > r.y && s.y < r.bottom() }
+            if still { for s in all { assert s.turn == 0.0 } } else { assert all[0].turn != 0.0 }
+        }
+    }
+}
+test "gloss is only where it was asked for" {
+    let c = fresh()
+    c.rect(rect(0.0, 0.0, 50.0, 50.0), Paint {})
+    c.rect(rect(0.0, 0.0, 50.0, 50.0), Paint { gloss: 0.5 })
+    let all = c.shapes()
+    assert all[0].flags == K_BOX && all[1].flags == (K_BOX | 1 << 14)
+    assert themes().filter { t => t.gloss > 0.0 }.len() == 1
+}
+test "a rim ends before the distances of its picture do, at every size, so that no box stands round a letter" {
+    let c = fresh()
+    for size in [9.0f32, 14.0, 20.0, 34.0, 44.0, 45.0, 64.0, 92.0, 130.0, 131.0, 240.0] { for share in [0.03f32, 0.078, 0.08, 0.1, 0.105, 0.107, 0.13, 0.15, 0.163, 0.166, 0.3, 0.5, 0.8] {
+        let s = TextStyle { size, outline: size * share, glow: 1.0 }
+        c.text("g", 300.0, 300.0, s, 0.0)
+        c.free("g", 300.0, 300.0, Free { style: s, rim: size * 0.1, shade_soft: size * 0.1 })
+        // As a letter is that the browser drew bold: heavier by a hair.
+        let (face, glyph) = c.fonts.find(0, 103)
+        for pass in 0..3u32 { c.run([Glyph { face: face | THICK, glyph, x: 0.0, y: 0.0 }], [], 300.0, 300.0, s, pass) }
+        assert c.n > 6
+        for i in 0..c.n {
+            let (wide, soft, room) = (std.f32.from_bits(c.items[i * WORDS + 16]), std.f32.from_bits(c.items[i * WORDS + 17]), std.f32.from_bits(c.items[i * WORDS + 24]))
+            let kind = c.items[i * WORDS + 23] & 255
+            assert kind == K_GLYPH || kind == K_FREE
+            assert (if soft > 0.0 { if kind == K_GLYPH { soft } else { wide + soft } } else { wide + 0.5 }) <= room + 0.001
+            // What fits is as thick as it was asked for.
+            assert share > 0.38 || soft > 0.0 || wide < 0.001 || wide > size * 0.02
+        }
+        c.begin(1000.0, 1000.0)
+        c.fonts.recycle()
+    } }
+}

@@ -1,0 +1,96 @@
+namespace ui
+
+// The letters of titles, counters and screens. Every built-in theme and every art style of `library/styles` has a face of its own among these;
+// a game carries only those it names, and nothing changes for one that names none.
+
+/// Each face, a file in `packs/`, and whose it is: a theme or an art style. `tools/web-fonts.mjs` reads this list too.
+const FACES: str = """
+comic comic-ink Comic
+paper cut-paper
+block low-poly Plain
+stencil
+carved Parchment
+racing Redline
+bubble Meadow Lagoon
+future Relay
+starry Midnight
+timber Timber
+brass Brass
+tube Neon
+chalk Chalk
+toy Blocks
+pixel5
+pixel8 Arcade
+terminal
+typewriter
+seven
+fourteen
+"""
+/// The names `Ui.wear` knows, besides those of themes and art styles.
+pub fn faces() -> Vec<str> { [l.split(" ")[0].clone() for l in FACES.lines() if !l.is_empty()] }
+/// The file for a face, a theme or an art style; any other word is a font of the game's own.
+fn face_file(word: str) -> str {
+    for l in FACES.lines() { if !l.is_empty() && l.split(" ").contains(word) { return "${l.split(" ")[0]}.ttf" } }
+    "$word.ttf"
+}
+/// How far a face asked for by name has come.
+priv struct Worn { word: str = "", ticket: u32 = 0, done: bool = false, face: Option<u32> = Option.None }
+/// The number of a face for `TextStyle.font`, in the canvas and in panels, as many at once as you like: `comic`, `paper`, `block`, `stencil`,
+/// `carved`, `racing`, `bubble`, `future`, `starry`, `timber`, `brass`, `tube`, `chalk`, `toy`; for screens `pixel5` and `pixel8` of points, `terminal` and `typewriter` of one width, `seven` and
+/// `fourteen` of glowing bars; the name of a theme or an art style, for its own; or `NAME` for the game's own `assets/fonts/NAME.ttf`.
+/// Ask each frame, with the name as a plain word in quotes, by which the build finds the file: a browser needs a moment to fetch it, and
+/// strong letters stand in. A letter the face lacks comes from the built-in ones.
+/// `u.styled("READY", ui.TextStyle { font: u.canvas.face("seven"), size: 40.0 }, false)`
+pub fn Canvas.face(mut c: Canvas, word: str) -> u32 needs { rhi.Host } { c.fonts.bring(word, false) ?? BOLD }
+/// The face with this name, none while it is on its way or when there is none.
+/// `quiet` for the letters of a theme that the player chose in a game which carries only its own: the built-in ones do.
+fn Fonts.bring(mut f: Fonts, word: str, quiet: bool) -> Option<u32> needs { rhi.Host } {
+    let k: u64 = 0
+    while k < f.named.len() && f.named[k].word != word { k += 1 }
+    if k == f.named.len() { f.named.push(Worn { word: word.clone(), done: word.is_empty() }) }
+    if f.named[k].done { return f.named[k].face }
+    let file = face_file(word)
+    if f.named[k].ticket == 0 { f.named[k].ticket = rhi.Host.font_open(std.bytes.of_str(file)) }
+    let t = f.named[k].ticket
+    let size = if t == 0 { -2 } else { rhi.Host.font_size(t) }
+    if size == -1 { return .None }
+    f.named[k].done = true
+    if size > 0 {
+        let data: Vec<u8> = Vec.filled(std.num.min(size.to_u64(), FACE_MOST), 0u8)
+        let _ = rhi.Host.font_part(t, 0, mut data)
+        // Lent, so that no other text falls back to it.
+        match f.add_face(file, move data, true) {
+            .Ok(n) => { f.named[k].face = .Some(n) }
+            .Err(e) => rhi.Host.say(std.bytes.of_str(e))
+        }
+    } else if !quiet { rhi.Host.say(std.bytes.of_str("mistake: letters `$word`: there is no fonts/$file; the engine has these, with the themes and styles they belong to:\n$FACES")) }
+    if t != 0 { rhi.Host.font_close(t) }
+    f.named[k].face
+}
+/// Titles and counters in a display face, one of the names of `Canvas.face`. Call it each frame before the interface. With `kit` it is
+/// `KitDesc.letters`; empty takes the face of the theme. A word with a letter the face lacks, as in Greek or Thai, is written whole in the built-in one.
+pub fn Ui.wear(mut u: Ui, word: str) needs { rhi.Host } { u.worn = if word.is_empty() { u.canvas.fonts.bring(u.theme.letters, true) } else { u.canvas.fonts.bring(word, false) } }
+/// The display face for `t`, or `plain` when none is worn or it lacks a letter.
+fn Ui.sign(u: Ui, t: str, plain: u32) -> u32 {
+    let .Some(n) = u.worn else { return plain }
+    let holds = true
+    for c in t.chars() { if c > 32 && u.canvas.fonts.faces[n.to_u64()].glyph(blank_of(c)) == 0 { holds = false } }
+    if holds { n } else { plain }
+}
+/// The same for a title and for a counter, as written: `@word` stands for its text.
+fn Ui.titled(mut u: Ui, t: str) -> u32 {
+    if u.worn.is_none() { return u.theme.display }
+    let s = u.shown(t)
+    u.sign(s, u.theme.display)
+}
+fn Ui.counted(mut u: Ui, t: str) -> u32 {
+    if u.worn.is_none() { return u.theme.strong }
+    let s = u.shown(t)
+    u.sign(s, u.theme.strong)
+}
+/// The face of buttons, headings and names: that of the titles where the theme says so.
+fn Ui.labelled(mut u: Ui, t: str) -> u32 { if u.theme.labels { u.counted(t) } else { u.theme.strong } }
+fn has_digit(t: str) -> bool {
+    for i in 0..t.len() { if t.byte(i) >= '0' && t.byte(i) <= '9' { return true } }
+    false
+}

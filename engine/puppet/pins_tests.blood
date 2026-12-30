@@ -1,0 +1,126 @@
+namespace puppet
+
+/// A bar of 40 x 80 pixels with two legs, all of it painted but the gap between them.
+fn trousers() -> sprite.Art {
+    let a = sprite.Art.new(40, 80)
+    a.rect(0, 0, 40, 80, ui.rgb(0x3060a0))
+    for y in 24i32..80 { for x in 16i32..24 { a.set(x, y, ui.CLEAR) } }
+    a
+}
+fn corners_of(p: Puppet, q: Player) -> Vec<f32> {
+    let out: Vec<f32> = []
+    q.corners(p.pieces[0], [], Mat {}, mut out)
+    out
+}
+fn seen_at(p: Puppet, q: Player, pin: str) -> Mat { q.point(p, pin) ?? Mat { x: std.f32.NAN } }
+/// The corner nearest to a pixel of the picture.
+fn corner_at(p: Puppet, x: f32, y: f32) -> u64 {
+    let best: u64 = 0
+    let (d, uv) = (1.0e9f32, p.pieces[0].uv.clone())
+    for i in 0..uv.len() / 2 { if std.f32.hypot(uv[i * 2] - x, uv[i * 2 + 1] - y) < d {
+        d = std.f32.hypot(uv[i * 2] - x, uv[i * 2 + 1] - y)
+        best = i
+    } }
+    best
+}
+const THREE: str = """
+    picture trousers tall=160 at=20,80
+    pin belt 20 10
+    pin tip 8 76
+    pin right 32 76 on=belt
+    move kick 1 loop: 0 rest; 0.5 right forward 25 up 10 tip turn 90; 1 rest
+"""
+test "a picture with pins at rest is the picture" {
+    let p = bent(trousers(), THREE)?
+    let q = Player.new(p)
+    q.tick(p, 1.0 / 60.0)
+    let at = corners_of(p, q)
+    assert p.check().is_empty() && p.name == "trousers" && p.box.w == 80.0 && p.box.h == 160.0 && p.box.y == -160.0
+    for i in 0..at.len() / 2 { assert at[i * 2] == p.pieces[0].uv[i * 2] * 2.0 - 40.0 && at[i * 2 + 1] == p.pieces[0].uv[i * 2 + 1] * 2.0 - 160.0 }
+}
+test "a pin takes along what is near it on the way through the picture" {
+    let p = bent(trousers(), THREE)?
+    let q = Player.new(p)
+    let was = corners_of(p, q)
+    assert q.play(p, "kick", 0.0)
+    for _i in 0..30 { q.tick(p, 1.0 / 60.0) }
+    // The pin is on another, and goes a quarter of the height forward all the same.
+    let at = seen_at(p, q, "right")
+    assert (at.x - (24.0 + 40.0)).abs() < 0.1 && (at.y - (-8.0 - 16.0)).abs() < 0.1
+    let now = corners_of(p, q)
+    let (a, b, c) = (corner_at(p, 34.0, 80.0), corner_at(p, 14.0, 44.0), corner_at(p, 20.0, 6.0))
+    assert (now[a * 2] - was[a * 2] - 40.0).abs() < 6.0
+    // The other leg is near as a bird flies and far through the cloth; what moves it is the turn of its own pin.
+    assert (now[b * 2] - was[b * 2]).abs() < 16.0 && (now[c * 2] - was[c * 2]).abs() < 8.0
+    // A turn of a pin turns the picture around it.
+    let (e, l) = (corner_at(p, 0.0, 80.0), p.pieces[0].pins[1])
+    let (x, y) = (was[e * 2] - l.x, was[e * 2 + 1] - l.y)
+    assert std.f32.hypot(now[e * 2] - l.x + y, now[e * 2 + 1] - l.y - x) < 9.0
+}
+test "all pins together move the picture without bending it" {
+    let p = bent(trousers(), THREE)?
+    let (q, was) = (Player.new(p), corners_of(p, Player.new(p)))
+    q.pose(p, 1.0 / 60.0)
+    q.change[0] = Local { x: 7.0, y: -3.0, angle: 0.8, sx: 1.5, sy: 1.5 }
+    q.solve(p, 1.0 / 60.0)
+    let (now, m) = (corners_of(p, q), Local { x: 7.0, y: -3.0, angle: 0.8, sx: 1.5, sy: 1.5 }.mat())
+    for i in 0..was.len() / 2 {
+        let at = m.at(was[i * 2], was[i * 2 + 1])
+        assert std.f32.hypot(at.0 - now[i * 2], at.1 - now[i * 2 + 1]) < 0.01
+    }
+}
+/// A thin limb across the picture, from the lower left to the upper right, or the other way.
+fn limb(left: bool) -> Puppet fails { Bad } {
+    let a = sprite.Art.new(80, 80)
+    for y in 0i32..80 { for x in 0i32..80 { if (x + y - 79).abs() < 9 { a.set(if left { x } else { 79 - x }, y, ui.rgb(0x3060a0)) } } }
+    let (low, high) = if left { (8u32, 72u32) } else { (72u32, 8u32) }
+    bent(a, "picture limb\npin hip $high 8\npin knee 40 40 on=hip\npin foot $low 72 on=knee\nmove kick 1 loop: 0 rest; 0.5 foot up 60; 1 rest")?
+}
+test "a limb to the left bends as one to the right" {
+    let (a, b) = (limb(true)?, limb(false)?)
+    let (q, r) = (Player.new(a), Player.new(b))
+    assert q.play(a, "kick", 0.0) && r.play(b, "kick", 0.0)
+    for _i in 0..30 {
+        q.tick(a, 1.0 / 60.0)
+        r.tick(b, 1.0 / 60.0)
+    }
+    let (now, other, uv) = (corners_of(a, q), corners_of(b, r), a.pieces[0].uv.clone())
+    assert a.pieces[0].net.len() == b.pieces[0].net.len()
+    for i in 0..uv.len() / 2 {
+        let k = corner_at(b, 80.0 - uv[i * 2], uv[i * 2 + 1])
+        assert std.f32.hypot(now[i * 2] + other[k * 2], now[i * 2 + 1] - other[k * 2 + 1]) < 0.05
+    }
+}
+test "a pin goes to the hand, and one with stiff swings after it" {
+    let p = bent(trousers(), "picture x\npin belt 20 10\npin knee 20 50 on=belt stiff=0.05\npin toe 20 78 on=knee stiff=0.05")?
+    let q = Player.new(p)
+    q.x = 100.0
+    q.y = 200.0
+    q.left = true
+    let most: f32 = 0.0
+    for i in 0..120 {
+        if i >= 20 { q.put(p, "belt", 130.0, 120.0, 1.0) }
+        q.tick(p, 1.0 / 60.0)
+        let (b, t) = (seen_at(p, q, "belt"), seen_at(p, q, "toe"))
+        if i >= 20 { assert std.f32.hypot(b.x - 130.0, b.y - 120.0) < 0.01 }
+        most = most.max((t.x - b.x).abs())
+        assert t.x.is_finite() && std.f32.hypot(t.x - b.x, t.y - b.y) < 68.1
+    }
+    assert most > 3.0
+    let (b, t) = (seen_at(p, q, "belt"), seen_at(p, q, "toe"))
+    assert (t.x - b.x).abs() < 1.0
+}
+test "a picture that cannot be bent says why" {
+    for (text, want) in [
+        ("pin a 1 1", "comes before the picture"), ("picture x", "no pins"), ("picture x\npin a 50 2", "outside of the picture"), ("picture x\npin a 5", "pin tip 96 30"), ("picture x\npin a 5 5\npin a 6 6", "there twice")
+        ("picture x\npin a 5 5\npin b 5 5", "lies on the pin a"), ("picture x\npin up 5 5", "is a word of the moves"), ("picture x\npin a 5 5 on=b", "no such pin"), ("picture x\npin a 5 5 stiff=0.1", "say which"), ("picture x\npin a 5 5 soft=1", "does not know soft="), ("picture x\nbone a", "picture, pin and move")
+        ("picture x\npin a 5 5\nmove m: 0 b up 3; 1 rest", "\"b\" is no part of x")
+    ] {
+        let why = try {
+            let _ = bent(trousers(), text)?
+            "nothing"
+        } catch { Bad { why } => why }
+        if !why.contains(want) { assert why == want }
+    }
+    assert (try bent(sprite.Art.new(20, 20), "picture x\npin a 5 5")) is .Err(e) && e.why.contains("empty")
+}

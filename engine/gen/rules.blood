@@ -1,0 +1,91 @@
+namespace gen
+
+/// From `lo` to `hi`, both included.
+@derive(Copy, Eq) pub struct Span { pub lo: i32 = 0, pub hi: i32 = 0 }
+pub fn Span.draw(s: Span, mut d: seed.Dice) -> i32 { d.between(s.lo, s.hi) }
+/// Cells across and down.
+@derive(Copy, Eq) pub struct Size { pub w: i32 = 0, pub h: i32 = 0 }
+/// Shares and chances are whole numbers: this is all of it.
+pub const ALL: i32 = 65536
+
+/// The rules of a level: what `parse` makes of a text, and what code may fill in by hand. The order of each list is the order of the text.
+pub struct Rules {
+    pub name: str = "level", pub side: bool = false, pub w: i32 = 64, pub h: i32 = 40, pub tries: u32 = 20
+    pub kinds: Vec<Kind> = [], pub picks: Vec<Pick> = [], pub plan: Vec<Want> = [], pub rooms: Vec<Hall> = [], pub pieces: Vec<Piece> = []
+    pub join: Join = Join {}, pub fills: Vec<Fill> = [], pub places: Vec<Place> = [], pub keeps: Vec<Keep> = [], pub proves: Vec<Prove> = []
+}
+/// One large choice for the whole level. Any later line may ask for its word with `if=`.
+pub struct Pick { pub line: u32 = 0, pub name: str, pub words: Vec<str> = [], pub weights: Vec<u32> = [] }
+@derive(Copy, Eq) pub enum What { Start, Goal, Way, Loop, Branch, Lock }
+/// A line of the plan: what leads where, without any place.
+pub struct Want {
+    pub line: u32 = 0, pub what: What
+    /// The role of a start or a goal, the first room of a way, what a lock shuts; or one letter, for what is drawn by hand.
+    pub of: str = "", pub to: str = ""
+    pub rooms: Span = Span { lo: 1, hi: 1 }, pub count: Span = Span { lo: 1, hi: 1 }
+    pub ends: str = "", pub key: str = "", pub behind: str = "", pub side: u8 = 0
+    pub oneway: u8 = 0, pub spent: bool = false, pub chance: i32 = 65536, pub tension: Vec<i32> = [], pub when: str = ""
+}
+@derive(Copy, Eq) pub enum Form { Plain, Cut, Round, Pillars, Cave }
+/// Rooms that the program draws, for all with this role.
+pub struct Hall { pub line: u32 = 0, pub role: str, pub small: Size = Size { w: 4, h: 4 }, pub large: Size = Size { w: 8, h: 6 }, pub forms: Vec<Form> = [], pub kind: u8 = 0, pub when: str = "" }
+/// Columns of a drawing that may repeat: `from` to `to` in the drawing, `least` to `most` in the level; `reach` is the share of the hero's furthest jump that `most` may be, or 0.
+@derive(Copy) pub struct Stretch { pub letter: u8, pub from: i32 = 0, pub to: i32 = 0, pub least: i32 = 1, pub most: i32 = 1, pub reach: i32 = 0 }
+/// A room drawn by hand. A blank leaves the cell as it is, a letter that is no kind marks a place.
+pub struct Piece {
+    pub line: u32 = 0, pub name: str, pub roles: Vec<str> = [], pub rows: Vec<Vec<u8>> = [], pub once: bool = false, pub turns: bool = false, pub weight: u32 = 1
+    pub maybe: u8 = 0, pub stretch: Vec<Stretch> = [], pub tension: Span = Span { lo: 0, hi: 100 }, pub when: str = ""
+}
+@derive(Copy, Eq) pub enum How { Corridor, Tunnel, Path, Touch }
+/// How rooms meet. `kind` 0: as the floor.
+@derive(Copy) pub struct Join { pub line: u32 = 0, pub how: How = How.Corridor, pub width: Span = Span { lo: 1, hi: 1 }, pub doors: i32 = 0, pub kind: u8 = 0, pub wobble: i32 = 0 }
+@derive(Copy, Eq) pub enum Op { Blobs, Scatter, Edge, Stream, Area, Ground }
+@derive(Copy, Eq) pub enum Near { Near, Away, From }
+/// How far something has to be from a kind, a role, a mark, `start`, `goal`, `door` or `wall`: in steps on foot for `From`, else straight across.
+pub struct Test { pub what: Near, pub of: str, pub far: Span }
+/// Something that lies between and in the rooms.
+pub struct Fill {
+    pub line: u32 = 0, pub op: Op, pub kind: u8 = 0, pub name: str = "", pub share: i32 = 0, pub on: Vec<u8> = [], pub count: Span = Span {}
+    pub small: Size = Size {}, pub large: Size = Size {}, pub from: u8 = 0, pub to: u8 = 0, pub width: Span = Span { lo: 1, hi: 1 }, pub size: i32 = 0
+    pub clumps: i32 = 0, pub except: Vec<str> = [], pub tests: Vec<Test> = [], pub clear: bool = false, pub first: bool = false, pub when: str = ""
+}
+/// Things in cells.
+pub struct Place {
+    pub line: u32 = 0, pub role: str, pub name: str, pub count: Span, pub into: Vec<str> = [], pub on: str = "", pub apart: i32 = 1, pub flat: i32 = 0
+    pub tests: Vec<Test> = [], pub chance: i32 = 65536, pub when: str = ""
+}
+/// What the designer decided: a drawing at its place, or an empty rectangle where nothing made may come in.
+pub struct Keep { pub line: u32 = 0, pub name: str = "", pub x: i32 = 0, pub y: i32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub rows: Vec<Vec<u8>> = [], pub when: str = "" }
+@derive(Copy, Eq) pub enum Claim { Goal, Rooms, Every, Reach, Open, Loops, Way, Traps }
+/// What must be true in the end. It is never given up. `Way`: so many steps from the start to the goal, or seconds of play from the side.
+pub struct Prove { pub line: u32 = 0, pub what: Claim, pub of: str = "", pub least: i32 = 0 }
+
+/// Limits, for texts that strangers write.
+pub const TEXT_MOST: u64 = 65536
+pub const CELLS_MOST: i32 = 65536
+pub const SIDE_MOST: i32 = 1024
+pub const TRIES_MOST: u32 = 100
+pub const ROOMS_MOST: i32 = 120
+pub const THINGS_MOST: i32 = 500
+pub const PIECE_MOST: u64 = 96
+/// Cells that may be looked at for one level in all, some seconds of work; then it ends with the best there is.
+pub const WORK_MOST: u64 = 200000000
+
+/// `n`, `e`, `s`, `w` as 1 to 4; 0 for no side.
+pub const SIDES: [(str, i32, i32); 4] = [("north", 0, -1), ("east", 1, 0), ("south", 0, 1), ("west", -1, 0)]
+pub fn Rules.kind(r: Rules, letter: u8) -> Option<u64> { for i in 0..r.kinds.len() { if r.kinds[i].letter == letter { return .Some(i) } }; .None }
+/// The kind that a mark stands on and that corridors are made of: the first that is plain to walk on.
+pub fn Rules.floor(r: Rules) -> u8 {
+    for k in r.kinds { if k.flags == 0 { return k.letter } }
+    for k in r.kinds { if k.flags & (SOLID | HURTS | DOOR) == 0 { return k.letter } }
+    '.'
+}
+pub fn Rules.door(r: Rules) -> u8 { for k in r.kinds { if k.flags & DOOR != 0 { return k.letter } }; 0 }
+/// Decides a `pick` for the seed, for what the game knows and the text does not: `r.choose("depth", "deep")` on the fourth floor. False when the text has no such pick or word.
+pub fn Rules.choose(mut r: Rules, name: str, word: str) -> bool {
+    for i in 0..r.picks.len() { if r.picks[i].name == name && r.picks[i].words.contains(word) {
+        r.picks[i].weights = [if w == word { 1 } else { 0 } for w in r.picks[i].words]
+        return true
+    } }
+    false
+}

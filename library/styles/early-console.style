@@ -1,0 +1,20 @@
+style early-console version=1
+about The first consoles with depth: corners that jump, patterns that swim, few colours, hard points, fog close by.
+for 3d
+needs shader
+
+ground=#8f958f paper=#ece8df ink=#1c1d1f main=#b5482f second=#3f6f8f accent=#e0b040 light=#ffffff dark=#1c1d1f
+
+# in a running game: its light, and a camera of few points and colours
+own mist=#8e9aa8 colour of the near fog by day
+own short=46 5 2000 metres up to which one sees
+own gloom=0.45 0 1 light in the shade
+own flats=0.35 0 1 how much every side has one tone
+own rows=240 90 1080 lines of its picture; grid follows it by itself only where it is set too
+own levels=32 4 256 steps of each colour
+own dither=1 0 1 how much a pattern of points hides those steps
+own strength=1 0 1 swim, dither and flat sides at once; 0 is the plain picture
+game shader=early-console steps=2 soft=1 warm=#fff4e2 cool=#8a93b4 relief=0 nights=0.5 line=0 inner=0 air=1 grid=240 swim=0.75 texels=128
+camera shader=early-console
+still grid swim
+strength swim dither flats

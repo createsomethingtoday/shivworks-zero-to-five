@@ -1,0 +1,89 @@
+namespace nav
+
+priv const STILL: Walker = Walker { slope: 0.85, step: 0.35, jump_up: 0.0, jump_far: 0.0, drop: 0.0 }
+test "a bank a little too steep keeps people out, however the map's cells lie to it" {
+    provide { std.tasks.PoolTasks } {
+        let s = Search.new()
+        // tan 0.85 is 1.138: one bank below it, the others above.
+        for (rise, cell, can) in [(1.08f32, 2.0f32, true), (1.17, 2.0, false), (1.2, 2.0, false), (1.3, 1.0, false), (2.0, 0.5, false)] {
+            let g = geo.Heights.from_fn((32.0 / cell).to_u32() + 1, cell) { _x, z => if z < 0.0 { 0.0 } else { rise * cell } }
+            let w = World.new()
+            w.ground(g)
+            let m = Mesh.bake(w, Bake { walker: STILL })
+            let way = m.path(mut s, math.Vec3.new(1.0, 0.0, -10.0), math.Vec3.new(1.0, rise * cell, 10.0), Filter {})
+            assert way.found() == can
+        }
+    }
+}
+test "no polygon runs into a wall, wherever its outline begins" {
+    provide { std.tasks.PoolTasks } {
+        for seed in 0..12u64 {
+            let w = World.new()
+            let _ = w.add(geo.box(math.Vec3.new(30.0, 1.0, 30.0)), math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)))
+            let walls: Vec<(math.Vec3, f32, f32)> = []
+            for i in 0..14u64 {
+                let k = seed * 100 + i
+                let (at, yaw, half) = (math.Vec3.new(noise(1, k) * 26.0 - 13.0, 1.0, noise(2, k) * 26.0 - 13.0), noise(3, k) * 3.14, 1.0 + noise(4, k) * 5.0)
+                walls.push((at, yaw, half))
+                let _ = w.place(w.mesh(geo.box(math.Vec3.new(half * 2.0, 2.4, 0.5))), math.Mat4.from_translation(at).mul(math.Mat4.from_rotation_y(yaw)), BLOCKED, true)
+            }
+            let m = Mesh.bake(w, Bake { walker: STILL })
+            for t in m.tiles { for p in t.poly { for k in 0..p.n.to_u64() {
+                let (a, b) = (t.vert[p.v[k].to_u64()], t.vert[p.v[(k + 1) % p.n.to_u64()].to_u64()])
+                for e in 0..20u32 {
+                    let q = a.mix(b, e.to_f32() / 20.0)
+                    for (at, yaw, half) in walls {
+                        let (dx, dz) = (q.x - at.x, q.z - at.z)
+                        let (u, v) = ((dx * yaw.cos() - dz * yaw.sin()).abs() - half, (dx * yaw.sin() + dz * yaw.cos()).abs() - 0.25)
+                        // The radius, less half a voxel, less what straightening may take, less a voxel's corner.
+                        assert u.max(0.0).hypot(v.max(0.0)) > 0.35 - 0.2 * (0.5 + MAX_INTO) - 0.03
+                    }
+                }
+            } } }
+        }
+    }
+}
+test "finer voxels in one place find a door that coarse ones do not, and cost nothing elsewhere" {
+    provide { std.tasks.PoolTasks } {
+        let w = World.new()
+        for (size, at) in [(math.Vec3.new(60.0, 1.0, 60.0), math.Vec3.new(0.0, -0.5, 0.0)), (math.Vec3.new(35.0, 3.0, 0.4), math.Vec3.new(-12.5, 1.5, 1.1)), (math.Vec3.new(24.05, 3.0, 0.4), math.Vec3.new(17.975, 1.5, 1.1))] { let _ = w.add(geo.box(size), math.Mat4.from_translation(at)) }
+        let b = Bake { cell: 0.3, tile: 32, walker: STILL }
+        let s = Search.new()
+        let (from, to) = (math.Vec3.new(2.0, 0.0, -20.0), math.Vec3.new(-6.0, 0.0, 20.0))
+        let m = Mesh.bake(w, b)
+        assert !m.reachable(mut s, from, to, Filter {})
+        let columns = m.tiles[0].col.len()
+        w.finer(math.Vec3.new(5.5, 0.0, 1.0), math.Vec3.new(1.0, 1.0, 1.0), 3)
+        // Only the tiles it touches are built again, and it is what a new mesh would be.
+        assert m.update(w) < 13
+        assert m.report() == Mesh.bake(w, b).report()
+        let way = m.path(mut s, from, to, Filter {})
+        assert way.found() && m.tiles[0].col.len() == columns
+        let through = false
+        for i in 1..way.turns.len() {
+            let (p, q) = (way.turns[i - 1].pos, way.turns[i].pos)
+            if p.z <= 1.1 && q.z >= 1.1 {
+                let x = if q.z > p.z { p.x + (q.x - p.x) * (1.1 - p.z) / (q.z - p.z) } else { p.x }
+                through = x > 5.2 && x < 5.8
+            }
+        }
+        assert through
+        // Heights, rays and crowds go over the seam between coarse and fine as over any other.
+        let a = m.nearest(from, 1.0)
+        for i in 0..200u32 { assert m.height(-10.0 + i.to_f32() * 0.1, 0.4, 0.0).abs() < 0.02 }
+        let c = Crowd.new()
+        let ids = [c.add(m, a.pos.add(math.Vec3.new(i.to_f32(), 0.0, 0.0)), Body {}) for i in 0..5u32]
+        for i in ids { c.go(i, to) }
+        for _t in 0..3600u32 { c.tick(m) }
+        for i in ids { assert c.pos(i).distance(to) < 2.5 }
+    }
+}
+test "a walker is what the body is" {
+    let s = geo.Stride { radius: 0.5, height: 2.2, step: 0.3, slope: 0.6, jump: 1.3 }
+    let k = Walker.of(s, 5.0)
+    assert k.radius == 0.5 && k.height == 2.2 && k.step == 0.3 && k.slope == 0.6 && near(k.jump_up, 1.28, 0.0001)
+    // Up and down 1.28 m takes 1.02 s, landing at the top half of it, and on the moon all of it longer.
+    assert near(k.jump_far, 5.11, 0.01) && near(k.leap(1.28), 2.55, 0.01) && near(Walker.of(geo.Stride { gravity: 1.62, ..s }, 5.0).jump_far, 12.57, 0.02)
+    let slow = Walker.of(s, 0.0)
+    assert slow.jump_up == 0.0 && slow.jump_far == 0.0
+}

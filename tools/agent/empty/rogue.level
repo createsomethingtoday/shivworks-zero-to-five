@@ -1,0 +1,17 @@
+// The floors of NAME, seen from above. After a change: bones level check games/NAME/assets/world.level, then bones level show. What else a line can say: bones level guide
+level world view=top size=40x26 tries=20
+kind # wall solid
+kind . floor
+
+plan
+  start stairs_up
+  goal stairs_down
+  way start -> goal rooms=2..3
+  branch 1..2 ends=treasure
+
+room way size=6x4..9x7
+join corridor width=1
+
+place loot coin 3..6 in=way,treasure
+
+prove every coin

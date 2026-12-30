@@ -1,0 +1,145 @@
+namespace gputest
+
+const SPREAD: u32 = 320
+const TALL: u32 = 184
+fn lands(mut s: sprite.Sheet, seed: u32) -> sprite.Tiles {
+    let t = sprite.Tiles.new(120, 60, .Square, 8.0, 8.0)
+    for c in [0x405060u32, 0x806040, 0x30a050] {
+        let a = sprite.Art.new(8, 8)
+        a.rect(0, 0, 8, 8, ui.rgb(c))
+        a.rect(1, 2, 3, 1, ui.WHITE)
+        let _ = t.add(sprite.Kind { cells: [s.add(a)] })
+    }
+    for y in 0..60i32 { for x in 0..120i32 { t.set(x, y, (sprite.noise(x, y, seed) * 3.99).to_u8()) } }
+    t
+}
+fn flat(mut p: sprite.Painter, mut b: sprite.Batch) -> Vec<u8> needs { rhi.Host, plat.Plat } {
+    let c = rhi.Cmd.new()
+    p.draw(mut b, sprite.Sky { open: ui.WHITE }, mut c)
+    assert c.submit()
+    let e = rhi.take_error()
+    if e != "" { dbg(e.clone()) }
+    assert e == ""
+    rhi.read_pixels(rhi.SCREEN, SPREAD, TALL, true)
+}
+/// Two lands with somebody between them.
+fn landscape(mut b: sprite.Batch, t: sprite.Tiles, u: sprite.Tiles) {
+    b.tiles(t, 0, false)
+    b.put(sprite.Sprite { x: 300.0, y: 240.0, sx: 60.0, sy: 90.0, layer: 1, tint: ui.rgb(0xff4040) })
+    b.tiles(u, 2, false)
+    b.put(sprite.Sprite { x: 330.0, y: 220.0, sx: 20.0, sy: 40.0, layer: 3, glow: 1.0, tint: ui.rgb(0x40ff40) })
+}
+test "tiles that stay on the card look as if they were sent in every frame, also after going back in time" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SPREAD, TALL, 1) == 0
+        let b = sprite.Batch.new()
+        let (t, u) = (lands(mut b.sheet, 3), lands(mut b.sheet, 5))
+        for y in 0..60i32 { for x in 0..120i32 { if (x + y) % 3 > 0 { u.set(x, y, 0) } } }
+        // Never keeps anything: it forgets between any two frames.
+        let plain = sprite.Batch.new()
+        let _ = lands(mut plain.sheet, 3)
+        let _ = lands(mut plain.sheet, 5)
+        let (p, q) = (sprite.Painter.new(), sprite.Painter.new())
+        let saved = (b.clone(), t.clone())
+        for i in 0..44u32 {
+            let k = if i < 30 { i } else { i - 20 }
+            if i == 10 { saved = (b.clone(), t.clone()) }
+            // The batch and the land as they were; the painter goes on.
+            if i == 30 { b = saved.0.clone(); t = saved.1.clone() }
+            if i == 15 { t.set(35, 25, 0); t.set(36, 25, 0) }
+            if i == 20 { t.kinds[1].glow = 2.0 }
+            let c = sprite.Camera { x: 300.0 + k.to_f32() * 9.0, y: 220.0, min_w: 320.0, min_h: 184.0 }
+            b.begin(c.view(SPREAD, TALL))
+            plain.begin(b.view)
+            plain.begin(b.view)
+            landscape(mut b, t, u)
+            landscape(mut plain, t, u)
+            assert flat(mut p, mut b) == flat(mut q, mut plain)
+        }
+        assert p.stays() > 1000 && q.stays() == 0
+    }
+}
+/// The same picture as `s`, given by its middle and its two half sides, which the processor worked out.
+fn by_sides(b: sprite.Batch, s: sprite.Sprite) -> [f32; 6] {
+    let c = b.sheet.cells[s.cell.to_u64()]
+    let (k, n, w, h) = (s.angle.cos(), s.angle.sin(), c.w * s.sx, c.h * s.sy)
+    let (ox, oy) = ((0.5 - s.px) * w, (0.5 - s.py) * h)
+    [s.x + ox * k - oy * n, s.y + ox * n + oy * k, w * 0.5 * k, w * 0.5 * n, h * -0.5 * n, h * 0.5 * k]
+}
+test "the card turns sprites round their pivots as the processor would, by any angle, and takes the light of upright ones at their feet" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SPREAD, TALL, 1) == 0
+        let (b, c) = (sprite.Batch.new(), sprite.Batch.new())
+        let a = sprite.Art.new(40, 24)
+        a.rect(0, 0, 40, 24, ui.rgb(0xd08040))
+        a.rect(3, 3, 12, 6, ui.rgb(0x2060ff))
+        let cell = b.sheet.add(a)
+        assert c.sheet.add(a) == cell
+        let (p, q) = (sprite.Painter.new(), sprite.Painter.new())
+        for turn in [0.3f32, 1.5707964, -2.2, 3.1415927, 40.7, -1234.5] {
+            for t in [0u32, 1] {
+                let v = sprite.View { w: SPREAD.to_f32(), h: TALL.to_f32(), scale: 1.0, pixel: false }
+                if t == 0 { b.begin(v) } else { c.begin(v) }
+                for i in 0..12i32 {
+                    let s = sprite.Sprite { cell, x: 30.0 + (i % 4).to_f32() * 80.0, y: 40.0 + (i / 4).to_f32() * 55.0, px: (i % 3).to_f32() * 0.5, py: if i < 6 { 1.0 } else { 0.25 }, sx: if i % 5 == 0 { -1.0 } else { 1.0 }, sy: 1.0 + (i % 2).to_f32() * 0.5, angle: turn + i.to_f32() * 0.4, upright: i % 4 == 1 }
+                    if t == 0 { b.put(s); continue }
+                    let m = by_sides(c, s)
+                    c.lean(m[0], m[1], m[2], m[3], m[4], m[5], s)
+                }
+                let lamp = sprite.Light { x: 120.0, y: 60.0, r: 150.0, color: ui.rgb(0xffd080), power: 1.5, shadows: false }
+                if t == 0 { b.lights.push(lamp) } else { c.lights.push(lamp) }
+            }
+            let (x, y) = (flat(mut p, mut b), flat(mut q, mut c))
+            let (off, lit) = (0u32, 0u32)
+            for i in 0..x.len() {
+                let d = (x[i].to_i32() - y[i].to_i32()).abs()
+                if d > 6 { off += 1 }
+                if x[i] > 60 { lit += 1 }
+            }
+            // One pixel on an edge may fall to the other side.
+            assert lit > 20000 && off <= 6
+        }
+    }
+}
+/// The rectangle of a sprite as a net of two triangles.
+fn netted(mut b: sprite.Batch, s: sprite.Sprite) {
+    let (c, m) = (b.sheet.cells[s.cell.to_u64()], by_sides(b, s))
+    let (at, uv): (Vec<f32>, Vec<f32>) = ([], [])
+    for k in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        at.push(m[0] + m[2] * k.0 + m[4] * k.1)
+        at.push(m[1] + m[3] * k.0 + m[5] * k.1)
+        uv.push(c.x + c.w * (k.0 * 0.5 + 0.5))
+        uv.push(c.y + c.h * (k.1 * 0.5 + 0.5))
+    }
+    b.net(at, uv, [0, 1, 2, 0, 2, 3], s)
+}
+test "a net over a rectangle looks like the sprite, small in one piece and large in two, in its own light, colour and place in the order" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SPREAD, TALL, 1) == 0
+        let (b, c) = (sprite.Batch.new(), sprite.Batch.new())
+        let a = sprite.Art.new(40, 24)
+        a.rect(0, 0, 40, 24, ui.rgb(0xd08040))
+        a.rect(3, 3, 12, 6, ui.rgb(0x2060ff))
+        let cell = b.sheet.add(a)
+        assert c.sheet.add(a) == cell
+        let (p, q) = (sprite.Painter.new(), sprite.Painter.new())
+        for t in [0u32, 1] {
+            let v = sprite.View { w: SPREAD.to_f32(), h: TALL.to_f32(), scale: 1.0, pixel: false }
+            if t == 0 { b.begin(v) } else { c.begin(v) }
+            for i in 0..9i32 {
+                // The first is wider than what fits into one piece.
+                let s = sprite.Sprite { cell, x: 40.0 + (i % 5).to_f32() * 60.0, y: 60.0 + (i / 5).to_f32() * 80.0, sx: if i == 0 { 5.0 } else { 1.0 }, angle: i.to_f32() * 0.15, layer: i % 3, tint: if i % 4 == 0 { ui.rgb(0x80ff80) } else { ui.WHITE }, flash: if i == 5 { 0.6 } else { 0.0 }, glow: if i == 6 { 1.0 } else { 0.0 }, upright: i % 2 == 1 }
+                if t == 0 { b.put(s) } else { netted(mut c, s) }
+            }
+            let lamp = sprite.Light { x: 120.0, y: 60.0, r: 150.0, color: ui.rgb(0xffd080), power: 1.5, shadows: false }
+            if t == 0 { b.lights.push(lamp) } else { c.lights.push(lamp) }
+        }
+        let (x, y) = (flat(mut p, mut b), flat(mut q, mut c))
+        let (off, lit) = (0u32, 0u32)
+        for i in 0..x.len() {
+            if (x[i].to_i32() - y[i].to_i32()).abs() > 6 { off += 1 }
+            if x[i] > 60 { lit += 1 }
+        }
+        assert lit > 15000 && off <= 6
+    }
+}

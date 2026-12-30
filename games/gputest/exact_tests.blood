@@ -1,0 +1,288 @@
+namespace gputest
+
+// Colours that must arrive as they were written, to 1 in 255: a chart of sixteen, painted into the scene and read back from the screen.
+
+/// Sixteen colours of the screen, four across and four down.
+const CHART: [[u8; 3]; 16] = [
+    [255, 255, 255], [0, 0, 0], [128, 128, 128], [20, 18, 24],
+    [226, 59, 46], [244, 196, 48], [35, 87, 160], [62, 142, 65],
+    [243, 233, 210], [217, 101, 59], [15, 76, 92], [111, 45, 189],
+    [255, 0, 0], [0, 255, 0], [0, 0, 255], [250, 128, 114]
+]
+/// Paints the chart over the scene, or only over its left half. `say` is what the shader returns for the colour `c` in linear light.
+fn chart(say: str, half: bool) -> str {
+    let all = std.text.join(["vec3f(${c[0]}, ${c[1]}, ${c[2]})" for c in CHART], ", ")
+    let wide = if half { SIDE / 2 } else { SIDE }
+    let skip = if half { "if (p.x >= 48.0) { discard; }" } else { "" }
+    "@fragment fn fs(@builtin(position) q: vec4f) -> @location(0) vec4f { let p = q.xy * bones.screen.zw * $SIDE.0; var all = array<vec3f, 16>($all); $skip let at = vec2u(vec2f(p.x / ${wide / 4}.0, p.y / ${SIDE / 4}.0)); let s = all[min(at.x + at.y * 4u, 15u)] / 255.0; let c = select(pow((s + 0.055) / 1.055, vec3f(2.4)), s / 12.92, s <= vec3f(0.04045)); return $say; }"
+}
+/// The furthest any of the sixteen is from what was written, at the middle of its field.
+fn chart_off(px: [u8], wide: u32) -> i32 needs { rhi.Host } {
+    let most: i32 = 0
+    for i in 0..16u32 {
+        let c = pixel(px, wide / 8 + (i % 4) * (wide / 4), SIDE / 8 + (i / 4) * (SIDE / 4))
+        let w = CHART[i.to_u64()]
+        let off = std.num.max(std.num.max((c.r - w[0].to_i32()).abs(), (c.g - w[1].to_i32()).abs()), (c.b - w[2].to_i32()).abs())
+        if off > 1 { rhi.Host.say("colour $i is ${c.r} ${c.g} ${c.b}, written ${w[0]} ${w[1]} ${w[2]}") }
+        most = std.num.max(most, off)
+    }
+    most
+}
+/// Everything that could change a colour, at its strongest.
+fn heavy(bloom: f32) -> gfx.Post { gfx.Post { auto_exposure: 1.0, bloom, contrast: 1.3, saturation: 1.3, temperature: 0.5, vignette: 0.4, lift: math.Vec3.splat(0.05), ao: 1.0 } }
+/// Pictures of a sunny place with a bright ball, and over it whatever `with` paints; the last one.
+fn painted_over(mut f: gfx.Frame, with: rhi.Pipeline, n: u32, exposure: f32) -> Vec<u8> needs { rhi.Host } {
+    let b = gfx.Batch.new(f)
+    b.push(b.add_mesh(geo.sphere(0.6, 24), glowing(math.Vec3.splat(12.0))), math.Mat4.IDENTITY)
+    let px: Vec<u8> = []
+    for i in 0..n {
+        b.upload()
+        f.begin(SIDE, SIDE, i.to_f64() * 0.016, facing(0.0), gfx.Environment { exposure }, [])
+        let c = rhi.Cmd.new()
+        for v in f.shadows() {
+            f.begin_shadow(mut c, v)
+            b.cast(mut c)
+            c.end()
+        }
+        f.begin_opaque(mut c)
+        b.draw(mut c)
+        c.pipeline(with)
+        c.draw(3, 1)
+        c.end()
+        f.begin_late(mut c)
+        b.draw_late(mut c)
+        c.end()
+        f.finish(mut c)
+        assert c.submit()
+        let e = rhi.take_error()
+        if e != "" { rhi.Host.say(e.clone()) }
+        assert e == ""
+        if i + 1 == n { px = rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true) }
+    }
+    px
+}
+
+test "a flat picture shows every colour as written, at every quality" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        for tier in 0..4u32 { for bloom in [0.0f32, 0.3] { for taa in [false, true] {
+            let f = gfx.Frame.new()
+            f.post = heavy(bloom)
+            f.post.flat = true
+            f.post.taa = taa
+            f.grade(tier, 1.0)
+            let off = chart_off(painted_over(mut f, over(f, chart("bones_weigh(c)", false), .None, false), if taa { 12 } else { 2 }, 0.4), SIDE)
+            if off > 1 { rhi.Host.say("tier $tier, bloom $bloom, taa $taa") }
+            assert off <= 1
+        } } }
+    }
+}
+test "a written colour stays itself in a picture that is developed" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        for tier in 0..4u32 { for bloom in [0.0f32, 0.3] { for taa in [false, true] {
+            let f = gfx.Frame.new()
+            f.post = heavy(bloom)
+            f.post.taa = taa
+            f.grade(tier, 1.0)
+            let off = chart_off(painted_over(mut f, over(f, chart("bones_written(c)", true), .None, false), if taa { 12 } else { 3 }, 0.4), SIDE / 2)
+            if off > 1 { rhi.Host.say("tier $tier, bloom $bloom, taa $taa") }
+            assert off <= 1
+        } } }
+    }
+}
+test "a flat picture and a written colour stay as they are when the picture is drawn small, blurred by a lens and by speed, and changed by an effect" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        for flat in [false, true] { for kind in 0..5u32 { for taa in [false, true] {
+            let f = gfx.Frame.new()
+            f.post = heavy(0.1)
+            f.post.flat = flat
+            f.post.taa = taa
+            if kind == 0 { f.post.scale = 0.5 }
+            if kind == 1 {
+                f.post.scale = 0.5
+                f.post.quick = true
+            }
+            if kind == 2 { f.post.lens = 0.2 }
+            if kind == 3 { f.post.aperture = 0.2 }
+            if kind == 4 {
+                f.post.motion_blur = 0.5
+                // On finished light an effect may do as it likes: only a colour that was written goes by it.
+                if !flat { let _ = f.add_effect("fn effect(uv: vec2f, color: vec3f) -> vec3f { return color.bgr * 3.0; }", true) }
+            }
+            let off = chart_off(painted_over(mut f, over(f, chart(if flat { "bones_weigh(c)" } else { "bones_written(c)" }, !flat), .None, false), if taa { 12 } else { 3 }, 1.0), if flat { SIDE } else { SIDE / 2 })
+            if off > 1 { rhi.Host.say("flat $flat, kind $kind, taa $taa") }
+            assert off <= 1
+        } } }
+    }
+}
+test "what is not written beside a written surface looks as before, and the meter does not count that surface" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let seen: Vec<Rgb> = []
+        for say in ["bones_weigh(bones_env_color(vec3f(0, 1, 0)))", "bones_written(vec3f(0))", "bones_written(vec3f(1))"] {
+            let f = gfx.Frame.new()
+            f.post = heavy(0.0)
+            f.post.ao = 0.0
+            let text = if say.contains("env") { "@fragment fn fs() -> @location(0) vec4f { discard; return bones_weigh(vec3f(0)); }" } else { chart(say, true) }
+            seen.push(pixel(painted_over(mut f, over(f, text, .None, false), 30, 1.0), 80, 20))
+        }
+        for i in 1..3u64 {
+            let off = (seen[i].r - seen[0].r).abs() + (seen[i].g - seen[0].g).abs() + (seen[i].b - seen[0].b).abs()
+            if off > 12 { rhi.Host.say("$i: ${seen[i].r} ${seen[i].g} ${seen[i].b}, alone ${seen[0].r} ${seen[0].g} ${seen[0].b}") }
+            assert off <= 12
+        }
+    }
+}
+test "smoke before a written colour hides it, and leaves in the same picture keep their edges" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        f.begin(SIDE, SIDE, 0.0, facing(0.0), dim(), [])
+        let c = rhi.Cmd.new()
+        f.begin_opaque(mut c)
+        for p in [over(f, "@fragment fn fs() -> @location(0) vec4f { return vec4f(0.1, 0.1, 0.1, 0.5); }", .None, true), over(f, chart("bones_written(vec3f(1))", true), .None, false)] {
+            c.pipeline(p)
+            c.draw(3, 1)
+        }
+        c.end()
+        f.begin_late(mut c)
+        c.pipeline(over(f, "@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { if (p.y < 48.0) { discard; } return vec4f(vec3f(0), 0.75); }", .Premul, false))
+        c.draw(3, 1)
+        c.end()
+        f.finish(mut c)
+        assert c.submit()
+        assert rhi.take_error() == ""
+        let px = rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true)
+        assert pixel(px, 20, 20).r == 255
+        // A quarter of white is left, which on a screen is 137.
+        assert (pixel(px, 20, 80).r - 137).abs() <= 1
+        assert pixel(px, 80, 20).r < 200
+    }
+}
+/// Two squares side by side as one mesh, each half in a colour of its own when `a` and `b` are given.
+fn two_squares(a: Option<math.Vec3>, b: Option<math.Vec3>) -> geo.Mesh {
+    let m = geo.Mesh {}
+    for side in 0..2u32 {
+        let x = side.to_f32() * 1.5 - 1.5
+        for q in [(0.0f32, -1.0f32), (1.5f32, -1.0f32), (1.5f32, 1.0f32), (0.0f32, 1.0f32)] { let _ = m.add(math.Vec3.new(x + q.0, q.1, 0.0), math.Vec3.Z, q.0, q.1) }
+        m.tri(side * 4, side * 4 + 1, side * 4 + 2)
+        m.tri(side * 4, side * 4 + 2, side * 4 + 3)
+        if (if side == 0 { a } else { b }) is .Some(c) { for _ in 0..4 { for v in [c.x, c.y, c.z, 1.0] { m.color.push(v) } } }
+    }
+    m
+}
+/// The colour of the screen that `r`, `g` and `b` name, in linear light.
+fn screen(r: u8, g: u8, b: u8) -> math.Vec3 {
+    let one = [if c.to_f32() / 255.0 <= 0.04045 { c.to_f32() / 255.0 / 12.92 } else { std.f32.pow((c.to_f32() / 255.0 + 0.055) / 1.055, 2.4) } for c in [r, g, b]]
+    math.Vec3.new(one[0], one[1], one[2])
+}
+fn is_colour(p: Rgb, r: i32, g: i32, b: i32) -> bool needs { rhi.Host } {
+    let ok = (p.r - r).abs() <= 1 && (p.g - g).abs() <= 1 && (p.b - b).abs() <= 1
+    if !ok { rhi.Host.say("${p.r} ${p.g} ${p.b} in place of $r $g $b") }
+    ok
+}
+test "a model with a written material shows its own colour, that of its vertices and its tint, and casts a shadow" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = gfx.Frame.new()
+        f.post = heavy(0.2)
+        let b = gfx.Batch.new(f)
+        b.push(b.add_mesh(two_squares(.Some(screen(226, 59, 46)), .Some(screen(35, 87, 160))), geo.Material { albedo: math.Vec3.ONE, paint: .Written, contour: 2.0 }), math.Mat4.IDENTITY)
+        b.push(b.add_mesh(geo.box(math.Vec3.splat(0.2)), geo.Material { paint: .Plain, contour: 1.0 }), placed_at(0.0, 1.3, 0.0))
+        b.push(b.add_mesh(geo.box(math.Vec3.splat(0.2)), geo.Material {}), placed_at(0.5, 1.3, 0.0))
+        let px: Vec<u8> = []
+        for i in 0..4u32 { px = taken_in(mut f, mut b, i, facing(0.0), gfx.Environment { exposure: 0.4 }, []) }
+        assert is_colour(pixel(px, 30, 48), 226, 59, 46)
+        assert is_colour(pixel(px, 64, 48), 35, 87, 160)
+    }
+}
+/// A picture of what the painter was given.
+fn painted_by(mut f: gfx.Frame, mut p: mat.Painter) -> Vec<u8> needs { rhi.Host } {
+    for i in 0..3u32 {
+        p.upload()
+        f.begin(SIDE, SIDE, i.to_f64() * 0.016, facing(0.0), gfx.Environment { exposure: 0.4 }, [])
+        let c = rhi.Cmd.new()
+        for v in f.shadows() {
+            f.begin_shadow(mut c, v)
+            p.cast(mut c)
+            c.end()
+        }
+        f.begin_opaque(mut c)
+        p.draw(mut c)
+        c.end()
+        f.begin_late(mut c)
+        p.draw_late(mut c)
+        c.end()
+        f.finish(mut c)
+        assert c.submit()
+        assert rhi.take_error() == ""
+    }
+    rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true)
+}
+test "a painter's shader can write a colour, and finds those of the vertices in its tint" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = gfx.Frame.new()
+        f.post = heavy(0.2)
+        let p = mat.Painter.new(f)
+        let own = p.custom(p.shader("own", "fn surface(in: SurfaceIn) -> Look { return written(in.tint); }"), .None)
+        p.push(p.mesh(two_squares(.Some(screen(226, 59, 46)), .Some(screen(35, 87, 160)))), own, math.Mat4.IDENTITY)
+        let px = painted_by(mut f, mut p)
+        assert is_colour(pixel(px, 30, 48), 226, 59, 46)
+        assert is_colour(pixel(px, 64, 48), 35, 87, 160)
+    }
+}
+test "a painter lights a mesh of two colours as it lights two of one, and one without as if it were white" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let (red, blue) = (screen(226, 59, 46), screen(35, 87, 160))
+        let seen: Vec<Vec<u8>> = []
+        for k in 0..5u32 {
+            let f = plain()
+            let p = mat.Painter.new(f)
+            let plain_ = p.custom(1, .None)
+            let c = match k { 0 => two_squares(.Some(red), .Some(blue)), 3 => two_squares(.Some(math.Vec3.ONE), .Some(math.Vec3.ONE)), _ => two_squares(.None, .None) }
+            let tint = match k { 1 => red.extend(1.0), 2 => blue.extend(1.0), _ => math.Vec4.splat(1.0) }
+            p.push_with(p.mesh(c), plain_, math.Mat4.IDENTITY, 1.0, 1.0, tint, 0.0)
+            seen.push(painted_by(mut f, mut p))
+        }
+        let (l, r) = (pixel(seen[0], 30, 48), pixel(seen[0], 64, 48))
+        let (a, b) = (pixel(seen[1], 30, 48), pixel(seen[2], 64, 48))
+        assert is_colour(l, a.r, a.g, a.b) && is_colour(r, b.r, b.g, b.b) && l.r > l.b && r.b > r.r
+        assert far_apart(seen[3], seen[4]) == 0
+    }
+}
+/// The constants of a drawn look (engine/style), with what `words` change.
+fn look_set(words: str) -> str needs { rhi.Host } {
+    let s = style.Style { id: "t", plays: true }
+    let g = s.play(words) catch { style.Bad { text } => {
+        rhi.Host.say(text)
+        style.Game { id: "" }
+    } }
+    assert g.settings.len() > 0
+    "${numbers(g)}const LOOK_INK: vec3f = vec3f(0.0);\n"
+}
+test "a written colour stays itself under a drawn look, whose page turns all others round" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        for tier in 0..4u32 { for bloom in [0.0f32, 0.3] { for flat in [false, true] {
+            let f = gfx.Frame.new()
+            f.post = heavy(bloom)
+            f.post.flat = flat
+            f.grade(tier, 1.0)
+            let k = gfx.Ink { name: "turned", code: "//@page\nfn look_page(q: Page) -> vec3f { return vec3f(1) - q.c; }\n", set: look_set("line=3 inner=2 air=0"), glow: bloom }
+            f.post = k.over(f.post)
+            f.wear(.Some(k))
+            let px = painted_over(mut f, over(f, chart("bones_written(c)", true), .None, false), 3, 0.4)
+            let off = chart_off(px, SIDE / 2)
+            if off > 1 { rhi.Host.say("tier $tier, bloom $bloom, flat $flat") }
+            assert off <= 1
+            // The glowing ball beside it is white, so the page makes it dark.
+            let c = pixel(px, SIDE / 2 + 4, SIDE / 2)
+            assert c.r < 60 && c.g < 60 && c.b < 60
+            f.wear(.None)
+        } } }
+    }
+}

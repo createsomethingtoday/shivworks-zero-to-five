@@ -1,0 +1,604 @@
+/// Plants of a land without an end. One grid lies over the whole world, so any rectangle can be planted alone, in any order and on any
+/// thread, and neighbours agree at the edge. A plant is worked out only where somebody asks: a place asks the few that outrank it, and
+/// those the few that outrank them (random greedy sets asked locally, after Nguyen and Onak 2008), at most `ROUNDS` deep.
+namespace foliage
+
+/// What the ground is like at one place.
+@derive(Copy) pub struct Soil {
+    /// Height, metres.
+    pub y: f32
+    /// How level it is: the upward part of its normal, 1 flat, 0 a wall.
+    pub up: f32 = 1.0
+    /// As `geo.Heights.kind`, for `Rule.grounds`.
+    pub kind: u32 = geo.GRASS
+    /// As `Planting.damp`.
+    pub damp: f32 = 0.0
+    /// Metres to the edge of the nearest road, house or the like, negative on it. `Rule.verge` keeps away from it.
+    pub room: f32 = 1000.0
+    /// Share of the rule's plants that the world lets stand here, 0..1: how dense a wood is, or that a region has none.
+    pub share: f32 = 1.0
+}
+/// A rectangle of the world, metres. A plant on the edge belongs to the one that begins there.
+@derive(Copy) pub struct Area { pub x0: f32, pub z0: f32, pub x1: f32, pub z1: f32 }
+pub fn Area.square(x0: f32, z0: f32, side: f32) -> Area { Area { x0, z0, x1: x0 + side, z1: z0 + side } }
+fn Area.holds(a: Area, x: f32, z: f32) -> bool { x >= a.x0 && x < a.x1 && z >= a.z0 && z < a.z1 }
+fn Area.wider(a: Area, d: f32) -> Area { Area { x0: a.x0 - d, z0: a.z0 - d, x1: a.x1 + d, z1: a.z1 + d } }
+/// Metres to the rectangle, 0 inside.
+fn Area.away(a: Area, x: f32, z: f32) -> f32 { beyond(a.x0, a.x1, x).hypot(beyond(a.z0, a.z1, z)) }
+
+/// One plant. `id` is its own for ever: it names the place in the grid of its rule, whatever was planted, felled or let go before.
+@derive(Copy) pub struct Stem {
+    pub id: u64
+    pub species: u32
+    pub pos: math.Vec3
+    pub yaw: f32
+    /// 0 once it is gone.
+    pub scale: f32
+}
+/// `Capsule` for a `Stem`.
+@derive(Copy) pub struct Trunk { pub a: math.Vec3, pub b: math.Vec3, pub radius: f32, pub id: u64 }
+/// What was changed by hand: all that must be saved. Plain values, in the order in which they came.
+pub struct Changes { pub felled: Vec<u64> = [], pub planted: Vec<Stem> = [], pub cleared: Vec<Clearing> = [] }
+@derive(Copy) enum Change { Fell(u64, f32, f32), Plant(Stem), Clear(Clearing) }
+
+const ROUNDS: u32 = 6
+/// Metres beyond an area whose crowns shade something in it.
+const SHADED: f32 = 15.0
+/// Bits of a cell's number along one side, and what is added to make it positive.
+const ID_BITS: u64 = 30
+const ID_HALF: i32 = 536870912
+/// A crown that covers its cell of `COVER_CELL` once. Whole numbers: taking away what was added leaves nothing behind.
+const CROWN: f32 = 4096.0
+
+fn stem_id(r: u64, i: i32, j: i32) -> u64 { r << 60 | (j + ID_HALF).to_u64() << ID_BITS | (i + ID_HALF).to_u64() }
+/// The rule a plant belongs to, also one planted by hand.
+pub fn Stem.rule(p: Stem) -> u64 { if p.id >> 60 == HAND.to_u64() { p.id >> 56 & 15 } else { p.id >> 60 } }
+
+// What a cell of a rule's grid is known to be: nothing yet, empty, taken, or open until a round. Above that the round.
+const EMPTY: u8 = 1
+const TAKEN: u8 = 2
+const OPEN: u8 = 3
+/// The part of a rule's grid that a planting may ask.
+struct Lot { i0: i32 = 0, j0: i32 = 0, w: i32 = 0, h: i32 = 0, cell: f32 = 1.0, known: Vec<u8> = [], y: Vec<f32> = [] }
+fn Lot.at(l: Lot, i: i32, j: i32) -> u64 { ((j - l.j0) * l.w + i - l.i0).to_u64() }
+fn cells(a: f32, b: f32, cell: f32) -> (i32, i32) { ((a / cell).floor().to_i32(), (b / cell).floor().to_i32()) }
+/// Where in its cell a candidate stands, 0..1 each way.
+fn within(h: u32) -> (f32, f32) { (unit(mix2(h, 1)), unit(mix2(h, 2))) }
+fn world_hash(seed: u32, r: u64, i: i32, j: i32) -> u32 { cell_hash(seed, r.to_u32(), std.i32.cast_unsigned(i), std.i32.cast_unsigned(j)) }
+/// Smooth noise over a plane without an end, 0..1.
+fn world_noise(x: f32, z: f32, seed: u32) -> f32 {
+    let one = fn_noise(x, z, seed)
+    one * 0.65 + fn_noise(x * 2.3, z * 2.3, seed + 3) * 0.35
+}
+fn fn_noise(x: f32, z: f32, seed: u32) -> f32 {
+    let (fx, fz) = (x.floor(), z.floor())
+    let (tx, tz) = (x - fx, z - fz)
+    let (ux, uz) = (tx * tx * (3.0 - 2.0 * tx), tz * tz * (3.0 - 2.0 * tz))
+    let (i, j) = (fx.to_i32(), fz.to_i32())
+    let v = [unit(world_hash(seed, 15, i + a, j + b)) for (a, b) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)]]
+    lerp(lerp(v[0], v[1], ux), lerp(v[2], v[3], ux), uz)
+}
+
+fn Planting.tall(d: Planting, r: u64) -> bool {
+    for s in d.rules[r].species { if d.kinds[s.species.to_u64()].height >= 3.0 { return true } }
+    false
+}
+/// For every rule: metres round an area in which its plants must be known (below 0: nobody asks), and in which its places may be asked.
+fn Planting.margins(d: Planting, rules: [u64]) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for r in 0..d.rules.len() { out.push((if d.tall(r) { SHADED } else if rules.any({ k => k == r }) { 0.0 } else { -1.0 }, -1.0)) }
+    for k in 0..d.rules.len() {
+        let r = d.rules.len() - 1 - k
+        if out[r].0 < 0.0 { continue }
+        let q = d.rules[r]
+        let far = out[r].0 + q.spacing * ROUNDS.to_f32()
+        out[r].1 = far
+        for e in 0..r {
+            let wide = if q.near == e.to_i32() { std.f32.max(q.near_max, q.clear) } else { q.clear }
+            if wide > 0.0 { out[e].0 = std.f32.max(out[e].0, far + wide) }
+        }
+    }
+    out
+}
+/// Metres beyond an area at which planting `rules` there may ask for the ground, and never farther: a world whose roads and places come from
+/// cells must know those that far out.
+pub fn Planting.reach(d: Planting, rules: [u64]) -> f32 {
+    let most: f32 = 0.0
+    for m in d.margins(rules) { most = std.f32.max(most, m.1) }
+    most
+}
+/// `Planting.problem` for a land without an end: empty when it can be planted.
+pub fn Planting.problem_anywhere(d: Planting) -> str {
+    if d.damp.len() > 0 { return "damp is for a land with an end; here the ground says it, in Soil.damp" }
+    d.problem_of(100.0)
+}
+/// Metres from which on the smaller plants of a kind are no longer drawn; trees always are.
+pub fn Kind.sight(k: Kind) -> f32 { if k.height < 3.0 { 40.0 + k.height * 60.0 } else { 100000.0 } }
+
+/// A crown of `Plot.crowns`: whose it is, where, and how much of its cell it covers.
+@derive(Copy) struct Canopy { id: u64, x: f32, z: f32, much: u32 }
+/// Sixty-four plants that stand together, as they lie on the card.
+@derive(Copy) struct Page { x0: f32, z0: f32, x1: f32, z1: f32 }
+const PAGE: u64 = 64
+
+/// Plants of one area, ready to stand in `Woods`.
+pub struct Plot {
+    pub area: Area
+    rules: Vec<u64>
+    pub stems: Vec<Stem> = []
+    pages: Vec<Page> = []
+    /// What the card gets for each stem, four numbers.
+    words: Vec<u32> = []
+    // How much of the sky is hidden, on the cells of `COVER_CELL` that touch the area, with those round it.
+    crowns: Vec<Canopy> = []
+    c0: i32 = 0
+    c1: i32 = 0
+    cw: i32 = 0
+    ch: i32 = 0
+    shade: Vec<u32> = []
+    cover: Vec<f32> = []
+    /// Changes of the woods that it knows already.
+    knows: u64 = 0
+    /// Pages the card has not got yet in their new form.
+    stale: Vec<u32> = []
+}
+/// Planting of one area under way. Any thread may do the steps, so at the start, behind a loading picture, all cores can:
+///   let jobs = [w.sow(a, rules) for a in areas]
+///   par.chunks(mut jobs, 1) { _i, mut c => while !c[0].step(w, 100000, { x, z, rule => ground(x, z) }) {} }
+pub struct Sowing {
+    plot: Plot
+    lots: Vec<Lot> = []
+    stage: u32 = 0
+    rule: u64 = 0
+    // The cells of the rule under way, and the next one.
+    i0: i32 = 0
+    i1: i32 = 0
+    j1: i32 = 0
+    i: i32 = 0
+    j: i32 = 0
+    keys: Vec<u64> = []
+    work: u32 = 0
+    /// How often the ground was asked.
+    pub asked: u32 = 0
+}
+
+/// All plants that stand at the moment, in plots that come and go, and what was changed by hand, which stays.
+pub struct Woods {
+    pub plan: Planting
+    pub log: Changes
+    gone: Set<u64>
+    past: Vec<Change> = []
+    plots: Map<u64, Plot>
+    /// For the picture: plots that came (0), went (1) or changed (2) since it looked. Kept only once a `Forest` follows.
+    news: Vec<(u64, u8)> = []
+    watched: bool = false
+}
+/// `log`: what an earlier game saved, or `Changes {}`. `Planting.problem_anywhere` says what is wrong with a plan.
+pub fn Woods.new(move plan: Planting, move log: Changes) -> Woods {
+    let gone: Set<u64> = Set.new()
+    for id in log.felled { let _ = gone.insert(id) }
+    Woods { plan, log, gone, plots: Map.new() }
+}
+/// Begins to plant one area with some of the rules: trees in large plots that reach far, ferns in small ones near by. The other rules are
+/// still minded, so ferns stand under trees that nobody has planted yet.
+pub fn Woods.sow(w: Woods, area: Area, rules: [u64]) -> Sowing {
+    let s = Sowing { plot: Plot { area, rules: [r for r in rules] } }
+    let m = w.plan.margins(rules)
+    for r in 0..w.plan.rules.len() {
+        if m[r].0 < 0.0 {
+            s.lots.push(Lot {})
+            continue
+        }
+        let cell = w.plan.rules[r].spacing * 0.70710677
+        let a = area.wider(m[r].1)
+        let ((i0, i1), (j0, j1)) = (cells(a.x0, a.x1, cell), cells(a.z0, a.z1, cell))
+        // Two cells more, for rounding.
+        let (wide, high) = (i1 - i0 + 5, j1 - j0 + 5)
+        let n = wide.to_u64() * high.to_u64()
+        s.lots.push(Lot { i0: i0 - 2, j0: j0 - 2, w: wide, h: high, cell, known: Vec.filled(n, 0u8), y: Vec.filled(n, 0.0f32) })
+    }
+    let ((c0, d0), (c1, d1)) = (cells(area.x0 - 9.0, area.x1 + 9.0, COVER_CELL), cells(area.z0 - 9.0, area.z1 + 9.0, COVER_CELL))
+    s.plot.c0 = c0
+    s.plot.c1 = c1
+    s.plot.cw = d0 - c0 + 1
+    s.plot.ch = d1 - c1 + 1
+    s.plot.shade = Vec.filled(s.plot.cw.to_u64() * s.plot.ch.to_u64(), 0u32)
+    s.plot.cover = Vec.filled(s.plot.shade.len(), 0.0f32)
+    s
+}
+/// What it planted, once it is finished.
+pub fn Sowing.stems(s: Sowing) -> [Stem] { s.plot.stems }
+/// Whether a plant of rule `e` stands within `d` metres.
+fn Sowing.any_near(mut s: Sowing, plan: Planting, e: u64, x: f32, z: f32, d: f32, ground: |f32, f32, u64| -> Soil from {}) -> bool {
+    let cell = s.lots[e].cell
+    let ((i0, i1), (j0, j1)) = (cells(x - d, x + d, cell), cells(z - d, z + d, cell))
+    for j in j0..=j1 { for i in i0..=i1 {
+        if s.ask(plan, e, i, j, ROUNDS, ground) & 3 != TAKEN { continue }
+        let (u, v) = within(world_hash(plan.seed, e, i, j))
+        if ((i.to_f32() + u) * cell - x).hypot((j.to_f32() + v) * cell - z) < d { return true }
+    } }
+    false
+}
+/// Whether rule `r` would have something at (x, z), as far as the plan alone can say.
+fn Sowing.wanted(mut s: Sowing, plan: Planting, r: u64, x: f32, z: f32, chance: f32, ground: |f32, f32, u64| -> Soil from {}) -> bool {
+    let q = plan.rules[r]
+    if chance >= q.density { return false }
+    if q.only.len() > 0 && !q.only.any({ c => (x - c.x) * (x - c.x) + (z - c.z) * (z - c.z) < c.radius * c.radius }) { return false }
+    if q.bare > 0.0 {
+        let n = world_noise(x / q.patch, z / q.patch, plan.seed + r.to_u32() * 17)
+        if chance >= q.density * std.f32.smoothstep(q.bare - 0.12, q.bare + 0.12, 0.5 + (n - 0.5) * 1.5) { return false }
+    }
+    if plan.paths.len() > 0 && plan.path_at(x, z) < q.verge { return false }
+    if !q.in_clearings && plan.clearings.len() > 0 && plan.clearing_at(x, z) < 0.0 { return false }
+    if q.near >= 0 && !s.any_near(plan, q.near.to_u64(), x, z, q.near_max, ground) { return false }
+    if q.clear > 0.0 { for e in 0..r { if s.any_near(plan, e, x, z, q.clear, ground) { return false } } }
+    true
+}
+/// Whether the ground lets it grow.
+fn Rule.likes(q: Rule, g: Soil, chance: f32) -> bool {
+    if g.y < q.height_min || g.y > q.height_max || g.damp < q.damp_min || g.damp > q.damp_max || g.room < q.verge { return false }
+    if chance >= q.density * g.share * q.vigour(g.y) || g.up < q.slope_max.cos() { return false }
+    q.grounds.contains(g.kind)
+}
+/// What cell (i, j) of rule `r` is after `k` rounds. The answer depends on nothing but the plan, the ground and the four numbers.
+fn Sowing.ask(mut s: Sowing, plan: Planting, r: u64, i: i32, j: i32, k: u32, ground: |f32, f32, u64| -> Soil from {}) -> u8 {
+    let at = s.lots[r].at(i, j)
+    let old = s.lots[r].known[at]
+    if old != 0 {
+        let until = (old >> 2).to_u32()
+        if old & 3 == OPEN { if until >= k { return old } } else { return if until <= k { old } else { OPEN } }
+    }
+    s.work += 1
+    let cell = s.lots[r].cell
+    let h = world_hash(plan.seed, r, i, j)
+    let (u, v) = within(h)
+    let (x, z) = ((i.to_f32() + u) * cell, (j.to_f32() + v) * cell)
+    let chance = unit(mix2(h, 3))
+    let is_: u8 = OPEN
+    if old == 0 && !s.wanted(plan, r, x, z, chance, ground) { is_ = EMPTY } else if k > 0 {
+        let (last, out, open): (u32, u32, bool) = (0, 99, false)
+        for b in -2i32..=2 { for a in -2i32..=2 {
+            // The corners of the square are farther than `spacing` for sure.
+            if a * a + b * b == 0 || a * a + b * b == 8 || out == 2 { continue }
+            let o = world_hash(plan.seed, r, i + a, j + b)
+            if o < h || o == h && (b < 0 || b == 0 && a < 0) { continue }
+            let (p, q) = within(o)
+            let (dx, dz) = (a.to_f32() + p - u, b.to_f32() + q - v)
+            if dx * dx + dz * dz >= 2.0 { continue }
+            let it = s.ask(plan, r, i + a, j + b, k - 1, ground)
+            let since = (it >> 2).to_u32()
+            if it & 3 == TAKEN { out = std.num.min(out, since + 1) } else if it & 3 == OPEN { open = true } else { last = std.num.max(last, since) }
+        } }
+        if out < 99 { is_ = EMPTY | (out << 2).to_u8() } else if open { is_ = OPEN | (k << 2).to_u8() } else {
+            let g = ground(x, z, r)
+            s.asked += 1
+            s.work += 4
+            is_ = (if plan.rules[r].likes(g, chance) { TAKEN } else { EMPTY }) | (last + 1 << 2).to_u8()
+            s.lots[r].y[at] = g.y
+        }
+    }
+    s.lots[r].known[at] = is_
+    is_
+}
+fn Rule.pick(q: Rule, h: u32) -> u32 {
+    let total: f32 = 0.0
+    for w in q.species { total += w.weight }
+    let pick = unit(mix2(h, 5)) * total
+    for w in q.species {
+        if pick < w.weight { return w.species }
+        pick -= w.weight
+    }
+    q.species[q.species.len() - 1].species
+}
+fn crown_of(k: Kind, p: Stem) -> Canopy {
+    let a = k.reach * p.scale
+    Canopy { id: p.id, x: p.pos.x, z: p.pos.z, much: if k.height < 3.0 { 0 } else { (a * a * 2.4 / (COVER_CELL * COVER_CELL) * CROWN).to_u32() } }
+}
+/// Goes on by about `most` places: 1000 are some 0.2 ms and what `ground` takes. True when all is done. `w` are the woods it came from; between
+/// two steps they may change. `ground` is told the rule that asks as well, for `Soil.share` or `room` of its own; it must give the same answer for a place
+/// whichever area is planted, up to `Planting.reach` beyond it.
+pub fn Sowing.step(mut s: Sowing, w: Woods, most: u32, ground: |f32, f32, u64| -> Soil from {}) -> bool {
+    s.work = 0
+    let n = w.plan.rules.len()
+    if s.stage == 0 {
+        while s.rule < n {
+            let r = s.rule
+            let tall = w.plan.tall(r)
+            let mine = s.plot.rules.contains(r)
+            if tall || mine {
+                let cell = s.lots[r].cell
+                if s.i1 == 0 && s.j1 == 0 && s.i0 == 0 {
+                    let a = s.plot.area.wider(if tall { SHADED } else { 0.0 })
+                    let ((i0, i1), (j0, j1)) = (cells(a.x0, a.x1, cell), cells(a.z0, a.z1, cell))
+                    s.i0 = i0
+                    s.i1 = i1 + 1
+                    s.j1 = j1 + 1
+                    s.i = i0
+                    s.j = j0
+                }
+                while s.j < s.j1 {
+                    while s.i < s.i1 {
+                        if s.work >= most { return false }
+                        let (i, j) = (s.i, s.j)
+                        s.i += 1
+                        s.work += 1
+                        if s.ask(w.plan, r, i, j, ROUNDS, ground) & 3 != TAKEN { continue }
+                        let h = world_hash(w.plan.seed, r, i, j)
+                        let (u, v) = within(h)
+                        let q = w.plan.rules[r]
+                        let y = s.lots[r].y[s.lots[r].at(i, j)]
+                        let small = if q.fade > 0.0 { lerp(0.4, 1.0, q.vigour(y)) } else { 1.0 }
+                        let p = Stem { id: stem_id(r, i, j), species: q.pick(h), pos: math.Vec3.new((i.to_f32() + u) * cell, y, (j.to_f32() + v) * cell), yaw: unit(mix2(h, 6)) * 6.2831853, scale: std.f32.max(lerp(q.scale_min, q.scale_max, unit(mix2(h, 7))) * small, 0.1) }
+                        s.stand(w, p, mine)
+                    }
+                    s.i = s.i0
+                    s.j += 1
+                }
+            }
+            s.rule += 1
+            s.i0 = 0
+            s.i1 = 0
+            s.j1 = 0
+        }
+        s.lots.clear()
+        s.stage = 1
+        return false
+    }
+    if s.stage == 1 {
+        s.mind(w)
+        s.stage = 2
+        return false
+    }
+    if s.stage == 2 {
+        // Neighbours on the map lie side by side on the card, as in `arrange`.
+        let a = s.plot.area
+        s.keys = []
+        for i in 0..s.plot.stems.len() {
+            let p = s.plot.stems[i].pos
+            s.keys.push((spread(std.f32.max((p.x - a.x0) * 0.25, 0.0).to_u32()) | spread(std.f32.max((p.z - a.z0) * 0.25, 0.0).to_u32()) << 1).to_u64() << 32 | i)
+        }
+        s.keys.sort()
+        s.stage = 3
+        return false
+    }
+    if s.stage == 3 {
+        s.plot.stems = [s.plot.stems[k & 0xffffffff] for k in s.keys]
+        s.plot.finish()
+        s.stage = 4
+    }
+    true
+}
+fn Sowing.stand(mut s: Sowing, w: Woods, p: Stem, mine: bool) {
+    let c = crown_of(w.plan.kinds[p.species.to_u64()], p)
+    if c.much > 0 && s.plot.cover_cell(p.pos.x, p.pos.z) is .Some(_) { s.plot.crowns.push(c) }
+    if mine && s.plot.area.holds(p.pos.x, p.pos.z) { s.plot.stems.push(p) }
+}
+fn Clearing.covers(c: Clearing, x: f32, z: f32) -> bool { (x - c.x) * (x - c.x) + (z - c.z) * (z - c.z) < c.radius * c.radius }
+/// Takes out what was felled and cleared, and adds what was planted by hand: from here on the plot knows of every change.
+fn Sowing.mind(mut s: Sowing, w: Woods) {
+    let a = s.plot.area
+    let cleared = [c for c in w.log.cleared if a.away(c.x, c.z) < c.radius + SHADED * 1.5]
+    let had = w.log.felled.len() > 0
+    s.plot.stems = [p for p in s.plot.stems if !(had && w.gone.contains(p.id)) && !cleared.any({ c => c.covers(p.pos.x, p.pos.z) })]
+    s.plot.crowns = [c for c in s.plot.crowns if !(had && w.gone.contains(c.id)) && !cleared.any({ q => q.covers(c.x, c.z) })]
+    for p in w.log.planted { if a.away(p.pos.x, p.pos.z) < SHADED * 1.5 { s.stand(w, p, s.plot.rules.contains(p.rule())) } }
+    s.plot.knows = w.past.len()
+}
+
+fn Plot.cover_cell(p: Plot, x: f32, z: f32) -> Option<u64> {
+    let (i, j) = ((x / COVER_CELL).floor().to_i32() - p.c0, (z / COVER_CELL).floor().to_i32() - p.c1)
+    if i < 0 || j < 0 || i >= p.cw || j >= p.ch { .None } else { .Some((j * p.cw + i).to_u64()) }
+}
+/// `Scatter.soften` for a cell that has all its neighbours.
+fn Plot.soften(mut p: Plot, i: i32, j: i32) {
+    if i < 1 || j < 1 || i >= p.cw - 1 || j >= p.ch - 1 { return }
+    let sum: u32 = 0
+    for b in -1i32..=1 { for a in -1i32..=1 { sum += p.shade[((j + b) * p.cw + i + a).to_u64()] * (if a == 0 && b == 0 { 4u32 } else if a == 0 || b == 0 { 2 } else { 1 }) } }
+    p.cover[(j * p.cw + i).to_u64()] = 1.0 - (-sum.to_f32() * (1.3 / 16.0 / CROWN)).exp()
+}
+/// Share of the sky hidden by crowns at a place in its area, 0 open .. 1 dense forest.
+fn Plot.cover_at(p: Plot, x: f32, z: f32) -> f32 {
+    let (u, v) = (x / COVER_CELL - 0.5, z / COVER_CELL - 0.5)
+    let (i, j) = (std.num.clamp(u.floor().to_i32() - p.c0, 0, p.cw - 2), std.num.clamp(v.floor().to_i32() - p.c1, 0, p.ch - 2))
+    let at = (j * p.cw + i).to_u64()
+    let w = p.cw.to_u64()
+    lerp(lerp(p.cover[at], p.cover[at + 1], u - u.floor()), lerp(p.cover[at + w], p.cover[at + w + 1], u - u.floor()), v - v.floor())
+}
+fn Plot.word(p: Plot, s: Stem) -> u32 {
+    let yaw = (std.f32.rem_euclid(s.yaw, 6.2831853) * 40.743665).to_u32() & 255
+    let scale = std.num.min((s.scale * 100.0 + 0.5).to_u32(), 255)
+    let cover = (p.cover_at(s.pos.x, s.pos.z) * 31.0 + 0.5).to_u32()
+    s.species | yaw << 5 | scale << 13 | cover << 21 | (mix((s.id & 0xffffffff).to_u32() ^ (s.id >> 32).to_u32()) & 63) << 26
+}
+/// Works out the shade, and what the card gets.
+fn Plot.finish(mut p: Plot) {
+    for c in p.crowns { if p.cover_cell(c.x, c.z) is .Some(at) { p.shade[at] += c.much } }
+    for j in 0..p.ch { for i in 0..p.cw { p.soften(i, j) } }
+    for i in 0..p.stems.len() { p.append(i) }
+}
+/// Enters stem number `i`, the next one, into the pages.
+fn Plot.append(mut p: Plot, i: u64) {
+    let s = p.stems[i]
+    for v in [s.pos.x.to_bits(), s.pos.y.to_bits(), s.pos.z.to_bits(), p.word(s)] { p.words.push(v) }
+    let (x, z) = (s.pos.x, s.pos.z)
+    if i % PAGE == 0 { p.pages.push(Page { x0: x, z0: z, x1: x, z1: z }) } else {
+        let g = p.pages[i / PAGE]
+        p.pages[i / PAGE] = Page { x0: g.x0.min(x), z0: g.z0.min(z), x1: g.x1.max(x), z1: g.z1.max(z) }
+    }
+}
+fn Plot.spoil(mut p: Plot, page: u64) { if !p.stale.contains(page.to_u32()) { p.stale.push(page.to_u32()) } }
+fn Page.away(g: Page, x: f32, z: f32) -> f32 { beyond(g.x0, g.x1, x).hypot(beyond(g.z0, g.z1, z)) }
+/// Numbers of the living stems within `radius`.
+fn Plot.near(p: Plot, x: f32, z: f32, radius: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for g in 0..p.pages.len() {
+        if p.pages[g].away(x, z) > radius { continue }
+        for i in g * PAGE..std.num.min(g * PAGE + PAGE, p.stems.len()) { if p.stems[i].scale > 0.0 && (p.stems[i].pos.x - x).hypot(p.stems[i].pos.z - z) <= radius { out.push(i) } }
+    }
+    out
+}
+/// Changes the crown of one tree: `sign` 1 comes, -1 goes. Afterwards every plant in its shade is right, and its page stale.
+fn Plot.reshade(mut p: Plot, c: Canopy, comes: bool) {
+    let .Some(at) = p.cover_cell(c.x, c.z) else { return }
+    if comes { p.shade[at] += c.much } else { p.shade[at] -= c.much }
+    let (i, j) = ((at % p.cw.to_u64()).to_i32(), (at / p.cw.to_u64()).to_i32())
+    for b in -1i32..=1 { for a in -1i32..=1 { p.soften(i + a, j + b) } }
+    // Three cells changed each way, and half a cell round them reads from those.
+    let (x, z) = ((i + p.c0).to_f32() * COVER_CELL + 3.0, (j + p.c1).to_f32() * COVER_CELL + 3.0)
+    for k in p.near(x, z, COVER_CELL * 2.0 * 1.4143) {
+        let word = p.word(p.stems[k])
+        if p.words[k * 4 + 3] != word {
+            p.words[k * 4 + 3] = word
+            p.spoil(k / PAGE)
+        }
+    }
+}
+fn Plot.strike(mut p: Plot, k: u64) {
+    p.stems[k].scale = 0.0
+    p.words[k * 4 + 3] = p.word(p.stems[k])
+    p.spoil(k / PAGE)
+}
+/// Does to the plot what was done to the woods. True when it changed something here.
+fn Plot.follow(mut p: Plot, plan: Planting, c: Change) -> bool {
+    let before = p.stale.len()
+    match c {
+        .Fell(id, x, z) => {
+            if p.area.away(x, z) > SHADED * 1.5 { return false }
+            for k in p.near(x, z, 0.01) { if p.stems[k].id == id { p.strike(k) } }
+            let felled = [q for q in p.crowns if q.id == id]
+            for q in felled { p.reshade(q, false) }
+            if felled.len() > 0 { p.crowns = [q for q in p.crowns if q.id != id] }
+        }
+        .Clear(o) => {
+            if p.area.away(o.x, o.z) > o.radius + SHADED * 1.5 { return false }
+            for k in p.near(o.x, o.z, o.radius) { if o.covers(p.stems[k].pos.x, p.stems[k].pos.z) { p.strike(k) } }
+            let rest: Vec<Canopy> = []
+            for q in std.mem.take(mut p.crowns) { if o.covers(q.x, q.z) { p.reshade(q, false) } else { rest.push(q) } }
+            p.crowns = rest
+        }
+        .Plant(s) => {
+            if p.area.away(s.pos.x, s.pos.z) > SHADED * 1.5 { return false }
+            let q = crown_of(plan.kinds[s.species.to_u64()], s)
+            if q.much > 0 && p.cover_cell(q.x, q.z).is_some() {
+                p.crowns.push(q)
+                p.reshade(q, true)
+            }
+            if p.rules.contains(s.rule()) && p.area.holds(s.pos.x, s.pos.z) {
+                p.stems.push(s)
+                p.append(p.stems.len() - 1)
+                p.spoil((p.stems.len() - 1) / PAGE)
+            }
+        }
+    }
+    p.stale.len() > before
+}
+
+/// Lets a finished planting stand, under a name of your own: `drop` wants it again. False when it is not finished. One that has the name already goes.
+pub fn Woods.put(mut w: Woods, key: u64, move s: Sowing) -> bool {
+    if s.stage != 4 { return false }
+    let _ = w.drop(key)
+    let Sowing { plot, .. } = s
+    let p = plot
+    // What was changed while it was in the making.
+    for i in p.knows..w.past.len() { let _ = p.follow(w.plan, w.past[i]) }
+    p.stale.clear()
+    w.plots.insert(key, p)
+    w.tell(key, 0)
+    true
+}
+/// Lets a plot go. What was changed in it is remembered.
+pub fn Woods.drop(mut w: Woods, key: u64) -> bool {
+    if w.plots.remove(key).is_none() { return false }
+    w.tell(key, 1)
+    true
+}
+pub fn Woods.has(w: Woods, key: u64) -> bool { w.plots.contains(key) }
+/// A plot that stands, to read its `stems`; those with `scale` 0 are gone.
+pub fn Woods.plot(w: Woods, key: u64) -> Option<view Plot> { w.plots.get_view(key) }
+fn Woods.tell(mut w: Woods, key: u64, what: u8) { if w.watched { w.news.push((key, what)) } }
+fn Woods.change(mut w: Woods, c: Change) {
+    w.past.push(c)
+    let keys = [k for k in w.plots.keys_view()]
+    for k in keys {
+        if w.plots.remove(k) is .Some(q) {
+            let p = q
+            if p.follow(w.plan, c) { w.tell(k, 2) }
+            w.plots.insert(k, p)
+        }
+    }
+}
+/// A living plant by its id, if its plot stands.
+pub fn Woods.find(w: Woods, id: u64) -> Option<Stem> {
+    let (x, z) = w.root(id)?
+    for k in w.plots.keys_view() { if w.plots.get_view(k) is .Some(p) { if p.area.holds(x, z) { for i in p.near(x, z, 0.01) { if p.stems[i].id == id { return .Some(p.stems[i]) } } } } }
+    .None
+}
+/// Where a plant with this id stands or would stand.
+fn Woods.root(w: Woods, id: u64) -> Option<(f32, f32)> {
+    let r = id >> 60
+    if r == HAND.to_u64() {
+        for p in w.log.planted { if p.id == id { return .Some((p.pos.x, p.pos.z)) } }
+        return .None
+    }
+    if r >= w.plan.rules.len() { return .None }
+    let mask = (1u64 << ID_BITS) - 1
+    let (i, j) = ((id & mask).to_i32() - ID_HALF, (id >> ID_BITS & mask).to_i32() - ID_HALF)
+    let cell = w.plan.rules[r].spacing * 0.70710677
+    let (u, v) = within(world_hash(w.plan.seed, r, i, j))
+    .Some(((i.to_f32() + u) * cell, (j.to_f32() + v) * cell))
+}
+/// Fells a plant for good: it is missing whenever its plot comes back. Gives what stood there, or None.
+pub fn Woods.fell(mut w: Woods, id: u64) -> Option<Stem> {
+    let p = w.find(id)?
+    if id >> 60 == HAND.to_u64() { w.log.planted = [q for q in w.log.planted if q.id != id] } else {
+        w.log.felled.push(id)
+        let _ = w.gone.insert(id)
+    }
+    w.change(.Fell(id, p.pos.x, p.pos.z))
+    .Some(p)
+}
+/// Clears a circle for good, also of plants whose plots are not there now.
+pub fn Woods.clear(mut w: Woods, x: f32, z: f32, radius: f32) {
+    let c = Clearing { x, z, radius }
+    w.log.planted = [q for q in w.log.planted if !c.covers(q.pos.x, q.pos.z)]
+    w.log.cleared.push(c)
+    w.change(.Clear(c))
+}
+/// Plants one by hand, for good, also in a clearing. It comes and goes with the plants of rule `rule`. Gives its id.
+pub fn Woods.add(mut w: Woods, rule: u64, species: u32, pos: math.Vec3, yaw: f32, scale: f32) -> u64 {
+    let last: u64 = 0
+    for p in w.log.planted { last = std.num.max(last, (p.id & 0xffffffff) + 1) }
+    let p = Stem { id: HAND.to_u64() << 60 | rule << 56 | last, species, pos, yaw, scale }
+    w.log.planted.push(p)
+    w.change(.Plant(p))
+    p.id
+}
+/// Living plants rooted within `radius`, by id: the order does not depend on which plot came first.
+pub fn Woods.near(w: Woods, x: f32, z: f32, radius: f32) -> Vec<Stem> {
+    let out: Vec<Stem> = []
+    for k in w.plots.keys_view() { if w.plots.get_view(k) is .Some(p) { if p.area.away(x, z) <= radius { for i in p.near(x, z, radius) { out.push(p.stems[i]) } } } }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+/// `Scatter.trunks` for these plants.
+pub fn Woods.trunks(w: Woods, x: f32, z: f32, radius: f32) -> Vec<Trunk> {
+    let out: Vec<Trunk> = []
+    for p in w.near(x, z, radius) {
+        let k = w.plan.kinds[p.species.to_u64()]
+        if k.trunk < 0.02 { continue }
+        let r = k.trunk * p.scale
+        out.push(Trunk { a: p.pos.add(UP.scale(r)), b: p.pos.add(UP.scale(std.f32.max(k.height * p.scale * 0.8, r * 1.1))), radius: r, id: p.id })
+    }
+    out
+}
+/// Share of the sky hidden by crowns, 0 open .. 1 dense forest; 0 where no plot stands.
+pub fn Woods.cover_at(w: Woods, x: f32, z: f32) -> f32 {
+    for k in w.plots.keys_view() { if w.plots.get_view(k) is .Some(p) { if p.area.holds(x, z) { return p.cover_at(x, z) } } }
+    0.0
+}
+/// How many plants stand in how many plots.
+pub fn Woods.count(w: Woods) -> (u64, u64) {
+    let n: u64 = 0
+    for k in w.plots.keys_view() { if w.plots.get_view(k) is .Some(p) { n += p.stems.len() } }
+    (n, w.plots.len())
+}

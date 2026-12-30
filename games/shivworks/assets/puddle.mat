@@ -1,0 +1,29 @@
+about Standing night rain puddle with dark porous capillary wet-asphalt skirt, crisp aggregate-seepage shoreline, dual-scale concentric raindrop ripples, and mirror standing-water core
+size = 2.4
+depth = 0.0020
+stain = 1
+level = 1
+field full = 0.5 0..1 how much water stands
+wide = fbm(2.4, octaves=4)
+med_edge = fbm(11.0, octaves=3)
+grit_edge = fbm(36.0, octaves=3)
+wind = fbm(16, y=38, octaves=2)
+drops1 = worley(5.8, jitter=0.92)
+drops2 = worley(10.5, jitter=0.90)
+ring_mask1 = (1 - smooth(drops1.f1, 0.04, 0.36)) * smooth(drops1.f1, 0.0, 0.05)
+ring_mask2 = (1 - smooth(drops2.f1, 0.04, 0.32)) * smooth(drops2.f1, 0.0, 0.05)
+rings1 = (wave(drops1.f1 * 15) - 0.5) * ring_mask1
+rings2 = (wave(drops2.f1 * 13) - 0.5) * ring_mask2
+rings = rings1 * 0.65 + rings2 * 0.45
+uu = u - 0.5
+vv = v - 0.5
+r = pow(uu*uu + vv*vv, 0.5)*2
+edge_fade = 1 - smooth(r, 0.78, 0.99)
+edge_noise = (wide - 0.5) * 0.64 + (med_edge - 0.5) * 0.24 + (grit_edge - 0.5) * 0.14
+deep = 0.58 - r + edge_noise + (full - 0.5) * 0.30
+damp_ring = smooth(deep, -0.26, 0.08) * edge_fade
+water = smooth(deep, 0.06, 0.20) * edge_fade
+color = mix(#32363d, #22262c, water)
+rough = mix(0.62, 0.03, water)
+height = clamp(0.5 + ((wind - 0.5) * 0.06 + rings * 0.24) * water)
+opacity = clamp(damp_ring * 0.56 + water * 0.42)

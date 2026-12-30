@@ -1,0 +1,454 @@
+namespace model
+
+// Rounded and chamfered edges. The corners of every face slide inwards, strips go over the edges and caps over the corners. Then the result is
+// looked at: where it passes through itself or a face has turned over, the width shrinks there and nowhere else, down to nothing if it has to be.
+
+/// Rounds or chamfers every edge that bends by more than `angle` degrees. `steps` 1 is a flat chamfer.
+/// The width shrinks by itself where there is no room for it: near narrow faces, thin walls and other edges.
+pub fn Solid.bevel(mut s: Solid, width: f32, steps: u32, angle: f32) { s.soften(width, steps, angle, .All) }
+/// Which of the edges that bend are meant.
+@derive(Copy, Eq) enum Pick {
+    All
+    /// Those that go up, within 30 degrees.
+    Upright
+    /// The rims of what looks up.
+    Top
+    /// The rims of what looks down.
+    Bottom
+}
+fn picked(no: u32, key: str, w: str) -> Pick fails { Bad } {
+    if w == "upright" { .Upright } else if w == "top" { .Top } else if w == "bottom" { .Bottom } else { fail fault(no, "$key=(…, $w): the edges can be upright, top or bottom; without a word it is all of them") }
+}
+fn Pick.takes(k: Pick, way: math.Vec3, a: math.Vec3, b: math.Vec3) -> bool {
+    match k {
+        .All => true
+        .Upright => way.y.abs() > 0.866 * way.length()
+        .Top => (a.y > 0.8) != (b.y > 0.8)
+        .Bottom => (a.y < -0.8) != (b.y < -0.8)
+    }
+}
+fn Solid.soften(mut s: Solid, width: f32, steps: u32, angle: f32, which: Pick) {
+    if width <= 0.0 { return }
+    let e = Edges.of(s.clone(), angle, which)
+    if !e.any { return }
+    let n = std.num.max(steps, 1u32)
+    let slack: Vec<f32> = Vec.filled(e.s.p.len(), 1.0f32)
+    let o = e.round(width, n, slack)
+    let bad = o.wrong()
+    // What passes through itself before it is rounded cannot be judged by that.
+    let first = o.done(width)
+    if bad.is_empty() { for q in first.rims() { bad.push(Clash { at: first.p[q.0.to_u64()], by: [] }) } }
+    if bad.is_empty() || !s.clear() || s.open_edges() > 0 {
+        s = move first
+        return
+    }
+    for round in 0..ROUNDS {
+        e.narrow(bad, o, width, mut slack)
+        // Later on corners would only bring new clashes; then what is there shrinks until it fits.
+        if round < EASED && e.ease(width, mut slack) { e = Edges.of(move e.s, angle, which) }
+        e.even(width, mut slack)
+        o = e.round(width, n, slack)
+        bad = o.wrong()
+        if bad.is_empty() {
+            let d = o.done(width)
+            // A hair of a face may have been lost.
+            for q in d.rims() { bad.push(Clash { at: d.p[q.0.to_u64()], by: [] }) }
+            if bad.is_empty() || s.open_edges() > 0 {
+                s = move d
+                return
+            }
+        }
+    }
+}
+/// How often a width may shrink. An edge that still finds no room keeps its corner.
+const ROUNDS: u32 = 48
+/// In the first of these rounds long edges get corners behind narrow places.
+const EASED: u32 = 8
+
+/// A solid with what rounding asks of it.
+priv struct Edges {
+    s: Solid
+    l: Links
+    norm: Vec<math.Vec3> = []
+    /// Per corner: the edge that begins there bends by more than the angle.
+    sharp: Vec<bool> = []
+    /// How many of those meet in a point.
+    marks: Vec<u32> = []
+    any: bool = false
+    /// A point with fewer keeps its place. An edge that was picked may end at a corner that stays sharp: its rounding is cut off flat there.
+    least: u32
+    /// Faces that lie in one plane and hang together, as what a cut left of a wall with holes.
+    group: Vec<u32> = []
+}
+@inline fn Edges.body(e: Edges) -> view Solid { e.s }
+@inline fn Edges.ties(e: Edges) -> view Links { e.l }
+fn Edges.of(move s: Solid, angle: f32, which: Pick) -> Edges {
+    let l = s.linked()
+    let e = Edges { l, norm: [s.normal(f) for f in 0..s.faces()], sharp: Vec.filled(s.idx.len(), false), marks: Vec.filled(s.p.len(), 0u32), group: Vec.filled(s.faces(), NONE), least: if which is .All { 2 } else { 1 }, s }
+    let limit = deg(angle).cos()
+    for c in 0..e.s.idx.len() {
+        let t = e.l.twin[c]
+        if t == NONE { continue }
+        let (a, b) = (e.norm[e.l.face[c].to_u64()], e.norm[e.l.face[t.to_u64()].to_u64()])
+        if a.dot(b) < limit && which.takes(e.s.p[e.s.idx[e.l.next[c].to_u64()].to_u64()].sub(e.s.p[e.s.idx[c].to_u64()]), a, b) {
+            e.sharp[c] = true
+            e.any = true
+            e.marks[e.s.idx[c].to_u64()] += 1
+        }
+    }
+    let todo: Vec<u32> = []
+    for f0 in 0..e.s.faces() {
+        if e.group[f0] != NONE { continue }
+        e.group[f0] = f0.to_u32()
+        todo.push(f0.to_u32())
+        while todo.try_pop() is .Some(f) { for c in e.s.at[f.to_u64()]..e.s.at[f.to_u64() + 1] {
+            let t = e.l.twin[c.to_u64()]
+            if t == NONE { continue }
+            let g = e.l.face[t.to_u64()].to_u64()
+            if e.group[g] == NONE && e.s.mat[g] == e.s.mat[f0] && e.norm[g].dot(e.norm[f0]) > 0.99999 {
+                e.group[g] = f0.to_u32()
+                todo.push(g.to_u32())
+            }
+        } }
+    }
+    e
+}
+/// A rounded solid that has not been looked at yet. `from`: the point of the old solid each of its points was; `kept`: how many faces are old ones, `look`
+/// the direction in which each of them has to face.
+priv struct Rounded { s: Solid, from: Vec<u32>, look: Vec<math.Vec3> = [], room: Vec<f32> }
+/// A place where something is wrong, and the points of the rounded solid that may be to blame.
+priv struct Clash { at: math.Vec3, by: Vec<u32> }
+
+/// `slack`: how much of the width each point gets.
+fn Edges.round(e: Edges, width: f32, n: u32, slack: [f32]) -> Rounded {
+    let (s, l) = (e.body(), e.ties())
+    let nc = s.idx.len()
+    let r = Rounded { s: Solid { p: s.p.clone(), tint: s.tint.clone() }, from: [i.to_u32() for i in 0..s.p.len()], room: Vec.filled(s.p.len(), 1.0f32) }
+    // Where a rounding is cut off: the corner that begins it, by the corner of the face that takes its profile.
+    let tail: Vec<u32> = Vec.filled(nc, NONE)
+    // Corners around a point fall into fans between sharp edges; each fan slides inwards as one new point.
+    let fan: Vec<u32> = Vec.filled(nc, NONE)
+    for c in 0..nc {
+        let v = s.idx[c].to_u64()
+        if e.marks[v] < e.least || slack[v] <= 0.0 {
+            fan[c] = v.to_u32()
+            continue
+        }
+        if !e.sharp[c] { continue }
+        if e.marks[v] == 1 {
+            r.room[v] = fmin(r.room[v], e.blunt(c, width, slack[v], mut fan, mut tail, mut r))
+            continue
+        }
+        let i = c
+        let along: Vec<math.Vec3> = []
+        while true {
+            along.push(s.p[s.idx[l.next[i].to_u64()].to_u64()].sub(s.p[v]))
+            let back = l.prev[i].to_u64()
+            if e.sharp[back] || l.twin[back] == NONE { break }
+            i = l.twin[back].to_u64()
+            if i == c { break }
+        }
+        let last = s.p[s.idx[l.prev[i].to_u64()].to_u64()].sub(s.p[v])
+        along.push(last)
+        let a = e.norm[l.face[c].to_u64()].cross(along[0]).normalize_or_zero()
+        let b = last.cross(e.norm[l.face[i].to_u64()]).normalize_or_zero()
+        let d = a.add(b).scale(width / fmax(1.0 + a.dot(b), 0.25))
+        let k: f32 = 1.0
+        for x in along {
+            let len = x.length()
+            let t = d.dot(x) / fmax(len, 0.0000001)
+            if t > len * 0.47 { k = fmin(k, len * 0.47 / t) }
+        }
+        r.room[v] = fmin(r.room[v], k)
+        let q = r.point(s, v, s.p[v].add(d.scale(k * slack[v])))
+        let g = c
+        while true {
+            fan[g] = q
+            let back = l.prev[g].to_u64()
+            if g == i { break }
+            g = l.twin[back].to_u64()
+        }
+    }
+    for c in 0..nc { if fan[c] == NONE { fan[c] = s.idx[c] } }
+    // arc[c]: points across the bevel at the start of sharp corner-edge c, from its own face to the neighbour.
+    let arc: Vec<u32> = Vec.filled(nc, NONE)
+    for c in 0..nc {
+        if !e.sharp[c] || n == 1 { continue }
+        let v = s.idx[c].to_u64()
+        let (a, b) = (fan[c], fan[l.next[l.twin[c].to_u64()].to_u64()])
+        if a == b { continue }
+        arc[c] = r.s.p.len().to_u32()
+        for k in 1..n { let _ = r.point(s, v, corner_arc3(r.s.p[a.to_u64()], s.p[v], r.s.p[b.to_u64()], k.to_f32() / n.to_f32())) }
+    }
+    e.faces(fan, arc, tail, n, mut r)
+    for c in 0..nc {
+        let t = l.twin[c]
+        if !e.sharp[c] || t < c.to_u32() { continue }
+        let tt = t.to_u64()
+        let (a, b, a1, b1) = (fan[c], fan[l.next[tt].to_u64()], fan[l.next[c].to_u64()], fan[tt])
+        let m = s.mat[l.face[c].to_u64()]
+        // The far end's arc is stored from the twin's side, so it runs backwards.
+        for k in 0..n {
+            r.s.quad(arc_at(a1, b1, arc[tt], n, k, true), arc_at(a, b, arc[c], n, k, false), arc_at(a, b, arc[c], n, k + 1, false), arc_at(a1, b1, arc[tt], n, k + 1, true), m)
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(s.p.len(), false)
+    for c in 0..nc {
+        let v = s.idx[c].to_u64()
+        if e.marks[v] < 3 || seen[v] || !e.sharp[c] || slack[v] <= 0.0 { continue }
+        seen[v] = true
+        let rim: Vec<u32> = []
+        let i = c
+        while true {
+            // From this fan across the next sharp edge to the following fan.
+            while !e.sharp[l.prev[i].to_u64()] && l.twin[l.prev[i].to_u64()] != NONE { i = l.twin[l.prev[i].to_u64()].to_u64() }
+            let t = l.twin[l.prev[i].to_u64()]
+            if t == NONE { break }
+            rim.push(fan[i])
+            if n > 1 && arc[t.to_u64()] != NONE { for k in 1..n { rim.push(arc[t.to_u64()] + n - 1 - k) } }
+            i = t.to_u64()
+            if i == c { break }
+        }
+        let m = s.mat[l.face[c].to_u64()]
+        if n == 1 || rim.len() < 4 {
+            r.s.add(rim, m)
+            continue
+        }
+        let mid = math.Vec3.ZERO
+        for i in rim { mid = mid.add(r.s.p[i.to_u64()]) }
+        let q = r.point(s, v, s.p[v].add(mid.scale(1.0 / rim.len().to_f32()).sub(s.p[v]).scale(0.84)))
+        for i in 0..rim.len() { r.s.tri(rim[i], rim[(i + 1) % rim.len()], q, m) }
+    }
+    r
+}
+fn Rounded.point(mut r: Rounded, s: Solid, v: u64, p: math.Vec3) -> u32 {
+    if s.tint.len() > 0 { r.s.tint.push(s.tint[v]) }
+    r.from.push(v.to_u32())
+    r.s.point(p)
+}
+fn profile(c: u64, fan: [u32], arc: [u32], tail: [u32], n: u32, mut out: Vec<u32>) {
+    out.push(fan[c])
+    if tail[c] == NONE { return }
+    let t = tail[c].to_u64()
+    if arc[t] != NONE { for k in 1..n { out.push(arc[t] + n - 1 - k) } }
+    if fan[t] != fan[c] { out.push(fan[t]) }
+}
+/// The end of a rounding at a point where no other edge is rounded: both sides of the edge draw back along their other edges, and what lies across the end
+/// takes the profile. Gives how much of the width there is room for.
+fn Edges.blunt(e: Edges, c: u64, width: f32, slack: f32, mut fan: Vec<u32>, mut tail: Vec<u32>, mut r: Rounded) -> f32 {
+    let (s, l) = (e.body(), e.ties())
+    let v = s.idx[c].to_u64()
+    let back = l.prev[c].to_u64()
+    let other = l.next[l.twin[c].to_u64()].to_u64()
+    let (p, end) = (s.p[v], s.p[s.idx[l.next[c].to_u64()].to_u64()])
+    fan[c] = v.to_u32()
+    fan[other] = v.to_u32()
+    if l.twin[back] == NONE || l.twin[other] == NONE { return 1.0 }
+    let way = end.sub(p).normalize_or_zero()
+    let k: f32 = 1.0
+    let to: Vec<math.Vec3> = []
+    for q in [s.p[s.idx[back].to_u64()], s.p[s.idx[l.next[other].to_u64()].to_u64()]] {
+        let d = q.sub(p)
+        let len = d.length()
+        let u = d.scale(1.0 / fmax(len, 0.0000001))
+        // So far along that edge that the side has moved in by the width.
+        let far = width / fmax(u.cross(way).length(), 0.25)
+        if far > len * 0.47 { k = fmin(k, len * 0.47 / far) }
+        to.push(u.scale(far))
+    }
+    let a = r.point(s, v, p.add(to[0].scale(k * slack)))
+    let b = r.point(s, v, p.add(to[1].scale(k * slack)))
+    fan[c] = a
+    fan[other] = b
+    let i = l.twin[back].to_u64()
+    let last = l.next[l.twin[other].to_u64()].to_u64()
+    while i != last {
+        fan[i] = a
+        i = l.twin[l.prev[i].to_u64()].to_u64()
+    }
+    fan[last] = b
+    tail[last] = c.to_u32()
+    k
+}
+/// The old faces with their corners in new places. Triangles in one plane of which one has turned over are cut anew from the rims of all of them.
+fn Edges.faces(e: Edges, fan: [u32], arc: [u32], tail: [u32], n: u32, mut r: Rounded) {
+    let s = e.body()
+    // What stands in place of a corner: one point, or the profile of a rounding that ends there.
+    let placed: Vec<u32> = []
+    let turned: Vec<bool> = Vec.filled(s.faces(), false)
+    let many: Vec<bool> = Vec.filled(s.faces(), false)
+    let any = false
+    for f in 0..s.faces() { if e.group[f] != f.to_u32() { many[e.group[f].to_u64()] = true } }
+    for f in 0..s.faces() {
+        if s.at[f + 1] - s.at[f] != 3 { continue }
+        let v = [r.s.p[fan[c.to_u64()].to_u64()] for c in s.at[f]..s.at[f + 1]]
+        if v[1].sub(v[0]).cross(v[2].sub(v[0])).dot(e.norm[f]) < 0.0 && many[e.group[f].to_u64()] {
+            turned[e.group[f].to_u64()] = true
+            any = true
+        }
+    }
+    let rims: Vec<Vec<(u32, u32)>> = if any { Vec.filled(s.faces(), []) } else { [] }
+    for f in 0..s.faces() {
+        let g = e.group[f].to_u64()
+        if !turned[g] {
+            placed.clear()
+            for c in s.at[f]..s.at[f + 1] { profile(c.to_u64(), fan, arc, tail, n, mut placed) }
+            r.s.add(placed, s.mat[f])
+            r.look.push(e.norm[f])
+            continue
+        }
+        for c in s.at[f]..s.at[f + 1] {
+            let t = e.l.twin[c.to_u64()]
+            placed.clear()
+            profile(c.to_u64(), fan, arc, tail, n, mut placed)
+            for i in 1..placed.len() { rims[g].push((placed[i - 1], placed[i])) }
+            if t == NONE || e.group[e.l.face[t.to_u64()].to_u64()] != g.to_u32() { rims[g].push((placed[placed.len() - 1], fan[e.l.next[c.to_u64()].to_u64()])) }
+        }
+    }
+    for g in 0..rims.len() {
+        if rims[g].is_empty() { continue }
+        let loops = loops_of(rims[g])
+        let ids: Vec<u32> = []
+        let ends: Vec<u32> = []
+        for v in loops {
+            for c in v { ids.push(c) }
+            ends.push(ids.len().to_u32())
+        }
+        let (n, o) = (d3(e.norm[g]), d3(r.s.p[ids[0].to_u64()]))
+        let (x, y) = flat_ways(n)
+        let q = [d3(r.s.p[c.to_u64()]).sub(o) for c in ids]
+        let t = facets([P2 { x: p.dot(x), y: p.dot(y) } for p in q], ends)
+        for i in 0..t.len() / 3 {
+            r.s.tri(ids[t[i * 3].to_u64()], ids[t[i * 3 + 1].to_u64()], ids[t[i * 3 + 2].to_u64()], s.mat[g])
+            r.look.push(e.norm[g])
+        }
+    }
+}
+/// Edges tied end to end.
+fn loops_of(e: [(u32, u32)]) -> Vec<Vec<u32>> {
+    let q = e.to_vec()
+    sorting.by(mut q) { (a: (u32, u32), b: (u32, u32)) -> Ordering => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let gone: Vec<bool> = Vec.filled(q.len(), false)
+    let out: Vec<Vec<u32>> = []
+    for i in 0..q.len() {
+        if gone[i] || q[i].0 == q[i].1 { continue }
+        let v: Vec<u32> = []
+        let at = i
+        while at < q.len() {
+            gone[at] = true
+            v.push(q[at].0)
+            let here = q[at].1
+            at = lower(q, here)
+            while at < q.len() && q[at].0 == here && gone[at] { at += 1 }
+            if at < q.len() && q[at].0 != here { at = q.len() }
+        }
+        if v.len() > 2 { out.push(move v) }
+    }
+    out
+}
+/// Whether no triangle of a solid passes through another.
+fn Solid.clear(s: Solid) -> bool {
+    let t = s.clone()
+    t.triangulate()
+    t.tree().passes(1).is_empty()
+}
+/// Faces that turned over, and places where the surface passes through itself.
+fn Rounded.wrong(r: Rounded) -> Vec<Clash> {
+    let out: Vec<Clash> = []
+    let t = Solid { p: r.s.p.clone() }
+    for f in 0..r.s.faces() {
+        let from = t.faces()
+        r.s.cut_into(f, 0, mut t)
+        if f >= r.look.len() { continue }
+        for k in from..t.faces() {
+            let v = t.face(k)
+            let (a, b, c) = (t.p[v[0].to_u64()], t.p[v[1].to_u64()], t.p[v[2].to_u64()])
+            let x = b.sub(a).cross(c.sub(a))
+            let far = fmax(a.distance_sq(b), fmax(b.distance_sq(c), c.distance_sq(a)))
+            if x.dot(r.look[f]) < far * -0.00001 { out.push(Clash { at: t.centre(k), by: v.to_vec() }) }
+        }
+    }
+    for q in t.tree().passes(256) { out.push(Clash { at: q.at, by: [t.idx[(q.tri * 3 + i).to_u64()] for i in 0..3u32] }) }
+    out
+}
+/// Shrinks the width at the points nearest to where something is wrong.
+fn Edges.narrow(e: Edges, bad: [Clash], r: Rounded, width: f32, mut slack: Vec<f32>) {
+    let was = slack.clone()
+    for q in bad {
+        let (best, near) = (NONE, std.f32.MAX)
+        let done = false
+        for b in q.by {
+            let v = r.from[b.to_u64()]
+            if e.marks[v.to_u64()] < e.least || was[v.to_u64()] <= 0.0 { continue }
+            let d = e.s.p[v.to_u64()].distance(q.at)
+            if d < width * 2.5 {
+                slack[v.to_u64()] = less_of(was[v.to_u64()])
+                done = true
+            }
+            if d < near {
+                near = d
+                best = v
+            }
+        }
+        if done { continue }
+        if best == NONE { for v in 0..e.s.p.len() { if e.marks[v] >= e.least && was[v] > 0.0 {
+            let d = e.s.p[v].distance(q.at)
+            if d < near {
+                near = d
+                best = v.to_u32()
+            }
+        } } }
+        if best != NONE { slack[best.to_u64()] = less_of(was[best.to_u64()]) }
+    }
+}
+fn less_of(k: f32) -> f32 { if k <= 0.13 { 0.0 } else { k * 0.5 } }
+/// Along an edge the width grows no faster than half of the way.
+fn Edges.even(e: Edges, width: f32, mut slack: Vec<f32>) {
+    let more_ = true
+    while more_ {
+        more_ = false
+        for c in 0..e.s.idx.len() { if e.sharp[c] {
+            let (a, b) = (e.s.idx[c].to_u64(), e.s.idx[e.l.next[c].to_u64()].to_u64())
+            let most = slack[a] + e.s.p[a].distance(e.s.p[b]) / (width * 2.0)
+            if slack[b] > most + 0.001 {
+                slack[b] = most
+                more_ = true
+            }
+        } }
+    }
+}
+/// Corners on long edges behind ends that do not get the whole width, so that the rest of the edge does. True when there are any.
+fn Edges.ease(mut e: Edges, width: f32, mut slack: Vec<f32>) -> bool {
+    let far = width * 2.5
+    let extra: Vec<u32> = Vec.filled(e.s.idx.len(), NONE)
+    let any = false
+    for c in 0..e.s.idx.len() {
+        if !e.sharp[c] { continue }
+        let (a, b) = (e.s.idx[c].to_u64(), e.s.idx[e.l.next[c].to_u64()].to_u64())
+        let len = e.s.p[a].distance(e.s.p[b])
+        if slack[a] >= 1.0 || len < far * 3.0 { continue }
+        extra[c] = e.s.point(e.s.p[a].mix(e.s.p[b], far / len))
+        if e.s.tint.len() > 0 { e.s.tint.push(e.s.tint[a].mix(e.s.tint[b], far / len)) }
+        slack.push(1.0)
+        any = true
+    }
+    if !any { return false }
+    e.s.with_corners(extra, e.l.twin)
+    true
+}
+/// The rounded solid without what lost its size.
+fn Rounded.done(r: Rounded, width: f32) -> Solid {
+    let s = r.s.clone()
+    s.weld(width * 0.0005)
+    s.part_walls()
+    s
+}
+fn arc_at(a: u32, b: u32, inner: u32, n: u32, k: u32, back: bool) -> u32 {
+    if k == 0 { a } else if k == n { b } else if inner == NONE { a } else if back { inner + n - 1 - k } else { inner + k - 1 }
+}
+fn corner_arc3(a: math.Vec3, b: math.Vec3, c: math.Vec3, t: f32) -> math.Vec3 {
+    let w = fmax(a.sub(b).normalize_or_zero().sub(c.sub(b).normalize_or_zero()).length() * 0.5, 0.01)
+    let u = 1.0 - t
+    let d = u * u + 2.0 * u * t * w + t * t
+    a.scale(u * u / d).add(b.scale(2.0 * u * t * w / d)).add(c.scale(t * t / d))
+}

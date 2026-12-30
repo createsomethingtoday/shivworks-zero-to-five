@@ -1,0 +1,460 @@
+/// A set of pieces as text: what a side can show, what may stand beside, on and under each piece, what each is for, and what the plan may ask of them.
+namespace pieces
+
+/// Why a text is refused: the line and what to write instead.
+pub struct Bad { pub text: str }
+
+/// How the sides of two neighbours meet: open to open, shut to shut, and what joins only to what joins.
+@derive(Copy, Eq) pub enum Kind { Shut, Open, Joins }
+/// A word for what a side shows. The first of every set is `air`, shut.
+pub struct Side { pub name: str, pub kind: Kind = Kind.Shut, pub meets: Vec<u8> = [], pub line: u32 = 0 }
+
+/// What the plan needs pieces for, in the words of `for=`.
+pub const ROLES: [str; 11] = ["base", "way", "stair", "bridge", "passage", "house", "cap", "garden", "wild", "square", "landmark"]
+const ROLE_WORDS: str = "base,way,stair,bridge,passage,house,cap,garden,wild,square,landmark"
+pub const BASE: u8 = 0
+pub const WAY: u8 = 1
+pub const STAIR: u8 = 2
+pub const BRIDGE: u8 = 3
+pub const PASSAGE: u8 = 4
+pub const HOUSE: u8 = 5
+pub const CAP: u8 = 6
+pub const GARDEN: u8 = 7
+pub const WILD: u8 = 8
+pub const SQUARE: u8 = 9
+pub const LANDMARK: u8 = 10
+/// The role of what is not there.
+pub const NOTHING: u8 = 255
+
+/// Tops 0 and 1 of every set: nothing may stand here, and the ground under storey 0.
+pub const AIR: u8 = 0
+pub const GROUND: u8 = 1
+
+pub struct Piece {
+    pub name: str
+    pub role: u8
+    /// Four sides for each storey: front (-z), right (+x), back (+z), left (-x).
+    pub sides: Vec<[u8; 4]>
+    /// Tops it may stand on, as bits.
+    pub on: u32 = 0
+    pub top: u8 = 0
+    pub weight: u32 = 10
+    /// Houses of one kin stand together; 0 goes with all.
+    pub kin: u8 = 0
+    /// The word of a `pick` it needs, or -1.
+    pub cond: i32 = -1
+    /// Lines for `model`, or empty.
+    pub recipe: str = ""
+    /// The piece's line in the text, and those of its recipe.
+    pub line: u32 = 0
+    lines: Vec<u32> = []
+}
+/// One storey of a piece in one of its turns: its side k lies on side k + turn of the cell. Number 0 is air.
+@derive(Copy) pub struct Tile { pub piece: u16, pub turn: u8, pub storey: u8, pub sides: [u8; 4], pub on: u32, pub top: u8 }
+/// `pick`: one large choice for the whole.
+pub struct Pick { pub name: str, pub words: Vec<str> = [], pub weights: Vec<u32> = [] }
+/// Colours for a material, times its own colour: one for each house, each quarter or the whole.
+pub struct Paint { pub material: str, pub colours: Vec<math.Vec3>, pub per: u8 = 0, pub cond: i32 = -1 }
+/// From `lo` to `hi`, both included.
+@derive(Copy, Eq) pub struct Span { pub lo: u32, pub hi: u32 }
+/// A line of the plan. What a line leaves out has the value of `Order {}`.
+pub struct Order {
+    pub verb: str = ""
+    pub word: str = ""
+    pub count: Span = Span { lo: 1, hi: 1 }
+    pub size: Span = Span { lo: 5, hi: 9 }
+    pub high: Span = Span { lo: 3, hi: 4 }
+    pub tall: Span = Span { lo: 1, hi: 3 }
+    pub lot: Span = Span { lo: 1, hi: 3 }
+    pub share: f32 = 0.7
+    pub at: str = ""
+    pub cond: i32 = -1
+    pub line: u32 = 0
+}
+pub struct Set {
+    pub name: str
+    /// Metres of a piece as its recipe draws it, and of a storey.
+    pub cell: f32 = 4.0
+    pub high: f32 = 3.0
+    pub levels: u32 = 6
+    pub sides: Vec<Side> = []
+    /// Words of `top=`; the first two are `air` and `ground`.
+    pub tops: Vec<str> = []
+    pub kins: Vec<str> = []
+    pub picks: Vec<Pick> = []
+    /// Lines put before the recipe of every piece: materials, shapes of one's own.
+    pub look: str = ""
+    looks: Vec<u32> = []
+    pub paints: Vec<Paint> = []
+    pub pieces: Vec<Piece> = []
+    pub plan: Vec<Order> = []
+    pub proofs: Vec<str> = []
+    /// Made from the above by `parse`.
+    pub tiles: Vec<Tile> = []
+    pub rules: Rules = Rules {}
+}
+/// What a text may hold, for texts that players write.
+pub const MOST_BYTES: u64 = 65536
+pub const MOST_PIECES: u64 = 96
+pub const MOST_TILES: u64 = 256
+
+/// A message about a line. The first % in it is `a`, cut short, for it may be anything; the second is `b`. One place for all of them, for they weigh more than the rest of the reading.
+@inline(never) fn fault(line: u32, text: str, a: str = "", b: str = "") -> Bad {
+    let (out, i) = ("Line $line: ", 0u32)
+    for part in text.split("%") {
+        if i > 0 { out.push(if i == 2 { brief(b, 600) } else { brief(a) }) }
+        out.push(part)
+        i += 1
+    }
+    Bad { text: out }
+}
+fn brief(s: str, most: u64 = 60) -> str { if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most - 4)]}..." } }
+/// The closest of the words, or all of them.
+@inline(never) fn meant(word: str, known: str) -> str {
+    let (best, score) = ("", 3u64)
+    for k in known.split(",") {
+        let d = std.text.damerau_levenshtein(word, k, 3) ?? 99
+        if d < score {
+            score = d
+            best = k.clone()
+        }
+    }
+    if best != "" { "did you mean '$best'?" } else { "known: ${known.replace(",", ", ")}" }
+}
+/// The number of a word in a list with commas.
+@inline(never) fn nth(names: str, n: str) -> Option<u64> { place(names.split(","), n) }
+fn place(names: [str], n: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == n { return .Some(i) } }
+    .None
+}
+fn whole(line: u32, k: str, v: str, lo: u32, hi: u32) -> u32 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail fault(line, "%=% is not a whole number", k, v) }
+    if n < lo.to_u64() || n > hi.to_u64() { fail fault(line, "$k=$n is outside $lo to $hi") }
+    n.to_u32()
+}
+fn span(line: u32, k: str, v: str, lo: u32, hi: u32) -> Span fails { Bad } {
+    let at = v.find("..") catch { std.NotFound { .. } => { let n = whole(line, k, v, lo, hi)?; return Span { lo: n, hi: n } } }
+    let r = Span { lo: whole(line, k, v[0..at], lo, hi)?, hi: whole(line, k, v[at + 2..v.len()], lo, hi)? }
+    if r.hi < r.lo { fail fault(line, "$k=$v runs backwards; write ${r.hi}..${r.lo}") }
+    r
+}
+fn number(line: u32, k: str, v: str, lo: f32, hi: f32) -> f32 fails { Bad } {
+    let x = (std.num.parse_f64(v) catch { _ => fail fault(line, "%=% is not a number", k, v) }).to_f32()
+    if !(x >= lo && x <= hi) { fail fault(line, "$k=${brief(v)} is outside $lo to $hi") }
+    x
+}
+fn hex(line: u32, s: str) -> math.Vec3 fails { Bad } {
+    let n: u32 = 0
+    let ok = s.len() == 7 && s.byte(0) == '#'
+    if ok { for i in 1..7u64 {
+        let c = s.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { 255 }
+        if d == 255 { ok = false } else { n = n * 16 + d.to_u32() }
+    } }
+    if !ok { fail fault(line, "'%' is no colour; write one such as #b5482f", s) }
+    math.Vec3.new(geo.from_srgb((n >> 16).to_f32() / 255.0), geo.from_srgb((n >> 8 & 255).to_f32() / 255.0), geo.from_srgb((n & 255).to_f32() / 255.0))
+}
+
+struct Line { no: u32, words: Vec<str>, inner: bool, raw: str }
+/// The words of a line, without its remark. `#` begins none: it is a colour.
+fn cut(text: str) -> Vec<Line> {
+    let (out, no): (Vec<Line>, u32) = ([], 0)
+    for raw in text.lines() {
+        no += 1
+        let s = raw.replace("\t", "  ")
+        let end = s.find("//") catch { std.NotFound { .. } => s.len() }
+        let words = [w.clone() for w in s[0..end].trim().split(" ") if w != ""]
+        if words.len() > 0 { out.push(Line { no, inner: s.starts_with(" "), words, raw: s[0..end].clone() }) }
+    }
+    out
+}
+fn halves(w: str) -> (str, str) { let i = w.find("=") catch { std.NotFound { .. } => return (w.clone(), "") }; (w[0..i].clone(), w[i + 1..w.len()].clone()) }
+/// `name NAME`, or why not.
+fn named(l: Line, what: str) -> str fails { Bad } {
+    if l.words.len() < 2 || l.words[1].contains("=") { fail fault(l.no, "'%' needs a name after it, such as '%'", l.words[0], what) }
+    if l.words[1].len() > 40 { fail fault(l.no, "the name '%' is too long; 40 letters at most", l.words[1]) }
+    l.words[1].clone()
+}
+/// The number of a word that some `pick` offers.
+fn Set.cond(s: Set, line: u32, w: str) -> i32 fails { Bad } {
+    let (n, all): (i32, Vec<str>) = (0, [])
+    for p in s.picks { for x in p.words {
+        if x == w { return n }
+        all.push(x.clone())
+        n += 1
+    } }
+    if all.len() == 0 { fail fault(line, "if=%, but there is no 'pick' above this line that offers a word", w) }
+    fail fault(line, "no 'pick' above this line offers '%'; %", w, meant(w, std.text.join(all, ",")))
+}
+fn Set.side(s: Set, line: u32, w: str) -> u8 fails { Bad } {
+    let names = [x.name.clone() for x in s.sides]
+    let .Some(i) = place(names, w) else { fail fault(line, "there is no side '${brief(w)}'; ${meant(w, std.text.join(names, ","))} A new one is declared with 'side ${brief(w)}' above the pieces") }
+    i.to_u8()
+}
+const BLOCKS: str = "pieces,side,look,pick,paint,piece,plan,prove"
+const WAYS: [str; 4] = ["front", "right", "back", "left"]
+const VERBS: str = "grid,land,way,branch,square,landmark,high,houses,gardens,passages,quarters"
+pub const LANDS: str = "hill,ridge,twins,crater,slope,flat"
+
+/// Reads a set. What is wrong is told with its line and, where one can be guessed, the word that was meant. Whether the pieces fit each other says `check`.
+pub fn Set.parse(text: str) -> Set fails { Bad } {
+    if text.len() > MOST_BYTES { fail Bad { text: "the text has ${text.len()} bytes; $MOST_BYTES are the most" } }
+    let s = Set { name: "", sides: [Side { name: "air" }], tops: ["air", "ground"], kins: [""] }
+    s.read(cut(text))?
+    if s.name == "" { fail Bad { text: "The text has no line 'pieces NAME cell=4 high=3 levels=6'; it comes first" } }
+    for p in s.picks { if p.words.len() == 0 { fail Bad { text: "'pick ${p.name}' has no choices; write them below it, indented, such as '  3 red'" } } }
+    if s.pieces.len() == 0 { fail Bad { text: "The text has no 'piece'" } }
+    s.settle()?
+    s
+}
+/// The words that others name.
+fn Set.declare(mut s: Set, lines: [Line]) fails { Bad } {
+    // First the words that others name: sides, picks and tops may then stand in any order.
+    let meets: Vec<(u64, str, u32)> = []
+    for l in lines { if !l.inner && l.words[0] == "side" {
+        let name = named(l, "side path open")?
+        for x in s.sides { if x.name == name { fail fault(l.no, if name == "air" { "'air' is there in every set; choose another word" } else { "the side '$name' is there already, in line ${x.line}" }) } }
+        if s.sides.len() >= 32 { fail fault(l.no, "32 sides are the most") }
+        let side = Side { name, line: l.no }
+        for w in l.words[2..l.words.len()] {
+            let (k, v) = halves(w)
+            match k {
+                "open" => side.kind = .Open
+                "joins" => side.kind = .Joins
+                "shut" => side.kind = .Shut
+                "meets" => meets.push((s.sides.len(), v, l.no))
+                _ => fail fault(l.no, "'%' says nothing about a side; %", w, meant(k, "open,shut,joins,meets"))
+            }
+        }
+        s.sides.push(side)
+    } else if !l.inner && l.words[0] == "piece" { for w in l.words {
+        let (k, v) = halves(w)
+        if k == "top" && v != "air" && place(s.tops, v) is .None { s.tops.push(v.clone()) }
+        if k == "kin" && place(s.kins, v) is .None { s.kins.push(v.clone()) }
+    } } }
+    if s.tops.len() > 24 || s.kins.len() > 16 { fail Bad { text: "24 different words after top= and 15 after kin= are the most" } }
+    for m in meets { for w in m.1.split(",") {
+        let b = s.side(m.2, w)?
+        let (x, y) = (s.sides[m.0].kind, s.sides[b.to_u64()].kind)
+        if x != y { fail fault(m.2, "'${s.sides[m.0].name}' ${said(x)} and '$w' ${said(y)}: they can never meet. Take '$w' out of meets=, or make both ${if x == Kind.Shut { "shut" } else { "open" }}") }
+        s.sides[m.0].meets.push(b)
+    } }
+}
+fn Set.read(mut s: Set, lines: [Line]) fails { Bad } {
+    s.declare(lines)?
+    let (i, block) = (0u64, "")
+    while i < lines.len() {
+        let l = lines[i]
+        i += 1
+        if l.inner {
+            if !l.raw.starts_with("  ") { fail fault(l.no, "a line inside a block is indented by two spaces") }
+            match block {
+                "pick" => s.option(l)?
+                "plan" => s.order(l)?
+                "look" => {
+                    s.look.push("${l.raw[2..l.raw.len()]}\n")
+                    s.looks.push(l.no)
+                }
+                "piece" => {
+                    let last = s.pieces.len() - 1
+                    s.pieces[last].recipe.push("${l.raw[2..l.raw.len()]}\n")
+                    s.pieces[last].lines.push(l.no)
+                }
+                _ => fail fault(l.no, "this line is indented, but the line above it takes no lines of its own")
+            }
+            continue
+        }
+        block = l.words[0].clone()
+        match block {
+            "pieces" => {
+                s.name = named(l, "pieces harbour cell=5 high=3 levels=7")?
+                for w in l.words[2..l.words.len()] {
+                    let (k, v) = halves(w)
+                    match k {
+                        "cell" => s.cell = number(l.no, k, v, 1.0, 20.0)?
+                        "high" => s.high = number(l.no, k, v, 1.0, 20.0)?
+                        "levels" => s.levels = whole(l.no, k, v, 3, 12)?
+                        _ => fail fault(l.no, "'%' is unknown here; %", w, meant(k, "cell,high,levels"))
+                    }
+                }
+            }
+            "side" | "look" | "plan" => {}
+            "pick" => {
+                if s.picks.len() >= 8 { fail fault(l.no, "8 picks are the most") }
+                s.picks.push(Pick { name: named(l, "pick roofs")? })
+            }
+            "paint" => s.paint(l)?
+            "piece" => s.piece(l)?
+            "prove" => {
+                let w = std.text.join([x.clone() for x in l.words[1..l.words.len()]], " ")
+                if nth(PROOFS, w) is .None { fail fault(l.no, "'prove %' is unknown; %", w, meant(w, PROOFS)) }
+                s.proofs.push(w)
+            }
+            _ => fail fault(l.no, "'%' begins no block; %", block, meant(block, BLOCKS))
+        }
+    }
+}
+pub const PROOFS: str = "top,all ways,landmark"
+fn said(k: Kind) -> str { match k { .Shut => "is shut", .Open => "is open", .Joins => "joins" } }
+fn Set.option(mut s: Set, l: Line) fails { Bad } {
+    if l.words.len() != 2 { fail fault(l.no, "a choice is a weight and one word, such as '3 red'") }
+    let last = s.picks.len() - 1
+    for p in s.picks { if place(p.words, l.words[1]) is .Some(_) { fail fault(l.no, "'%' is a choice of 'pick %' already; every choice needs a word of its own", l.words[1], p.name) } }
+    if s.picks[last].words.len() >= 8 { fail fault(l.no, "8 choices are the most") }
+    s.picks[last].weights.push(whole(l.no, "the weight", l.words[0], 0, 1000)?)
+    s.picks[last].words.push(l.words[1].clone())
+}
+fn Set.paint(mut s: Set, l: Line) fails { Bad } {
+    let p = Paint { material: named(l, "paint tiles #b5482f,#a03c28 if=red")?, colours: [] }
+    for w in l.words[2..l.words.len()] {
+        let (k, v) = halves(w)
+        match k {
+            "per" => {
+                let .Some(i) = nth("house,quarter,town", v) else { fail fault(l.no, "per=%; %", v, meant(v, "house,quarter,town")) }
+                p.per = i.to_u8()
+            }
+            "if" => p.cond = s.cond(l.no, v)?
+            _ => for c in w.split(",") { p.colours.push(hex(l.no, c)?) }
+        }
+    }
+    if p.colours.len() == 0 { fail fault(l.no, "'paint %' names no colour, such as #b5482f", p.material) }
+    s.paints.push(p)
+}
+fn Set.piece(mut s: Set, l: Line) fails { Bad } {
+    let name = named(l, "piece rock for=base all=wall on=ground,rock top=rock")?
+    for p in s.pieces { if p.name == name { fail fault(l.no, "the piece '%' is there already, in line %", name, "${p.line}") } }
+    if s.pieces.len() >= MOST_PIECES { fail fault(l.no, "% pieces are the most", "${MOST_PIECES}") }
+    let p = Piece { name: name.clone(), role: NOTHING, sides: [], line: l.no }
+    let tall: u32 = 1
+    // Storey, side (4: all, 5: the rest), word.
+    let given: Vec<(u64, u64, u8)> = []
+    for w in l.words[2..l.words.len()] {
+        let (k, v) = halves(w)
+        if v == "" { fail fault(l.no, "'%' has no value; write '%=…'", w, k) }
+        let (at, storey) = if k.starts_with("up.") { (k[3..k.len()].clone(), 1u64) } else if k.starts_with("up2.") { (k[4..k.len()].clone(), 2u64) } else { (k.clone(), 0u64) }
+        let side = if at == "all" { 4u64 } else if at == "rest" { 5 } else { nth("front,right,back,left", at) ?? 9 }
+        if side < 9 {
+            given.push((storey, side, s.side(l.no, v)?))
+            continue
+        }
+        match k {
+            "for" => {
+                let .Some(r) = nth(ROLE_WORDS, v) else { fail fault(l.no, "nothing in a plan is a '%'; %", v, meant(v, ROLE_WORDS)) }
+                p.role = r.to_u8()
+            }
+            "on" => for x in v.split(",") {
+                let .Some(t) = place(s.tops, x) else { fail fault(l.no, "$name stands on '${brief(x)}', but no piece has top=${brief(x)}; ${meant(x, std.text.join(s.tops.clone(), ","))}") }
+                p.on |= 1u32 << t.to_u32()
+            }
+            "top" => p.top = (place(s.tops, v) ?? 0).to_u8()
+            "tall" => tall = whole(l.no, k, v, 1, 6)?
+            "weight" => p.weight = std.num.max((number(l.no, k, v, 0.0, 100.0)? * 10.0).round().to_u32(), 1)
+            "kin" => p.kin = (place(s.kins, v) ?? 0).to_u8()
+            "if" => p.cond = s.cond(l.no, v)?
+            _ => fail fault(l.no, "'%' says nothing about a piece; %", k, meant(k, "for,front,right,back,left,all,rest,on,top,tall,weight,kin,if,up.front,up.back"))
+        }
+    }
+    if p.role == NOTHING { fail fault(l.no, "% needs for=, what the plan may use it for: %", name, ROLE_WORDS.replace(",", ", ")) }
+    if p.on == 0 { fail fault(l.no, "% needs on=, what it may stand on: %", name, std.text.join(s.tops.clone(), ", ")) }
+    for q in 0..tall.to_u64() {
+        let row: [u8; 4] = [255, 255, 255, 255]
+        for g in given { if g.0 == q { if g.1 < 4 { row[g.1] = g.2 } else { for k in 0..4u64 { if g.1 == 4 || row[k] == 255 { row[k] = g.2 } } } } }
+        // `all` and `rest` may stand before a single side.
+        for g in given { if g.0 == q && g.1 < 4 { row[g.1] = g.2 } }
+        for k in 0..4u64 { if row[k] == 255 { if q > 0 { row[k] = 0 } else { fail fault(l.no, "$name says nothing of its ${WAYS[k]}; write ${WAYS[k]}=… or rest=…") } } }
+        p.sides.push(row)
+    }
+    for g in given { if g.0 >= tall.to_u64() { fail fault(l.no, "$name is $tall storeys tall, so it has no 'up${if g.0 == 2 { "2" } else { "" }}.'; write tall=${g.0 + 1}") } }
+    s.pieces.push(p)
+}
+fn Set.order(mut s: Set, l: Line) fails { Bad } {
+    let o = Order { verb: l.words[0].clone(), line: l.no }
+    if nth(VERBS, o.verb) is .None { fail fault(l.no, "'%' is nothing a plan can do; %", o.verb, meant(o.verb, VERBS)) }
+    if o.verb == "gardens" { o.share = 0.6 }
+    if o.verb == "passages" { o.share = 0.4 }
+    if o.verb == "way" {
+        if std.text.join([w.clone() for w in l.words], " ") != "way start -> top" { fail fault(l.no, "the one way that every plan has is 'way start -> top'; others are 'branch 3..6' and 'high 1..2'") }
+        s.plan.push(o)
+        return
+    }
+    for w in l.words[1..l.words.len()] {
+        let (k, v) = halves(w)
+        if v == "" {
+            // A bare word is the form of the land or the grid, or a count.
+            if k.byte(0) >= '0' && k.byte(0) <= '9' { o.count = span(l.no, "the count", k, 0, 40)? } else if o.verb == "land" {
+                if nth(LANDS, k) is .None { fail fault(l.no, "there is no land '%'; %", k, meant(k, LANDS)) }
+                o.word = k
+            } else if o.verb == "grid" {
+                if k != "loose" && k != "square" { fail fault(l.no, "a grid is loose or square, not '%'", k) }
+                o.word = k
+            } else { fail fault(l.no, "'%' is unknown after '%'", k, o.verb) }
+            continue
+        }
+        match k {
+            "size" => o.size = if o.verb == "grid" { let x = v.find("x") catch { std.NotFound { .. } => fail fault(l.no, "size=%; write it as 14x12", v) }; Span { lo: whole(l.no, k, v[0..x], 3, 40)?, hi: whole(l.no, k, v[x + 1..v.len()], 3, 40)? } } else { span(l.no, k, v, 1, 40)? }
+            "rings" => o.count = span(l.no, k, v, 1, 9)?
+            "high" => o.high = span(l.no, k, v, 0, 10)?
+            "tall" => o.tall = span(l.no, k, v, 1, 8)?
+            "lot" => o.lot = span(l.no, k, v, 1, 6)?
+            "share" => o.share = number(l.no, k, v, 0.0, 1.0)?
+            "at" => {
+                let known = "top,start,way,square,end"
+                if nth(known, v) is .None { fail fault(l.no, "at=%; %", v, meant(v, known)) }
+                o.at = v
+            }
+            "if" => o.cond = s.cond(l.no, v)?
+            _ => fail fault(l.no, "'${brief(k)}' is unknown after '${o.verb}'; ${meant(k, "size,rings,high,tall,lot,share,at,if")}")
+        }
+    }
+    s.plan.push(o)
+}
+/// The tiles of all pieces in all turns that differ, and the rules between them.
+fn Set.settle(mut s: Set) fails { Bad } {
+    s.tiles = [Tile { piece: 65535, turn: 0, storey: 0, sides: [0, 0, 0, 0], on: 3, top: 0 }]
+    for i in 0..s.pieces.len() {
+        let p = s.pieces[i]
+        for turn in 0..4u64 {
+            let twin = false
+            for t in 0..turn {
+                let same = true
+                for row in p.sides { for k in 0..4u64 { if row[(k + 4 - turn) % 4] != row[(k + 4 - t) % 4] { same = false } } }
+                if same { twin = true }
+            }
+            if twin { continue }
+            for q in 0..p.sides.len() {
+                let r = p.sides[q]
+                s.tiles.push(Tile { piece: i.to_u16(), turn: turn.to_u8(), storey: q.to_u8(), sides: [r[(4 - turn) % 4], r[(5 - turn) % 4], r[(6 - turn) % 4], r[(7 - turn) % 4]], on: if q == 0 { p.on } else { 0 }, top: if q + 1 == p.sides.len() { p.top } else { 255 } })
+            }
+        }
+    }
+    if s.tiles.len() > MOST_TILES { fail Bad { text: "All pieces in all their turns and storeys are ${s.tiles.len()} tiles; $MOST_TILES are the most. Pieces with four like sides count once" } }
+    s.rules = Rules.new(s)
+}
+/// What `model` says of the recipe of piece `i`, with the lines of this text in place of its own.
+pub fn Set.told(s: Set, i: u64, said: str) -> str {
+    let out: Vec<str> = []
+    for l in said.lines() {
+        let end = if l.starts_with("line ") { l.find(":") catch { std.NotFound { .. } => 0 } } else { 0u64 }
+        let n = if end > 5 { (std.num.parse_u64(l[5..end]) catch { _ => 0u64 }) } else { 0u64 }
+        // The first line is `model NAME`, then come those of `look`.
+        let at: u32 = if n >= 2 && n - 2 < s.looks.len() { s.looks[n - 2] } else if n >= 2 && n - 2 - s.looks.len() < s.pieces[i].lines.len() { s.pieces[i].lines[n - 2 - s.looks.len()] } else { 0 }
+        out.push(if at > 0 { "line $at, in ${s.pieces[i].name}${l[end..l.len()]}" } else { l.clone() })
+    }
+    std.text.join(out, "\nfault, ")
+}
+/// The number of a piece.
+pub fn Set.find(s: Set, name: str) -> Option<u64> {
+    for i in 0..s.pieces.len() { if s.pieces[i].name == name { return .Some(i) } }
+    .None
+}
+/// Whether two words may stand face to face.
+pub fn Set.meet(s: Set, a: u8, b: u8) -> bool {
+    let (i, j) = (a.to_u64(), b.to_u64())
+    s.sides[i].kind == s.sides[j].kind && (s.sides[i].meets.len() == 0 || s.sides[i].meets.contains(b)) && (s.sides[j].meets.len() == 0 || s.sides[j].meets.contains(a))
+}
+/// Whether tile `b` may lie on tile `a`.
+pub fn Set.stands(s: Set, a: u64, b: u64) -> bool {
+    let (x, y) = (s.tiles[a], s.tiles[b])
+    if y.storey > 0 { return x.piece == y.piece && x.turn == y.turn && x.storey + 1 == y.storey }
+    x.top != 255 && (y.on >> x.top.to_u32()) & 1 == 1
+}

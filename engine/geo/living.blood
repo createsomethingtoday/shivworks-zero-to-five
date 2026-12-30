@@ -1,0 +1,264 @@
+/// Skin, hair and eyes on models made elsewhere. Files do not say which material is which, so names or a word of the user do.
+namespace geo
+
+/// Which materials are alive. Each is a list of their names with commas between, "" or "auto" for what their names tell, or "none".
+/// A material goes by its number too, from 0, for it may have no name, or one with a comma in it.
+pub struct Living { pub skin: str = "", pub hair: str = "", pub eyes: str = "" }
+/// The materials of each kind, as `Living` takes them, and what is not sure, a sentence each.
+pub struct Enlivened { pub skin: Vec<str> = [], pub hair: Vec<str> = [], pub eyes: Vec<str> = [], pub notes: Vec<str> = [] }
+pub struct NoMaterial { pub why: str }
+pub fn Living.is_asked(l: Living) -> bool { !(l.skin.is_empty() && l.hair.is_empty() && l.eyes.is_empty()) }
+/// The lines `skin = …`, `hair = …` and `eyes = …` that say all of it again.
+pub fn Enlivened.table(e: Enlivened) -> str {
+    let o = ""
+    for q in [("skin", e.skin.clone()), ("hair", e.hair.clone()), ("eyes", e.eyes.clone())] { o = "$o${q.0} = ${if q.1.len() == 0 { "none" } else { std.text.join(q.1, ", ") }}\n" }
+    o
+}
+
+/// What the names of the materials tell, without changing anything.
+pub fn Model.living(m: Model) -> Enlivened {
+    let out = Enlivened {}
+    let kinds = m.kinds(Living {}, mut out) catch { NoMaterial { .. } => [] }
+    m.told(kinds, mut out)
+    out
+}
+/// Makes the skin, hair and eyes of a model look alive: light enters skin, hair glints along its strands, eyes are wet. Their colour
+/// stays that of the file, texture times vertex colour. Call it when the meshes stand as they will, after `gltf.turn` and `gltf.baked`.
+/// By names it takes only what is sure, such as "Std_Skin_Head", "Hair" or "eye_L"; the clear shell in front of an eye stays glass.
+/// What a file of our own says stays as it is. It fails when a name is given that the model does not have.
+pub fn Model.enliven(mut m: Model, how: Living) -> Enlivened fails { NoMaterial } {
+    let n = m.materials.len()
+    let out = Enlivened {}
+    let kinds = m.kinds(how, mut out)?
+    m.told(kinds, mut out)
+    for i in 0..n {
+        let k = m.materials[i]
+        match kinds[i] {
+            .Skin => {
+                k.skin = 1.0
+                k.metal = 0.0
+                k.translucency = 0.2
+                if k.orm_tex < 0 { k.rough = 0.6 }
+            }
+            .Eye => {
+                // Only a picture says where the iris is. Without one an eye is wet, and no more.
+                if k.albedo_tex >= 0 { k.skin = -1.0 } else { k.rough = 0.3 }
+                k.metal = 0.0
+                k.clearcoat = 1.0
+            }
+            .Hair => {
+                k.strands = 0.8
+                k.metal = 0.0
+                k.double_sided = true
+                if k.orm_tex < 0 { k.rough = 0.45 }
+                // Blended cards hide each other in the order of the file; cut out, the nearest is in front.
+                if k.alpha is .Blend {
+                    k.alpha = .Mask
+                    k.cutoff = 0.4
+                }
+            }
+            _ => {}
+        }
+        m.materials[i] = k
+    }
+    for g in mut m.meshes {
+        let i = g.material.to_u64()
+        if i >= n { continue }
+        match kinds[i] {
+            .Hair => g.comb(m.textures, m.materials[i].albedo_tex)
+            // There the alpha of a vertex means stubble and freckles, the shade of the lids for an eye.
+            .Skin | .Eye => { if m.materials[i].skin != 0.0 { for v in 0..g.color.len() / 4 { g.color[v * 4 + 3] = 1.0 } } }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Which kind each material is.
+fn Model.kinds(m: Model, how: Living, mut out: Enlivened) -> Vec<Alive> fails { NoMaterial } {
+    let n = m.materials.len()
+    let kinds: Vec<Alive> = Vec.filled(n, Alive.No)
+    let auto = [q.trim().is_empty() || q.trim() == "auto" for q in [how.skin.clone(), how.hair.clone(), how.eyes.clone()]]
+    // Bodies and heads are named so on cars as well, and people often wear their clothes in the same picture.
+    let sure = false
+    for i in 0..n { if by_name(m.material_name(i)) is .Skin { sure = true } }
+    for i in 0..n {
+        let k = by_name(m.material_name(i))
+        let body = k is .Body
+        if body && !sure && auto[0] { out.notes.push("the material \"${m.material_name(i)}\" may be skin, or clothes with it") }
+        let what = if body { if sure { Alive.Skin } else { Alive.No } } else { k }
+        if auto[if what is .Hair { 1u64 } else if what is .Eye { 2u64 } else { 0u64 }] { kinds[i] = what }
+    }
+    for q in [(how.skin.clone(), Alive.Skin, auto[0]), (how.hair.clone(), Alive.Hair, auto[1]), (how.eyes.clone(), Alive.Eye, auto[2])] {
+        if q.2 || q.0.trim() == "none" { continue }
+        for w in q.0.split(",") {
+            let want = w.trim()
+            if want.is_empty() { continue }
+            let found = false
+            for i in 0..n { if m.material_name(i).lower() == want.lower() {
+                kinds[i] = q.1
+                found = true
+            } }
+            if !found { for i in 0..n { if want == "$i" {
+                kinds[i] = q.1
+                found = true
+            } } }
+            if !found { fail NoMaterial { why: "the model has no material called \"$want\"; it has ${std.text.join([m.called(i) for i in 0..n], ", ")}" } }
+        }
+    }
+    // Drawn in flat colours on purpose, or alive as it came: a file of our own.
+    for i in 0..n { if !(m.materials[i].paint is .Off) || m.materials[i].skin != 0.0 || m.materials[i].strands > 0.0 { kinds[i] = .No } }
+    kinds
+}
+/// The name of a material as a table can hold it, else its number.
+fn Model.called(m: Model, i: u64) -> str {
+    let s = m.material_name(i)
+    if s.trim().is_empty() || s.trim() != s || s.contains(",") || s.contains("#") || s == "none" || s == "auto" { "$i" } else { s }
+}
+fn Model.told(m: Model, kinds: [Alive], mut out: Enlivened) {
+    for i in 0..kinds.len() {
+        let w = m.called(i)
+        match kinds[i] {
+            .Skin => { if !out.skin.contains(w) { out.skin.push(w) } }
+            .Hair => { if !out.hair.contains(w) { out.hair.push(w) } }
+            .Eye => { if !out.eyes.contains(w) { out.eyes.push(w) } }
+            _ => {}
+        }
+    }
+}
+
+@derive(Copy, Eq) enum Alive { No, Skin, Body, Hair, Eye }
+fn by_name(name: str) -> Alive {
+    let said = small(name)
+    if one_of(said, ["cornea", "tear", "tears", "tearline", "moisture", "wet", "occlusion", "shadow", "glass", "glasses", "lens", "patch", "socket", "liner", "cap", "band", "tie", "clip", "pin", "ribbon", "cloth", "clothes", "light", "lamp"]) { return .No }
+    if one_of(said, ["hair", "hairs", "beard", "moustache", "mustache", "brow", "brows", "eyebrow", "eyebrows", "lash", "lashes", "eyelash", "eyelashes", "ponytail"]) { return .Hair }
+    if one_of(said, ["skin", "face", "flesh", "lips", "eyelid", "eyelids"]) { return .Skin }
+    if one_of(said, ["eye", "eyes", "eyeball", "eyeballs", "iris", "irises", "sclera", "pupil", "pupils"]) { return .Eye }
+    if one_of(said, ["body", "head", "torso", "arm", "arms", "leg", "legs", "hand", "hands", "ears"]) { return .Body }
+    .No
+}
+fn one_of(said: [str], all: [str]) -> bool {
+    for w in said { for a in all { if a == w { return true } } }
+    false
+}
+/// The words of a name such as "Std_Skin_Head", "eyeLeft" or "Human.eyebrow001", in small letters.
+fn small(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let w: Vec<u8> = []
+    let was: u8 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let big = c >= 'A' && c <= 'Z'
+        let letter = big || c >= 'a' && c <= 'z'
+        if !w.is_empty() && (!letter || big && was >= 'a' && was <= 'z') {
+            out.push(std.text.from_utf8(w) ?? "")
+            w = []
+        }
+        if letter { w.push(if big { c + 32 } else { c }) }
+        was = c
+    }
+    if !w.is_empty() { out.push(std.text.from_utf8(w) ?? "") }
+    out
+}
+/// How the colours of a picture change round a place of it: across, both ways, down, together 1; ZERO where they do not.
+/// `far` is how many pixels to look to each side.
+fn Image.slopes(p: Image, u: f32, v: f32, far: i32) -> math.Vec3 {
+    let (w, h) = (p.w.to_i32(), p.h.to_i32())
+    let (x, y) = (((u - u.floor()) * p.w.to_f32()).to_i32(), ((v - v.floor()) * p.h.to_f32()).to_i32())
+    let (xx, xy, yy) = (0.0f32, 0.0f32, 0.0f32)
+    let step = std.num.max(far / 8, 1)
+    let j = std.num.max(y - far, 0)
+    while j <= std.num.min(y + far, h - 2) {
+        let i = std.num.max(x - far, 0)
+        while i <= std.num.min(x + far, w - 2) {
+            let at = (j.to_u64() * p.w.to_u64() + i.to_u64()) * 4
+            let c = p.shade_of(at)
+            let (dx, dy) = ((p.shade_of(at + 4) - c).to_f32(), (p.shade_of(at + p.w.to_u64() * 4) - c).to_f32())
+            xx += dx * dx
+            xy += dx * dy
+            yy += dy * dy
+            i += step
+        }
+        j += step
+    }
+    if xx + yy > 0.0 { math.Vec3.new(xx, xy, yy).scale(1.0 / (xx + yy)) } else { math.Vec3.ZERO }
+}
+/// Which way strands run by such slopes, in pixels, down or to the right: colours change least along a strand (Kass and Witkin 1987).
+/// ZERO where there are none, or as many this way as that.
+fn strand(q: math.Vec3) -> math.Vec2 {
+    if ((q.x - q.z) * (q.x - q.z) + 4.0 * q.y * q.y).sqrt() <= 0.12 * (q.x + q.z) { return math.Vec2.ZERO }
+    let turn = std.f32.atan2(2.0 * q.y, q.x - q.z) * 0.5
+    let (x, y) = (0.0 - std.f32.sin(turn), std.f32.cos(turn))
+    if y < -0.05 || y < 0.05 && x < 0.0 { math.Vec2.new(0.0 - x, 0.0 - y) } else { math.Vec2.new(x, y) }
+}
+fn Image.shade_of(p: Image, i: u64) -> i32 { (p.pixels[i].to_i32() + p.pixels[i + 1].to_i32() + p.pixels[i + 2].to_i32()) * p.pixels[i + 3].to_i32() / 255 }
+/// False for one that is packed for the graphics card, or too small to show anything.
+fn Image.is_open(p: Image) -> bool { p.w > 1 && p.h > 1 && p.pixels.len() >= p.w.to_u64() * p.h.to_u64() * 4 }
+/// How the colours of a picture change round each vertex.
+fn Mesh.slopes(g: Mesh, p: Image) -> Vec<math.Vec3> {
+    let far = std.num.max(std.num.max(p.w, p.h) / 64, 2).to_i32()
+    let out: Vec<math.Vec3> = [if g.uv[i * 2].is_finite() && g.uv[i * 2 + 1].is_finite() { p.slopes(g.uv[i * 2], g.uv[i * 2 + 1], far) } else { math.Vec3.ZERO } for i in 0..g.pos.len() / 3]
+    // A streak of light or the edge of a card misleads one place; its neighbours outvote it.
+    for _k in 0..4u32 {
+        let next = out.clone()
+        for t in 0..g.idx.len() / 3 {
+            let (a, b, c) = (g.idx[t * 3].to_u64(), g.idx[t * 3 + 1].to_u64(), g.idx[t * 3 + 2].to_u64())
+            let all = out[a].add(out[b]).add(out[c])
+            for q in [a, b, c] { next[q] = next[q].add(all) }
+        }
+        for q in mut next { q = q.scale(1.0 / std.f32.max(q.x + q.z, 1.0e-9)) }
+        out = move next
+    }
+    out
+}
+/// Tells each vertex which way its strands run: as they are painted there in picture `which`, -1 for none, else the way v grows over the surface.
+fn Mesh.comb(mut g: Mesh, pictures: [Image], which: i32) {
+    let n = g.pos.len() / 3
+    if g.uv.len() < n * 2 || g.nrm.len() < n * 3 { return }
+    let (us, vs): (Vec<math.Vec3>, Vec<math.Vec3>) = (Vec.filled(n, math.Vec3.ZERO), Vec.filled(n, math.Vec3.ZERO))
+    for t in 0..g.idx.len() / 3 {
+        let (a, b, c) = (g.idx[t * 3].to_u64(), g.idx[t * 3 + 1].to_u64(), g.idx[t * 3 + 2].to_u64())
+        let (e, f) = (corner(g.pos, b).sub(corner(g.pos, a)), corner(g.pos, c).sub(corner(g.pos, a)))
+        let (du, dv) = (g.uv[b * 2] - g.uv[a * 2], g.uv[b * 2 + 1] - g.uv[a * 2 + 1])
+        let (eu, ev) = (g.uv[c * 2] - g.uv[a * 2], g.uv[c * 2 + 1] - g.uv[a * 2 + 1])
+        let det = du * ev - eu * dv
+        if det == 0.0 { continue }
+        let k = e.cross(f).length() / det
+        for q in [a, b, c] {
+            us[q] = us[q].add(e.scale(ev).sub(f.scale(dv)).scale(k))
+            vs[q] = vs[q].add(f.scale(du).sub(e.scale(eu)).scale(k))
+        }
+    }
+    let painted = which >= 0 && which.to_u64() < pictures.len() && pictures[which.to_u64()].is_open()
+    let slopes = if painted { g.slopes(pictures[which.to_u64()]) } else { Vec.filled(n, math.Vec3.ZERO) }
+    let size = if painted { math.Vec2.new(1.0 / pictures[which.to_u64()].w.to_f32(), 1.0 / pictures[which.to_u64()].h.to_f32()) } else { math.Vec2.ONE }
+    let ways: Vec<math.Vec3> = Vec.with_capacity(n)
+    for i in 0..n {
+        let d = strand(slopes[i])
+        ways.push((if d.x == 0.0 && d.y == 0.0 { vs[i] } else { us[i].scale(d.x * size.x).add(vs[i].scale(d.y * size.y)) }).normalize_or_zero())
+    }
+    if g.color.len() < n * 4 { g.color = Vec.filled(n * 4, 1.0f32) }
+    for i in 0..n { if g.nrm[i * 3 + 2].abs() < 0.002 { g.nrm[i * 3 + 2] = 0.002 } }
+    // Neighbours count in the same sense and never a whole turn apart: what lies between them is drawn half way from one to the other.
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for t in 0..g.idx.len() / 3 {
+        let lead: Option<(math.Vec3, f32)> = .None
+        for pass in [true, false] { for k in t * 3..t * 3 + 3 {
+            let i = g.idx[k].to_u64()
+            // A mesh that fades out by its vertices goes on doing so.
+            if ways[i].length() < 0.5 || seen[i] != pass || !seen[i] && g.color[i * 4 + 3] < 0.995 { continue }
+            if !seen[i] {
+                if lead is .Some(l) { if l.0.dot(ways[i]) < 0.0 { ways[i] = ways[i].scale(-1.0) } }
+                let turn = combed(corner(g.nrm, i), ways[i])
+                if lead is .Some(l) {
+                    while l.1 - turn > std.f32.PI { turn += std.f32.TAU }
+                } else { turn += std.f32.TAU }
+                if lead is .Some(l) { if turn - l.1 > std.f32.PI && turn - std.f32.TAU >= 2.0 { turn -= std.f32.TAU } }
+                g.color[i * 4 + 3] = turn
+                seen[i] = true
+            }
+            if lead.is_none() { lead = .Some((ways[i], g.color[i * 4 + 3])) }
+        } }
+    }
+}
+fn corner(p: [f32], i: u64) -> math.Vec3 { math.Vec3.new(p[i * 3], p[i * 3 + 1], p[i * 3 + 2]) }

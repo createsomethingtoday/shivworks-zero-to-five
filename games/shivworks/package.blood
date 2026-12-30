@@ -1,0 +1,11 @@
+/// `shivworks`: SHIVWORKS // ZERO-TO-FIVE — hyper-realistic close-quarters self-defense simulator.
+Package {
+    name: "shivworks"
+    entry: "shivworks.main"
+    caps: [.Scheduler]
+    deps: [
+        Dep { name: "kit", caps: [.Scheduler] }, Dep { name: "phys", caps: [.Scheduler] }, Dep { name: "anim", caps: [.Scheduler] }, Dep { name: "cast", caps: [.Scheduler] }, Dep { name: "par", caps: [.Scheduler] }
+        Dep { name: "seq" }, Dep { name: "agent" }, Dep { name: "app" }, Dep { name: "geo" }, Dep { name: "gfx" }, Dep { name: "gltf" }, Dep { name: "mixer" }, Dep { name: "sky" }, Dep { name: "vfx" }, Dep { name: "ui" }, Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }
+    ]
+    ffi: Ffi { symbols: ["bones_start", "bones_frame"] }
+}

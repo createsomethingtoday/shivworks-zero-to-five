@@ -1,0 +1,34 @@
+namespace show_endless
+
+/// Somebody 7 m away comes after a hero who moves by `walk` metres a second for `long` of 20 seconds: the least distance, the last one, and the metres
+/// that it went in the last ten.
+fn followed(walk: math.Vec3, long: f32) -> (f32, f32, f32) needs { std.tasks.Tasks } {
+    let w = nav.World.new()
+    let _ = w.add(geo.box(math.Vec3.new(90.0, 1.0, 90.0)), math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)))
+    let m = nav.Mesh.bake(w, nav.Bake {})
+    let c = nav.Crowd.new()
+    let who = c.add(m, math.Vec3.new(0.0, 0.0, 7.0), nav.Body { speed: 6.5 })
+    let (hero, least, went) = (math.Vec3.ZERO, 99.0f32, 0.0f32)
+    for t in 1..1201u32 {
+        if t.to_f32() < long * 60.0 { hero = hero.add(walk.scale(1.0 / 60.0)) }
+        let was = c.pos(who)
+        heel(mut c, who, hero, false, t)
+        c.tick(m)
+        let far = math.Vec3.new(c.pos(who).x - hero.x, 0.0, c.pos(who).z - hero.z).length()
+        least = least.min(far)
+        if t > 600 { went += c.pos(who).distance(was) }
+    }
+    (least, math.Vec3.new(c.pos(who).x - hero.x, 0.0, c.pos(who).z - hero.z).length(), went)
+}
+test "whoever follows stops before the hero's eyes and stands still there" {
+    provide { std.tasks.PoolTasks } {
+        let (least, last, went) = followed(math.Vec3.ZERO, 0.0)
+        assert least > 2.0 && last < 3.5 && went < 0.01
+    }
+}
+test "whoever follows makes room for a hero who walks backwards into them" {
+    provide { std.tasks.PoolTasks } {
+        let (least, last, went) = followed(math.Vec3.new(0.0, 0.0, 4.0), 5.0)
+        assert least > 1.0 && last > 2.0 && last < 3.6 && went < 0.01
+    }
+}

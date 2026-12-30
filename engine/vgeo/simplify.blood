@@ -1,0 +1,129 @@
+namespace vgeo
+
+const NONE: u32 = 0xffffffffu32
+const ATTRS: u64 = fewer.ATTRS
+const HUGE: f32 = 1.0e30
+
+fn soup_of(m: geo.Mesh) -> fewer.Soup {
+    let n = m.vertex_count()
+    // Places closer than a millionth of the size are one place. Adding zero turns -0 into 0, so both weld.
+    let b = m.bounds()
+    let size = if n == 0 { math.Vec3.ONE } else { b.max.sub(b.min) }
+    let grain = 1.0e6 / std.f32.max(size.x, std.f32.max(size.y, std.f32.max(size.z, 1.0e-20)))
+    let words: Vec<u32> = [((x * grain).round() + 0.0).to_bits() for x in m.pos]
+    let (wpos, first) = fewer.weld(n, 3, words)
+    let s = fewer.Soup { locked: Vec.filled(first.len(), false), pos: Vec.with_capacity(first.len() * 3) }
+    for i in first { for k in 0..3u64 { s.pos.push(m.pos[i.to_u64() * 3 + k]) } }
+    let all: Vec<f32> = Vec.filled(n * ATTRS, 1.0f32)
+    let keys: Vec<u32> = Vec.filled(n * (ATTRS + 1), 0u32)
+    for i in 0..n {
+        let o = i * ATTRS
+        for k in 0..3u64 { all[o + k] = m.nrm[i * 3 + k] }
+        if m.color.len() > 0 { for k in 0..4u64 { all[o + 3 + k] = m.color[i * 4 + k] } }
+        for k in 0..2u64 { all[o + 7 + k] = if m.uv.len() > 0 { m.uv[i * 2 + k] } else { 0.0 } }
+        keys[i * (ATTRS + 1)] = wpos[i]
+        for k in 0..ATTRS { keys[i * (ATTRS + 1) + 1 + k] = (all[o + k] + 0.0).to_bits() }
+    }
+    let (wedge, from) = fewer.weld(n, ATTRS + 1, keys)
+    for i in from {
+        s.wpos.push(wpos[i.to_u64()])
+        s.src.push(i)
+        for k in 0..ATTRS { s.attr.push(all[i.to_u64() * ATTRS + k]) }
+    }
+    for i in m.idx { s.tri.push(wedge[i.to_u64()]) }
+    s
+}
+fn mesh_of(s: fewer.Soup, m: geo.Mesh) -> geo.Mesh {
+    let n = s.wpos.len()
+    let o = geo.Mesh { name: m.name.clone(), material: m.material, idx: s.tri.clone(), pos: Vec.with_capacity(n * 3), nrm: Vec.with_capacity(n * 3) }
+    for w in 0..n {
+        let (p, a) = (s.wpos[w].to_u64() * 3, w * ATTRS)
+        for k in 0..3u64 { o.pos.push(s.pos[p + k]) }
+        for k in 0..3u64 { o.nrm.push(s.attr[a + k]) }
+        if m.color.len() > 0 { for k in 3..7u64 { o.color.push(s.attr[a + k]) } }
+        if m.uv.len() > 0 { for k in 7..9u64 { o.uv.push(s.attr[a + k]) } }
+        if m.joints.len() > 0 {
+            let j = s.src[w].to_u64() * 4
+            for k in 0..4u64 {
+                o.joints.push(m.joints[j + k])
+                o.weights.push(m.weights[j + k])
+            }
+        }
+    }
+    o
+}
+
+/// One step of a level-of-detail chain. `error` is how far, in metres, the surface may be from the original.
+pub struct Lod { pub mesh: geo.Mesh, pub error: f32 }
+
+/// The mesh with about `target` triangles: normals, colours, uvs and skin weights follow, creases and uv seams stay whole.
+/// Stops early when nothing more can go without tearing the mesh.
+pub fn simplify(m: geo.Mesh, target: u64) -> Lod { simplify_within(m, target, HUGE) }
+/// Like `simplify`, but also never moves the surface further than about `max_error` metres.
+pub fn simplify_within(m: geo.Mesh, target: u64, max_error: f32) -> Lod {
+    let (s, e) = fewer.reduce(soup_of(m), target, max_error, false)
+    Lod { mesh: mesh_of(s, m), error: e }
+}
+/// `count` levels, finest (the mesh itself) first, each with `ratio` (0..1) of the triangles of the one before.
+/// Draw the last level whose `error`, seen from the camera, is under a pixel.
+pub fn lods(m: geo.Mesh, count: u32, ratio: f32) -> Vec<Lod> {
+    let out: Vec<Lod> = [Lod { mesh: m.clone(), error: 0.0 }]
+    while out.len() < count.to_u64() {
+        let last = out.len() - 1
+        let n = out[last].mesh.triangle_count()
+        let l = simplify(out[last].mesh, (n.to_f32() * ratio).to_u64())
+        if l.mesh.triangle_count() == n || l.mesh.triangle_count() == 0 { break }
+        out.push(Lod { error: out[last].error + l.error, mesh: l.mesh.clone() })
+    }
+    out
+}
+
+/// Edges used in only one direction: 0 for a closed surface.
+fn open_edges(m: geo.Mesh) -> u64 {
+    let s = soup_of(m)
+    let e: Vec<u64> = []
+    for i in 0..s.tri.len() {
+        let (a, b) = (s.wpos[s.tri[i].to_u64()].to_u64(), s.wpos[s.tri[i / 3 * 3 + (i + 1) % 3].to_u64()].to_u64())
+        e.push(a * 0x100000000u64 + b)
+    }
+    e.sort()
+    let n: u64 = 0
+    for x in e {
+        let back = x % 0x100000000u64 * 0x100000000u64 + x / 0x100000000u64
+        if (try e.binary_search(back)).is_err() { n += 1 }
+    }
+    n
+}
+test "a simplified sphere stays closed, round and near its size" {
+    let m = geo.sphere(1.0, 96)
+    let l = simplify(m, 600)
+    assert l.mesh.problem() == ""
+    let n = l.mesh.triangle_count()
+    assert n <= 600 && n > 500
+    assert open_edges(l.mesh) == 0
+    for i in 0..l.mesh.vertex_count() { assert (l.mesh.at(i).length() - 1.0).abs() < 0.02 }
+    assert l.error > 0.0 && l.error < 0.05
+}
+test "a box keeps its corners and creases" {
+    let m = geo.box(math.Vec3.new(2.0, 1.0, 3.0))
+    let g = geo.Mesh {}
+    // Split every triangle twice so there is something to remove.
+    for t in 0..m.triangle_count() {
+        let (a, b, c) = (m.idx[t * 3].to_u64(), m.idx[t * 3 + 1].to_u64(), m.idx[t * 3 + 2].to_u64())
+        let n = m.normal_at(a)
+        let mid = m.at(a).add(m.at(b)).add(m.at(c)).scale(1.0 / 3.0)
+        let k = [g.add(m.at(a), n, 0.0, 0.0), g.add(m.at(b), n, 0.0, 0.0), g.add(m.at(c), n, 0.0, 0.0), g.add(mid, n, 0.0, 0.0)]
+        g.tri(k[0], k[1], k[3])
+        g.tri(k[1], k[2], k[3])
+        g.tri(k[2], k[0], k[3])
+    }
+    let l = simplify_within(g, 0, 0.001)
+    assert l.mesh.triangle_count() == 12
+    let b = l.mesh.bounds()
+    assert b.min.distance(math.Vec3.new(-1.0, -0.5, -1.5)) < 0.0001 && b.max.distance(math.Vec3.new(1.0, 0.5, 1.5)) < 0.0001
+}
+test "a chain of levels gets coarser and says by how much" {
+    let c = lods(geo.sphere(2.0, 64), 5, 0.4)
+    assert c.len() == 5
+    for i in 1..c.len() { assert c[i].mesh.triangle_count() < c[i - 1].mesh.triangle_count() && c[i].error > c[i - 1].error }
+}

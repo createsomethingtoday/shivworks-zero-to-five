@@ -1,0 +1,388 @@
+namespace mixer
+
+fn hum(hz: f32, level: f32, seconds: f32) -> Clip {
+    let c = sine_clip(hz, level, (seconds * SR).to_u64())
+    c.fade(0.01, 0.01)
+    c
+}
+test "a sound starts on its exact sample and comes out as it went in" {
+    let m = Mixer.new()
+    let v: Vec<f32> = Vec.filled(300, 0.0f32)
+    for i in 0..300u64 { v[i] = 0.5 * fast_sin(i.to_f32() / 50.0) }
+    let s = m.add(Clip.mono("t", v.clone()))
+    let _ = m.play(s, Play { at: 1000 })
+    let o = m.record("o", 0.05)
+    // The limiter looks 72 samples ahead.
+    for i in 0..300u64 {
+        assert (o.l[1000 + LOOKAHEAD + i] - v[i]).abs() < 1.0e-6
+        assert (o.l[1000 + LOOKAHEAD + i] - o.r[1000 + LOOKAHEAD + i]).abs() < 1.0e-7
+    }
+    assert o.l[1000 + LOOKAHEAD - 1].abs() < 1.0e-9 && o.l[1000 + LOOKAHEAD + 301].abs() < 1.0e-9
+}
+fn busy_mixer() -> Mixer {
+    let m = Mixer.new()
+    let s = m.add_recipe(Sfx.preset("fire", 1) ?? Recipe {})
+    for i in 0..20u64 { let _ = m.play(s, Play { looped: true, pitch: 0.8 + i.to_f32() * 0.03, place: .Some(Place { pos: math.Vec3.new(i.to_f32() - 10.0, 0.0, -3.0) }) }) }
+    m
+}
+test "rendering does not depend on how time is cut" {
+    let a = busy_mixer()
+    let b = busy_mixer()
+    let x: Vec<f32> = Vec.filled(20000, 0.0f32)
+    let y: Vec<f32> = Vec.filled(20000, 0.0f32)
+    a.render(mut x)
+    let i: u64 = 0
+    while i < 20000 {
+        let n = std.num.min(738u64, 20000 - i)
+        b.render(mut y[i..i + n])
+        i += n
+    }
+    for k in 0..20000u64 { assert x[k] == y[k] }
+}
+test "sixty-four loud voices never clip" {
+    let m = Mixer.new()
+    let s = m.add(hum(220.0, 0.9, 1.0))
+    for i in 0..64u64 { let _ = m.play(s, Play { looped: true, pitch: 1.0 + i.to_f32() * 0.001 }) }
+    let q = analyse(m.record("loud", 1.0))
+    assert q.peak_db <= -0.99 && q.peak_db > -3.0 && q.clipped.len() == 0
+}
+test "moving, stopping, stealing and changing pitch make no clicks" {
+    let m = Mixer.new()
+    m.max_voices = 4
+    let s = m.add(hum(180.0, 0.5, 20.0))
+    let v = m.play(s, Play { looped: true, place: .Some(Place { pos: math.Vec3.new(0.0, 0.0, -3.0) }) })
+    let out: Vec<f32> = []
+    let x: Vec<f32> = Vec.filled(1600, 0.0f32)
+    for t in 0..240u64 {
+        let a = t.to_f32() * 0.09
+        m.move_to(v, math.Vec3.new(a.sin() * 4.0, 0.0, -a.cos() * 4.0), math.Vec3.new(a.cos() * 21.0, 0.0, a.sin() * 21.0))
+        if t == 60 { m.set_pitch(v, 1.6) }
+        if t == 90 { m.set_place(v, Place { pos: math.Vec3.new(30.0, 0.0, 0.0) }) }
+        if t == 120 { for _ in 0..5u64 { let _ = m.play(s, Play { gain: 0.3, priority: 80.0, from: 1.0 }) } }
+        if t == 160 { m.stop_all(0.0) }
+        m.render(mut x)
+        for y in x { out.push(y) }
+    }
+    let q = analyse(Clip.from_interleaved("moves", out))
+    assert q.problems() == ""
+    assert m.counts().0 == 0
+}
+test "the quietest voices give way and loops come back" {
+    let m = Mixer.new()
+    m.max_voices = 2
+    let s = m.add(hum(300.0, 0.5, 2.0))
+    let far = m.play(s, Play { looped: true, place: .Some(Place { pos: math.Vec3.new(30.0, 0.0, 0.0) }) })
+    let near = m.play(s, Play { looped: true, place: .Some(Place { pos: math.Vec3.new(2.0, 0.0, 0.0) }) })
+    let _ = m.record("a", 0.05)
+    assert m.counts().1 == 2
+    let extra = m.play(s, Play { looped: true, place: .Some(Place { pos: math.Vec3.new(3.0, 0.0, 0.0) }) })
+    let _ = m.record("b", 0.05)
+    assert m.slots[far.slot.to_u64()].live == 0.0 && m.slots[near.slot.to_u64()].live == 1.0 && m.counts().1 == 2
+    m.stop(extra, 0.01)
+    let _ = m.record("c", 0.1)
+    assert m.playing(far) && m.slots[far.slot.to_u64()].live == 1.0 && !m.playing(extra)
+    // Priority outweighs distance.
+    let loud = m.play(s, Play { looped: true, priority: 100.0, place: .Some(Place { pos: math.Vec3.new(30.0, 0.0, 0.0) }) })
+    let _ = m.record("d", 0.05)
+    assert m.slots[loud.slot.to_u64()].live == 1.0 && m.slots[far.slot.to_u64()].live == 0.0
+}
+test "speech ducks music, solo and mute silence the rest" {
+    let m = Mixer.new()
+    let s = m.add(hum(300.0, 0.2, 4.0))
+    let _ = m.play(s, Play { bus: MUSIC, looped: true })
+    let _ = m.record("a", 0.5)
+    let before = m.meter(MUSIC).rms_db
+    let talk = m.play(s, Play { bus: SPEECH, looped: true })
+    let _ = m.record("b", 1.0)
+    let drop = before - m.meter(MUSIC).rms_db
+    assert drop > 7.0 && drop < 9.0
+    m.stop(talk, 0.0)
+    let _ = m.record("c", 3.0)
+    assert (m.meter(MUSIC).rms_db - before).abs() < 0.5
+    m.solo(SPEECH, true)
+    let _ = m.record("d", 0.5)
+    assert m.meter(MASTER).rms_db < -60.0
+    m.solo(SPEECH, false)
+    m.mute(MASTER, true)
+    let _ = m.record("e", 0.5)
+    assert m.meter(MASTER).rms_db < -60.0
+    assert !m.duck(SPEECH, .Some(Duck { by: MUSIC })) && !m.send(MASTER, MUSIC, 1.0) && m.send(EFFECTS, AMBIENCE, 0.5)
+}
+test "a stream sounds like the clip it was made from" {
+    let c = hum(500.0, 0.4, 0.5)
+    let m = Mixer.new()
+    let s = m.add_stream("t.qoa", qoa_encode(c))
+    assert s is .Ok(_)
+    if s is .Ok(x) {
+        let v = m.play(x, Play {})
+        let o = m.record("o", 0.7)
+        let worst: f32 = 0.0
+        for i in 200..23000u64 { worst = std.f32.max(worst, (o.l[i + LOOKAHEAD] - c.l[i]).abs()) }
+        assert worst < 0.01 && !m.playing(v) && analyse(o).clicks.len() == 0
+    }
+    assert m.add_stream("bad", [1u8, 2, 3]) is .Err(_)
+}
+test "walking into a hall brings its reverb" {
+    let m = Mixer.new()
+    m.zones = [ReverbZone { pos: math.Vec3.new(100.0, 0.0, 0.0), half: math.Vec3.new(20.0, 10.0, 20.0), fade: 5.0, room: Room { size: math.Vec3.new(40.0, 20.0, 40.0), floor: geo.ROCK, soft: 0.0 } }]
+    let s = m.add_recipe(Sfx.preset("click", 1) ?? Recipe {})
+    let tail: [f32; 2] = [0.0; 2]
+    for k in 0..2u64 {
+        m.listener.pos = math.Vec3.new(k.to_f32() * 100.0, 0.0, 0.0)
+        let _ = m.record("walk", 3.0)
+        let _ = m.play_at(s, m.listener.pos.add(math.Vec3.new(0.0, 0.0, -2.0)))
+        let o = m.record("o", 1.2)
+        tail[k] = rms_of(o.l[24000..48000])
+    }
+    assert tail[1] > tail[0] * 8.0 && tail[1] > 0.0001
+}
+test "music plays, follows intensity and has no faults" {
+    let m = Mixer.new()
+    let v = m.play_music(Player.new(compose(SongDesc { mood: .Happy, seed: 2 })))
+    m.intensity(v, 0.1)
+    let start = m.record("quiet", 8.0)
+    start.fade(0.01, 0.01)
+    let quiet = analyse(start)
+    m.intensity(v, 1.0)
+    let _ = m.record("turn", 3.0)
+    let end = m.record("full", 10.0)
+    end.fade(0.01, 0.01)
+    let full = analyse(end)
+    assert quiet.problems() == "" && full.problems() == ""
+    assert full.lufs > quiet.lufs + 4.0 && full.onsets.len() > quiet.onsets.len()
+}
+fn worst(a: [f32], b: [f32]) -> f32 {
+    let off: f32 = 0.0
+    for i in 0..a.len() { off = std.f32.max(off, (a[i] - b[i]).abs()) }
+    off
+}
+/// The next `blocks` blocks as a running game gets them.
+fn run_on(mut m: Mixer, unheard: bool, blocks: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(blocks * BLOCK * 2, 0.0f32)
+    m.patient = true
+    m.unheard = unheard
+    m.mix(mut v)
+    v
+}
+fn song_of(seed: u32) -> Player { Player.new(compose(SongDesc { mood: .Happy, seed })) }
+test "a song waits for its first bar, holds nobody up and misses nothing" {
+    let (a, b) = (Mixer.new(), Mixer.new())
+    let v = a.play_music(song_of(2))
+    assert a.playing(v) && a.players[0].left > 3
+    for x in run_on(mut a, false, 40) { assert x.abs() < 0.000001 }
+    while a.players[0].waits() { assert a.go(4000) }
+    // The rest comes while it plays; a note whose turn it is before that is made at once.
+    assert a.players[0].left > 0
+    let _ = b.play_music(song_of(2))
+    let y: Vec<f32> = Vec.filled(400 * BLOCK * 2, 0.0f32)
+    b.render(mut y)
+    assert worst(run_on(mut a, false, 400), y) < 0.0001 && analyse(Clip.from_interleaved("song", y)).peak_db > -30.0
+    while a.go(4000) {}
+    assert a.players[0].left == 0
+}
+test "a song that began unheard holds nobody up when sound opens, and comes in where it would have been" {
+    let (a, b) = (Mixer.new(), Mixer.new())
+    let _ = a.play_music(song_of(2))
+    let _ = b.play_music(song_of(2))
+    // A browser's sound opens a few pictures after the game has begun.
+    let _ = run_on(mut a, true, 12)
+    let all = a.players[0].left
+    assert all > 3 && a.players[0].live.len() > 0
+    // No instrument is made within the mix, however long it takes.
+    for x in run_on(mut a, false, 100) { assert x.abs() < 0.000001 }
+    assert a.players[0].left == all
+    while a.players[0].stays_out() { assert a.go(4000) }
+    assert a.players[0].left > 0
+    let y: Vec<f32> = Vec.filled(112 * BLOCK * 2, 0.0f32)
+    b.render(mut y)
+    // It is as far as one that was heard from the beginning, and as loud once it has come in.
+    let (p, q) = (run_on(mut a, false, 200), Vec.filled(200 * BLOCK * 2, 0.0f32))
+    b.render(mut q)
+    let (u, v) = (a.players[0].at, b.players[0].at)
+    let (g, h) = (rms_of(p[100 * BLOCK * 2..200 * BLOCK * 2]), rms_of(q[100 * BLOCK * 2..200 * BLOCK * 2]))
+    assert u == v && rms_of(p[0..BLOCK]) < 0.01 && h > 0.01 && g > h * 0.7 && g < h * 1.4
+}
+test "a sound is made when it is played, and comes late rather than never" {
+    let r = Sfx.preset("fire", 1) ?? Recipe {}
+    let (a, b) = (Mixer.new(), Mixer.new())
+    let other = a.add_recipe(Sfx.describe("wooden knock"))
+    let (s, t) = (a.add_recipe(r), b.add_recipe(r))
+    assert a.todo.len() == 2 && a.credits().contains("fire: recipe")
+    let v = a.play(s, Play {})
+    // Until it is there it holds nobody up and stays silent; then it begins at its beginning.
+    for x in run_on(mut a, false, 30) { assert x.abs() < 0.000001 }
+    assert a.playing(v)
+    while a.unmade(s.id.to_u64()) { assert a.go(3000) && a.unmade(other.id.to_u64()) }
+    let _ = b.play(t, Play {})
+    let y: Vec<f32> = Vec.filled(200 * BLOCK * 2, 0.0f32)
+    b.render(mut y)
+    assert !b.unmade(t.id.to_u64()) && worst(run_on(mut a, false, 200), y) < 0.0001
+    assert rms_of(y) > 0.01
+}
+test "what began before anybody could hear is where it would have been" {
+    let c = hum(300.0, 0.3, 3.0)
+    for song in [false, true] {
+        let (a, b) = (Mixer.new(), Mixer.new())
+        for m in 0..2u64 {
+            let q = if m == 0 { std.mem.replace(mut a, Mixer.new()) } else { std.mem.replace(mut b, Mixer.new()) }
+            let s = q.add(c.clone())
+            let _ = q.play(s, Play { looped: true, pitch: 1.3, gain: 0.5 })
+            if q.add_stream("t.qoa", qoa_encode(c)) is .Ok(t) { let _ = q.play(t, Play { looped: true, pan: -1.0 }) }
+            let short = q.play(s, Play { bus: SPEECH, gain: 0.0 })
+            assert q.playing(short)
+            if song { let _ = q.play_music(song_of(3)) }
+            if m == 0 { a = move q } else { b = move q }
+        }
+        while a.go(9000) {}
+        let bars: u64 = 3000
+        // Of six blocks between two pictures four only pass.
+        for _ in 0..bars / 6 {
+            let _ = run_on(mut a, true, 6)
+            assert !a.hush && a.stands_for == 6
+        }
+        let y: Vec<f32> = Vec.filled(bars * BLOCK * 2, 0.0f32)
+        b.render(mut y)
+        // What ended has ended, and the song has gone on, note for note.
+        assert a.now == b.now && a.counts().0 == b.counts().0 && a.counts().0 == (if song { 3 } else { 2 })
+        if song { assert a.players[0].at == b.players[0].at && a.players[0].cursor == b.players[0].cursor && a.players[0].live.len() == b.players[0].live.len() }
+        // A short fade, and the halls have yet to fill.
+        let _ = run_on(mut a, false, if song { 1600 } else { 10 })
+        let z: Vec<f32> = Vec.filled((if song { 1600u64 } else { 10 }) * BLOCK * 2, 0.0f32)
+        b.render(mut z)
+        let (p, q) = (run_on(mut a, false, 200), Vec.filled(200 * BLOCK * 2, 0.0f32))
+        b.render(mut q)
+        // The hall of a song sways a little, and is at another point of that.
+        assert rms_of(q) > 0.03 && worst(p, q) < (if song { 0.06 } else { 0.001 })
+    }
+}
+test "the meters tell how loud it is also while nobody can hear" {
+    let (a, b) = (Mixer.new(), Mixer.new())
+    for m in 0..2u64 {
+        let q = if m == 0 { std.mem.replace(mut a, Mixer.new()) } else { std.mem.replace(mut b, Mixer.new()) }
+        let v = q.play(q.add(hum(300.0, 0.3, 3.0)), Play { looped: true })
+        let w = q.play(q.add(hum(900.0, 0.2, 3.0)), Play { looped: true, bus: SPEECH, place: .Some(Place { pos: math.Vec3 { x: 2.0, y: 0.0, z: -2.0 } }) })
+        for _ in 0..80u64 { let _ = run_on(mut q, m == 0, 6) }
+        assert q.stands_for == (if m == 0 { 6 } else { 1 }) && q.level(v) > 0.1 && q.level(w) > 0.05
+        if m == 0 { a = move q } else { b = move q }
+    }
+    for i in 0..2u64 { assert (a.slots[i].vu - b.slots[i].vu).abs() < 0.01 }
+    for x in [MASTER, EFFECTS, SPEECH] {
+        let (p, q) = (a.meter(x), b.meter(x))
+        assert (p.rms_db - q.rms_db).abs() < 1.5 && (p.peak_db - q.peak_db).abs() < 1.5 && (p.left - q.left).abs() < 0.02
+    }
+    // The spectrum is a little coarser, but has its peak at the same pitch.
+    let top = 0u64
+    let (p, q) = (a.spectrum(24), b.spectrum(24))
+    for i in 0..24u64 { if q[i] > q[top] { top = i } }
+    for x in p { assert x <= p[top] + 0.5 }
+    assert (p[top] - q[top]).abs() < 3.0
+}
+test "making sounds takes less of a frame after one that was late" {
+    let p = Pace {}
+    assert p.frame(1000.0, false) == 0.0
+    let t: f64 = 1000.0
+    for _ in 0..40u64 {
+        t += 8.0
+        let _ = p.frame(t, false)
+    }
+    let calm = p.frame(t + 8.0, false)
+    assert calm > 1.9 && calm < 2.1 && p.frame(t + 16.0, true) > 3.9
+    assert p.frame(t + 60.0, false) < calm * 0.6
+}
+test "level and spectrum show what is playing" {
+    let m = Mixer.new()
+    let v: Vec<f32> = [0.4 * (TAU * 1000.0 * i.to_f32() / SR).sin() for i in 0..48000u64]
+    let q = m.play(m.add(Clip.mono("tone", move v)), Play { looped: true })
+    let _ = m.record("x", 0.3)
+    // An rms of 0.4 over the square root of two.
+    assert (m.level(q) - 0.283).abs() < 0.02
+    let s = m.spectrum(24)
+    let top: u64 = 0
+    for k in 0..24u64 { if s[k] > s[top] { top = k } }
+    // 1 kHz is 4.64 octaves above 40 Hz, of 8.64.
+    assert top == 12 && s[top] > s[2] + 40.0 && s[top] > s[22] + 40.0
+    let e = m.meter(MASTER)
+    assert (e.left - e.right).abs() < 0.001 && e.left > 0.1
+}
+
+test "without a sound device a second lasts a second" {
+    let m = Mixer.new()
+    let n: u64 = 0
+    for _i in 0..60 { n += m.due(true, 0, 1.0 / 60.0) }
+    assert n == 48000 && m.due(false, 0, 1.0 / 60.0) == 2880 && m.due(false, 5000, 1.0 / 60.0) == 0
+}
+test "a long echo and a great many bits stay sound" {
+    for t in ["sound o echo 3 drive 2 bits 8\nsaw decay 0.1", "sound z reverb 0.4 echo 0.1 bits 900\nsaw decay 0.11"] {
+        let .Ok(q) = Recipe.parse(t) else { return assert false }
+        let c = q.render()
+        assert c.l.len() > 0
+        for x in c.l { assert x.is_finite() }
+    }
+}
+
+test "cancelled streams release their decoder" {
+    let m = Mixer.new()
+    let s = m.add_stream("t.qoa", qoa_encode(hum(500.0, 0.4, 0.5)))
+    assert s is .Ok(_)
+    if s is .Ok(x) {
+        for _i in 0..64 {
+            let v = m.play(x, Play { delay: 1.0 })
+            m.stop(v, 0.0)
+        }
+        assert m.streams.len() == 1 && !m.streams[0].used
+        let v = m.play(x, Play { looped: true })
+        m.pause(v, true)
+        let _ = m.record("paused", 0.02)
+        m.stop(v, 0.0)
+        let _ = m.record("stopped", 0.02)
+        assert m.counts().0 == 0 && !m.streams[0].used
+    }
+}
+test "tied voices leave room for a higher priority voice" {
+    let m = Mixer.new()
+    m.max_voices = 2
+    let s = m.add(hum(300.0, 0.5, 2.0))
+    let first = m.play(s, Play { looped: true })
+    let second = m.play(s, Play { looped: true })
+    let v = m.play(s, Play { looped: true, priority: 100.0 })
+    let _ = m.record("mix", 0.05)
+    assert m.slots[v.slot.to_u64()].live == 1.0
+    assert m.slots[first.slot.to_u64()].live == 1.0 && m.slots[second.slot.to_u64()].live == 0.0
+    m.max_voices = 0
+    let _ = m.record("mute", 0.05)
+    assert m.counts().1 == 0
+}
+test "a refused or replaced stream leaves no decoder behind" {
+    let m = Mixer.new()
+    let plain = m.add(hum(100.0, 0.4, 0.1))
+    let s = m.add_stream("t.qoa", qoa_encode(hum(500.0, 0.4, 0.5)))
+    assert s is .Ok(_)
+    if s is .Ok(x) {
+        let v = m.play(x, Play { looped: true, priority: 0.0 })
+        for _i in 1..SLOTS { let _ = m.play(plain, Play { looped: true }) }
+        let refused = m.play(x, Play {})
+        assert !m.playing(refused)
+        assert m.streams.len() == 1
+        let _ = m.record("crowd", 0.02)
+        let next = m.play(plain, Play {})
+        assert next.slot == v.slot && !m.playing(v) && !m.streams[0].used
+    }
+}
+test "a room that has rung out rests, and rings again at the next sound" {
+    let m = Mixer.new()
+    let knock = m.add_recipe(Sfx.describe("wooden knock"))
+    m.zones = [ReverbZone { pos: math.Vec3.ZERO, half: math.Vec3.splat(30.0), fade: 1.0, room: Room { size: math.Vec3.new(20.0, 8.0, 20.0), walls: geo.ROCK, floor: geo.ROCK, soft: 0.0 } }]
+    let _ = m.record("", 1.0)
+    assert m.nodes[ROOM_A].stale
+    let tails: Vec<f32> = []
+    for _ in 0..2u32 {
+        let _ = m.play_at(knock, math.Vec3.new(0.0, 0.0, -2.0))
+        let c = m.record("", 1.5)
+        assert !m.nodes[ROOM_A].stale
+        tails.push(rms_of(c.l[57600..72000]))
+        // Long after the last echo there is nothing at all.
+        let rest = m.record("", 25.0)
+        assert m.nodes[ROOM_A].stale && silent(rest.l[1100000..1200000])
+    }
+    assert tails[0] > 1.0e-5 && (tails[1] / tails[0] - 1.0).abs() < 0.1
+}

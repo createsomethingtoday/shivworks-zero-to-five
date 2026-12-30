@@ -1,0 +1,543 @@
+namespace model
+
+// The third edition of the materials, which is the default: things that somebody has used. The textures have colours of their own, not only light and
+// dark, and are laid by what a part is: wood in boards that run along it and end with it, metal and clay round what is round, each part from another place.
+// What no texture can know comes into the colours of the corners: dirt where the sky is not seen, bare edges, wet feet.
+
+/// The colour that multiplies the material's own, height in texture widths, extra roughness, and how much of the metal is left.
+@derive(Copy) struct Dab { c: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }, h: f32 = 0.0, r: f32 = 0.0, m: f32 = 1.0 }
+
+fn Pattern.aged(p: Pattern) -> bool { p is .Timber || p is .Forged || p is .Rusted || p is .Coated || p is .Tarnished || p is .Clay || p is .Cloth || p is .Straw || p is .Bark || p is .Bricks || p is .Mottled || p is .Hide || p is .Daub || p is .Poured || p is .Weathered }
+/// What an aged pattern was in the first two editions: for new things, and below a print, which lies flat.
+fn Pattern.younger(p: Pattern) -> Pattern {
+    match p {
+        .Timber => .Wood
+        .Forged => .Speckle
+        .Rusted => .Speckle
+        .Coated => .Speckle
+        .Tarnished => .Hairline
+        .Clay => .Speckle
+        .Cloth => .Weave
+        .Straw => .Wood
+        .Bark => .Wood
+        .Bricks => .Brick
+        .Mottled => .Plain
+        .Hide => .Leather
+        .Daub => .Render
+        .Poured => .Cast
+        .Weathered => .Hewn
+        _ => p
+    }
+}
+/// Texels along a row where a bake asks for `n` in a column: boards are finer across than along.
+fn Pattern.wide(p: Pattern, n: u32) -> u32 { if p is .Timber { std.num.max(n / 2, 1) } else { n } }
+/// Whether bumps and roughness are kept at half the size: what is worn is soft, and they are most of the bytes of a file.
+fn Pattern.halved(p: Pattern) -> bool { p.aged() }
+
+fn tint(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3 { x, y, z } }
+fn Pattern.dab(p: Pattern, mut w: Row, u: f32, v: f32) -> Dab {
+    match p {
+        .Timber => timber(mut w, u, v)
+        .Forged => forged(mut w, u, v)
+        .Rusted => rusted(mut w, u, v)
+        .Coated => coated(mut w, u, v)
+        .Tarnished => tarnished(mut w, u, v)
+        .Clay => fired_clay(mut w, u, v)
+        .Cloth => woven_cloth(mut w, u, v)
+        .Straw => straw(mut w, u, v)
+        .Bark => bark(mut w, u, v)
+        .Bricks => bricks(mut w, u, v)
+        .Mottled => mottled(mut w, u, v)
+        .Hide => hide(mut w, u, v)
+        _ => {
+            let (tone, h, r) = p.at(u, v)
+            Dab { c: math.Vec3.splat(unit(tone)), h, r }
+        }
+    }
+}
+
+// Wood. The sheet is a pile of eight strips, each a board cut from its own log, with the grain along u; the last strip holds end grain and a worn edge.
+const STRIPS: f32 = 8.0
+/// Strips that are boards.
+const PLAIN_STRIPS: u32 = 7
+/// How far a spot is from the middle of a knot, in widths of a board; `at` in the strip.
+fn knot_at(u: f32, t: f32, at: f32, across: f32) -> f32 {
+    let d = u - at
+    d = (d - d.round()) * STRIPS
+    (d * d * 0.55 + (t - across) * (t - across)).sqrt()
+}
+fn timber(mut w: Row, u: f32, v: f32) -> Dab {
+    let row = (v * STRIPS).floor()
+    let (k, t) = (wrap(row.to_i32(), 8), v * STRIPS - row)
+    let fibre = w.noise(u, v, 10, 200, 31) - 0.5
+    if k == 7 {
+        if t < 0.5 {
+            // Rings as the saw left them, with cracks from the heart.
+            let x = (u * 4.0 - (u * 4.0).floor()) * 2.0 - 1.0
+            let (y, wave) = (t + 0.45, w.noise(u, v, 24, 40, 47) - 0.5)
+            let q = (x * x * 0.35 + y * y).sqrt() * 15.0 + wave * 0.7
+            let ring = step(0.2, 0.9, q - q.floor())
+            let split = 1.0 - step(0.0, 0.03, (x + wave * 0.12 - 0.2 - y * 0.25).abs())
+            let c = tint(0.52, 0.47, 0.42).scale(1.0 - ring * 0.32 + fibre * 0.22)
+            return Dab { c: c.scale(1.0 - split * 0.6), h: -split * 0.002 - ring * 0.0004, r: 0.12 }
+        }
+        // Along an edge: rubbed pale, with dents that dirt has filled.
+        let rub = w.noise(u, v, 16, 24, 51) * 0.6 + w.noise(u, v, 48, 48, 52) * 0.4
+        let pale = step(0.38, 0.62, rub)
+        let c = tint(0.62, 0.56, 0.5).mix(tint(1.0, 0.98, 0.93), pale)
+        return Dab { c: c.scale(0.96 + fibre * 0.12), h: pale * 0.0012 + fibre * 0.0005, r: 0.06 - pale * 0.08 }
+    }
+    // A board is a plane through a log that is not quite straight: near the heart its rings run out in long tongues, at the side they are lines.
+    let heart = hash3(k, 1, 0, 401) * 0.62
+    let bend = w.noise(u, (row + 0.5) / STRIPS, 2, 8, 402) - 0.5
+    let depth = 0.12 + (w.noise(u, (row + 0.5) / STRIPS, 3, 8, 403)) * 0.34
+    let x = t - 0.5 - heart + bend * 0.22
+    let q = (x * x + depth * depth).sqrt() * (9.0 + hash3(k, 2, 0, 404) * 2.0) + (w.noise(u, v, 6, 40, 405) - 0.5) * 0.5
+    let (knot, core) = (0.0f32, 0.0f32)
+    if k == 1 || k == 4 || k == 6 {
+        let (at, across) = (0.5 + hash3(k, 5, 0, 406) * 0.4, 0.5 + hash3(k, 6, 0, 407) * 0.22)
+        let d = knot_at(u, t, at, across)
+        let near = 1.0 - step(0.0, 0.42, d)
+        q += near * near * 2.6
+        knot = 1.0 - step(0.055, 0.1, d)
+        core = 1.0 - step(0.0, 0.05, d)
+        if knot > 0.0 { q = q.mix(d * 34.0, knot) }
+    }
+    let f = q - q.floor()
+    let late = step(0.25, 0.86, f) * (1.0 - step(0.9, 1.0, f)) * (0.72 + bend * 0.5)
+    let pores = step(0.16, 0.42, fibre) * 0.6
+    let cloud = w.noise(u, v, 4, 16, 408) * 0.65 + w.noise(u, v, 11, 32, 409) * 0.35 - 0.5
+    // Cracks along the grain, a few to a pile.
+    let split: f32 = 0.0
+    if k == 0 || k == 2 || k == 5 || k == 6 {
+        let (at, across) = (0.5 + hash3(k, 7, 0, 410) * 0.5, 0.5 + hash3(k, 8, 0, 411) * 0.3)
+        let d = u - at
+        let along = (d - d.round()).abs()
+        split = (1.0 - step(0.008, 0.022, (t - across - bend * 0.2 - (w.noise(u, v, 20, 8, 412) - 0.5) * 0.05).abs())) * (1.0 - step(0.05, 0.14, along))
+    }
+    let rim = fmin(t, 1.0 - t)
+    let dirt = (1.0 - step(0.0, 0.13, rim + (w.noise(u, v, 24, 16, 413) - 0.5) * 0.09)) * 0.55
+    let gap = 1.0 - step(0.010, 0.028, rim)
+    let own = hash3(k, 9, 0, 414)
+    let c = tint(0.86 + own * 0.09, 0.85 + own * 0.08, 0.84 + own * 0.05)
+    c = c.mul(math.Vec3.ONE.mix(tint(0.66, 0.55, 0.46), late))
+    c = c.mul(math.Vec3.ONE.mix(tint(0.62, 0.55, 0.5), pores))
+    // Grey where the weather has been, brown where hands and spills have.
+    c = c.mul(if cloud > 0.0 { math.Vec3.ONE.mix(tint(0.84, 0.92, 1.12), fmin(cloud * 1.9, 0.75)) } else { math.Vec3.ONE.mix(tint(0.62, 0.55, 0.48), fmin(cloud * -1.9, 0.8)) })
+    c = c.mix(tint(0.27, 0.17, 0.11), knot * 0.75).mix(tint(0.12, 0.08, 0.06), core * 0.6)
+    c = c.mul(math.Vec3.ONE.mix(tint(0.5, 0.44, 0.4), dirt)).scale((1.0 + fibre * 0.2) * (1.0 - split * 0.72) * (1.0 - gap * 0.82))
+    Dab { c, h: fibre * 0.0007 - late * 0.0005 - split * 0.0022 - gap * 0.005 + knot * 0.0006, r: late * 0.05 + dirt * 0.12 + cloud * 0.1 }
+}
+
+/// Beaten iron: shallow marks of the hammer, mill scale, and rust that has begun.
+fn forged(mut w: Row, u: f32, v: f32) -> Dab {
+    let a = tile_cells(u + (w.noise(u, v, 5, 5, 71) - 0.5) * 0.05, v + (w.noise(u, v, 5, 5, 72) - 0.5) * 0.05, 8, 73)
+    let dent = step(0.0, 0.75, a.0)
+    let (cloud, fine) = (w.fractal(u, v, 4, 4, 74), w.noise(u, v, 70, 70, 75) - 0.5)
+    let rust = step(0.545, 0.66, cloud + fine * 0.06)
+    let c = math.Vec3.splat(0.5 + dent * 0.13 + fine * 0.10 - (w.noise(u, v, 9, 9, 76) - 0.5) * 0.16)
+    Dab { c: c.mix(tint(0.86, 0.42, 0.24).scale(0.75 + fine * 0.5), rust * 0.8), h: dent * 0.0032 + fine * 0.0002 + rust * 0.0006, r: rust * 0.32 + (0.5 - dent) * 0.1 + fine * 0.08, m: 1.0 - rust }
+}
+/// Rust through and through: dark and old for the most part, brighter where it is fresh, in crusts.
+fn rusted(mut w: Row, u: f32, v: f32) -> Dab {
+    let (wide, near) = (w.fractal(u, v, 3, 3, 81), w.fractal(u, v, 11, 11, 82))
+    let fine = w.noise(u, v, 80, 80, 83) - 0.5
+    let old = step(0.36, 0.56, wide * 0.62 + near * 0.38)
+    let fresh = step(0.55, 0.74, near * 0.75 + wide * 0.2 + fine * 0.22 + 0.02)
+    let bare = step(0.60, 0.68, w.fractal(u, v, 5, 5, 84) + fine * 0.05)
+    let c = tint(0.24, 0.24, 0.27).mix(tint(0.52, 0.42, 0.38), old).mix(tint(0.86, 0.66, 0.46), fresh * 0.42).mix(tint(0.30, 0.42, 0.56), bare * 0.55)
+    Dab { c: c.scale(1.0 + fine * 0.34), h: (near - 0.5) * 0.007 + fine * 0.0006 - bare * 0.002, r: 0.04 - bare * 0.22 }
+}
+/// Paint that has been touched for years: hardly any relief, dull and shiny places, scuffs and a few chips.
+fn coated(mut w: Row, u: f32, v: f32) -> Dab {
+    let (cloud, fine) = (w.fractal(u, v, 3, 3, 91) - 0.5, w.noise(u, v, 60, 60, 92) - 0.5)
+    let a = tile_cells(u, v, 13, 93)
+    let torn = w.noise(u, v, 40, 40, 94) - 0.5
+    // Only every fourth or so has a chip, and none is round.
+    let some = step(0.66, 0.72, w.noise(u, v, 6, 6, 95))
+    let chip = (1.0 - step(0.10, 0.14, a.0 + torn * 0.34)) * some
+    let scuff = step(0.62, 0.78, w.noise(u, v, 5, 70, 96) * 0.6 + w.noise(u, v, 4, 5, 97) * 0.5)
+    let c = math.Vec3.ONE.scale(0.90 + cloud * 0.22 + fine * 0.02).mul(math.Vec3.ONE.mix(tint(0.88, 0.84, 0.78), step(0.05, 0.3, -cloud)))
+    c = c.scale(1.0 + scuff * 0.07).mix(tint(0.34, 0.29, 0.25), chip * 0.85)
+    Dab { c, h: -chip * 0.0012 + cloud * 0.0006, r: cloud * -0.22 + scuff * 0.14 + chip * 0.35 }
+}
+/// Bright metals after years: fine lines, dull clouds, finger marks, a scratch here and there.
+fn tarnished(mut w: Row, u: f32, v: f32) -> Dab {
+    let f = w.noise(u, v, 3, 128, 3) * 0.6 + w.noise(u, v, 7, 101, 4) * 0.4 - 0.5
+    let (cloud, near) = (w.fractal(u, v, 3, 3, 5) - 0.5, w.fractal(u, v, 9, 9, 6) - 0.5)
+    let dull = step(-0.02, 0.2, cloud + near * 0.5)
+    let line = (w.noise(u, v, 3, 6, 7) - 0.5).abs()
+    let scratch = (1.0 - step(0.0, 0.008, line)) * step(0.5, 0.7, w.noise(u, v, 9, 5, 8))
+    let c = math.Vec3.ONE.scale(0.95 + f * 0.05).mix(tint(0.58, 0.50, 0.42), dull * 0.62).scale(1.0 + scratch * 0.05)
+    Dab { c, h: near * 0.0005, r: f * 0.08 + dull * 0.2 + near * 0.16 - scratch * 0.08 }
+}
+/// Fired clay: the potter's fingers round it, smoke from the kiln, and lime that water left.
+fn fired_clay(mut w: Row, u: f32, v: f32) -> Dab {
+    let turn = w.noise(u, v, 34, 2, 101) * 0.6 + w.noise(u, v, 90, 3, 102) * 0.4 - 0.5
+    let (cloud, fine) = (w.fractal(u, v, 3, 3, 103) - 0.5, w.noise(u, v, 75, 75, 104) - 0.5)
+    let lime = step(0.06, 0.24, w.fractal(u, v, 4, 4, 105) - 0.5 + fine * 0.08)
+    let c = tint(0.76, 0.74, 0.72).scale(1.0 + turn * 0.12 + fine * 0.10).mul(math.Vec3.ONE.mix(tint(0.62, 0.56, 0.52), step(0.02, 0.24, cloud)))
+    Dab { c: c.mix(tint(0.92, 1.0, 1.0), lime * 0.42), h: turn * 0.0009 + fine * 0.0001, r: lime * 0.06 - cloud * 0.1 }
+}
+/// Cloth that was washed and sat on: threads of uneven thickness, faded places, soft creases.
+fn woven_cloth(mut w: Row, u: f32, v: f32) -> Dab {
+    let (x, y) = (u * 64.0, v * 64.0)
+    let over = (x.floor().to_i32() + y.floor().to_i32()) % 2 == 0
+    let thread = if over { 0.5f32 } else { -0.5f32 }
+    let slub = w.noise(u, v, 7, 128, 111) + w.noise(u, v, 128, 7, 112) - 1.0
+    let (fade, near) = (w.fractal(u, v, 2, 2, 113) - 0.5, w.fractal(u, v, 6, 6, 114) - 0.5)
+    let bent = tile_noise(u + (near * 0.08), v, 3, 3, 115) - 0.5
+    let fold = 1.0 - step(0.0, 0.2, bent.abs())
+    let c = tint(0.86, 0.86, 0.86).scale(1.0 + thread * 0.07 + slub * 0.16 - fold * 0.05).mix(tint(1.0, 1.0, 0.97), step(0.0, 0.22, fade) * 0.4).mul(math.Vec3.ONE.mix(tint(0.82, 0.78, 0.71), step(0.04, 0.3, -fade)))
+    Dab { c, h: fold * 0.0025 + near * 0.004 + thread * 0.0003 + slub * 0.0004, r: 0.0 }
+}
+/// Reed or straw, laid in courses, weathered to grey; u runs along the stalks.
+fn straw(mut w: Row, u: f32, v: f32) -> Dab {
+    let ragged = w.noise(u, v, 2, 96, 121) * 0.34 + w.noise(u, v, 2, 22, 122) * 0.22 + w.noise(u, v, 2, 5, 126) * 0.3
+    let q = u * 2.0 + ragged
+    let course = q - q.floor()
+    let stalk = w.noise(u, v, 6, 120, 123) * 0.6 + w.noise(u, v, 10, 53, 124) * 0.4 - 0.5
+    let cloud = w.fractal(u, v, 3, 3, 125) - 0.5
+    let shade = step(0.0, 0.3, course)
+    let c = tint(0.74, 0.73, 0.71).scale(1.0 + stalk * 1.15 + course * 0.08).mix(tint(0.52, 0.56, 0.62), step(-0.08, 0.22, cloud) * 0.7).mul(math.Vec3.ONE.mix(tint(0.80, 0.76, 0.70), step(0.0, 0.25, -cloud)))
+    Dab { c: c.scale(0.64 + 0.36 * shade), h: stalk * 0.009 + (1.0 - course) * 0.003, r: 0.0 }
+}
+/// Bark: deep furrows along the trunk, plates between them, lichen.
+fn bark(mut w: Row, u: f32, v: f32) -> Dab {
+    let sway = (w.noise(u, v, 4, 4, 131) - 0.5) * 0.12
+    let a = (tile_noise(u, v + sway, 3, 14, 132) - 0.5).abs() * 2.0
+    let b = (tile_noise(u + 0.37, v + sway, 7, 26, 133) - 0.5).abs() * 2.0
+    let (plate, fine) = (step(0.03, 0.42, fmin(a, b * 1.3)), w.noise(u, v, 24, 90, 134) - 0.5)
+    let lichen = step(0.56, 0.68, w.fractal(u, v, 4, 4, 135)) * plate
+    let c = tint(0.34, 0.31, 0.30).mix(tint(0.82, 0.80, 0.78), plate).scale(1.0 + fine * 0.35).mix(tint(0.80, 1.0, 0.86), lichen * 0.4)
+    Dab { c, h: plate * 0.022 + fine * 0.002, r: 0.0 }
+}
+/// Bricks of many fires in pale mortar; four in a row, twelve rows.
+fn bricks(mut w: Row, u: f32, v: f32) -> Dab {
+    let r = (v * 12.0).floor()
+    let x = u * 4.0 + if r.to_i32() % 2 == 0 { 0.0 } else { 0.5 }
+    let (fx, fy) = (x - x.floor(), v * 12.0 - r)
+    let (i, j) = (wrap(x.floor().to_i32(), 4), wrap(r.to_i32(), 12))
+    let (rough, near) = (w.noise(u, v, 48, 48, 2) - 0.5, w.fractal(u, v, 14, 14, 9) - 0.5)
+    let lean = hash3(i, j, 2, 141) * 0.05
+    let rim = fmin(fmin(fx, 1.0 - fx) * 3.0, fmin(fy + lean * (fx - 0.5), 1.0 - fy))
+    let face = step(0.05, 0.15, rim + rough * 0.12)
+    let (fire, tone) = (hash3(i, j, 4, 8) * 0.5 + 0.5, hash3(i, j, 5, 142))
+    let c = tint(0.25, 0.115, 0.085).mix(tint(0.52, 0.215, 0.12), fire).scale(1.0 + tone * 0.22 + near * 0.7)
+    let bloom = step(0.08, 0.26, w.fractal(u, v, 5, 5, 143) - 0.5)
+    c = c.mix(tint(0.60, 0.50, 0.42), bloom * 0.28)
+    let joint = tint(0.50, 0.44, 0.37).scale(0.9 + near * 0.7 + rough * 0.3)
+    Dab { c: joint.mix(c, face), h: face * (0.008 + tone * 0.0015) + near * 0.004 + rough * 0.001, r: 0.0 }
+}
+/// Wax, bone, bread, paper: no relief to speak of, only places that differ a little.
+fn mottled(mut w: Row, u: f32, v: f32) -> Dab {
+    let (cloud, near, fine) = (w.fractal(u, v, 3, 3, 151) - 0.5, w.fractal(u, v, 12, 12, 152) - 0.5, w.noise(u, v, 64, 64, 153) - 0.5)
+    let c = math.Vec3.ONE.scale(0.9 + near * 0.12 + fine * 0.04).mul(math.Vec3.ONE.mix(tint(0.80, 0.70, 0.58), step(-0.06, 0.26, cloud) * 0.7))
+    Dab { c, h: near * 0.0022 + fine * 0.0002, r: cloud * 0.16 + fine * 0.05 }
+}
+/// Leather: fine grain, creases, dark where it is greasy and pale where it is rubbed.
+fn hide(mut w: Row, u: f32, v: f32) -> Dab {
+    let c = tile_cells(u, v, 34, 3)
+    let e = step(0.0, 0.3, c.1 - c.0)
+    let (cloud, near) = (w.fractal(u, v, 3, 3, 161) - 0.5, w.fractal(u, v, 9, 9, 162) - 0.5)
+    let crease = 1.0 - step(0.0, 0.05, (tile_noise(u + near * 0.1, v, 4, 6, 163) - 0.5).abs())
+    let k = tint(0.74, 0.72, 0.70).scale(0.88 + e * 0.12 + near * 0.3 - crease * 0.25).mix(tint(1.0, 0.96, 0.88), step(0.05, 0.28, cloud) * 0.5).mul(math.Vec3.ONE.mix(tint(0.62, 0.56, 0.52), step(0.05, 0.28, -cloud)))
+    Dab { c: k, h: e * 0.0018 - crease * 0.003 + near * 0.003, r: (1.0 - e) * 0.1 + cloud * 0.2 + crease * 0.1 }
+}
+/// Where rain and where moss has been, about 0, and the lumps of the wall itself, along a row of patch `k`.
+struct Stains { rain: Clouds, moss: Clouds, lumps: Clouds }
+fn Pattern.stains_of(p: Pattern, y: f32, k: u32) -> Stains {
+    let (px, py, seed) = p.younger().lumpy()
+    Stains { rain: Clouds.of(y, k, 2, 2, 171), moss: Clouds.of(y, k, 3, 4, 172), lumps: Clouds.of(y, k, px, py, seed) }
+}
+fn Stains.at(s: Stains, x: f32) -> math.Vec3 { v3(s.rain.at(x), s.moss.at(x), s.lumps.at(x)) }
+/// Pixels from one place where stains are worked out to the next, along and down: between them they run evenly, and these clouds are most of the work of a wall.
+const STAIN_STEP: u64 = 4
+/// The stains at every fourth pixel along the line `y` of the patches in the upper half (`down` 0) or the lower: `many` for each of the two side by side.
+fn Pattern.stain_line(p: Pattern, y: f32, down: u32, half: u64, many: u64) -> Vec<math.Vec3> {
+    let line: Vec<math.Vec3> = Vec.with_capacity(many * 2)
+    for side in 0..2u32 {
+        let stains = p.stains_of(fmin(y, 1.0), side + down * 2)
+        for i in 0..many { line.push(stains.at(fmin((i * STAIN_STEP).to_f32() / half.to_f32(), 1.0))) }
+    }
+    line
+}
+/// Rows of a wall with stains, from row `from` of `n`. Each half of a row is a patch of its own.
+fn Pattern.stained_rows(p: Pattern, from: u64, n: u32, wide: u64, mut out: [Dab]) {
+    let half = wide / 2
+    let (many, tall) = ((half + STAIN_STEP - 1) / STAIN_STEP + 1, n.to_f32() * 0.5 / STAIN_STEP.to_f32())
+    let (above, under, had): (Vec<math.Vec3>, Vec<math.Vec3>, (u32, u32)) = ([], [], (NONE, NONE))
+    for e in 0..out.len() / wide {
+        let v = ((from + e).to_f32() + 0.5) / n.to_f32()
+        let j = (v * 2.0).floor()
+        let y = v * 2.0 - j
+        let (down, step_at) = (j.to_u32(), (y * tall).floor())
+        if had != (down, step_at.to_u32()) {
+            had = (down, step_at.to_u32())
+            above = p.stain_line(step_at / tall, down, half, many)
+            under = p.stain_line((step_at + 1.0) / tall, down, half, many)
+        }
+        let grains = Grains.of(y)
+        for side in 0..2u64 { for x in 0..half {
+            let (c, t) = (side * many + x / STAIN_STEP, ((x % STAIN_STEP).to_f32() + 0.5) / STAIN_STEP.to_f32())
+            let stains = above[c].mix(above[c + 1], t).mix(under[c].mix(under[c + 1], t), y * tall - step_at)
+            out[e * wide + side * half + x] = stained(((side * half + x).to_f32() + 0.5) / wide.to_f32(), v, p, stains, grains.at((x.to_f32() + 0.5) / half.to_f32()))
+        } }
+    }
+}
+/// A wall of the second edition with the colours that rain, soot and moss give it.
+fn stained(u: f32, v: f32, p: Pattern, stains: math.Vec3, g: Grain) -> Dab {
+    let (tone, h, r) = p.younger().patch_with(u, v, stains.z, g)
+    let much: f32 = if p is .Daub { 0.9 } else if p is .Poured { 0.7 } else { 1.0 }
+    let (a, b) = (stains.x, stains.y)
+    let c = math.Vec3.splat(unit(tone) * 0.92)
+    c = c.mul(if a > 0.0 { math.Vec3.ONE.mix(tint(1.04, 0.95, 0.82), unit(a * 2.0) * much) } else { math.Vec3.ONE.mix(tint(0.84, 0.87, 0.85), unit(a * -2.0) * much) })
+    let spot = step(0.0, 0.42, b)
+    Dab { c: c.mul(math.Vec3.ONE.mix(tint(0.74, 0.72, 0.64), spot * 0.75 * much)), h: h * 0.85, r }
+}
+
+/// How the look of a part lies on it, found once for a part.
+@derive(Copy, Eq) struct Laid {
+    /// The axis that a round part is round about, or 3, and its radius.
+    round: u32 = 3
+    radius: f32 = 0.0
+    lo: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    size: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Another for every part.
+    own: i32 = 0
+    /// The axis that points up most, in the model.
+    up: u32 = 1
+    faces: u64 = 0
+}
+fn Laid.of(s: Solid, own: i32, at: math.Transform) -> Laid {
+    let b = s.bounds()
+    let l = Laid { lo: b.min, size: b.max.sub(b.min), own, faces: s.faces() }
+    // Of what does not look along an axis, how much looks between the two others: near half for a tube, nothing for a box.
+    let (side, slant) = ([0.0f32; 3], [0.0f32; 3])
+    for f in 0..s.faces() {
+        let g = s.area_normal(f)
+        let area = g.length()
+        let n = g.scale(1.0 / fmax(area, 0.0000000001)).abs()
+        for k in 0..3u32 {
+            let (x, y) = (axis_of(n, (k + 1) % 3), axis_of(n, (k + 2) % 3))
+            if axis_of(n, k) > 0.8 { continue }
+            side[k.to_u64()] += area
+            if fmin(x, y) > 0.35 * (x * x + y * y).sqrt() { slant[k.to_u64()] += area }
+        }
+    }
+    let best: f32 = 0.34
+    for k in [1u32, 0, 2] {
+        let share = slant[k.to_u64()] / fmax(side[k.to_u64()], 0.0000000001)
+        let (w, h) = (axis_of(l.size, (k + 1) % 3), axis_of(l.size, (k + 2) % 3))
+        // A plank that is only bevelled wide is not round.
+        if share > best + if l.round < 3 { 0.08 } else { 0.0 } && fmin(w, h) > fmax(w, h) * 0.4 {
+            best = share
+            l.round = k
+            l.radius = (w + h) * 0.25
+        }
+    }
+    let up = [at.x_axis.y.abs(), at.y_axis.y.abs(), at.z_axis.y.abs()]
+    l.up = if up[1] >= up[0] - 0.01 && up[1] >= up[2] - 0.01 { 1 } else if up[2] >= up[0] - 0.01 { 2 } else { 0 }
+    l
+}
+/// The number that a part of a kit has for its own.
+fn own_of(part: u64) -> i32 { (hash3(part.to_i32(), 3, 1, 77) * 1000000.0).to_i32() }
+fn Laid.dice(l: Laid, k: i32) -> f32 { hash3(l.own, k, 17, 501) * 0.5 + 0.5 }
+/// Turn of a place about an axis through the middle, 0 to 1, next to `near` when that is not below 0: a face that crosses the seam stays whole.
+fn Laid.turn_of(l: Laid, axis: u32, o: math.Vec3, near: f32) -> f32 {
+    let (a, b) = ((axis + 1) % 3, (axis + 2) % 3)
+    let (x, y) = (axis_of(o, a) - axis_of(l.lo, a) - axis_of(l.size, a) * 0.5, axis_of(o, b) - axis_of(l.lo, b) - axis_of(l.size, b) * 0.5)
+    let t = if x * x + y * y < 0.00000001 { fmax(near, 0.0) } else { std.f32.atan2(y, x) / 6.2831853 + 0.5 }
+    if near < 0.0 { return t }
+    if t - near > 0.5 { t - 1.0 } else if near - t > 0.5 { t + 1.0 } else { t }
+}
+/// Turn of the middle of a face: what its corners stay next to.
+fn Laid.middle_turn(l: Laid, axis: u32, s: Solid, f: u64) -> f32 { l.turn_of(axis, s.centre(f), -1.0) }
+/// Up and down between 0 and 1, so that what goes round once meets itself.
+fn there_and_back(x: f32) -> f32 {
+    let t = x - (x * 0.5).floor() * 2.0
+    if t > 1.0 { 2.0 - t } else { t }
+}
+/// Whether the pattern finds its own way round a part. A recipe that says `uv=` knows better, but for boards, which are cut as they are.
+fn Finish.laid_by_itself(f: Finish, unwrap: Unwrap) -> bool { f.pattern is .Timber || f.pattern.aged() && unwrap is .Box }
+/// Widest single board; what is wider is made of several.
+const WIDEST: f32 = 0.3
+/// Where the corners of a face lie on the pile of boards, cut into boards where it needs more than one.
+fn Laid.boards(l: Laid, s: Solid, f: u64, grain: u32, look: Finish, face: Vec<Corner>, worn: bool) -> Vec<Vec<Corner>> {
+    // Tubs and barrels are staves, also where they are wider than high. A disc is sawn from a board.
+    let tub = l.round < 3 && axis_of(l.size, l.round) > l.radius * 0.8 && axis_of(l.size, l.round) < l.radius * 5.0 && l.radius > 0.05
+    let g = if tub { l.round } else { grain }
+    let n = s.normal(f)
+    let (a, b) = ((g + 1) % 3, (g + 2) % 3)
+    let (na, nb, ng) = (axis_of(n, a).abs(), axis_of(n, b).abs(), axis_of(n, g).abs())
+    if worn && l.round == 3 {
+        // A rubbed edge: along it u, across it the band at the foot of the sheet.
+        let (from, best) = (face[0], face[0])
+        for c in face { if c.p.distance_sq(from.p) > best.p.distance_sq(from.p) { best = c } }
+        let along = best.p.sub(from.p).normalize_or_zero()
+        let k = if along.x.abs() > 0.7 { v3(1.0, 0.0, 0.0) } else if along.y.abs() > 0.7 { v3(0.0, 1.0, 0.0) } else if along.z.abs() > 0.7 { v3(0.0, 0.0, 1.0) } else { along }
+        let across = n.cross(k).normalize_or_zero()
+        let (lo, hi) = (std.f32.INFINITY, -std.f32.INFINITY)
+        for c in face {
+            lo = fmin(lo, c.p.dot(across))
+            hi = fmax(hi, c.p.dot(across))
+        }
+        return [[Corner { t: v2(c.p.dot(k) / 0.7 + l.dice(3), (7.56 + 0.38 * (c.p.dot(across) - lo) / fmax(hi - lo, 0.000001)) / STRIPS), ..c } for c in face]]
+    }
+    if ng > na && ng > nb && ng > 0.7 {
+        // The sawn end: as wide as it is, a piece of the rings. Each board of several has its own.
+        let (w, wide) = if axis_of(l.size, a) >= axis_of(l.size, b) { (a, b) } else { (b, a) }
+        let far = fmax(axis_of(l.size, w), 0.001)
+        let most = fmax(axis_of(l.size, wide), 0.001)
+        let scale = 1.0 / fmax(far, 0.12) * if far > 0.35 { far / 0.2 } else { 1.0 }
+        return [[Corner { t: v2((axis_of(c.p, w) - axis_of(l.lo, w)) * scale * 0.125 + l.dice(4), (7.04 + 0.42 * unit((axis_of(c.p, wide) - axis_of(l.lo, wide)) / most) * fmin(1.0, 0.35 + most * scale)) / STRIPS), ..c } for c in face]]
+    }
+    let round = l.round == g
+    let c = l.cut_of(g, n, look, tub)
+    let near = if round { l.middle_turn(g, s, f) } else { 0.0 }
+    if c.many <= 1.0 { return [[Corner { t: l.on_board(c, g, o.p, l.across(c, g, o.p, near), 0.0), ..o } for o in face]] }
+    let out: Vec<Vec<Corner>> = []
+    for p in striped([Corner { t: v2(0.0, l.across(c, g, o.p, near) / TOGETHER), ..o } for o in face], true) {
+        let mid: f32 = 0.0
+        for o in p { mid += o.t.y / p.len().to_f32() }
+        out.push([Corner { t: l.on_board(c, g, o.p, o.t.y * TOGETHER, mid.floor()), ..o } for o in p])
+    }
+    out
+}
+/// How a side of a wooden part is made of boards.
+@derive(Copy) struct Sawn { round: bool, class: i32, side: u32, many: f32, wide: f32, pace: f32, part: f32 }
+fn Laid.cut_of(l: Laid, g: u32, n: math.Vec3, look: Finish, tub: bool) -> Sawn {
+    let (a, b) = ((g + 1) % 3, (g + 2) % 3)
+    let first = axis_of(n, a).abs() >= axis_of(n, b).abs()
+    let round = l.round == g
+    let planks = look.metres < 0.0
+    let around = 6.2831853 * l.radius
+    let side = if first { b } else { a }
+    let wide = fmax(if round { around } else { axis_of(l.size, side) }, 0.000001)
+    let many = if round { if around > 0.9 || planks || tub { fmax((around / 0.12 / TOGETHER).round(), 2.0) * TOGETHER } else { 0.0 } } else if wide > if planks { 0.19f32 } else { WIDEST } { fmax((wide / if planks { 0.145f32 } else { 0.17 }).round(), 2.0) } else { 1.0 }
+    // A floor as large as a field is no pile of single boards: they get wider.
+    many = fmin(many, 200.0)
+    let bw = if round && many == 0.0 { around * 0.5 } else { wide / fmax(many, 1.0) }
+    let size = std.f32.clamp((bw / 0.15).sqrt(), 0.3, 1.5)
+    Sawn { round, class: if round { 0 } else if first { 1 } else { 2 }, side, many, wide, pace: if look.metres > 0.0 { look.metres } else { size * 1.2 }, part: fmin(size, 0.9) }
+}
+/// How far across its boards a place lies, in boards.
+fn Laid.across(l: Laid, c: Sawn, g: u32, p: math.Vec3, near: f32) -> f32 {
+    if c.round { return if c.many <= 1.0 { there_and_back(l.turn_of(g, p, near) * 2.0) } else { l.turn_of(g, p, near) * c.many } }
+    (axis_of(p, c.side) - axis_of(l.lo, c.side)) / c.wide * fmax(c.many, 1.0)
+}
+/// Boards that are laid side by side as they lie on the sheet, in one piece.
+const TOGETHER: f32 = 5.0
+/// The place of the sheet for one that lies `x` across, on the lot `i` of boards.
+fn Laid.on_board(l: Laid, c: Sawn, g: u32, p: math.Vec3, x: f32, i: f32) -> math.Vec2 {
+    let u = (axis_of(p, g) - axis_of(l.lo, g)) / c.pace
+    if c.many <= 1.0 {
+        let strip = (l.dice(5 + c.class) * 6.999).floor()
+        return v2(u + l.dice(11 + c.class), (strip + 0.05 + (0.9 - c.part) * l.dice(8 + c.class) + unit(x) * c.part) / STRIPS)
+    }
+    // What lies on both sides of the wood is one board; the next lot begins at another strip and further along.
+    let no = wrap(below(i), (c.many / TOGETHER).ceil().to_i32())
+    let first = ((hash3(l.own, no, 3, 502) * 0.5 + 0.5) * (7.999 - TOGETHER)).floor()
+    v2(u + hash3(l.own, no, 4, 503), (first + fmin(fmax(x - i * TOGETHER, 0.002), TOGETHER - 0.002)) / STRIPS)
+}
+/// The axes along the courses of brick and across them.
+fn Laid.courses(l: Laid, n: math.Vec3) -> (u32, u32) {
+    let v = if axis_of(n.abs(), l.up) > 0.75 { if l.up == 2 { 0 } else { 2 } } else { l.up }
+    (if axis_of(n.abs(), (v + 1) % 3) >= axis_of(n.abs(), (v + 2) % 3) { (v + 2) % 3 } else { (v + 1) % 3 }, v)
+}
+/// Where a spot of a flat side lies on the pattern: what is under a print goes on beside it.
+fn Laid.spot(l: Laid, g: u32, look: Finish, n: math.Vec3, p: math.Vec3) -> math.Vec2 {
+    if look.pattern is .Timber {
+        let c = l.cut_of(g, n, look, false)
+        let x = l.across(c, g, p, 0.0)
+        return l.on_board(c, g, p, x, if c.many <= 1.0 { 0.0 } else { (fmin(x, c.many - 0.001) / TOGETHER).floor() })
+    }
+    if look.pattern is .Bricks {
+        let (u, v) = l.courses(n)
+        return v2(axis_of(p, u), axis_of(p, v)).scale(1.0 / fmax(look.metres, 0.001))
+    }
+    texture_at(.Box, g, p, n, l.lo, 0.0, p).scale(1.0 / fmax(look.metres, 0.001)).add(v2(l.dice(21), l.dice(22)))
+}
+/// Where the corners of a face lie on an aged pattern without boards.
+fn Laid.wrapped(l: Laid, s: Solid, f: u64, g: u32, look: Finish, face: Vec<Corner>) -> Vec<Corner> {
+    let n = s.normal(f)
+    let m = fmax(look.metres, 0.001)
+    let (x0, y0) = (l.dice(21), l.dice(22))
+    // Courses of brick lie level, straw runs down the slope.
+    if look.pattern is .Bricks {
+        let (u, v) = l.courses(n)
+        return [Corner { t: v2(axis_of(c.p, u), axis_of(c.p, v)).scale(1.0 / m), ..c } for c in face]
+    }
+    let along = g
+    if look.pattern is .Straw && l.round == 3 {
+        let (a, b, c) = (l.size.x, l.size.y, l.size.z)
+        // The side of middle length.
+        along = if (a >= b) == (a <= c) { 0 } else if (b >= a) == (b <= c) { 1 } else { 2 }
+    }
+    if l.round < 3 && axis_of(n, l.round).abs() < 0.9 {
+        let around = fmax((6.2831853 * l.radius / m).round(), 1.0)
+        let near = l.middle_turn(l.round, s, f)
+        return [Corner { t: v2(axis_of(c.p, l.round) / m + x0, l.turn_of(l.round, c.p, near) * around + y0), ..c } for c in face]
+    }
+    let (a, b) = ((along + 1) % 3, (along + 2) % 3)
+    let (na, nb, ng) = (axis_of(n, a).abs(), axis_of(n, b).abs(), axis_of(n, along).abs())
+    let (u, v) = if ng > na && ng > nb { (a, b) } else if na >= nb { (along, b) } else { (along, a) }
+    // Straw is far longer than it is thick: across it the picture may be wide, and comes again less often.
+    let across = if look.pattern is .Straw { m * 2.4 } else { m }
+    [Corner { t: v2(axis_of(c.p, u) / m + x0, axis_of(c.p, v) / across + y0), ..c } for c in face]
+}
+
+/// What years do to the colour of a corner. `c` is the colour without shade, with the material's own in it; `open` how much of the sky it sees, `foot`
+/// 1 on the ground and 0 above the reach of splashes, `way` its normal in the model.
+fn Finish.dirty(f: Finish, c: math.Vec3, open: f32, foot: f32, way: math.Vec3, at: math.Vec3) -> math.Vec3 {
+    let (shut, dusty) = (step(0.06, 0.7, 1.0 - open), way.y > 0.6 && f.mat.metal < 0.5)
+    if shut <= 0.0 && foot <= 0.0 && !dusty { return c }
+    let spots = noise3(at, 601) * 0.5 + 0.5
+    let deep = unit(shut * (0.6 + spots * 0.5) + foot * (0.3 + spots * 0.6)) * fmin(f.age, 1.6) * 0.72
+    let out = c.mix(f.grime, fmin(deep, 0.9))
+    // Dust and sun on what looks up.
+    if dusty { out = out.mix(tint(0.34, 0.31, 0.27), (way.y - 0.6) * 0.3 * f.age * spots) }
+    out
+}
+/// The colour of a corner of a part that was used: each part a little warmer or colder than the next.
+fn Finish.toned(f: Finish, c: math.Vec3, tone: f32) -> math.Vec3 {
+    let warm = hash3((tone * 1000000.0).to_i32(), 5, 5, 602) * f.uneven * 0.4
+    c.mul(v3(1.0 + warm, 1.0, 1.0 - warm))
+}
+/// The same where `k` of what is under the surface shows, at rubbed edges.
+fn Finish.rubbed(f: Finish, c: math.Vec3, k: f32) -> math.Vec3 {
+    if k <= 0.0 { return c }
+    if f.bare == math.Vec3.ZERO { return c.scale(1.0 + k * 0.4) }
+    let a = f.mat.albedo
+    c.mix(v3(fmin(f.bare.x / fmax(a.x, 0.01), 8.0), fmin(f.bare.y / fmax(a.y, 0.01), 8.0), fmin(f.bare.z / fmax(a.z, 0.01), 8.0)), k)
+}
+/// The same finish after another time of use. New, it is what the second edition has under its name; what a recipe set by itself stays.
+fn Finish.at_age(f: Finish, age: f32) -> Finish {
+    if age > 0.0 { return Finish { age: f.age * age, wear: f.wear * age.sqrt(), uneven: f.uneven * age.sqrt(), ..f.clone() } }
+    let (.Some(was), .Some(q)) = (finish_of(f.stock, 3), finish_of(f.stock, 2)) else { return Finish { age: 0.0, pattern: f.pattern.younger(), ..f.clone() } }
+    let m = f.mat
+    if m.albedo == was.mat.albedo { m.albedo = q.mat.albedo }
+    if m.rough == was.mat.rough { m.rough = q.mat.rough }
+    if m.metal == was.mat.metal { m.metal = q.mat.metal }
+    if m.clearcoat == was.mat.clearcoat { m.clearcoat = q.mat.clearcoat }
+    if m.sheen == was.mat.sheen { m.sheen = q.mat.sheen }
+    Finish { mat: m, pattern: q.pattern, metres: if f.metres == was.metres { q.metres } else { f.metres }, wear: if f.wear == was.wear { q.wear } else { f.wear }, uneven: if f.uneven == was.uneven { q.uneven } else { f.uneven }, age: 0.0, ..f.clone() }
+}
+/// Paint and dye after years: the strongest colours go first.
+fn faded(c: math.Vec3) -> math.Vec3 {
+    let (high, low) = (fmax(c.x, fmax(c.y, c.z)), fmin(c.x, fmin(c.y, c.z)))
+    let strong = (high - low) / fmax(high, 0.0001)
+    let grey = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722
+    c.mix(math.Vec3.splat(grey * 1.1 + 0.012), 0.2 * strong).scale(1.0 - 0.3 * strong)
+}
+/// The normal of a corner of a surface that is not quite flat: light then runs over a board, and no two shine alike. The shape stays.
+fn Finish.untrue(f: Finish, p: math.Vec3, n: math.Vec3, size: f32, part: u64) -> math.Vec3 {
+    let much = (if f.pattern is .Tarnished || f.pattern is .Coated { 0.012 } else { 0.035f32 }) * fmin(f.age, 1.5)
+    let (q, k) = (p.scale(6.0 / fmax(size, 0.05)), part.to_i32().to_f32() * 3.7)
+    n.add(v3(swell(q.y + q.z * 0.7 + k), swell(q.z + q.x * 0.6 + k), swell(q.x + q.y * 0.8 + k)).scale(much)).normalize_or_zero()
+}
+/// A soft wave between -1 and 1, two units long.
+fn swell(x: f32) -> f32 {
+    let t = there_and_back(x)
+    t * t * (6.0 - 4.0 * t) - 1.0
+}

@@ -1,0 +1,134 @@
+namespace model
+
+test "clay blends, carves and keeps sharp edges" {
+    provide { std.tasks.PoolTasks } {
+        let c = Clay {}
+        c.add(Lump { form: .Box, size: v3(0.5, 0.5, 0.5) })
+        let s = c.mesh(0.07)
+        assert sound(s) && near(s.volume(), 1.0, 0.01)
+        c.add(Lump { size: v3(0.4, 0.4, 0.4), place: math.Transform.from_translation(v3(0.0, 0.5, 0.0)), blend: 0.1 })
+        c.add(Lump { mode: .Carve, ..Lump.limb(v3(-1.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), 0.2, 0.1) })
+        let q = c.mesh(0.05)
+        assert sound(q) && q.volume() > 0.9 && q.volume() < 1.15
+        let r = box(v3(1.0, 1.0, 1.0), 0.0, 0)
+        r.append(cylinder(0.2, 0.2, 2.0, 16, 0.0, 0))
+        r.remesh(0.08)
+        assert sound(r) && near(r.volume(), 1.0 + 0.122, 0.03)
+    }
+}
+test "a blob has the same size whatever its cells, with nothing inside" {
+    provide { std.tasks.PoolTasks } {
+        // A thick trunk with roots, cut flat below: deep in it, the middle of a block says little about how far away the surface is.
+        let trunk = """
+            blob a blend=0.12 cell=CELL simplify=0 bumps=(0.012,0.3)
+              core: limb points=[(0,0,0),(0,0.5,0),(0,1.05,0.02),(0,1.5,0)] r=[0.86,0.76,0.58,0.5]
+              cut under: box (3,1,3) at=(0,-0.5,0) blend=0.02
+              ring i 7 start=12.9
+                toe: ball (0.24,0.16,0.2) at=(0.8,0.13,0)
+            """
+        let size: Vec<f32> = []
+        for cell in ["0.045", "0.0225"] {
+            let (k, e) = try_build("model trunk\n${trunk.replace("CELL", cell)}\n", "")
+            assert e == "" && sound(k.parts[0].body)
+            size.push(k.parts[0].body.volume())
+            assert shells(k.parts[0].body) == 1
+        }
+        assert near(size[1], size[0], size[0] * 0.004)
+    }
+}
+/// Pieces that hang together by their corners.
+fn shells(s: Solid) -> u64 {
+    let up = [i for i in 0..s.p.len()]
+    for f in 0..s.faces() { for c in s.face(f) {
+        let (x, y) = (root(up, c.to_u64()), root(up, s.face(f)[0].to_u64()))
+        up[std.num.max(x, y)] = std.num.min(x, y)
+    } }
+    [true for i in 0..up.len() if root(up, i) == i].len()
+}
+/// Lumps of every form, flat, stretched and askew, that add, carve and keep, with seams wide and sharp.
+fn odd_clay(n: i32) -> Clay {
+    let c = Clay { rough: if n % 3 == 0 { 0.03 } else { 0.0 }, rough_size: 0.3 }
+    for i in 0..9i32 {
+        let d = [hash3(n, i, k, 7) * 0.5 + 0.5 for k in 0..12i32]
+        let mode = if i == 0 || d[0] < 0.6 { Mode.Add } else if d[0] < 0.92 { Mode.Carve } else { Mode.Keep }
+        let size = v3(d[1], d[2], d[3]).scale(if mode is .Keep { 1.6 } else { 0.7 }).add(math.Vec3.splat(0.06))
+        let place = math.Transform.from_rotation_translation(math.Quat.from_xyzw(d[4] - 0.5, d[5] - 0.5, d[6] - 0.5, 0.6).normalize_or_identity(), v3(d[7] - 0.5, d[8] - 0.5, d[9] - 0.5).scale(1.6))
+        // Stretched after it is turned: no longer square.
+        if i % 3 == 2 { place = math.Transform.from_scale_rotation_translation(v3(0.5, 1.2, 0.8), math.Quat.IDENTITY, math.Vec3.ZERO).mul(place) }
+        c.add(Lump { form: [Form.Ball, .Box, .Limb, .Disc, .Ring][((i + n) % 5).to_u64()], mode, size, place, round: d[10] * 0.1, blend: if i % 2 == 0 { 0.0 } else { d[11] * 0.3 }, tint: v3(d[2], d[5], d[8]) })
+    }
+    if n % 4 == 1 { c.chip(0.3, 14) }
+    c
+}
+test "what is left out of a blob's grid was not needed" {
+    let (all, faces): (Vec<Solid>, u64) = ([], 0)
+    provide { std.tasks.PoolTasks } { for n in 0..12i32 {
+        let c = odd_clay(n)
+        // Every place, and every lump at each.
+        let m = Casting.of(c, 0.06)
+        m.sure = true
+        while m.step(c, true) {}
+        let (s, t) = (c.mesh(0.06), move m.s)
+        faces += s.triangles()
+        assert s.idx.len() == t.idx.len() && s.p.len() == t.p.len()
+        for i in 0..s.p.len() { assert s.p[i].sub(t.p[i]).length() < 0.0006 && s.tint[i].sub(t.tint[i]).length() < 0.01 }
+        for i in 0..s.idx.len() { assert s.idx[i] == t.idx[i] }
+        all.push(move s)
+    } }
+    assert faces > 40000
+    // Bit for bit the same in small steps on one thread.
+    provide { par.Web } { for n in 0..12i32 {
+        let c = odd_clay(n)
+        let m = Casting.of(c, 0.06)
+        while m.step(c, false) {}
+        assert m.s.p == all[n.to_u64()].p && m.s.idx == all[n.to_u64()].idx && m.s.tint == all[n.to_u64()].tint
+    } }
+}
+test "a hole deep in a thick body is not forgotten" {
+    provide { std.tasks.PoolTasks } {
+        let c = Clay {}
+        c.add(Lump { form: .Box, size: v3(1.0, 1.0, 1.0) })
+        c.add(Lump { mode: .Carve, ..Lump.limb(v3(-0.3, 0.0, 0.0), v3(0.3, 0.1, 0.0), 0.12, 0.12) })
+        for cell in [0.06f32, 0.03, 0.02] {
+            let s = c.mesh(cell)
+            assert sound(s) && shells(s) == 2 && s.volume() < 7.98
+        }
+    }
+}
+test "broken faces make a rock of a blob, and it still stands" {
+    provide { std.tasks.PoolTasks } {
+        let rock = """
+            model rock
+            blob a blend=0.1 cell=0.05 CHIPS bumps=(0.04,0.3)
+              b: ball (0.6,0.5,0.5) at=(0,0.3,0)
+              moss: ball (0.3,0.1,0.3) at=(0,0.78,0) color=#5f7434
+              cut low: box (4,1,4) at=(0,-0.5,0) blend=0.01
+            """
+        let (whole, none) = (try_build(rock.replace("CHIPS", ""), ""), try_build(rock.replace("CHIPS", "chips=0"), ""))
+        let (some, more) = (try_build(rock.replace("CHIPS", "chips=0.3"), ""), try_build(rock.replace("CHIPS", "chips=(0.5,20)"), ""))
+        for k in [whole.clone(), none.clone(), some.clone(), more.clone()] { assert k.1 == "" && sound(k.0.parts[0].body) && shells(k.0.parts[0].body) == 1 && near(k.0.bounds().min.y, whole.0.bounds().min.y, 0.02) }
+        let (w, s, m) = (whole.0.parts[0].body.clone(), some.0.parts[0].body.clone(), more.0.parts[0].body.clone())
+        assert w.p == none.0.parts[0].body.p
+        // Less stone, and flat faces take fewer triangles.
+        assert s.volume() < w.volume() * 0.97 && s.volume() > w.volume() * 0.6 && m.volume() < s.volume()
+        assert s.triangles().to_f32() < w.triangles().to_f32() * 0.8
+        for bad in ["chips=1", "chips=(0.3,0)", "chips=(-0.1,9)"] { assert try_build(rock.replace("CHIPS", bad), "").1.contains("chips is how deep") }
+    }
+}
+test "the clay ends where its lumps say, whatever the direction" {
+    let turn = math.Transform.from_rotation_translation(math.Quat.from_rotation_arc(math.Vec3.Y, v3(0.6, 0.8, 0.0)), v3(1.0, 0.0, 0.0))
+    for l in [Lump { size: v3(0.4, 0.2, 0.3) }, Lump { form: .Box, size: v3(0.3, 0.4, 0.2) }, Lump { form: .Limb, size: v3(0.2, 0.5, 0.1) }, Lump { form: .Disc, size: v3(0.4, 0.1, 0.4) }, Lump { form: .Ring, size: v3(0.4, 0.1, 0.4) }] {
+        let c = Clay {}
+        c.add(Lump { place: turn, ..l })
+        let all = [0u32]
+        for u in [math.Vec3.X, math.Vec3.Y, v3(0.0, 0.0, -1.0), v3(0.48, 0.6, 0.64)] {
+            // The farthest of many places that are just inside.
+            let far = -9.0f32
+            for x in 0..60 { for y in 0..60 { for z in 0..60 {
+                let p = v3(x.to_f32() * 0.03 + 0.1, y.to_f32() * 0.03 - 0.9, z.to_f32() * 0.03 - 0.9)
+                if c.field(p, all, [1.0f32]).0 < 0.0 { far = fmax(far, p.dot(u)) }
+            } } }
+            assert near(c.reach(u), far, 0.045)
+        }
+    }
+}

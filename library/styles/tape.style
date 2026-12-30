@@ -1,0 +1,18 @@
+style tape version=1
+about A worn video tape: lines slip, colour bleeds to the right, noise where the heads change.
+for 3d
+needs shader
+
+ground=#8f958f paper=#ece8df ink=#1c1d1f main=#b5482f second=#3f6f8f accent=#e0b040 light=#ffffff dark=#1c1d1f
+
+# a camera over the picture of a running game; own numbers are 0 where they do nothing
+own slip=0.45 0 1 how far lines jump to the side
+own bleed=0.7 0 1 how far colour runs out of its shape
+own noise=0.45 0 1 snow and white scratches
+own heads=0.7 0 1 the torn rows at the lower edge
+own roll=0.4 0 1 a band of trouble that climbs through the picture
+own blur=0.6 0 1 fine detail that is lost
+own fade=0.35 0 1 black that is grey, white that is dull
+own strength=1 0 1 all of it at once; 0 is the plain picture
+camera shader=tape
+still slip roll

@@ -1,0 +1,159 @@
+namespace draw
+
+/// Width and height, tip above the stem. A bowed midrib shifts both sides together.
+fn blade(z: [f64; 2], bend: f64, round: bool, detail: u32) -> Loops {
+    let l = Loops {}
+    let n = detail * 4
+    for i in 0..n {
+        let (s, c) = std.f64.sin_cos(i.to_f64() * 2.0 * std.f64.PI / n.to_f64())
+        let width = if round { s * (1.0 + c * 0.46) * 0.915 } else { s * s.abs() * (1.0 - c * 0.21) }
+        l.point(0.5 * z[0] * width + bend * s * s, -0.5 * z[1] * c)
+    }
+    l.end()
+    l
+}
+
+/// Tufts on a closed loop at equal arc lengths. Vary the reach, lean and fullness of each.
+fn Loops.fringe(mut l: Loops, length: f64, feather: bool, seed: u32, no: u32) fails { model.Bad } {
+    if l.ends.len() != 1 || l.count() < 3 || !(length > 0.0) { fail model.fault(no, "fur or feather needs a positive length on one closed shape") }
+    let t = Track { pts: std.mem.take(mut l.pts), closed: true }
+    let total = t.length()
+    if !(total > 0.0) || total / length > 2000.0 { fail model.fault(no, "give fur or feather a larger length on a shape with some area") }
+    let n = (total / (length * if feather { 0.92 } else { 0.58 })).ceil().max(3.0).to_u64()
+    let p = t.pts
+    let area: f64 = 0.0
+    for i in 0..p.len() / 2 {
+        let j = (i * 2 + 2) % p.len()
+        area += p[i * 2] * p[j + 1] - p[j] * p[i * 2 + 1]
+    }
+    let sign: f64 = if area < 0.0 { -1.0 } else { 1.0 }
+    let (side, walked) = (0u64, 0.0f64)
+    l.ends.clear()
+    let steps: u64 = if feather { 10 } else { 4 }
+    for i in 0..n {
+        let h = length * (0.4 + luck(i.to_i64(), 1, seed).to_f64() * 0.8)
+        let lean = 0.2 + 0.5 * luck(i.to_i64(), 2, seed).to_f64()
+        for j in 0..steps {
+            let u = j.to_f64() / steps.to_f64()
+            let at = (i.to_f64() + u) * total / n.to_f64()
+            while side < p.len() {
+                let next = (side + 2) % p.len()
+                let (x, y) = (p[side], p[side + 1])
+                let (dx, dy) = (p[next] - x, p[next + 1] - y)
+                let d = std.f64.hypot(dx, dy)
+                if d > 0.0 && walked + d >= at {
+                    let reach = h * if feather { (4.0 * u * (1.0 - u)).sqrt() } else if j == 2 { 1.0 } else { 0.22 }
+                    let along = at - walked + lean * reach
+                    l.point(x + (dx * along + sign * dy * reach) / d, y + (dy * along - sign * dx * reach) / d)
+                    break
+                }
+                walked += d
+                side += 2
+            }
+        }
+    }
+    l.end()
+}
+
+fn Medium.tooth(m: Medium) -> f64 {
+    match m {
+        .Gouache => 0.006
+        .Ink => 0.004
+        .Watercolour => 0.007
+        .Pencil => 0.005
+        .Paper => 0.002
+        _ => 0.0
+    }
+}
+/// Break long straight segments before moving their points. Never sample in screen space.
+fn Loops.brush(mut l: Loops, f: Finish, box: [f64; 4], mut a: Args, grain: f64) fails { model.Bad } {
+    let feather = a.has("feather")
+    if feather || a.has("fur") {
+        if a.open { fail model.fault(a.no, "fur or feather goes round a closed shape") }
+        l.fringe(a.key(if feather { "feather" } else { "fur" }, 0.0)?, feather, f.seed, a.no)?
+    }
+    let size = (box[2] - box[0]).max(box[3] - box[1])
+    let tooth = f.medium.tooth()
+    if tooth == 0.0 || !(size > 0.0 && size.is_finite()) { return }
+    let n = (size * grain * 1.4).min(170.0).max(4.0)
+    let out = Loops {}
+    let start: u64 = 0
+    for j in 0..l.ends.len() {
+        let end = l.ends[j].to_u64()
+        let open = if a.what == "path" { a.loose[j] } else { a.open }
+        for i in start..end {
+            let next = if i + 1 < end { i + 1 } else if open { i } else { start }
+            let (x, y) = (l.pts[i * 2], l.pts[i * 2 + 1])
+            let (dx, dy) = (l.pts[next * 2] - x, l.pts[next * 2 + 1] - y)
+            let count = (std.f64.hypot(dx, dy) / size * n).ceil().max(1.0).min(256.0).to_u32()
+            if out.count() + count.to_u64() > MAX_POINTS { fail model.fault(a.no, "too many points along the brush, use a simpler shape") }
+            for k in 0..count {
+                let u = k.to_f64() / count.to_f64()
+                let (px, py) = (x + dx * u, y + dy * u)
+                let (s, t) = (std.f64.clamp((px - box[0]) / size, -2.0, 3.0).to_f32(), std.f64.clamp((py - box[1]) / size, -2.0, 3.0).to_f32())
+                let wobble = brush_noise(s, t, f.seed)
+                let sway = brush_noise(s, t, f.seed ^ 311)
+                out.point(px + size * tooth * wobble.to_f64(), py + size * tooth * sway.to_f64())
+            }
+        }
+        out.end()
+        start = end
+    }
+    l = move out
+}
+fn brush_noise(x: f32, y: f32, z: u32) -> f32 {
+    (cloud(x * 8.0, y * 8.0, z) - 0.5) * 1.5 + (cloud(x * 48.0, y * 48.0, z ^ 721) - 0.5) * 0.7
+}
+
+/// Radius at each knot. Pressure is interpolated by distance, even on a curve with uneven steps.
+fn pressure(p: [f64], closed: bool, taper: [f64], f: Finish) -> Vec<f64> {
+    let n = p.len() / 2
+    let v: Vec<f64> = [0.0]
+    for i in 1..n { v.push(v[i - 1] + std.f64.hypot(p[i * 2] - p[i * 2 - 2], p[i * 2 + 1] - p[i * 2 - 1])) }
+    let total = v[n - 1] + if closed { std.f64.hypot(p[0] - p[n * 2 - 2], p[1] - p[n * 2 - 1]) } else { 0.0 }
+    for i in 0..n {
+        let t = v[i] / total.max(1.0e-20)
+        let r = 1.0f64
+        if taper.len() >= 2 {
+            let x = t * (taper.len() - 1).to_f64()
+            let at = std.num.min(x.floor().to_u64(), taper.len() - 2)
+            r = taper[at] + (taper[at + 1] - taper[at]) * (x - at.to_f64())
+        }
+        let k = if f.medium is .Ink { 0.85f64 } else { f.medium.tooth() * 82.0 }
+        let q = t.to_f32() * 11.0
+        let jitter = cloud(q, 0.0, f.seed) - 0.5
+        if closed { jitter = jitter * (1.0 - t.to_f32()) + (cloud(q - 11.0, 0.0, f.seed) - 0.5) * t.to_f32() }
+        v[i] = r * (1.0 + k * jitter.to_f64())
+    }
+    v
+}
+
+/// Insert pressure stops even in a straight segment with only two vertices.
+fn knots(p: [f64], closed: bool, count: u64) -> Vec<f64> {
+    let n = p.len() / 2
+    let sides = if closed { n } else { n - 1 }
+    let total = Track { pts: p.to_vec(), closed }.length()
+    let step = total / (count - 1).to_f64()
+    let at = 1u64
+    let walked = 0.0f64
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let (x, y) = (p[i * 2], p[i * 2 + 1])
+        out.push(x)
+        out.push(y)
+        if i == sides { break }
+        let j = ((i + 1) % n) * 2
+        let (dx, dy) = (p[j] - x, p[j + 1] - y)
+        let d = std.f64.hypot(dx, dy)
+        while at + 1 < count && at.to_f64() * step < walked + d {
+            let t = (at.to_f64() * step - walked) / d
+            if t > 0.000001 && t < 0.999999 {
+                out.push(x + dx * t)
+                out.push(y + dy * t)
+            }
+            at += 1
+        }
+        walked += d
+    }
+    out
+}

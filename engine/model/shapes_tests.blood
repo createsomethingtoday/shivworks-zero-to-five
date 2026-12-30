@@ -1,0 +1,126 @@
+namespace model
+
+fn sound(s: Solid) -> bool {
+    if s.open_edges() != 0 || s.volume() <= 0.0 {
+        dbg((s.open_edges(), s.volume(), s.faces()))
+        return false
+    }
+    true
+}
+fn near(a: f32, b: f32, tol: f32) -> bool {
+    if (a - b).abs() <= tol { return true }
+    dbg((a, b))
+    false
+}
+test "every primitive is closed and faces out" {
+    let u = v3(1.0, 1.0, 1.0)
+    assert sound(box(u, 0.0, 0)) && near(box(u, 0.0, 0).volume(), 1.0, 0.0001)
+    assert sound(box(v3(1.0, 2.0, 3.0), 0.1, 0)) && sound(box(v3(1.0, 2.0, 3.0), 0.1, 1)) && sound(box(v3(1.0, 2.0, 3.0), 0.1, 4))
+    assert sound(ball(u, 16)) && near(ball(u, 16).volume(), 4.19, 0.1)
+    assert sound(cylinder(1.0, 1.0, 2.0, 32, 0.0, 0)) && near(cylinder(1.0, 1.0, 2.0, 64, 0.0, 0).volume(), 6.28, 0.05)
+    assert sound(cylinder(1.0, 0.0, 2.0, 32, 0.1, 2)) && sound(cylinder(1.0, 0.5, 2.0, 32, 0.1, 3))
+    assert sound(capsule(0.5, 2.0, 24)) && sound(torus(1.0, 0.2, 32, 12, 360.0)) && sound(torus(1.0, 0.2, 32, 12, 90.0))
+    assert sound(tube(1.0, 0.8, 1.0, 32, 0.05, 2))
+    for f in [4u32, 6, 8, 12, 20] { assert sound(regular(f, 1.0)) && regular(f, 1.0).faces() == f.to_u64() }
+    assert sound(revolve([v2(1.0, 0.0), v2(1.0, 1.0)], false, 16, 120.0))
+}
+test "extrude, sweep, loft and sheets are closed" {
+    assert sound(extrude(gear(12, 1.0, 0.2, 0.3), Extrude { depth: 0.3, bevel: 0.02 }))
+    assert sound(extrude(letters("BONES 8&", 1.0, 0.16), Extrude { depth: 0.2, bevel: 0.02, bevel_steps: 2 }))
+    assert sound(extrude(star(5, 1.0, 0.5), Extrude { depth: 1.0, twist: 60.0, taper: 0.5, steps: 8 }))
+    let bend = spline([v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(1.0, 1.5, 0.0), v3(1.0, 1.5, 2.0)], false, 8)
+    let ring = circle(0.1, 12).loops[0].clone()
+    assert sound(sweep(ring, bend, false, [1.0, 0.0], 0.0, math.Vec3.Y))
+    assert sound(sweep(ring, [v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(1.0, 1.0, 0.0), v3(0.0, 1.0, 1.0)], true, [], 0.0, math.Vec3.Y))
+    let rows: Vec<Vec<math.Vec3>> = [[v3(x.to_f32(), (x * y).to_f32() * 0.1, y.to_f32()) for x in 0..5u32] for y in 0..4u32]
+    let plate = sheet(rows, 0.05)
+    if plate.volume() < 0.0 { plate.flip() }
+    assert sound(plate)
+}
+/// The furthest that a middle of an edge lies inside of a surface; `off` measures one point.
+fn sag(name: str, text: str, off: (math.Vec3) -> f32) -> f32 needs { std.tasks.Tasks } {
+    let (k, e) = try_build(text, "")
+    assert e == ""
+    let s = k.solid()
+    let far: f32 = 0.0
+    for f in 0..s.faces() {
+        let q = s.face(f)
+        for i in 0..q.len() { far = fmax(far, off(s.p[q[i].to_u64()].add(s.p[q[(i + 1) % q.len()].to_u64()]).scale(0.5)).abs()) }
+    }
+    assert far > 0.0 || name.is_empty()
+    far
+}
+/// Triangles of a line where round shapes keep within 2 mm.
+fn near_curve(line: str) -> u64 needs { std.tasks.Tasks } { try_build("style curve=0.002\n$line", "").0.solid().triangles() }
+test "style curve= gives round shapes of any size the sides that keep them so near to the curve" {
+    provide { std.tasks.PoolTasks } {
+        for r in [0.004f32, 0.05f32, 0.7f32, 20.0f32] {
+            let c = r * 0.01
+            assert sag("ball", "style curve=$c\nb: ball $r", { p => p.length() - r }) <= c * 1.02
+            assert sag("torus", "style curve=$c\nt: torus $r ${r * 0.3}", { p => (v2(v2(p.x, p.z).length() - r, p.y)).length() - r * 0.3 }) <= c * 2.0
+            assert sag("cylinder", "style curve=$c\nt: cylinder $r $r bevel=0", { p => if p.y.abs() < r * 0.49 { 0.0 } else { v2(p.x, p.z).length() - r } }) <= c * 1.02
+        }
+        // The same place in the picture, the same sides: a group, a scale and the size itself say the same.
+        assert near_curve("b: ball 0.2") == near_curve("b: ball 0.1 scale=2") && near_curve("b: ball 0.2") == near_curve("group g scale=4\n  b: ball 0.05") && near_curve("b: ball 0.2") == near_curve("shape s\n  group g scale=2\n    b: ball 0.05\nq: s scale=2") && near_curve("b: ball 0.2") > near_curve("b: ball 0.1") && near_curve("b: ball 0.001") == 192
+        // Nothing changes for who does not ask, and sides= wins.
+        assert try_build("style curve=0\nb: ball 0.05\nc: cylinder 0.1 1\nt: torus 0.5 0.1", "").0.solid().p == try_build("b: ball 0.05\nc: cylinder 0.1 1\nt: torus 0.5 0.1", "").0.solid().p
+        assert try_build("style curve=0.1\nc: cylinder 0.1 1 sides=9 bevel=0", "").0.solid().faces() == 11
+        assert try_build("style curve=-1\nb: ball 1", "").1.contains("line 1: curve= is how far")
+    }
+}
+/// `Hulling.grow` as it was: every point against every face in every round.
+fn Hulling.grow_slow(mut h: Hulling, pts: [math.Vec3], limit: u32) -> bool {
+    if h.tris.is_empty() || !(limit == 0 || h.count < limit) { return false }
+    let n = pts.len()
+    // The point farthest outside any face goes next, so a limited hull is as full as it can be.
+    let planes: Vec<(math.Vec3, f32)> = []
+    for t in h.tris {
+        let q = pts[t.0.to_u64()]
+        let m = pts[t.1.to_u64()].sub(q).cross(pts[t.2.to_u64()].sub(q)).normalize_or_zero()
+        planes.push((m, m.dot(q)))
+    }
+    let best = n
+    let eps = h.eps
+    let far = eps
+    let done = std.mem.take(mut h.done)
+    for i in 0..n {
+        if done[i] { continue }
+        let out: f32 = 0.0
+        for q in planes { out = fmax(out, q.0.dot(pts[i]) - q.1) }
+        if out <= eps { done[i] = true } else if out > far {
+            far = out
+            best = i
+        }
+    }
+    if best < n { done[best] = true }
+    h.done = move done
+    if best == n { return false }
+    h.count += 1
+    let rim: Vec<(u32, u32)> = []
+    let keep: Vec<(u32, u32, u32)> = []
+    for k in 0..h.tris.len() {
+        let t = h.tris[k]
+        if planes[k].0.dot(pts[best]) - planes[k].1 <= eps * 0.5 { keep.push(t) } else { for e in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+            let back = rim.len()
+            for j in 0..rim.len() { if rim[j].0 == e.1 && rim[j].1 == e.0 { back = j } }
+            if back < rim.len() { let _ = rim.try_remove(back) } else { rim.push(e) }
+        } }
+    }
+    for e in rim { keep.push((e.0, e.1, best.to_u32())) }
+    h.tris = move keep
+    true
+}
+test "a hull that looks at new faces only is the hull that looks at all of them" {
+    for kind in 0..6i32 { for limit in [0u32, 12, 24] {
+        // Clouds, balls, and points of a grid, of which many lie in one plane.
+        let pts: Vec<math.Vec3> = []
+        for i in 0..180i32 {
+            let p = math.Vec3.new(hash3(i, 1, kind, 7), hash3(i, 2, kind, 7), hash3(i, 3, kind, 7) * 0.4)
+            pts.push(if kind < 2 { p } else if kind < 4 { p.normalize_or_zero() } else { math.Vec3.new((p.x * 3.0).round(), (p.y * 3.0).round(), (p.z * 5.0).round()) })
+        }
+        let (a, b) = (Hulling.of(pts), Hulling.of(pts))
+        while a.grow(pts, limit) {}
+        while b.grow_slow(pts, limit) {}
+        assert a.tris == b.tris && a.count == b.count && a.done == b.done && a.tris.len() > 8
+    } }
+}

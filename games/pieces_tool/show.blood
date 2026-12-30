@@ -1,0 +1,176 @@
+/// To look at and to build on. A and D turn it, W and S come nearer; a click puts a storey on a column, a right click takes one away, G makes a garden, R a piece of way.
+/// `SEED=3`, `SHEET=1` (all pieces, their sides named), `NEAR=1` (from the landing), `EYE` and `AIM` ("x y z"), `EDITS=40` (that many changes by chance).
+namespace pieces_tool
+
+pub struct Game {
+    k: kit.Kit
+    set: pieces.Set
+    shapes: pieces.Shapes
+    town: pieces.Town
+    /// For each district: its model in the batch, or none; and whether to make it anew.
+    drawn: Vec<i32> = []
+    dirty: Vec<bool> = []
+    /// Pieces side by side: their models, and where they stand.
+    sheet: Vec<(u32, math.Vec3, u64)> = []
+    sea: u32
+    turn: f32 = 0.5
+    far: f32 = 88.0
+    edits: u32 = 0
+    /// Milliseconds of the last change: to decide it, and to shape a district anew.
+    ms: [f64; 2] = [0.0; 2]
+    said: str = ""
+}
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn point(name: str) -> Option<math.Vec3> needs { plat.Plat } {
+    let v: Vec<f32> = []
+    for w in (app.env(name) ?? "").split(" ") { v.push((std.num.parse_f64(w) catch { std.Malformed { .. } => return .None }).to_f32()) }
+    if v.len() == 3 { .Some(v3(v[0], v[1], v[2])) } else { .None }
+}
+pub fn init(move s: pieces.Set) -> Game needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let k = kit.Kit.open(kit.KitDesc { title: s.name.clone(), tagline: "Build on it: the rest makes room", mouse_look: false, sun: 40.0, bearing: 205.0, camera: "orbit distance 88 height 0 pitch -32" })
+    k.ready()
+    let (own, wrong) = shapes(s)
+    for w in wrong { app.log(w) }
+    let t = s.build(seed.Seed.new(count(app.env("SEED"), 1).to_u64()))
+    if !t.ok { app.log("not sound: ${t.why}") }
+    for x in t.left_out { app.log("left out: $x") }
+    app.log("${t.columns.len()} columns, chosen: ${std.text.join(t.picked.clone(), ", ")}")
+    let deep = app.env("GROUND") ?? (if app.env("SHEET").is_some() { "table" } else if s.name == "station" { "dust" } else { "sea" })
+    let sea = k.batch.add_mesh(geo.box(v3(2400.0, 1.0, 2400.0)), if deep == "land" { geo.Material { albedo: v3(0.16, 0.22, 0.07), rough: 0.95 } } else if deep == "dust" { geo.Material { albedo: v3(0.33, 0.17, 0.10), rough: 0.95 } } else if deep == "table" { geo.Material { albedo: v3(0.05, 0.13, 0.15), rough: 1.0 } } else { geo.Material { albedo: v3(0.035, 0.13, 0.16), rough: 0.12 } })
+    let g = Game { k, set: move s, shapes: own, town: t, sea }
+    if app.env("SHEET").is_some() { g.lay_out() } else {
+        g.drawn = Vec.filled(g.town.parts(), -1i32)
+        g.dirty = Vec.filled(g.town.parts(), true)
+        while g.shape() {}
+    }
+    g
+}
+/// Every piece alone in a cell of its own, in rows.
+fn Game.lay_out(mut g: Game) needs { rhi.Host } {
+    let n = g.set.pieces.len()
+    let cols = (n.to_f32() * 1.6).sqrt().ceil().to_u64()
+    let gap = g.set.cell * 1.75
+    for i in 0..n {
+        let t = pieces.Town { grid: pieces.Grid.square(1, 1, g.set.cell), columns: [pieces.Column {}], levels: g.set.pieces[i].sides.len(), cells: [] }
+        for q in 0..g.set.tiles.len() { let v = g.set.tiles[q]; if v.piece.to_u64() == i && v.turn == 0 && v.storey.to_u64() == t.cells.len() { t.cells.push(q.to_u8()) } }
+        let m = g.shapes.model(g.set, t, 0)
+        m.textures = g.shapes.textures.clone()
+        g.sheet.push((g.k.batch.add(m), v3(((i % cols).to_f32() - (cols - 1).to_f32() * 0.5) * gap, 0.0, ((i / cols).to_f32() - ((n - 1) / cols).to_f32() * 0.5) * gap * 1.45), i))
+    }
+}
+/// Makes one district anew, for each frame one; false when none is left.
+fn Game.shape(mut g: Game) -> bool needs { rhi.Host } {
+    for i in 0..g.dirty.len() { if g.dirty[i] {
+        g.dirty[i] = false
+        let m = g.shapes.model(g.set, g.town, i)
+        if g.drawn[i] < 0 {
+            m.textures = g.shapes.textures.clone()
+            g.drawn[i] = g.k.batch.add(m).to_i32()
+        } else { for j in 0..m.meshes.len() { g.k.batch.remesh(g.drawn[i].to_u32(), j, m.meshes[j], 0, 0) } }
+        return true
+    } }
+    false
+}
+pub fn Game.wish(mut g: Game, q: u64, w: pieces.Wish) {
+    let t0 = now()
+    match g.town.change(g.set, q, w) {
+        .Ok(c) => {
+            for p in c.parts { g.dirty[p] = true }
+            g.edits += 1
+            g.said = ""
+        }
+        .Err(e) => g.said = e
+    }
+    g.ms[0] = now() - t0
+}
+/// The column under the mouse: along the ray until it is inside something that stands.
+fn Game.under(g: Game) -> Option<u64> {
+    let (from, d) = g.k.pointer()
+    let n = g.town.columns.len()
+    for i in 0..1200u32 {
+        let p = from.add(d.scale(i.to_f32() * 0.25))
+        if p.y > g.set.high * g.town.levels.to_f32() || p.y < 0.0 { continue }
+        if g.town.grid.cell_at(p.x, p.z) is .Some(q) { if p.y < 0.5 || g.town.cells[(p.y / g.set.high).to_u64() * n + q] != 0 { return .Some(q) } }
+    }
+    .None
+}
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    if !g.k.begin() { return }
+    g.k.pads_page()
+    let sheet = g.sheet.len() > 0
+    let most = count(app.env("EDITS"), 0)
+    while g.k.tick() {
+        let m = g.k.move_stick()
+        g.turn += m.x * 0.02
+        g.far = (g.far - m.y * 0.6).clamp(24.0, 200.0)
+        if sheet { continue }
+        let b = g.k.app.input.button_pressed
+        let w: Option<pieces.Wish> = if b[1] { .Some(.Up) } else if b[3] { .Some(.Down) } else if g.k.app.input.pressed[71] { .Some(.Garden) } else if g.k.app.input.pressed[82] { .Some(.Way) } else { .None }
+        if w is .Some(x) { if g.under() is .Some(q) { g.wish(q, x) } }
+        if g.edits < most && g.k.ticks % 4 == 0 {
+            let dice = seed.Seed.new(g.k.ticks).dice()
+            g.wish(dice.index(g.town.columns.len()), [pieces.Wish.Up, pieces.Wish.Down, pieces.Wish.Way][dice.pick([5, 3, 1])])
+        }
+    }
+    let t0 = now()
+    if g.shape() {
+        g.ms[1] = now() - t0
+        if most > 0 { app.log("decided in ${round2(g.ms[0])} ms, shaped in ${round2(g.ms[1])} ms") }
+    }
+    let r = g.town.grid.reach
+    let (eye, to) = (v3(g.turn.sin() * r * 2.25, r * 1.62, g.turn.cos() * r * 2.25), v3(0.0, 4.0, 2.0))
+    if app.env("NEAR").is_some() {
+        // At the landing, looking up the hill.
+        let a = g.town.spot(g.set, g.town.start.to_u64())
+        eye = v3(a.x * 1.12, a.y + 7.5, a.z * 1.12)
+        to = v3(a.x * 0.2, a.y + 6.0, a.z * 0.2)
+    }
+    if sheet {
+        let last = g.sheet[g.sheet.len() - 1].1
+        eye = v3(0.0, last.z * 2.4 + 18.0, -last.z * 1.6 - 16.0)
+        to = v3(0.0, 0.0, -last.z * 0.05)
+    }
+    if point("EYE") is .Some(p) { eye = p }
+    if point("AIM") is .Some(p) { to = p }
+    let d = to.sub(eye).normalize_or_zero()
+    g.k.view.eye = eye
+    g.k.view.rot = math.Quat.from_rotation_y(std.f32.atan2(-d.x, -d.z)).mul(math.Quat.from_rotation_x(std.f32.asin(d.y)))
+    g.k.view.fov = if app.env("NEAR").is_some() { 0.95 } else { 0.62 }
+    if !g.k.drawing() { return }
+    for i in g.drawn { if i >= 0 { g.k.batch.push(i.to_u32(), math.Mat4.IDENTITY) } }
+    for (m, at, _) in g.sheet { g.k.batch.push(m, math.Mat4.from_translation(at)) }
+    g.k.batch.push(g.sea, math.Mat4.from_translation(v3(0.0, if sheet { -1.6 } else { -1.1 }, 0.0)))
+    if sheet { g.name_all() }
+    if g.said != "" { g.k.caption(g.said) }
+    g.k.show()
+}
+/// The name of every piece, below it what it is for, and at each side what that shows.
+fn Game.name_all(mut g: Game) {
+    let (eye, back) = (g.k.view.eye, g.k.view.rot.inverse())
+    let (w, h, u, f) = (g.k.ui.w * g.k.ui.scale, g.k.ui.h * g.k.ui.scale, g.k.ui.scale, 0.5 / (g.k.view.fov * 0.5).tan())
+    let half = g.set.cell * 0.5
+    for (_, at, i) in g.sheet {
+        let p = g.set.pieces[i]
+        let marks: Vec<(math.Vec3, str, bool)> = [(at.add(v3(0.0, 0.0, -half - 2.2)), p.name.clone(), true)]
+        for q in 0..p.sides.len() { for (k, x, z) in [(0u64, 0.0f32, -1.0f32), (1, 1.0, 0.0), (2, 0.0, 1.0), (3, -1.0, 0.0)] {
+            let word = g.set.sides[p.sides[q][k].to_u64()].name
+            if q > 0 && word == "air" { continue }
+            marks.push((at.add(v3(x * (half + 0.55), q.to_f32() * g.set.high + 0.3, z * (half + 0.55))), word.clone(), false))
+        } }
+        for (m, t, head) in marks {
+            let c = back.mul_vec3(m.sub(eye))
+            if c.z > -0.1 { continue }
+            let (x, y) = (w * 0.5 + c.x / -c.z * f * h, h * 0.5 - c.y / -c.z * f * h)
+            g.k.ui.canvas.text(t, x, y - 6.0 * u, ui.TextStyle { size: u * (if head { 11.0f32 } else { 9.0 }), align: .Center, font: if head { ui.BOLD } else { ui.SANS }, outline: 0.14, color: if head { ui.rgb(0xffffff) } else { ui.rgb(0xffe08a) } }, 0.0)
+            if head { g.k.ui.canvas.text(pieces.ROLES[p.role.to_u64()], x, y + 6.0 * u, ui.TextStyle { size: 9.0 * u, align: .Center, outline: 0.14, color: ui.rgb(0xd0dcdc) }, 0.0) }
+        }
+    }
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat, par.Web } { std.hot.box_new(init(pieces.Set.parse(pieces.HARBOUR) catch { pieces.Bad { .. } => pieces.Set { name: "" } })) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

@@ -1,0 +1,233 @@
+namespace dungeon
+
+@derive(Copy, Eq) pub enum Way {
+    /// A doorway in a slope: one walks in on the level, then down.
+    Door
+    /// A flight of stairs down from open ground.
+    Stair
+}
+/// A way in from outside, for `Recipe.gate`. What came of it is `Dungeon.mouth`.
+@derive(Copy) pub struct GateDesc {
+    pub kind: Way = .Door
+    /// Metres from the floor of the uppermost storey up to the ground before the gate, 0 to 24. A stair needs 4.6 or more, for the rooms lie under the
+    /// same ground.
+    pub up: f32 = 0.0
+    /// Where one looks as one comes out, about +Y, 0 along +Z. The level itself keeps to quarter turns; `Mouth.put` turns it by the rest.
+    pub yaw: f32 = 0.0
+    /// So many metres behind the gate no room of the uppermost storey begins, so that the hill can rise over them.
+    pub back: f32 = 8.0
+    /// How far a doorway stands out of the slope, 2 to 12 metres: walls and a roof of stone that the land covers farther in. The gentler the slope, the longer.
+    pub hood: f32 = 4.0
+}
+/// Where a level opens to the outside, in its own space: at the end of its area lies the free air.
+pub struct Mouth {
+    /// Its area, `Kind.Mouth`: the way in as a whole, with a landing before the first door.
+    pub area: u32
+    pub kind: Way
+    /// The middle of the sill, on the ground outside. `yaw` turns +Z to look out.
+    pub pos: math.Vec3
+    pub yaw: f32
+    /// What `GateDesc.yaw` asked beyond a quarter turn.
+    pub rest: f32
+    /// Of the opening. A stair is open above; there `high` is that of its tunnel.
+    pub wide: f32
+    pub high: f32
+    /// The land has no ground inside this outline: four corners against the clock as seen from above. For a doorway it reaches in as far as the hood;
+    /// `Dungeon.opening` cuts it where the land really covers the roof.
+    pub hole: Vec<math.Vec3>
+    /// Stones that stand round the hole and hide its edge, half a metre thick. `Dungeon.shape` draws them, and they are in `Shape.solid`.
+    pub frame: Vec<Solid>
+    /// Where the stair ends above and begins below; the same height where there is none.
+    pub head: math.Vec3
+    pub foot: math.Vec3
+}
+/// A gate set into a land: what that has to leave open, in the space of the world.
+pub struct Opening {
+    pub hole: Vec<math.Vec3>
+    pub frame: Vec<Solid>
+    /// Where land and level do not fit, a sentence each. Empty when all is well.
+    pub problems: Vec<str>
+}
+
+/// How thick the stones of a frame are, and how much rock has to lie over a ceiling.
+const STONE: f32 = 0.5
+const COVER: f32 = 0.3
+
+fn GateDesc.problem(g: GateDesc) -> str {
+    for q in [("up", g.up, 0.0f32, 24.0f32), ("back", g.back, 0.0, 40.0), ("hood", g.hood, 2.0, 12.0), ("turn", (g.yaw * 180.0 / std.f32.PI), -360.0, 360.0)] { if !(q.1 >= q.2 && q.1 <= q.3) { return "The gate's ${q.0} ${short(q.1)} is outside ${short(q.2)} to ${short(q.3)}." } }
+    if g.kind is .Stair && g.up < 4.6 { return "The gate's up ${short(g.up)} is too little for a stair: the rooms would stand out of the ground. Use 4.6 or more, or a door in a slope." }
+    ""
+}
+fn GateDesc.text(g: GateDesc) -> str { "gate ${if g.kind is .Stair { "stair" } else { "door" }} up=${short(g.up)} turn=${short((g.yaw * 180.0 / std.f32.PI))} back=${short(g.back)} hood=${short(g.hood)}\n" }
+fn GateDesc.read(line: str) -> Result<GateDesc, str> {
+    let g = GateDesc {}
+    for w in line.split(" ") {
+        if w == "" { continue }
+        if w == "door" { g.kind = .Door; continue }
+        if w == "stair" { g.kind = .Stair; continue }
+        let (k, v) = halves(w)
+        if !known(["up", "turn", "back", "hood"], k) { return .Err("'${brief(w)}' is not known for a gate; ${suggest(k, ["door", "stair", "up", "turn", "back", "hood"])}.") }
+        let .Some(x) = number(v) else { return .Err("'${brief(v)}' after '$k=' is not a number.") }
+        match k { "up" => g.up = x, "turn" => g.yaw = x / 180.0 * std.f32.PI, "back" => g.back = x, _ => g.hood = x }
+    }
+    .Ok(g)
+}
+/// Which way out it is of `way_of`, and what is left over.
+fn GateDesc.side(g: GateDesc) -> (u32, f32) {
+    let k = (g.yaw / (std.f32.PI * 0.5)).round()
+    ((k + 8.0).to_u32() % 4, g.yaw - k * std.f32.PI * 0.5)
+}
+/// Tiles of the stair and of the level piece before the sill.
+fn GateDesc.tiles(g: GateDesc) -> (i32, i32) { ((g.up / (RISE / RUN.to_f32()) - 0.01).ceil().max(0.0).to_i32(), if g.kind is .Door { g.hood.round().to_i32() } else { 0 }) }
+
+/// Digs the way in: from the rim of the level inwards the level piece, the stair and a landing, which corridors lead to. The rest of the rim stays rock.
+fn Dig.open_mouth(mut d: Dig, g: GateDesc) -> bool {
+    let (w, (run, flat)) = (d.plan.way, g.tiles())
+    let len = w + run + flat
+    let (side, rest) = g.side()
+    let (dx, dz) = way_of(side)
+    // Where it may stand along the rim, so that rooms counted from it stay inside.
+    let (lo, hi) = (5i32, d.n - 5 - w)
+    for q in d.wanted { if q.place is .Behind(_i, _r) {
+        let p = q.from_gate((0, 0), side, w)
+        let (a, b) = if dz != 0 { (p.0, p.0 + q.plot.w) } else { (p.1, p.1 + q.plot.h) }
+        lo = std.num.max(lo, 2 - a)
+        hi = std.num.min(hi, d.n - 2 - b)
+    } }
+    if hi < lo { return false }
+    for _try in 0..40u32 {
+        let o = d.dice.between(lo, hi)
+        // The corner of the strip and that of its landing.
+        let (x, z) = if dz > 0 { (o, d.n - len) } else if dz < 0 { (o, 0i32) } else if dx > 0 { (d.n - len, o) } else { (0i32, o) }
+        let (wx, wz) = if dz != 0 { (w, len) } else { (len, w) }
+        if !d.solid(0, std.num.max(x, 1), std.num.max(z, 1), std.num.min(x + wx, d.n - 1), std.num.min(z + wz, d.n - 1), 1) { continue }
+        let id = d.areas.len().to_u32()
+        d.areas.push(Area { kind: .Mouth, storey: 0, x0: x, z0: z, x1: x + wx, z1: z + wz, high: d.plan.hall })
+        for j in z..z + wz { for i in x..x + wx { d.set(0, i, j, (id + 1).to_u16()) } }
+        let (lx, lz) = (if dx < 0 { x + wx - w } else { x }, if dz < 0 { z + wz - w } else { z })
+        // Only the side away from the gate leads on: beside it the land may be too low.
+        d.nodes.push(Node { area: id, storey: 0, x0: lx, z0: lz, x1: lx + w, z1: lz + w, stairs: true, dx, dz, mouth: true })
+        d.ports.push([])
+        let half = w.to_f32() * 0.5
+        let out = v3(dx.to_f32(), 0.0, dz.to_f32())
+        let foot = v3(lx.to_f32() + half, 0.0, lz.to_f32() + half).add(out.scale(half))
+        let head = foot.add(out.scale(run.to_f32())).add(v3(0.0, g.up, 0.0))
+        if run > 0 { d.flights.push(Flight { area: id, head, foot, wide: w.to_f32() }) }
+        let m = Mouth { area: id, kind: g.kind, pos: head.add(out.scale(flat.to_f32())), yaw: std.f32.atan2(out.x, out.z), rest, wide: w.to_f32(), high: d.plan.hall, hole: [], frame: [], head, foot }
+        m.set_stones()
+        d.mouth = [m]
+        d.front = (std.num.max((g.back + 0.5).to_i32(), flat + 1), std.num.max(flat, 2), side)
+        return true
+    }
+    false
+}
+/// Whether a rectangle of the uppermost storey keeps behind the line that the land needs.
+fn Dig.behind(d: Dig, s: u32, x0: i32, z0: i32, x1: i32, z1: i32, keep: i32) -> bool {
+    if s > 0 || d.mouth.len() == 0 { return true }
+    match d.front.2 { 0 => z1 <= d.n - keep, 1 => x1 <= d.n - keep, 2 => z0 >= keep, _ => x0 >= keep }
+}
+/// The corner of a drawing whose place counts from the middle of a gate's sill at tile `at`.
+fn Wanted.from_gate(q: Wanted, at: (i32, i32), side: u32, way: i32) -> (i32, i32) {
+    let .Behind(deep, right) = q.place else { return at }
+    let (dx, dz) = way_of(side)
+    // In is against the way out; right of that.
+    let (ex, ez) = (-dx, -dz)
+    let (cx, cz) = (at.0.to_f32() + (if dz != 0 { way.to_f32() * 0.5 } else { 0.0 }) + (ex * deep - ez * right).to_f32(), at.1.to_f32() + (if dx != 0 { way.to_f32() * 0.5 } else { 0.0 }) + (ez * deep + ex * right).to_f32())
+    ((cx - q.plot.w.to_f32() * 0.5).round().to_i32(), (cz - q.plot.h.to_f32() * 0.5).round().to_i32())
+}
+
+/// A point `s` metres out of the sill, `t` to the right of one who comes out and `y` over the sill.
+fn Mouth.point(m: Mouth, s: f32, t: f32, y: f32) -> math.Vec3 { m.pos.add(v3(m.yaw.sin() * s - m.yaw.cos() * t, y, m.yaw.cos() * s + m.yaw.sin() * t)) }
+/// How far in from the sill a stair's tunnel begins, with the open pit before it.
+fn Mouth.pit(m: Mouth) -> f32 {
+    let run = m.head.distance(v3(m.foot.x, m.head.y, m.foot.z))
+    (run * (m.high + COVER) / m.pos.y.max(0.1)).min(run)
+}
+fn Mouth.hood(m: Mouth) -> f32 { m.pos.distance(m.head) }
+fn Mouth.outline(m: Mouth, deep: f32) -> Vec<math.Vec3> {
+    let t = m.wide * 0.5 + STONE * 0.5
+    let f = STONE * 0.5
+    [m.point(f, -t, 0.0), m.point(-deep, -t, 0.0), m.point(-deep, t, 0.0), m.point(f, t, 0.0)]
+}
+fn Mouth.stone(m: Mouth, s0: f32, s1: f32, t0: f32, t1: f32, y0: f32, y1: f32) -> Solid { Solid { pos: m.point((s0 + s1) * 0.5, (t0 + t1) * 0.5, (y0 + y1) * 0.5), half: v3((t1 - t0) * 0.5, (y1 - y0) * 0.5, (s1 - s0) * 0.5), yaw: m.yaw } }
+fn Mouth.set_stones(mut m: Mouth) {
+    // Kept off the walls of the way by a finger's breadth, which are drawn on their own.
+    let (h, gap) = (m.wide * 0.5 + 0.02, STONE)
+    let out: Vec<Solid> = []
+    match m.kind {
+        .Door => {
+            let deep = m.hood()
+            m.hole = m.outline(deep - 0.2)
+            for t in [-1.0f32, 1.0f32] { out.push(m.stone(-deep, 0.0, (t * (h + gap * 0.5)) - gap * 0.5, (t * (h + gap * 0.5)) + gap * 0.5, -0.8, m.high + 0.02)) }
+            out.push(m.stone(-deep, 0.0, -h - gap, h + gap, m.high + 0.02, m.high + 0.02 + gap))
+            // A lintel that stands out a little.
+            out.push(m.stone(-0.3, 0.12, -h - gap - 0.12, h + gap + 0.12, m.high + 0.02 + gap, m.high + 0.24 + gap))
+        }
+        .Stair => {
+            let deep = m.pit()
+            m.hole = m.outline(deep + STONE * 0.5)
+            for t in [-1.0f32, 1.0f32] { out.push(m.stone(-deep, 0.0, (t * (h + gap * 0.5)) - gap * 0.5, (t * (h + gap * 0.5)) + gap * 0.5, -0.8, 0.9)) }
+            out.push(m.stone(-deep - gap - 0.02, -deep - 0.02, -h - gap, h + gap, -0.8, 0.9))
+        }
+    }
+    // The sill, over the front edge of the hole.
+    out.push(m.stone(0.0, gap, -h - gap, h + gap, -0.8, 0.07))
+    m.frame = out
+}
+
+/// Where to put the whole level so that its gate stands at `p` on the ground of the world and looks where `GateDesc.yaw` said.
+pub fn Mouth.put(m: Mouth, p: math.Vec3) -> math.Mat4 {
+    let q = math.Quat.from_rotation_y(m.rest)
+    math.Mat4.from_rotation_translation(q, p.sub(q.mul_vec3(m.pos)))
+}
+/// What a land has to leave open for a level that stands at `at`, and where the two do not fit: `ground` is the height of the world's ground at x, z.
+/// `at` moves and turns about +Y, as `Mouth.put` gives it. For a level without a gate it only looks whether the land covers it.
+pub fn Dungeon.opening(d: Dungeon, at: math.Mat4, ground: (f32, f32) -> f32) -> Opening {
+    let out = Opening { hole: [], frame: [], problems: [] }
+    let turn = std.f32.atan2(at.z_axis.x, at.z_axis.z)
+    if d.mouth is .Some(m) {
+        let hole = m.hole.clone()
+        if m.kind is .Door {
+            // In from the sill until the land covers the roof all across: its edge then ends inside the stone.
+            let (deep, all, over) = (0.0f32, m.hood(), false)
+            while deep < all && !over {
+                deep += 0.25
+                over = true
+                for t in [-1.0f32, 0.0, 1.0] { let p = at.transform_point3(m.point(-deep, t * (m.wide * 0.5 + STONE * 0.5), m.high + STONE * 0.4)); if ground(p.x, p.z) < p.y { over = false } }
+            }
+            if over { hole = m.outline(deep) } else { out.problems.push("The slope is too gentle for this gate: ${short(all)} m in, the land does not yet cover its roof. Give it more hood, or a stair down from the open.") }
+        }
+        let worst: f32 = 0.0
+        for q in [(0.4f32, -0.5f32), (0.4, 0.5), (0.4, 0.0)] {
+            let p = at.transform_point3(m.point(q.0, q.1 * m.wide, 0.0))
+            let e = ground(p.x, p.z) - p.y
+            if e.abs() > worst.abs() { worst = e }
+        }
+        if worst.abs() > 0.35 { out.problems.push("The ground before the gate lies ${short(worst.abs())} m too ${if worst > 0.0 { "high" } else { "low" }}.") }
+        if m.kind is .Stair {
+            // The rim of the pit has to end between the foot and the top of the stones.
+            let (low, high) = (0.0f32, 0.0f32)
+            for p in hole { let q = at.transform_point3(p); let e = ground(q.x, q.z) - q.y; low = low.min(e); high = high.max(e) }
+            if low < -0.7 || high > 0.85 { out.problems.push("The ground round the stair is not level: ${short(low)} to ${short(high)} m against its first step. Flatten it, or set a door into the slope.") }
+        }
+        out.hole = [at.transform_point3(p) for p in hole]
+        out.frame = [Solid { pos: at.transform_point3(f.pos), yaw: f.yaw + turn, ..f } for f in m.frame]
+    }
+    // Every ceiling wants rock over it. The worst place of all is told.
+    let (least, where_, spot) = (COVER, 0u32, math.Vec3.ZERO)
+    for s in 0..d.tiles.len() { for z in 0..d.n { for x in 0..d.n {
+        let v = d.tiles[s][(z * d.n + x).to_u64()]
+        if v == 0 { continue }
+        let a = (v - 1).to_u64()
+        if d.areas[a].kind is .Mouth || (d.areas[a].kind is .Stairs && d.areas[a].storey != s.to_u32()) { continue }
+        let p = at.transform_point3(v3(x.to_f32() + 0.5, floor_of(s.to_u32()) + d.areas[a].high, z.to_f32() + 0.5))
+        let e = ground(p.x, p.z) - p.y
+        if e < least {
+            least = e
+            where_ = a.to_u32()
+            spot = p
+        }
+    } } }
+    if least < COVER { out.problems.push("The land lies ${short(COVER - least)} m too low over ${d.title(where_)}, at ${short(spot.x)} ${short(spot.z)}. Set the gate deeper into the hill, give it more up or back, or take fewer rooms.") }
+    out
+}

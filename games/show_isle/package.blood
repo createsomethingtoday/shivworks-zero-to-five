@@ -1,0 +1,8 @@
+/// `show_isle`: low poly at its most stylised. Floating islands over a sea of clouds, a village, a hero who runs, jumps and glides.
+Package {
+    name: "show_isle"
+    entry: "show_isle.main"
+    caps: [.Scheduler]
+    deps: [Dep { name: "graft", allow_ffi: true, caps: [.Scheduler] }, Dep { name: "nerve", allow_ffi: true }, Dep { name: "isles", allow_ffi: true, caps: [.Scheduler] }, Dep { name: "app" }, Dep { name: "agent" }, Dep { name: "gfx" }, Dep { name: "geo" }, Dep { name: "ui" }, Dep { name: "mixer" }, Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }]
+    ffi: Ffi { symbols: ["bones_start", "bones_frame"] }
+}

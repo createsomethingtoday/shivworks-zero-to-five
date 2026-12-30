@@ -1,0 +1,14 @@
+style oil version=1
+about Thick strokes that lie on the things themselves: broken colour, warm lights, cold shade, ridges of paint.
+for 3d
+needs shader
+
+ground=#6f6a4a paper=#efe2c4 ink=#2a1d18 main=#b8432a second=#35557a accent=#e0a030 light=#fff3d6 dark=#1f2238
+normals=smooth pattern=0
+
+# in a running game
+own stroke=0.055 0.02 0.4 width of a stroke in metres where one stands close; far strokes grow with the distance
+own mix=1 0 1.5 how far the colours of neighbouring strokes differ
+own thick=1 0 2 how high the paint stands
+own smear=1 0 2 how far the brush drags colour along the edges of things
+game shader=oil calm=40 warm=#fff4dc cool=#8c93c0 relief=0.6 sheet=0.5 nights=0.45 air=0.9

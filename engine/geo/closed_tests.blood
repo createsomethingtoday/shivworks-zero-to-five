@@ -1,0 +1,81 @@
+namespace geo
+
+/// Corners at these places, for the tests.
+fn corners_at(at: [math.Vec3]) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for p in at { for x in [p.x, p.y, p.z] { v.push(x) } }
+    v
+}
+fn by_look(idx: [u32], v: [f32]) -> bool {
+    let first = places_of(v, [])
+    let s = Look.of(idx, v, first)
+    let most: u64 = 100000000
+    let by_looks = seamless(idx, first) && s.step(mut most) == .Some(true)
+    // The short way may say no where the long one says yes, and never the other way round.
+    assert by_looks || !(seamless(idx, first) && outward(idx, v, first))
+    by_looks
+}
+fn mesh_by_look(m: Mesh) -> bool { by_look(m.idx, m.pos) }
+test "a closed mesh is told from one with a hole, and from one that is inside out" {
+    let (o, x, y, z) = (math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.Z)
+    let v = corners_at([o, x, y, z])
+    let body: [u32] = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3]
+    assert by_look(body, v)
+    assert !by_look(body[0..9], v)
+    // Inside out, and beside one that is right.
+    let turned: Vec<u32> = [body[i / 3 * 3 + 2 - i % 3] for i in 0..12u64]
+    assert !by_look(turned, v)
+    let far = math.Vec3.new(9.0, 0.0, 0.0)
+    let two = corners_at([o, x, y, z, far, x.add(far), y.add(far), z.add(far)])
+    let both: Vec<u32> = [i for i in body]
+    for i in turned { both.push(i + 4) }
+    assert !by_look(both, two)
+    let good: Vec<u32> = [i for i in body]
+    for i in body { good.push(i + 4) }
+    assert by_look(good, two)
+    // One triangle faces the wrong way.
+    assert !by_look([0, 1, 2, 0, 1, 3, 0, 3, 2, 1, 2, 3], v)
+    // Every triangle with corners of its own, as a hard edge needs them.
+    let apart = corners_at([[o, x, y, z][i.to_u64()] for i in body])
+    assert by_look([i.to_u32() for i in 0..12u64], apart)
+}
+test "what is solid may be drawn without its far sides, and what is folded through itself not" {
+    assert mesh_by_look(box(math.Vec3.new(1.0, 2.0, 0.01))) && mesh_by_look(sphere(1.0, 24)) && mesh_by_look(sphere(0.01, 48))
+    assert roofed(0.05) && !roofed(0.0)
+}
+fn plainly(m: Mesh) -> bool {
+    let first = places_of(m.pos, [])
+    seamless(m.idx, first) && outward(m.idx, m.pos, first)
+}
+/// The same mesh once more beside itself, or in itself, each triangle the other way round if so wished.
+fn twice(m: Mesh, aside: f32, scale: f32, turned: bool) -> Mesh {
+    let out = m.clone()
+    let n = m.vertex_count().to_u32()
+    for i in 0..m.vertex_count() { let _ = out.add(m.at(i).scale(scale).add(math.Vec3.new(aside, 0.0, 0.0)), math.Vec3.Y, 0.0, 0.0) }
+    for i in 0..m.idx.len() / 3 { if turned { out.tri(n + m.idx[i * 3], n + m.idx[i * 3 + 2], n + m.idx[i * 3 + 1]) } else { out.tri(n + m.idx[i * 3], n + m.idx[i * 3 + 1], n + m.idx[i * 3 + 2]) } }
+    out
+}
+test "balls and boxes, and what is made of them, are known to be solid at once" {
+    let (box, ball) = (box(math.Vec3.new(1.0, 2.0, 0.01)), sphere(1.0, 24))
+    assert plainly(box) && plainly(ball)
+    // Beside each other, one through the other, and one inside the other.
+    assert plainly(twice(ball, 3.0, 1.0, false)) && plainly(twice(ball, 0.7, 1.0, false)) && plainly(twice(ball, 0.0, 0.5, false))
+    // A piece that is inside out is not, be it alone or a hollow in a ball. Of the hollow the long way finds that it is solid all the same.
+    assert !plainly(twice(ball, 3.0, 1.0, true)) && !mesh_by_look(twice(ball, 3.0, 1.0, true))
+    assert !plainly(twice(ball, 0.0, 0.5, true)) && mesh_by_look(twice(ball, 0.0, 0.5, true))
+}
+/// A roof of six sides whose rim hangs so high, where its floor is at 0.035: the profile from the axis out and back to it.
+fn roofed(rim: f32) -> bool {
+    let profile: [(f32, f32)] = [(0.0, 0.035), (0.33, 0.035), (0.31, rim), (0.19, 0.17), (0.0, 0.2)]
+    let at: Vec<math.Vec3> = []
+    let idx: Vec<u32> = []
+    for k in 0..6u32 {
+        let a = k.to_f32() * 1.0471976
+        for p in profile { at.push(math.Vec3.new(p.0 * a.cos(), p.1, 0.0 - p.0 * a.sin())) }
+        for j in 0..4u32 {
+            let (c, d) = (k * 5 + j, (k + 1) % 6 * 5 + j)
+            for i in [c, d, d + 1, c, d + 1, c + 1] { idx.push(i) }
+        }
+    }
+    by_look(idx, corners_at(at))
+}

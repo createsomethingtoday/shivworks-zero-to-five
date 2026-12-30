@@ -1,0 +1,17 @@
+style body-camera version=1
+about A small camera worn on the chest: wide and bent, bright things blown out, blocks and grain of a cheap chip.
+for 3d
+needs shader
+
+ground=#8f958f paper=#ece8df ink=#1c1d1f main=#b5482f second=#3f6f8f accent=#e0b040 light=#ffffff dark=#1c1d1f
+
+# a camera over the picture of a running game; own numbers are 0 where they do nothing
+own fringe=0.5 0 1 colours that part towards the rim
+own dim=0.55 0 1 how much darker the corners are
+own burn=0.7 0 1 how early bright things turn white
+own blocks=0.5 0 1 squares that saving space leaves
+own noise=0.45 0 1 noise of the chip
+own pale=0.35 0 1 how much colour is missing
+own strength=1 0 1 all of it at once; 0 is the plain picture
+camera shader=body-camera bend=0.7 wide=1.6 expose=0.3 follow=1 pace=0.7 glow=0.09
+strength bend expose glow fringe dim burn blocks noise pale

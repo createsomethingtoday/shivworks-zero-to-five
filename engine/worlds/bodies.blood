@@ -1,0 +1,252 @@
+/// Ground that goes along with whoever walks: for `phys`, that bodies stand on it, and for `nav`, that one finds a way on it.
+namespace worlds
+
+/// Metres round a walker in which the ground and what stands on it is solid.
+const SOLID: f32 = 40.0
+const STRIDE: f32 = 6.0
+/// Metres that heaped earth comes up in a tick under those who stand there: 20 m, the most of one `dig`, take a second.
+const RISE: f32 = 0.3
+
+/// A body, with the age of the piece it was made from and the look in which it was last wanted.
+@derive(Copy) struct Built { body: u32, shape: u32, age: u32, seen: u32 }
+/// The land as `phys` has it: ground, trunks, houses and bridges within 40 m of everybody who walks.
+pub struct Footing {
+    ground: Map<i64, Built>
+    /// By the cell of the plant or of the piece of furniture, and which of its blocks.
+    posts: Map<i64, Built>
+    free: Vec<u32> = []
+    /// Pieces whose earth is still coming up.
+    rising: Vec<i64> = []
+    at: Vec<math.Vec3> = []
+    age: u32 = 0
+    looks: u32 = 0
+    /// Layer and mask of the bodies, as in `phys.BodyDesc`.
+    pub layer: u32 = 1
+    pub mask: u32 = 0xffffffff
+    /// How often ground had to be made at once because somebody was faster than the land.
+    pub late: u32 = 0
+}
+pub fn Footing.new() -> Footing { Footing { ground: Map.new(), posts: Map.new() } }
+/// Call it in every tick, before the characters step, with everybody who walks. Where nothing changed it costs nothing.
+pub fn Footing.follow(mut f: Footing, mut w: Endless, mut p: phys.World, walkers: [math.Vec3]) {
+    for id in std.mem.take(mut f.rising) { if w.have.get_view(id) is .Some(h) { if h.heights is .Some(g) { if f.ground.remove(id) is .Some(b) { f.lay(mut p, id, .Some(b), g, b.age, b.seen) } } } }
+    let same = f.age == w.age && f.at.len() == walkers.len()
+    if same { for k in 0..walkers.len() { if (walkers[k].x - f.at[k].x).abs() + (walkers[k].z - f.at[k].z).abs() > STRIDE { same = false } } }
+    if same { return }
+    f.looks += 1
+    f.at = walkers.to_vec()
+    let near: Vec<Want> = []
+    around(mut near, .Ground, walkers, SOLID)
+    for t in near {
+        let id = t.id()
+        let missing = if w.have.get_view(id) is .Some(h) { h.heights.is_none() } else { true }
+        if missing {
+            // Nobody falls through the world: what is under the feet is made at once, the rest may come later.
+            if nearest_off(t, walkers) > 8.0 { continue }
+            f.late += 1
+            let j = Job { want: t }
+            while !j.step(mut w.land, w.rules, w.log) {}
+            w.row.retain { o => o.want != t }
+            w.keep(mut j)
+        }
+        if w.have.get_view(id) is .Some(h) {
+            let old = f.ground.remove(id)
+            if old is .Some(b) && b.age == h.age {
+                f.ground.insert(id, Built { seen: f.looks, ..b })
+                continue
+            }
+            f.lay(mut p, id, old, h.heights ?? geo.Heights.flat(2, 1.0), h.age, f.looks)
+        }
+    }
+    let old = [k for k in f.ground.keys_view() if (f.ground.lookup(k) ?? Built { body: 0, shape: 0, age: 0, seen: 0 }).seen != f.looks]
+    for k in old { if f.ground.remove(k) is .Some(b) {
+        p.remove(b.body)
+        f.free.push(b.shape)
+    } }
+    near.clear()
+    around(mut near, .Tall, walkers, SOLID)
+    around(mut near, .Goods, walkers, SOLID)
+    for t in near { if w.have.get_view(t.id()) is .Some(h) { for s in h.stands {
+        let blocks = w.rules.things[s.thing.to_u64()].solids.len()
+        if blocks == 0 || !close(walkers, s.at) { continue }
+        for n in 0..blocks {
+            let k = post_key(t, s, n)
+            // Something dug under it: it stands lower now.
+            let place = (s.at.y * 100.0).round().to_i32().to_u32()
+            let was = f.posts.remove(k)
+            if was is .Some(b) && b.age == place {
+                f.posts.insert(k, Built { seen: f.looks, ..b })
+                continue
+            }
+            if was is .Some(b) { p.remove(b.body) }
+            f.posts.insert(k, Built { body: p.add(f.body_of(mut p, s, w.rules.things[s.thing.to_u64()].solids[n])), shape: 0, age: place, seen: f.looks })
+        }
+    } } }
+    old = [k for k in f.posts.keys_view() if (f.posts.lookup(k) ?? Built { body: 0, shape: 0, age: 0, seen: 0 }).seen != f.looks]
+    for k in old { if f.posts.remove(k) is .Some(b) { p.remove(b.body) } }
+    // Ground that was made just now counts as seen.
+    f.age = w.age
+}
+/// Lays a piece of ground, in the place of what it was before if there was something: then earth comes up step by step, and carries those on it.
+fn Footing.lay(mut f: Footing, mut p: phys.World, id: i64, old: Option<Built>, g: geo.Heights, age: u32, seen: u32) {
+    let shape = phys.NONE
+    if old is .Some(b) {
+        p.remove(b.body)
+        shape = b.shape
+        if !p.raise(shape, g, RISE) { f.rising.push(id) }
+    } else {
+        shape = f.free.pop() ?? phys.NONE
+        if shape == phys.NONE || !p.reheight(shape, g) { shape = p.heights(g) }
+    }
+    f.ground.insert(id, Built { body: p.add(phys.BodyDesc { shape, kind: .Static, friction: 0.9, layer: f.layer, mask: f.mask }), shape, age, seen })
+}
+fn close(walkers: [math.Vec3], at: math.Vec3) -> bool {
+    for e in walkers { if (e.x - at.x).abs() < SOLID && (e.z - at.z).abs() < SOLID { return true } }
+    false
+}
+/// One number for each block of each thing: plants have the cell of their grid, furniture that of its place.
+fn post_key(t: Want, s: Stand, n: u64) -> i64 { (s.cell * 8 + (n % 8).to_i64()) * 2 + if t.kind == .Tall { 1i64 } else { 0 } }
+/// Five centimetres more or less: so that a thousand trees share a dozen shapes.
+fn even(x: f32) -> f32 { ((x * 20.0).round() * 0.05).max(0.05) }
+fn Footing.body_of(f: Footing, mut p: phys.World, s: Stand, b: Block) -> phys.BodyDesc {
+    let at = s.matrix().transform_point3(b.at)
+    let shape = if b.radius > 0.0 { p.cylinder(even(b.radius * s.scale), even(b.half.y * 2.0 * s.scale)) } else { p.box(v3(even(b.half.x * 2.0 * s.scale * s.long), even(b.half.y * 2.0 * s.scale), even(b.half.z * 2.0 * s.scale))) }
+    phys.BodyDesc { shape, kind: .Static, pos: at, rot: math.Quat.from_rotation_y(s.yaw + b.yaw), ground: geo.WOOD, layer: f.layer, mask: f.mask }
+}
+/// Takes all of it out of the `phys.World` again.
+pub fn Footing.clear(mut f: Footing, mut p: phys.World) {
+    for m in [f.ground.keys_view().to_vec(), f.posts.keys_view().to_vec()] { for k in m {
+        if f.ground.remove(k) is .Some(b) {
+            p.remove(b.body)
+            f.free.push(b.shape)
+        }
+        if f.posts.remove(k) is .Some(b) { p.remove(b.body) }
+    } }
+    f.at.clear()
+}
+
+/// The land as `nav` has it, in a square that goes along with somebody. `mesh` is an ordinary one: paths, crowds and all else work on it as ever, inside the square.
+pub struct Ways {
+    pub mesh: nav.Mesh
+    world: nav.World
+    ground: Map<i64, Built>
+    posts: Map<i64, Built>
+    spare_ground: Vec<u32> = []
+    spare_posts: Vec<u32> = []
+    box: u32
+    post: u32
+    across: f32
+    at: math.Vec3 = math.Vec3 { x: 1.0e9, y: 0.0, z: 0.0 }
+    age: u32 = 0
+    looks: u32 = 0
+    dear: f64 = 0.0
+    /// Most milliseconds of one frame.
+    pub slice: f64 = 1.0
+}
+/// A post with eight sides, 1 m wide and high round the middle.
+fn post() -> geo.Mesh {
+    let m = geo.Mesh {}
+    for y in [-0.5f32, 0.5] { for k in 0..8u32 {
+        let a = k.to_f32() * 0.7853982
+        let _ = m.add(v3(a.sin() * 0.5, y, a.cos() * 0.5), v3(0.0, 1.0, 0.0), 0.0, 0.0)
+    } }
+    for k in 0..8u32 {
+        let n = (k + 1) % 8
+        m.tri(k, n, k + 8)
+        m.tri(n, n + 8, k + 8)
+        if k > 0 && k < 7 {
+            m.tri(8, 8 + k, 9 + k)
+            m.tri(0, k + 1, k)
+        }
+    }
+    m
+}
+/// `across`: metres of the square, 60 to 400. The walker's size and the fineness are those of `bake`; `Ways.bake()` suits people on open land.
+pub fn Ways.new(bake: nav.Bake, across: f32) -> Ways {
+    let world = nav.World.new()
+    let (box, post) = (world.mesh(geo.box(v3(1.0, 1.0, 1.0))), world.mesh(post()))
+    Ways { mesh: nav.Mesh.open(world, bake, 0.0, 0.0, across.clamp(60.0, 400.0)), world, ground: Map.new(), posts: Map.new(), box, post, across: across.clamp(60.0, 400.0) }
+}
+/// Cells of 0.3 m in small tiles, for walkers who do not jump.
+pub fn Ways.bake() -> nav.Bake { nav.Bake { cell: 0.3, tile: 32, walker: nav.Walker { radius: 0.4, step: 0.45, slope: 0.8, jump_up: 0.0, jump_far: 0.0, drop: 0.0 } } }
+/// Takes the square along with a point and goes on with what is not ready, nearest first. Call it once in every frame, after `Endless.follow`.
+/// After a jump far away agents stand still until the ground under them is there; `waiting` says how much is missing.
+pub fn Ways.follow(mut n: Ways, w: Endless, at: math.Vec3, mut s: par.Share) needs { plat.Plat, std.tasks.Tasks } {
+    let began = plat.Plat.now_ms()
+    n.step_to(w, at)
+    let (all, last, first) = (s.endless(), plat.Plat.now_ms(), true)
+    while s.open() && (all || first || last - began + n.dear < n.slice) {
+        let more = n.mesh.update_some(n.world, at)
+        let t = plat.Plat.now_ms()
+        n.dear = dearest(n.dear, t - last)
+        s.spend(t - last)
+        last = t
+        first = false
+        if !more { break }
+    }
+}
+/// The same without a clock, all of it at once: for a server, or a test.
+pub fn Ways.attend(mut n: Ways, w: Endless, at: math.Vec3) needs { std.tasks.Tasks } {
+    n.step_to(w, at)
+    while n.mesh.update_some(n.world, at) {}
+}
+fn Ways.step_to(mut n: Ways, w: Endless, at: math.Vec3) { if n.age != w.age || (at.x - n.at.x).abs() + (at.z - n.at.z).abs() > STRIDE { n.look(w, at) } }
+pub fn Ways.waiting(n: Ways) -> u64 { n.mesh.waiting() }
+fn Ways.look(mut n: Ways, w: Endless, at: math.Vec3) {
+    n.age = w.age
+    n.at = at
+    n.looks += 1
+    let _ = n.mesh.roam(at.x, at.z)
+    let far = n.across * 0.5 + 8.0
+    let near: Vec<Want> = []
+    around(mut near, .Ground, [at], far)
+    let (new, old): (Vec<(i64, u32)>, Vec<i64>) = ([], [])
+    for t in near { if w.have.get_view(t.id()) is .Some(h) {
+        if h.heights.is_none() { continue }
+        let was = n.ground.lookup(t.id()) ?? Built { body: phys.NONE, shape: 0, age: 0, seen: 0 }
+        if was.body == phys.NONE { new.push((t.id(), h.age)) } else {
+            if was.age != h.age { n.world.swap_ground(was.body, h.heights ?? geo.Heights.flat(2, 1.0)) }
+            n.ground.insert(t.id(), Built { age: h.age, seen: n.looks, ..was })
+        }
+    } }
+    for k in n.ground.keys_view() { if n.ground.lookup(k) is .Some(b) { if b.seen != n.looks { old.push(k) } } }
+    for k in old { if n.ground.remove(k) is .Some(b) { n.spare_ground.push(b.body) } }
+    for (id, age) in new { if w.have.get_view(id) is .Some(h) {
+        let g = h.heights ?? geo.Heights.flat(2, 1.0)
+        let i = n.spare_ground.pop() ?? phys.NONE
+        if i == phys.NONE { i = n.world.add_ground(g) } else { n.world.swap_ground(i, g) }
+        n.ground.insert(id, Built { body: i, shape: 0, age, seen: n.looks })
+    } }
+    old.clear()
+    near.clear()
+    around(mut near, .Tall, [at], far)
+    around(mut near, .Goods, [at], far)
+    let more: Vec<(i64, Stand, Block, u32)> = []
+    for t in near { if w.have.get_view(t.id()) is .Some(h) { for s in h.stands {
+        let blocks = w.rules.things[s.thing.to_u64()].solids
+        if blocks.len() == 0 || (s.at.x - at.x).abs() > far || (s.at.z - at.z).abs() > far { continue }
+        for q in 0..blocks.len() {
+            let (k, place) = (post_key(t, s, q), (s.at.y * 100.0).round().to_i32().to_u32())
+            if n.posts.lookup(k) is .Some(b) { if b.age == place {
+                n.posts.insert(k, Built { seen: n.looks, ..b })
+                continue
+            } }
+            more.push((k, s, blocks[q], place))
+        }
+    } } }
+    for k in n.posts.keys_view() { if n.posts.lookup(k) is .Some(b) { if b.seen != n.looks { old.push(k) } } }
+    for k in old { if n.posts.remove(k) is .Some(b) {
+        n.world.show_shape(b.body, false)
+        n.spare_posts.push(b.body)
+    } }
+    for (k, s, b, place) in more {
+        let round = b.radius > 0.0
+        let size = if round { v3(b.radius * 2.0, b.half.y * 2.0, b.radius * 2.0) } else { b.half.scale(2.0) }
+        let m = s.matrix().mul(math.Mat4.from_translation(b.at)).mul(math.Mat4.from_rotation_y(b.yaw)).mul(math.Mat4.from_scale(size))
+        let mesh = if round { n.post } else { n.box }
+        // One walks on a bridge, and not on roofs, which nothing leads to.
+        let i = n.spare_posts.pop() ?? phys.NONE
+        if i == phys.NONE { i = n.world.place(mesh, m, nav.WALK, true) } else { n.world.swap_shape(i, mesh, m, nav.WALK, true) }
+        n.posts.insert(k, Built { body: i, shape: 0, age: place, seen: n.looks })
+    }
+}

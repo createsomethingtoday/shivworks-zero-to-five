@@ -1,0 +1,200 @@
+/// The island to walk in: `kit` for the hero, the camera and the light, `kit.Country` for land, plants and sea. What it does not know, the rivers, the village and the crypt, is put beside it here.
+namespace isle_demo
+
+pub struct Game {
+    k: kit.Kit
+    land: kit.Country
+    isle: Isle
+    world: phys.World
+    hero: kit.Hero
+    /// Which picture is wanted: 0 follows the hero, 1.. are fixed places that every seed has.
+    look: u32
+    found: bool = false
+    /// Milliseconds from nothing to the first step, and those that went into making the island.
+    made: f64 = 0.0
+    ready: f64 = 0.0
+}
+/// Milliseconds; nothing in browsers, where the page measures.
+fn now() -> f64 { if std.os.target() is .Wasm { 0.0 } else { std.perf.now_ns().to_f64() / 1.0e6 } }
+/// One model from a mesh of boxes.
+fn stones(slabs: [Slab], wood: bool) -> geo.Mesh {
+    let m = geo.Mesh { name: "slabs" }
+    for s in slabs { if s.wood == wood {
+        let b = geo.box(s.half.scale(2.0))
+        let first = m.vertex_count().to_u32()
+        for k in 0..b.vertex_count() {
+            let p = s.mat().transform_point3(b.at(k))
+            let n = s.turn().mul_vec3(math.Vec3.new(b.nrm[k * 3], b.nrm[k * 3 + 1], b.nrm[k * 3 + 2]))
+            let _ = m.add(p, n, p.x * 0.5, p.z * 0.5)
+        }
+        for t in b.idx { m.idx.push(first + t) }
+    } }
+    m
+}
+/// Grass over all of the lid, which has no earth and rock of its own to show, and none in the stair that opens in it.
+fn Isle.turf(i: Isle, mut m: terrain.Map) {
+    let (over, stair) = (i.crypt.wider(RIM - 1.0), town.Plot { hx: i.crypt.hole.hx + 0.9, hz: i.crypt.hole.hz + 0.9, ..i.crypt.hole })
+    let g = m.heights.n
+    for j in 0..g { for q in 0..g {
+        let (x, z) = (m.heights.origin_x + q.to_f32() * m.heights.cell, m.heights.origin_z + j.to_f32() * m.heights.cell)
+        let k = (j * g + q).to_u64()
+        if stair.holds(x, z) { m.heights.ground[k] = geo.DIRT.to_u8() } else if over.holds(x, z) && m.heights.ground[k] != geo.DIRT.to_u8() {
+            m.heights.ground[k] = geo.GRASS.to_u8()
+            m.splat_a[k * 4 + 2] = 255
+        }
+    } }
+}
+/// Which material the lowest level triangles of a crypt wear.
+fn floor_of(m: geo.Model) -> u32 {
+    for g in m.meshes { for t in 0..g.triangle_count() { let v = g.idx[t * 3].to_u64(); if g.nrm[v * 3 + 1] > 0.99 && g.at(v).y < 0.05 { return g.material } } }
+    0
+}
+pub fn init() -> Game needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let t0 = now()
+    let root = seed.Seed.from_words(app.env("SEED") ?? "2")
+    let look = count(app.env("LOOK"), 0)
+    let k = kit.Kit.open(kit.KitDesc { title: "The Isle", tagline: "Find the crypt under the ruin", letters: "stencil", sun: 34.0, bearing: 215.0, camera: "orbit distance 5.2 height 1.5 pitch -12 recenter 2.5" })
+    k.bind("jump", "Jump", app.KEY_SPACE, kit.PAD_A)
+    k.bind("run", "Run", app.KEY_LSHIFT, kit.PAD_X)
+    k.ready()
+    k.sound("win", "fanfare")
+    let t1 = now()
+    let n: u64 = 0
+    let isle = loop {
+        // It takes further plans of the same seed by itself; a second seed was never needed.
+        match (try Isle.new(root.of("isle", n), form_of(app.env("FORM") ?? ""))) {
+            .Ok(i) => break i
+            .Err(worlds.Refused { why }) => app.log("no island: $why")
+        }
+        n += 1
+    }
+    for l in isle.left_out { app.log(l) }
+    let made = now() - t1
+    let plan = isle.wild
+    let seen = terrain.Map { heights: isle.shown.clone(), ..isle.map.clone() }
+    isle.turf(mut seen)
+    let land = kit.Country.new(mut k, move seen, kit.CountryDesc { plants: plan.recipes.clone(), rules: plan.plan.rules.clone(), clearings: plan.plan.clearings.clone(), paths: plan.plan.paths.clone(), seed: plan.plan.seed, grass: 170.0, grass_reach: 70.0, mirror: false, reach: 4000.0, sea: .Some(water.WaterDesc { weather: water.Weather { wind: 5.0, fetch: 20000.0, swell: 0.3 }, seed: root.of("sea", 0).small() }) })
+    // Plants and grass stand on the land as it is seen. The pit for the crypt comes after them, and the lid wears the look of a meadow.
+    land.map.heights = isle.map.heights.clone()
+    land.map.touch(terrain.Rect { x0: 0, z0: 0, x1: isle.map.heights.n, z1: isle.map.heights.n })
+    let turf = k.batch.add_mesh(isle.lid, geo.Material { albedo: v3(0.085, 0.115, 0.032), rough: 0.95 })
+    let _ = k.batch.place(turf, [math.Mat4.IDENTITY], [])
+    // `Country` has a sea but no way to say that `terrain` has rivers and lakes too.
+    let (rivers, lakes): (Vec<water.River>, Vec<water.Lake>) = ([], [])
+    for r in isle.map.water.rivers {
+        // A `River` step runs on to the end of its path, over the open sea too: cut it where the sea floor is two metres down.
+        let (line, wide, n) = (r.line(), r.widths(), 0u64)
+        while n < line.len() && isle.map.heights.height(line[n].x, line[n].z) > -2.0 { n += 1 }
+        if n > 2 { rivers.push(water.River { points: line.slice(0, n), width: if wide.len() == line.len() { wide.slice(0, n) } else { wide }, flow: r.flow() }) }
+    }
+    for p in isle.map.water.lakes { lakes.push(water.Lake { outline: p.ring(), level: p.level }) }
+    land.sea[0].set_inland(move rivers, move lakes, .Some(isle.map.heights.clone()))
+    // The village. `town.View` would draw it with levels of detail, but `Country.show` makes all passes itself and lets nobody in.
+    let t = isle.town.clone()
+    t.pack(48.0)
+    let ids: Vec<u32> = [k.batch.add(m) for m in t.models]
+    for p in t.placed { let _ = k.batch.place(ids[p.model.to_u64()], [p.at], [math.Vec4.new(p.tint.x, p.tint.y, p.tint.z, 1.0)]) }
+    for d in t.doors { let _ = k.batch.place(ids[d.model.to_u64()], [d.at(0.0)], [math.Vec4.new(d.tint.x, d.tint.y, d.tint.z, 1.0)]) }
+    // The crypt and its furniture, with every door open.
+    let shape = isle.crypt.d.shape(dungeon.Look {})
+    let walls = k.batch.add(shape.model)
+    let _ = k.batch.place(walls, [isle.crypt.at], [])
+    let parts: Vec<u32> = [k.batch.add(m) for m in shape.parts]
+    for p in isle.crypt.d.placed { let _ = k.batch.place(parts[p.part.to_u64()], [isle.crypt.at.mul(p.at)], [math.Vec4.new(p.tint.x, p.tint.y, p.tint.z, 1.0)]) }
+    for d in isle.crypt.d.doors { for p in d.leaves(1.0) { let _ = k.batch.place(parts[p.part.to_u64()], [isle.crypt.at.mul(p.at)], [math.Vec4.new(p.tint.x, p.tint.y, p.tint.z, 1.0)]) } }
+    for (wood, c) in [(false, v3(0.30, 0.285, 0.26)), (true, v3(0.20, 0.125, 0.07))] {
+        let m = stones(isle.slabs, wood)
+        let id = if wood { k.batch.add_mesh(m, geo.Material { albedo: c, rough: 0.9 }) } else {
+            // The stair wears the stone of the crypt's floor.
+            let look = shape.model.clone()
+            m.material = floor_of(shape.model)
+            look.meshes = [m]
+            look.nodes = []
+            k.batch.add(look)
+        }
+        let _ = k.batch.place(id, [math.Mat4.IDENTITY], [])
+    }
+    let world = phys.World.new()
+    isle.stand(mut world, shape.solid)
+    let to = isle.village.sub(isle.start)
+    let hero = kit.Hero.cast(mut k, mut world, "rambler", cast.Options {}, isle.start.add(v3(0.0, 0.1, 0.0)), std.f32.atan2(-to.x, -to.z))
+    let ready = now() - t0
+    app.log("start: ${ready.round()} ms, of these ${made.round()} ms to make the island")
+    Game { k, land, isle: move isle, world, hero, look, made, ready }
+}
+/// An eye and what it looks at, for a place that every island has.
+fn Game.place(g: Game) -> (math.Vec3, math.Vec3) {
+    let i = g.isle
+    match g.look {
+        1 => (v3(330.0, 330.0, 520.0), v3(0.0, 0.0, 30.0))
+        2 => {
+            // Along the street into the village, at the height of a rider.
+            let away = i.start.sub(i.village).normalize_or_zero()
+            let p = i.village.add(away.scale(78.0))
+            (v3(p.x, i.map.heights.height(p.x, p.z).max(i.village.y) + 32.0, p.z), i.village.add(v3(0.0, 2.0, 0.0)))
+        }
+        3 => {
+            let (d, gate) = (i.crypt.out, i.crypt.gate)
+            let p = gate.add(d.scale(8.5)).add(v3(d.z, 0.0, -d.x).scale(2.5))
+            (v3(p.x, i.shown.height(p.x, p.z).max(gate.y) + 2.2, p.z), gate.add(v3(0.0, 1.0, 0.0)))
+        }
+        4 => {
+            // The room that all is about.
+            let a = i.crypt.d.areas[i.crypt.d.goal.area.to_u64()].clone()
+            (i.crypt.at.transform_point3(v3(a.x0.to_f32() + 0.7, i.goal.y - i.crypt.at.w_axis.y + 2.0, a.z0.to_f32() + 0.7)), i.goal.add(v3(0.0, 0.7, 0.0)))
+        }
+        5 => {
+            // Down the river from its bank.
+            let w = i.map.water.rivers
+            if w.len() == 0 { return (v3(0.0, 80.0, 0.0), i.village) }
+            let q = w[0].points
+            let (a, b) = (q[q.len() / 3], q[q.len() * 2 / 3])
+            (v3(a.x, a.y + 44.0, a.z), v3(b.x, b.y, b.z))
+        }
+        _ => {
+            let a = i.start.sub(i.village).normalize_or_zero()
+            (i.start.add(a.scale(6.0)).add(v3(0.0, 2.4, 0.0)), i.start.sub(a.scale(20.0)).add(v3(0.0, 3.0, 0.0)))
+        }
+    }
+}
+pub fn Game.step(mut g: Game) needs { std.tasks.Tasks } {
+    g.hero.step(mut g.world, g.k.move_world(), g.k.actions.held("run"), g.k.actions.pressed("jump"), true)
+    g.world.step()
+    g.land.tick(g.k.ticks.to_f64() / 60.0)
+    if !g.found && g.hero.body.pos.distance(g.isle.goal) < 2.5 {
+        g.found = true
+        g.k.hear("win")
+    }
+}
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    if !g.k.begin() { return }
+    g.k.pads_page()
+    while g.k.tick() { g.step() }
+    g.hero.film(mut g.k, g.world)
+    if g.look > 0 {
+        let (eye, to) = g.place()
+        g.k.view.eye = eye
+        let d = to.sub(eye).normalize_or_zero()
+        g.k.view.rot = math.Quat.from_rotation_y(std.f32.atan2(-d.x, -d.z)).mul(math.Quat.from_rotation_x(std.f32.asin(d.y)))
+        g.k.view.fov = 0.8
+    }
+    if !g.k.drawing() { return }
+    let i = g.isle
+    for l in i.town.lamps { g.k.light(gfx.Light { pos: l.pos, range: l.range, color: l.color.scale(0.5), shadow: false }) }
+    // Lamps below only for somebody who is near them.
+    for l in i.crypt.d.lamps {
+        let p = i.crypt.at.transform_point3(l.pos)
+        if p.distance(g.k.view.eye) < 34.0 { g.k.light(gfx.Light { pos: p, range: l.range, color: l.color, shadow: false }) }
+    }
+    if g.look == 0 { g.hero.draw(mut g.k) }
+    let at = g.hero.body.pos
+    g.land.show(mut g.k, [math.Vec4.new(at.x, at.y, at.z, 0.6)])
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat, par.Web } { std.hot.box_new(init()) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

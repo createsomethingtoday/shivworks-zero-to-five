@@ -1,0 +1,6 @@
+/// `town`: buildings one can enter and hand-made-looking settlements, from recipes. Plain data; `View` draws it fast.
+Package {
+    name: "town"
+    src: "."
+    deps: [Dep { name: "sorting" }, Dep { name: "gfx" }, Dep { name: "geo" }, Dep { name: "held" }, Dep { name: "plans" }, Dep { name: "press", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }]
+}

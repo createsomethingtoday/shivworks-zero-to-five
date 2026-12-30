@@ -1,0 +1,222 @@
+namespace model
+
+fn found_in(text: str) -> (Kit, Report) needs { std.tasks.Tasks } {
+    let k = build_text(text, "") catch { Bad { text: t } => {
+        dbg(t)
+        assert false
+        Kit {}
+    } }
+    let r = report(k)
+    (k, r)
+}
+/// The recipe after someone did what the report says about floating parts: `add (x,y,z) to its at=`.
+fn obeyed(text: str, r: Report) -> str {
+    let rows = text.lines()
+    for f in r.faults {
+        let a = f.text.find("; add (") catch { _ => continue }
+        let b = f.text.find_from(")", a) catch { _ => continue }
+        let add = f.text[a + 6..b + 1].clone()
+        // One line, or several that move together: `(line 3)`, `(lines 3, 4)`.
+        let i = f.text.find("(line") ?? 0
+        let list = f.text[i..f.text.find_from(")", i) ?? i].clone()
+        for w in list.replace("(lines", "").replace("(line", "").split(",") {
+            let n = (std.num.parse_u64(w.trim()) ?? 1) - 1
+            rows[n] = if rows[n].contains(" at=") { rows[n].replace(" at=", " at=${add}+") } else { "${rows[n]} at=${add}" }
+        }
+    }
+    std.text.join(rows, "\n")
+}
+test "two colours in one plane under a mirror are one fault that names both places" {
+    provide { std.tasks.PoolTasks } {
+        let text = "body: box 1 at=(0,0.5,0) mat=oak\nmirror x\n  panel: box (0.02,0.3,0.3) at=(0.5,0.5,0) mat=red\n  stripe: box (0.02,0.1,0.5) at=(0.5,0.5,0) mat=blue"
+        let (_, r) = found_in(text)
+        assert r.faults.len() == 1 && r.faults[0].places.len() == 2
+        let t = r.faults[0].text
+        assert t.contains("`panel` (line 3) and `stripe` (line 4)") || t.contains("`stripe` (line 4) and `panel` (line 3)")
+        if !t.contains("(0.51,") { dbg(t.clone()) }
+        assert t.contains(" x2 at (") && t.contains("(0.51,") && t.contains(" +x") && t.contains("(-0.51,") && t.contains(" -x")
+        assert r.text(false).lines().len() == 2 && r.text(true).lines().len() == 4 && r.text(true).contains("panel_b #")
+        let (_, better) = found_in(text.replace("(0.02,0.1,0.5)", "(0.022,0.1,0.5)"))
+        assert better.sound()
+    }
+}
+test "sizes are compared by whole words of the name, and a letter is not told to flicker with itself" {
+    provide { std.tasks.PoolTasks } {
+        for (name, odd) in [("card", false), ("scar_tissue", false), ("monkey", false), ("car", true), ("red_car2", true), ("car9", true)] {
+            let (_, r) = found_in("model $name\nb: box 0.1 at=(0,0.05,0)")
+            assert [true for f in r.faults if f.text.contains("a car is usually")].len() == if odd { 1u64 } else { 0u64 }
+        }
+        // The last word is the thing, and some kinds have a size of their own.
+        for (name, size, what) in [("house_key", 0.08f32, ""), ("key_house", 0.08f32, "a house"), ("street_lamp", 4.0f32, ""), ("street_lamp", 0.4f32, "a street lamp"), ("desk_lamp", 4.0f32, "a lamp")] {
+            let (_, r) = found_in("model $name\nb: box $size at=(0,${size * 0.5},0)")
+            assert if what.is_empty() { r.sound() } else { r.faults.len() == 1 && r.faults[0].text.starts_with("$what is usually") }
+        }
+        // The 9 folds over itself where its rounded edge has a tiny corner.
+        let (_, r) = found_in("t: text 19 0.22 0.02 at=(0,0.11,0) mat=brass")
+        assert r.sound()
+        // Two finishes in one plane of one part are still a fault.
+        let two = "a: box 1 at=(0,0.5,0) mat=red\nb: box 1 at=(0,0.5,0.0002) mat=blue"
+        let (_, r2) = found_in(two)
+        assert !r2.sound()
+    }
+}
+test "two lines that give their part the same name are told, copies of one line are not" {
+    provide { std.tasks.PoolTasks } {
+        let (_, r) = found_in("base: box 1 at=(0,0.5,0)\nleg: box 0.1 at=(0,1,0)\nleg: box 0.1 at=(0.3,1,0)\nleg: box 0.1 at=(-0.3,1,0)")
+        assert r.sound() && [f.text.clone() for f in r.notes if f.text.contains("two parts are called")] == ["two parts are called `leg` (line 2 and line 3): give each a name of its own, or on=, cut and edit cannot tell them apart"]
+        let (_, one) = found_in("shape foot r=0.1\n  c: cylinder r 1 at=(0,0.5,0)\nbase: box 1 at=(0,0.5,0)\nmirror x\n  f: foot at=(0.4,0,0)\nrepeat i 3\n  peg: box 0.1 at=(i*0.2,1,0)\ng: foot r=0.2 at=(0,0,0.4)")
+        assert ![f.text.clone() for f in one.notes].any({ t => t.contains("two parts are called") })
+    }
+}
+test "the heaviest parts are named in one line, copies together and small ones not at all" {
+    provide { std.tasks.PoolTasks } {
+        let (k, _) = found_in("base: box 1 at=(0,0.5,0) bevel=0\nmirror x\n  eye: ball 0.1 at=(0.2,1,0)\nknob: ball 0.1 at=(0,1,0.3)\npin: box 0.1 at=(0,1,-0.3) bevel=0")
+        let t = heaviest(k.finish(Bake { ao_rays: 0, refine: false, texture: 0 }))
+        assert t.starts_with("eye x2 864 (") && t.contains(" %), knob 432 (") && !t.contains("base") && !t.contains("pin")
+        let (one, _) = found_in("base: box 1 at=(0,0.5,0)")
+        assert heaviest(one.finish(Bake { ao_rays: 0, texture: 0 })) == ""
+    }
+}
+fn hint(text: str) -> str needs { std.tasks.Tasks } { finer(found_in(text).0.finish(Bake { ao_rays: 0, refine: false, texture: 0 })) }
+test "a finer rule for round shapes is named where small parts take the triangles, and not where it would win nothing" {
+    provide { std.tasks.PoolTasks } {
+        let house = "base: box 2 at=(0,1,0) bevel=0\nknob: ball 0.02 at=(0,1,1)\nbell: ball 0.03 at=(0.3,1,1)\n"
+        assert hint(house) == "0.002" && hint("style curve=0.002\n$house") == ""
+        // One large ball needs its sides, and a small one beside it is little of the whole.
+        assert hint("b: ball 1") == "" && hint("b: ball 1\nc: ball 1 at=(3,0,0)\nd: ball 1 at=(6,0,0)\nknob: ball 0.05 at=(0,0,1)") == ""
+        // The same model a hundred times larger has the same rule, a hundred times larger.
+        assert hint("group g scale=100\n  base: box 2 at=(0,1,0) bevel=0\n  knob: ball 0.02 at=(0,1,1)\n  bell: ball 0.03 at=(0.3,1,1)") == "0.2"
+    }
+}
+test "a floating part is told with its line, its support and a shift that is true" {
+    provide { std.tasks.PoolTasks } {
+        let (_, r) = found_in("base: box 1 at=(0,0.5,0)\n\npeg: box 0.2 at=(0,1.5,0)")
+        assert r.faults.len() == 1 && r.faults[0].text.starts_with("floating: `peg` (line 3), 0.4 m above `base` (line 1); add (0,-0.4")
+        for q in [
+            // Mirrored, turned, scaled, ringed, on a side, of one's own shape: the shift counts as the line's own `at=` does.
+            "base: box 1 at=(0,0.5,0)\nmirror x\n  arm: box 0.1 at=(0.8,0.4,0)",
+            "base: box 1 at=(0,0.5,0)\ngroup g at=(0,0.5,0) rot=(0,30,40) scale=0.5\n  arm: box 0.1 at=(2.4,0,0)",
+            "base: box 1 at=(0,0.5,0)\nring i 5 r=1\n  arm: ball 0.1 at=(0,0.4,0)",
+            "base: box 1 at=(0,0.5,0)\nknob on base.right: ball 0.1 at=(0.1,0.3,0.2)\nplate on base.front: star 5 0.2 0.1 0.02 at=(0,0.2,0)",
+            "shape lamp r=0.1\n  pole: cylinder 0.02 0.5\n  head: ball r at=(0,0.25,0)\nbase: box 1 at=(0,0.5,0)\nfoot: box (1.2,0.1,1.2) at=(0,0.05,0)\nrim: box (1.1,0.1,1.1) at=(0,0.1,0)\nmirror z\n  l: lamp r=0.08 at=(0,2,0.3) rot=(20,0,0)",
+            // Bars that cross: the nearest places are no corners.
+            "base: box (2,0.1,0.1) at=(0,0.05,0)\nbar: box (0.1,0.1,2) at=(0,0.4,0)",
+            // One hangs over the other, one rides on the other, and copies that hang at different heights.
+            "base: box 1 at=(0,0.5,0)\nupper: box 0.2 at=(0,2,0)\nlower: box 0.2 at=(0,1.4,0)",
+            "base: box 1 at=(0,0.5,0)\nstep: box 0.3 at=(0,1.5,0)\nhat on step.top: ball 0.1 at=(0,0.2,0)",
+            "base: box 1 at=(0,0.5,0)\nrepeat i 4\n  stud: ball 0.1 at=(i*0.2-0.3,1.12+i*0.02,0)",
+            // Two lines that hold on to each other and to nothing else.
+            "base: box 1 at=(0,0.5,0)\na: box 0.2 at=(0,1.5,0)\nb: box 0.2 at=(0.15,1.5,0)",
+            // Something scattered moves with what it lies on, and a line may be in one piece twice.
+            "base: box 1 at=(0,0.5,0)\nplate: box (0.4,0.05,0.4) at=(0,1.6,0)\nscatter i 5 on=plate up=0.5\n  pea: ball 0.02 at=(0,0.05,0)",
+            "base: box 1 at=(0,0.5,0)\nring i 4\n  rung: box (0.5,0.05,0.05) at=(0.2,1.4,0)",
+            // Nearer to the ground than to anything else.
+            "base: box 1 at=(0,0.5,0)\nstone: ball 0.1 at=(4,0.3,0)"] {
+            let (_, r) = found_in(q)
+            assert !r.sound()
+            for f in r.faults {
+                if !f.text.contains("; add (") { dbg(f.text.clone()) }
+                assert f.text.contains("; add (")
+            }
+            let after = obeyed(q, r)
+            let (_, s) = found_in(after)
+            if !s.sound() { dbg((r.text(false), after, s.text(false))) }
+            assert s.sound()
+        }
+    }
+}
+test "copies are counted, and no shift is given that does not hold them all" {
+    provide { std.tasks.PoolTasks } {
+        let (_, r) = found_in("base: box 1 at=(0,0.5,0)\nrepeat i 9\n  stud: ball 0.02 at=(i*0.05,if(i>5,1.2+i*0.3,1),0)")
+        assert r.faults.len() == 1 && r.faults[0].text.contains("`stud` (line 3), 3 of its 9 copies, ") && r.faults[0].text.contains("no one shift")
+        assert r.faults[0].places.len() == 3 && r.faults[0].places[0].contains("stud_") && r.faults[0].places[0].contains(", add (")
+        let (_, h) = found_in("repeat i 3\n  sail: sheet [[(0,0,i),(1,0,i)],[(0,1,i),(1,1,i)]] thick=0.02\n  hole: mesh points=[(0,0,i),(1,0,i),(0,1,i)] faces=[(0,1,2)]")
+        assert h.faults.len() == 1 && h.text(false).contains("open edges, so light and physics leak: `hole` (line 3) x3, 3 of them")
+    }
+}
+test "the report stays short, and parts without a recipe have their names" {
+    provide { std.tasks.PoolTasks } {
+        let t = "base: box 1 at=(0,0.5,0)"
+        for i in 0..20 { t.push("\np$i: box 0.05 at=(${i.to_f32() * 0.05 - 0.4},${1.5 + i.to_f32() * 0.1},0)") }
+        let (_, r) = found_in(t)
+        assert r.faults.len() == 20
+        assert r.text(false).lines().len() == 14 && r.text(false).contains("! and 8 more, see --long") && r.text(true).lines().len() == 41
+        let k = Kit {}
+        if finish("oak") is .Some(f) { k.finishes.push(f.clone()) }
+        k.parts.push(Part { name: "seat", body: box(v3(1.0, 1.0, 1.0), 0.0, 0) })
+        k.parts.push(Part { name: "lost", body: box(v3(0.2, 0.2, 0.2), 0.0, 0), place: math.Transform.from_translation(v3(0.0, 3.0, 0.0)) })
+        assert report(k).text(false).contains("floating: `lost`, 2.4 m above `seat`; move it by (0,-2.4")
+        assert check(Kit {}).contains("0 parts")
+    }
+}
+/// The faults a recipe gets, in one text.
+fn faults_of(t: str) -> str needs { std.tasks.Tasks } {
+    let (_, r) = found_in(t)
+    std.text.join([f.text.clone() for f in r.faults], "\n")
+}
+test "what a line asked for and did not get is said, with its line" {
+    provide { std.tasks.PoolTasks } {
+        // Edges wider than half of the thinnest side, on the line of the part and on a later one.
+        let wide = faults_of("top: box (1,0.04,0.6) at=(0,0.02,0) bevel=0.05")
+        assert wide.contains("no flat side: `top` (line 1), 0.05 m wide where at most 0.02 m fit") && wide.contains("bevel=0.004")
+        assert faults_of("top: box (1,0.04,0.6) at=(0,0.02,0)\nedit top: round=(0.05,3)").contains("line 2, 0.05 m wide where")
+        // Half of the side is all round, and meant.
+        assert faults_of("top: box (1,0.04,0.6) at=(0,0.02,0) round=0.02") == ""
+        assert faults_of("top: cylinder 0.3 0.04 at=(0,0.02,0) round=0.02") == ""
+        // No height.
+        let short = faults_of("post: cylinder 0.05 at=(0,0.5,0)")
+        assert short.contains("no height given, so it is 1 m high: `post` (line 1)") && short.contains("h=1")
+        assert faults_of("post: cylinder 0.05 1 at=(0,0.5,0)\npole: cylinder 0.05 from=(0.05,0,0) to=(0.05,1,0)") == ""
+        assert faults_of("post: cylinder 0.5 scale=(1,0.2,1) at=(0,0.1,0)") == ""
+        // Cuts: beside the part; through it; one of a row through it; and one with a tool that has no height of its own.
+        assert faults_of("a: box 1 at=(0,0.5,0)\ncut a: cylinder 0.2 2 at=(3,0.5,0)").contains("this cut touches nothing: `a` (line 2)")
+        assert faults_of("a: box 1 at=(0,0.5,0)\ncut a: cylinder 0.2 2 at=(0,0.5,0)") == ""
+        assert faults_of("a: box 1 at=(0,0.5,0)\nrepeat i 3\n  cut a: cylinder 0.1 2 at=(i*2,0.5,0)") == ""
+        assert faults_of("a: box 0.5 at=(0,0.25,0)\ncut a: cylinder 0.1 at=(0,0.25,0) round=0.4") == ""
+        // Both of a pair miss: one fault.
+        assert faults_of("a: box 1 at=(0,0.5,0)\nmirror x\n  cut a: ball 0.1 at=(2,0,0)").lines().len() == 1
+    }
+}
+test "a bevel after a cut is no fault, on the rim of the cut or beside it" {
+    provide { std.tasks.PoolTasks } {
+        assert faults_of("style soft=0\na: box (1,0.1,1) at=(0,0.05,0)\ncut a: cylinder 0.2 1\nedit a: bevel=0.006") == ""
+        assert faults_of("a: box (0.6,0.1,0.4) at=(0,0.05,0) bevel=0.02\ncut a: cylinder 0.1 1 at=(0,0.05,0)") == ""
+    }
+}
+test "a part that nobody can ever see is told, and one behind glass or on its way out is not" {
+    provide { std.tasks.PoolTasks } {
+        let deep = faults_of("stone: box 1 at=(0,0.5,0)\ngem: ball 0.1 at=(0,0.5,0)")
+        assert deep.contains("buried: `gem` (line 2) lies wholly inside `stone` (line 1), 0.4 m below its surface")
+        assert faults_of("jar: box 1 at=(0,0.5,0) mat=glass\ngem: ball 0.1 at=(0,0.05,0)") == ""
+        assert faults_of("stone: box 1 at=(0,0.5,0)\ngem: ball 0.1 at=(0,0.95,0)") == ""
+        // Most of the row is in sight: it is meant.
+        assert faults_of("stone: box 1 at=(0,0.5,0)\nrepeat i 3\n  gem: ball 0.1 at=(0,0.5+min(i,1)*0.45,i*0.2)") == ""
+        assert faults_of("stone: box 1 at=(0,0.5,0)\nrepeat i 3\n  gem: ball 0.1 at=(0,0.3+i*0.1,0)").contains("`gem` (line 3) x3")
+        // Half of a row is lost: told, with how many.
+        assert faults_of("stone: box 1 at=(0,0.5,0)\nrepeat i 4\n  gem: ball 0.1 at=(0,0.5+i*0.24,0)").contains("`gem` (line 3), 2 of its 4 copies, lies wholly inside")
+        // Two bodies hide it together; and a beam whose ends and middle lie in others is still in plain view.
+        assert faults_of("a: box 1 at=(-0.4,0.5,0)\nb: box 1 at=(0.4,0.52,0.01)\nrod: box (1.2,0.1,0.1) at=(0,0.5,0)").contains("buried: `rod`")
+        assert faults_of("ring1: pipe [(0.42,0.1,0.42),(0.42,0.1,-0.42),(-0.42,0.1,-0.42),(-0.42,0.1,0.42)] closed=1 smooth=0 r=0.035\nbeam: cylinder 0.03 0.84 at=(0,0.1,0) rot=(0,0,90)\nburner: cylinder 0.15 0.3 at=(0,0.15,0)") == ""
+        // A clip brings it out.
+        assert faults_of("stone: box 1 at=(0,0.5,0)\ngem: ball 0.1 at=(0,0.5,0)\nanim out gem y=1 time=1") == ""
+        // A hole down to it opens the view.
+        assert faults_of("stone: box 1 at=(0,0.5,0)\ncut stone: cylinder 0.2 0.6 at=(0,0.8,0)\ngem: ball 0.1 at=(0,0.55,0)") == ""
+    }
+}
+test "a part that lies twice in one place is told once" {
+    provide { std.tasks.PoolTasks } {
+        assert faults_of("a: box 1 at=(0,0.5,0)\nb: box 1 at=(0,0.5,0)").contains("twice in one place: `b` (line 2) and `a` (line 1); leave one away")
+        // The usual slip: a part in the middle, inside a mirror.
+        let two = faults_of("a: box 1 at=(0,0.5,0)\nmirror x\n  knob: ball 0.1 at=(0,0.5,-0.5)")
+        assert two.contains("`knob` (line 3), two of its copies; leave one away, or take the line out of its mirror") && two.lines().len() == 1
+        assert faults_of("a: box 1 at=(0,0.5,0)\nmirror x\n  knob: ball 0.1 at=(0.2,0.5,-0.5)") == ""
+    }
+}
+test "flat letters that stand off a round body at their ends are told, those on a flat one are not" {
+    provide { std.tasks.PoolTasks } {
+        let can = "can: cylinder 0.2 0.5 at=(0,0.25,0)\n"
+        assert faults_of("${can}word: text \"HELLO\" 0.12 0.01 at=(0,0.25,-0.2)").contains("partly in the air: 4 of the 5 pieces of `word` (line 2) touch nothing")
+        assert faults_of("${can}word: text \"HI\" 0.03 0.01 at=(0,0.25,-0.2)") == ""
+        assert faults_of("board: box (0.8,0.5,0.02) at=(0,0.25,0)\nword: text \"Hi: i\" 0.12 0.01 at=(0,0.25,-0.012)") == ""
+    }
+}

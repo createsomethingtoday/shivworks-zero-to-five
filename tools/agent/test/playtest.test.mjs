@@ -1,0 +1,137 @@
+// node --test --test-force-exit tools/agent/test/playtest.test.mjs (one alone: --test-name-pattern="dead|fall"): every bug games/agent_demo can switch on is found, and the healthy game passes.
+import { test, before, describe } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { Session, asks } from '../core.mjs'
+import { build } from '../build.mjs'
+import { start, Link, forget } from '../link.mjs'
+import { fromFile } from '../script.mjs'
+import { playtest, judged, signature, keepsAhead, bendSpeed, Pilot, helping, hop } from '../playtest.mjs'
+
+let exe; before(async () => { exe = await build({ session: new Session('test-play') }, 'agent_demo', false) })
+/// A folder of its own for every bug, so that they can be looked for side by side.
+const own = bug => ({ session: new Session(`test-play-${bug || 'none'}`) })
+const run = async bug => { const r = await playtest(own(bug), 'agent_demo', { exe, env: bug ? { BUG: bug } : {}, ...(bug === 'spike' ? { crowded: '', load: '' } : {}) }); console.log(r.text.split('\n').slice(0, 3).join('\n')); return r }
+const ctx = own('more')
+/// Replays the input file of a finding on a fresh game.
+async function replay(f, bug) { const p = start(own(bug).session, 'agent_demo', { exe, size: '64x64', env: { BUG: bug }, paused: true }); try { const l = await Link.open(p.r), h = fromFile(readFileSync(f.script, 'utf8')); return await l.play(h.events, Math.max(1, f.history.t), { draw: 'none' }) } finally { forget(p.r) } }
+
+test('a marker that travels with the player is one to follow, not to walk to', () => {
+  assert.ok(keepsAhead([0, 0, 0, 0], [0, 0, -5, 0], [0, 0, -14], [1, 0, -20])); assert.ok(!keepsAhead([0, 0, 0, 0], [0, 0, -5, 0], [0, 0, -14], [0, 0, -14]))
+  assert.ok(!keepsAhead([0, 0, 0, 0], [0, 0, -1, 0], [0, 0, -14], [0, 0, -15])); assert.ok(!keepsAhead([0, 0, 0, 0], [0, 0, -5, 0], [0, 0, -14], [6, 0, -14]))
+})
+test('a marker that goes on to the next place while the hands are tried is followed', async () => {
+  // Four beds, each sown by whoever stands in it for a second and a half; the marker is the nearest that is bare.
+  const meadow = moves => {
+    const beds = [[0, -1.6], [1, -1.6], [1, -0.6], [0, -0.6]], p = [0, 0, 0, 0], keys = { 26: [0, -1], 22: [0, 1], 4: [-1, 0], 7: [1, 0] }; let stood = 0
+    const near = () => beds.map(b => [b[0], 0, b[1]]).sort((a, b) => Math.hypot(a[0] - p[0], a[2] - p[2]) - Math.hypot(b[0] - p[0], b[2] - p[2]))[0] ?? [0, 0, 0]
+    const run = { t: 0, round: 0, met: new Set(), state: null, history: { events: [], t: 0 }, guide() { }, keep() { this.kept = this.t }, close() { },
+      step(n, held = []) { for (let i = 0; i < n; i++) { for (const k of held) if (keys[k]) { p[0] += keys[k][0] * 0.09; p[2] += keys[k][1] * 0.09 } const m = near(); stood = beds.length && Math.hypot(m[0] - p[0], m[2] - p[2]) < 0.62 ? stood + 1 : 0; if (moves && stood > 90) { beds.splice(beds.findIndex(b => b[0] === m[0] && b[1] === m[2]), 1); stood = 0; if (!beds.length) this.met.add('beds') } } this.t += n; this.say() },
+      say() { this.state = { tick: this.t, player: [...p], values: {}, notes: {}, goals: { beds: false }, markers: { beds: near() } } } }; run.say()
+    const movers = Object.entries(keys).map(([k, v]) => ({ key: +k, move: [v[0] * 0.09, v[1] * 0.09], turn: 0 }))
+    const pilot = new Pilot({ losses: 2, falls: 0, floor: -9, closest: { d: Infinity }, report() { } }, { speed: 0.09, yaw: () => 0, mouse: 0, movers, turners: [], jumps: [], controls: [...movers, { key: 44, name: 'jump' }] }, run); pilot.restore = () => { }; return pilot
+  }
+  assert.deepEqual(await meadow(true).seek('beds', s => s.markers.beds, 3600), { done: true })
+  assert.match((await meadow(false).seek('beds', s => s.markers.beds, 3600)).why, /nothing the player can press completes it\. Tried: jump \(Space\), each tapped, and held 4 s turned to it, from up to four sides; standing on it, to eight sides$/, 'one that stays is still given up')
+})
+/// A field with a stone to touch, then a lever: whoever stands within 1.6 m of it, but not on it, and faces it holds E for two seconds; then a bell that F rings. `first`: the mouse turns the view and the figure with it, else a figure turns to where it walks.
+const field = (first, { levers = [[4, 0, -7]], by } = {}) => {
+  const p = [0, 0, 0, 0], at = { stone: [0, 0, -4], lever: levers[0], bell: [-3, 0, -9] }, keys = { 26: [0, -1], 22: [0, 1], 4: [-1, 0], 7: [1, 0] }; let held = 0
+  const run = { t: 0, round: 0, met: new Set(), state: null, held: [], get history() { return { events: this.held.map(h => ({ ...h, kind: 1, x: 0, y: 0 })), t: this.t } }, guide() { }, keep() { this.kept = this.t }, close() { },
+    step(n, down = [], extra = []) {
+      for (const e of extra) if (first && e.x) p[3] -= e.x * 0.0025
+      for (const k of down) this.held.push({ t: this.t, code: k })
+      for (let i = 0; i < n; i++) {
+        let x = 0, z = 0; for (const k of down) if (keys[k]) { x += keys[k][0]; z += keys[k][1] } const l = Math.hypot(x, z)
+        if (l) { if (first) [x, z] = [x * Math.cos(p[3]) + z * Math.sin(p[3]), z * Math.cos(p[3]) - x * Math.sin(p[3])]; else p[3] = Math.atan2(-x, -z); p[0] += x / l * 0.09; p[2] += z / l * 0.09 }
+        const far = m => Math.hypot(m[0] - p[0], m[2] - p[2]), ahead = m => Math.cos(Math.atan2(p[0] - m[0], p[2] - m[2]) - p[3])
+        if (far(at.stone) < 1) this.met.add('stone'); held = down.includes(8) && far(at.lever) > 0.4 && far(at.lever) < 1.6 && ahead(at.lever) > 0.8 ? held + 1 : 0; if (held > 120) { held = 0; levers = levers.slice(1); if (levers.length) at.lever = levers[0]; else this.met.add('lever') }
+        if (this.met.has('lever') && down.includes(9) && far(at.bell) < 2) this.met.add('bell')
+      }
+      this.t += n; this.say()
+    }, async follow(events, frames, piece, each) { const down = new Set(); for (let t = 0; t < frames; t++) { for (const e of events) if (e.t === t) e.kind === 1 ? down.add(e.code) : down.delete(e.code); this.step(1, [...down]) } each(this.state) },
+    say() { this.state = { tick: this.t, player: [...p], values: {}, notes: by ? { 'lever by': by } : {}, goals: {}, markers: { ...at } } } }; run.say()
+  const movers = Object.entries(keys).map(([k, v]) => ({ key: +k, name: k, move: [v[0] * 0.09, v[1] * 0.09], turn: 0 })), w = { look: first ? 0.0025 : 0, losses: 2, falls: 0, floor: -9, closest: { d: Infinity }, report() { }}
+  const pilot = new Pilot(w, { speed: 0.09, yaw: first ? s => s.player[3] : () => 0, mouse: first ? -0.0025 : 0, movers, turners: [], jumps: [], controls: [...movers, { key: 9, name: 'ring' }, { key: 8, name: 'use' }] }, run)
+  return { pilot, w, go: goal => pilot.seek(goal, s => s.markers[goal], 3600) }
+}
+for (const first of [false, true]) test(`a lever that wants to be faced and held is pulled, and remembered, ${first ? 'through the eyes' : 'from behind'}`, async () => {
+  const play = async () => { const f = field(first), ends = []; for (const g of ['stone', 'lever', 'bell']) { assert.deepEqual(await f.go(g), { done: true }, g); ends.push(f.pilot.run.t) } assert.match(f.w.learned, /^hold "use" 2\.\d s, turned to it$/); return ends }
+  assert.deepEqual(await play(), await play(), 'the same every time')
+})
+test('levers that share one goal are pulled one after the other', async () => { const f = field(false, { levers: [[4, 0, -7], [0, 0, -12], [-5, 0, -6]] }); assert.deepEqual(await f.go('lever'), { done: true }); assert.ok(f.pilot.run.t < 2400, `${f.pilot.run.t}`) })
+test('what the game notes beside a goal is played first, and what cannot be read is refused', async () => {
+  const f = field(false, { by: 'wait 100ms, hold use 2.2s' }), g = field(false, { by: 'hold usee 2s' }); assert.deepEqual(await f.go('lever'), { done: true }); assert.equal(f.w.learned, undefined, 'nothing had to be found out')
+  await assert.rejects(g.go('lever'), e => e.refusal && /the note "lever by" of the game: "usee" is not a key/.test(e.message))
+})
+test('a maker hears what was tried and how to give a hand', () => {
+  assert.match(helping('moor', 'lever', true), /^say in `frame` what completes it: agent\.note\("lever by", "hold use 3s"\).* bones playtest moor --play "/); assert.match(helping('moor', 'lever', false), /^open the way/); assert.equal(helping('moor', 'bell', true, true), 'as above, with agent.note("bell by", …)')
+})
+/// A boat on a flat sea: it answers its helm only while its screw turns, drifts on after a turn, and cannot leave the water, x -20 to 20.
+const sail = (buoy, reach = 3) => {
+  const p = [0, 0, 0, 0], v = [0, 0], keys = { 26: 'go', 22: 'back', 4: 'left', 7: 'right' }
+  const run = { t: 0, round: 0, met: new Set(), state: null, history: { events: [], t: 0 }, guide() { }, keep() { this.kept = this.t }, close() { }, aground: 0,
+    step(n, held = []) {
+      const on = Object.fromEntries(held.map(k => [keys[k], true])), power = on.go ? 6 : on.back ? -3 : 0
+      for (let i = 0; i < n; i++) {
+        const ahead = [-Math.sin(p[3]), -Math.cos(p[3])], along = v[0] * ahead[0] + v[1] * ahead[1]
+        p[3] += (on.left ? 1 : on.right ? -1 : 0) * Math.sign(power) * 0.3 / 60
+        for (const k of [0, 1]) v[k] += (ahead[k] * power - v[k] * 0.35 - (v[k] - ahead[k] * along) * 0.8) / 60
+        const x = p[0] + v[0] / 60; if (Math.abs(x) > 20) { v[0] = v[1] = 0; this.aground++ } else { p[0] = x; p[2] += v[1] / 60 }
+        if (Math.hypot(p[0] - buoy[0], p[2] - buoy[1]) < reach) this.met.add('buoy')
+      }
+      this.t += n; this.say()
+    }, say() { this.state = { tick: this.t, player: [...p], values: {}, notes: {}, goals: { buoy: false }, markers: { buoy: [buoy[0], 0, buoy[1]] } } } }; run.say()
+  const c = (key, move, turn) => ({ key, name: keys[key], move, turn }), movers = [c(26, [0, -0.027], 0), c(22, [0, 0.013], 0)], turners = [c(4, [0, 0], 0.005), c(7, [0, 0], -0.005)]
+  return new Pilot({ losses: 2, falls: 0, floor: -9, closest: { d: Infinity }, report() { } }, { speed: 0.027, yaw: s => s.player[3], mouse: 0, movers, turners, best: movers[0], drives: true, jumps: [], controls: [...movers, ...turners] }, run)
+}
+test('a boat reaches a buoy wherever it lies, and comes off the shore again', async () => {
+  let there = 0, aground = 0
+  for (let i = 0; i < 24; i++) for (const far of [7, 14]) {
+    const a = i / 24 * 2 * Math.PI, one = sail([Math.sin(a) * far, Math.cos(a) * far]), r = await one.seek('buoy', s => s.markers.buoy, 3600)
+    if (r.done) { there++; aground += one.run.aground > 0 } else assert.match(r.why, /not there after/)
+  }
+  assert.ok(there >= 46, `${there} of 48`); assert.ok(aground > 10, `${aground} ran ashore and still came there`)
+})
+// Three at once, more are no faster: each starts up to eight games together, and a graphics driver opens them one after the other.
+describe('playtest', { concurrency: 3 }, () => {
+  test('a vehicle brakes for a bend before it is in it', () => {
+  const straight = n => Array.from({ length: n }, (_, i) => [0, 0, -5 * i - 5]), corner = n => Array.from({ length: 12 }, (_, i) => [5 * i + 5, 0, -5 * n]), at = [0, 0, 0, 0]
+  assert.ok(bendSpeed(at, straight(20)) > 60); const near = bendSpeed(at, [...straight(4), ...corner(4)]), far = bendSpeed(at, [...straight(16), ...corner(16)])
+  assert.ok(near < 18, `${near}`); assert.ok(far > near + 10, `${far}`); assert.equal(bendSpeed(at, []), Infinity)
+})
+test('the healthy game passes and is won', async () => { const r = await run(''); assert.ok(r.ok, r.text); assert.equal(r.done.length, 2); assert.deepEqual(r.missed, []) })
+  const want = { dead: ['dead control', /"dash" \(Shift\)/], softlock: ['soft lock', /no input changes anything/], fall: ['fell out of the world', /left the world/], stuck: ['stuck', /cannot leave \(\S+ \S+ -3[45]/], spike: ['frame spike', /slow frame/], gpu: ['GPU error', /bad handle/], silent: ['silent sound', /nothing was audible/], unreachable: ['goal not reached', /"finish"/], nan: ['broken number', /"player" became NaN/], random: ['not deterministic', /sweeper/], crash: ['crash', /bounds_check.*course\.blood/], pad: ['dead gamepad control', /"dash" works on Shift but not on the pad \(L1\)/], camera: ['camera jumps', /from 5\.\d m to 2\.\d m away from the player in one frame/], lost: ['camera loses the player', /for 1 s the player is not in the picture/] }
+  for (const [bug, [kind, text]] of Object.entries(want)) test(`BUG=${bug} is found as "${kind}", with a picture and a replay`, async () => {
+    const r = await run(bug), f = r.findings.find(f => f.kind === kind); assert.ok(f, r.text); assert.match(f.text, text); assert.ok(f.script); if (bug !== 'crash') assert.ok(f.picture); assert.deepEqual(r.findings.filter(x => x !== f).map(x => `${x.kind}: ${x.text}`), [], 'no false alarms')
+    if (bug === 'camera') { const s = await replay(f, bug); assert.ok(s.camera.faults.some(c => c[0] === 'jumps'), 'the replay shows the jump') }
+    if (bug === 'fall') { const s = await replay(f, bug); assert.ok(s.player[1] < -9) } if (bug === 'stuck') { const a = await replay(f, bug), b = await replay(f, bug); assert.equal(signature(a), signature(b)); assert.ok(a.player[2] < -33.9) }
+  })
+})
+// The driver keeps what it once compiled: without its memory every run is somebody's first.
+test('a pipeline first drawn with in the middle of play is no slow frame: players have it from the start', async () => { const r = await playtest(own('late'), 'agent_demo', { exe, env: { LATE: '1', __GL_SHADER_DISK_CACHE: '0', MESA_SHADER_CACHE_DISABLE: 'true' }, crowded: '', load: '' }); assert.ok(r.ok, r.text) })
+test('without copies of the game the same is found', async () => { const r = await playtest(ctx, 'agent_demo', { exe, copies: false, env: { BUG: 'unreachable' } }); assert.deepEqual(r.findings.map(f => f.kind), ['goal not reached'], r.text); assert.equal(r.done.length, 1) })
+test('paths are written for every run', async () => { const r = await playtest(own('paths'), 'agent_demo', { exe, draw: false, paths: true }), t = readFileSync(own('paths').session.path('playtest', 'agent_demo-paths.txt'), 'utf8'); assert.match(r.text, /\npaths: /); assert.ok(t.split('\n').filter(l => /^run /.test(l)).length > 10); assert.equal(t.split('\n').filter(l => /^reached /.test(l)).length, 2) })
+test('without drawing goals and controls are still judged', async () => { const r = await playtest(ctx, 'agent_demo', { exe, draw: false, env: { BUG: 'dead' } }); assert.deepEqual(r.findings.map(f => f.kind), ['dead control'], r.text); assert.deepEqual(r.images, []); assert.match(r.text, /nothing was drawn/) })
+test('the browser build does the same, and is caught when it does not', async () => {
+  const web = await build(ctx, 'agent_demo', true), good = await playtest(ctx, 'agent_demo', { exe, web }); assert.ok(good.ok, good.text); assert.match(good.text, /browser: 7 keys and 3 pad inputs do the same as natively, the best run ends in the same state there, no page or GPU errors/)
+  const bad = await playtest(ctx, 'agent_demo', { exe, web, env: { BUG: 'web' } }), f = bad.findings[0]; assert.deepEqual(bad.findings.map(f => f.kind), ['browser differs'], bad.text); assert.match(f.text, /the player.*after "dash" on the keyboard \(Shift\)/); assert.match(bad.text, /--web/)
+})
+test('slow frames are told but not judged while others use the GPU', async () => { const r = await playtest(ctx, 'agent_demo', { exe, env: { BUG: 'spike' }, crowded: 'other programs already use 90% of the GPU: x' }); assert.ok(r.ok, r.text); assert.match(r.text, /slow frames? \(\d+ ms at [\d.]+ s\) not judged, because other programs already use 90% of the GPU: test again/) })
+test('a cancelled test tells what it knows by then', async () => {
+  const stop = new AbortController(), said = [], progress = t => { said.push(t); if (t === 'random input') stop.abort() }
+  await assert.rejects(playtest({ ...ctx, signal: stop.signal, progress }, 'agent_demo', { exe }), e => e.refusal && /cancelled after \d+ s; goals reached so far 2\/2: /.test(e.message)); assert.ok(said.includes('learning the controls'))
+})
+test('one lone slow frame on a busy machine is a note; several, or one on a calm machine, count', () => {
+  const load = 'the machine is busy (load 41 on 10 cores): times are too high', one = [[323, 27.2]], two = [...one, [400, 60]]
+  assert.deepEqual(judged(one, '', load), { spikes: [], note: 'one slow frame (27 ms at 5.4 s) not judged, because the machine is busy (load 41 on 10 cores): test again when it is calm' })
+  assert.deepEqual(judged(one, '', ''), { spikes: one }); assert.deepEqual(judged(two, '', load), { spikes: two }); assert.deepEqual(judged([], 'x', load), { spikes: [] })
+})
+test('a small hop of the camera is slight; a real one comes with what else changed', () => {
+  const at = (z, x = 0, more = {}) => ({ player: [0, 0, 0], camera: { at: [x, 0.9, z] }, notes: {}, goals: {}, ...more })
+  assert.equal(hop(at(5.4), at(5.7)).slight, true)
+  const wall = hop(at(5.7), at(2.2)); assert.equal(wall.slight, false); assert.match(wall.text, /^0 degrees round them; in that frame nothing else changed, so it looks like a wall that came between them or a zoom$/)
+  const cut = hop(at(5), at(0, 5, { notes: { room: 'cellar' } })); assert.equal(cut.slight, false); assert.match(cut.text, /^90 degrees round them; in that frame room became "cellar"$/)
+  assert.match(hop(at(5), at(0, 5)).text, /another camera$/); assert.equal(hop(at(5), {}), null)
+})
+test('a control that the game asks for by its name is told from one that nothing reads', () => { assert.equal(asks('agent_demo', 'dash'), false); assert.equal(asks('start_first', 'use'), true) })

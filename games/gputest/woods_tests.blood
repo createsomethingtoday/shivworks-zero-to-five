@@ -1,0 +1,134 @@
+namespace gputest
+
+const WOOD_SIDE: u32 = 192
+fn hills(x: f32, z: f32) -> f32 { 3.0 * (x * 0.05).sin() + 2.0 * (z * 0.07).cos() }
+fn thicket() -> foliage.Woods {
+    foliage.Woods.new(foliage.Planting {
+        seed: 5, kinds: [foliage.birch().kind(), foliage.fern().kind()]
+        rules: [
+            foliage.Rule { species: [foliage.Share { species: 0 }], spacing: 5.0 }
+            foliage.Rule { species: [foliage.Share { species: 1 }], spacing: 1.4 }
+        ]
+    }, foliage.Changes {})
+}
+fn plant(mut w: foliage.Woods, i: i32, j: i32) {
+    let s = w.sow(foliage.Area.square(i.to_f32() * 16.0, j.to_f32() * 16.0, 16.0), [0, 1])
+    while !s.step(w, 1000, { x, z, _r => foliage.Soil { y: hills(x, z) } }) {}
+    assert w.put(((i + 100) * 1000 + j + 100).to_u64(), s)
+}
+fn daylight() -> gfx.Environment { gfx.Environment { fog_density: 0.0 } }
+/// A few frames of a forest, the last as pixels: far shadows are drawn anew only now and then; level of detail and culling are those of a game.
+fn wood_picture(mut f: gfx.Frame, mut o: foliage.Forest, mut w: foliage.Woods, x: f32) -> Vec<u8> needs { rhi.Host } {
+    for _i in 0..9u32 {
+        f.begin(WOOD_SIDE, WOOD_SIDE, 1.0, gfx.Camera { eye: math.Vec3.new(x, 9.0, 40.0), target: math.Vec3.new(x, 2.0, 0.0) }, daylight(), [])
+        o.follow(mut w)
+        let c = rhi.Cmd.new()
+        o.compute(f, mut c)
+        for k in f.shadows() {
+            f.begin_shadow(mut c, k)
+            o.cast(mut c, k)
+            c.end()
+        }
+        f.begin_opaque(mut c)
+        o.draw(mut c)
+        c.end()
+        f.begin_late(mut c)
+        c.end()
+        f.finish(mut c)
+        assert c.submit()
+        assert rhi.take_error() == ""
+    }
+    rhi.read_pixels(rhi.SCREEN, WOOD_SIDE, WOOD_SIDE, true)
+}
+/// Pixels that differ by more than a little.
+fn off_by(a: [u8], b: [u8]) -> u32 {
+    let n: u32 = 0
+    for i in 0..a.len() / 4 {
+        let most: u8 = 0
+        for k in 0..3u64 { most = std.num.max(most, if a[i * 4 + k] > b[i * 4 + k] { a[i * 4 + k] - b[i * 4 + k] } else { b[i * 4 + k] - a[i * 4 + k] }) }
+        if most > 12 { n += 1 }
+    }
+    n
+}
+test "a forest whose plants came and went looks like one that always had them" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        assert plat.Plat.open("test", WOOD_SIDE, WOOD_SIDE, 1) == 0
+        let recipes = [foliage.birch(), foliage.fern()]
+        let grown = foliage.grow_all(recipes)
+        let f = plain()
+        let o = foliage.Forest.of_plants(f, grown.clone(), foliage.ForestDesc { spare: 64 })
+        let w = thicket()
+        let bare = wood_picture(mut f, mut o, mut w, 0.0)
+        // Walks to and fro: a row of squares in front, one behind; more than the first room, so it has to grow.
+        for step in 0..12i32 {
+            let at = if step < 6 { step } else { 12 - step }
+            for j in -3i32..=1 { for i in -4i32..=3 { if !w.has(((at + i + 100) * 1000 + j + 100).to_u64()) { plant(mut w, at + i, j) } } }
+            for j in -3i32..=1 { let _ = (w.drop(((at - 5 + 100) * 1000 + j + 100).to_u64()), w.drop(((at + 4 + 100) * 1000 + j + 100).to_u64())) }
+            o.follow(mut w)
+        }
+        for i in -4i32..=5 { for j in -3i32..=1 { if i > 3 { let _ = w.drop(((i + 100) * 1000 + j + 100).to_u64()) } else if !w.has(((i + 100) * 1000 + j + 100).to_u64()) { plant(mut w, i, j) } } }
+        let trees = [t for t in w.near(0.0, 10.0, 12.0) if t.rule() == 0]
+        assert trees.len() > 5
+        for t in trees { assert w.fell(t.id).is_some() }
+        let _ = w.add(0, 0, math.Vec3.new(4.0, hills(4.0, 12.0), 12.0), 0.0, 1.0)
+        let walked = wood_picture(mut f, mut o, mut w, 0.0)
+        // The same land in a forest of its own.
+        let v = foliage.Woods.new(w.plan.clone(), foliage.Changes { felled: w.log.felled.clone(), planted: w.log.planted.clone() })
+        for i in -4i32..=3 { for j in -3i32..=1 { plant(mut v, i, j) } }
+        assert v.count().1 == w.count().1
+        let g = plain()
+        let p = foliage.Forest.of_plants(g, grown, foliage.ForestDesc { spare: 64 })
+        let fresh = wood_picture(mut g, mut p, mut v, 0.0)
+        dbg((off_by(walked, fresh), off_by(walked, bare), o.pages().0, p.pages().0))
+        assert off_by(walked, bare) > 8000 && off_by(walked, fresh) < 60
+        assert o.pages().0 == p.pages().0
+        for k in [k for k in w.plots.keys_view()] { let _ = w.drop(k) }
+        assert off_by(wood_picture(mut f, mut o, mut w, 0.0), bare) == 0 && o.pages().0 == 0
+    }
+}
+/// Grass where `mask` says, seen from (x, 3, z).
+fn grass_picture(mut f: gfx.Frame, t: foliage.Turf, mut g: foliage.Grass, land: Option<geo.Heights>, x: f32, z: f32) -> Vec<u8> needs { rhi.Host } {
+    f.begin(WOOD_SIDE, WOOD_SIDE, 1.0, gfx.Camera { eye: math.Vec3.new(x, hills(x, z) + 3.0, z), target: math.Vec3.new(x, hills(x, z), z - 12.0) }, daylight(), [])
+    if land is .Some(l) { g.upload(f, l, []) } else { g.upload_on(f, t, []) }
+    let c = rhi.Cmd.new()
+    g.compute(f, t, mut c)
+    f.begin_opaque(mut c)
+    g.draw(t, mut c)
+    c.end()
+    f.begin_late(mut c)
+    c.end()
+    f.finish(mut c)
+    assert c.submit()
+    assert rhi.take_error() == ""
+    rhi.read_pixels(rhi.SCREEN, WOOD_SIDE, WOOD_SIDE, true)
+}
+fn patches(x: f32, z: f32) -> (f32, f32, f32, f32) { (if (x * 0.3).sin() + (z * 0.23).sin() > -0.4 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.3) }
+test "grass on ground that rolls along is the grass of a land with an end" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        assert plat.Plat.open("test", WOOD_SIDE, WOOD_SIDE, 1) == 0
+        // Where the card cannot compute, no grass grows.
+        if !rhi.caps().compute { return }
+        let f = plain()
+        let desc = foliage.GrassDesc { distance: 60.0 }
+        let land = geo.Heights.from_fn(257, 2.0) { x, z => hills(x, z) }
+        let whole = foliage.Turf.new(f, land, foliage.TurfDesc {}) { x, z => patches(x, z) }
+        let a = foliage.Grass.new(f, whole, desc)
+        let t = foliage.Turf.rolling(foliage.TurfDesc {}, foliage.RollDesc { distance: 60.0, texel: 0.5 })
+        let b = foliage.Grass.new(f, t, desc)
+        // Starts far off and walks here, further than its window is wide.
+        let x: f32 = -190.0
+        while !t.follow(x, 5.0, 100000, { x, z => hills(x, z) }, { x, z => patches(x, z) }) {}
+        while x < 100.0 {
+            x += 7.0
+            for _i in 0..12u32 { let _ = t.follow(x, 5.0, 1000, { x, z => hills(x, z) }, { x, z => patches(x, z) }) }
+        }
+        let (one, two) = (grass_picture(mut f, whole, mut a, .Some(land), x, 5.0), grass_picture(mut f, t, mut b, .None, x, 5.0))
+        let empty: Vec<u8> = Vec.filled(one.len(), one[0])
+        dbg((off_by(one, two), off_by(one, empty)))
+        assert off_by(one, two) < 40
+        // What is changed is asked again.
+        t.redo(x, -3.0, 20.0)
+        while !t.follow(x, 5.0, 100000, { x, z => hills(x, z) }, { _x, _z => (0.0, 0.0, 0.0, 0.0) }) {}
+        assert off_by(grass_picture(mut f, t, mut b, .None, x, 5.0), two) > 3000
+    }
+}

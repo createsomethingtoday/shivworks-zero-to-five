@@ -1,0 +1,12 @@
+style gouache version=1
+about Opaque matt paint in few tones with one crisp border, dry strokes of a flat brush over them: painted backgrounds of old films.
+for 3d
+needs shader
+
+ground=#5f7f55 paper=#efe6d2 ink=#26212e main=#c4472f second=#2f6f73 accent=#e8b23c light=#fff4da dark=#2f3350
+normals=smooth pattern=0
+
+# in a running game
+own dry=1 0 1.5 how many strokes of a dry brush lie over the flat colour
+own wander=1 0 3 how far the hand strays from the edge of things
+game shader=gouache calm=80 warm=#fff5e0 cool=#8d95c4 relief=0.4 sheet=0.6 grain=0.6 nights=0.5 air=1

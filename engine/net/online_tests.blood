@@ -1,0 +1,144 @@
+namespace net
+
+fn meeting(entropy: u64) -> Online {
+    let room = Room.join(RoomDesc { game: "meet" }, "ABCDEFGH", entropy, 1000)
+    let show = Show.new(room.key)
+    Online { room, wire: .None, now: 1000, show, meets: true, seeking: 1000 }
+}
+test "of those who come by one link the first is the host, and nobody else" {
+    let (a, b) = (meeting(1), meeting(2))
+    // Before the relay has answered nobody decides, however long that takes.
+    a.settle(.None, 0, 90000)
+    b.settle(.None, 0, 90000)
+    assert a.room.state == .Joining
+    a.settle(.Some(0), 1, 90010)
+    b.settle(.Some(1), 1, 90010)
+    assert a.room.is_host() && a.room.code == b.room.code && b.room.state == .Joining
+    // Asked again without news, nothing changes.
+    let me = a.room.me
+    a.settle(.Some(0), 1, 200000)
+    assert a.room.me == me
+}
+test "when their host says nothing for long one of those who wait becomes it, and not two at a time" {
+    let when: Vec<u64> = []
+    for e in 1..9u64 {
+        let o = meeting(e)
+        let now: u64 = 1000
+        while o.room.state == .Joining && now < 60000 {
+            o.settle(.Some(3), 1, now)
+            now += 50
+        }
+        assert o.room.is_host() && now > 1000 + SEEK && now < 1100 + 2 * SEEK
+        when.push(now)
+    }
+    when.sort()
+    // Eight at once: the first has several frames to be heard by the others.
+    assert when[1] > when[0] + 100
+}
+test "a host who was away alone and comes back to a room with others joins them" {
+    let a = meeting(1)
+    a.settle(.Some(0), 1, 2000)
+    assert a.room.is_host()
+    a.settle(.Some(2), 2, 9000)
+    assert a.room.state == .Joining
+    // Not when they are in a match, or with somebody.
+    let b = meeting(2)
+    b.settle(.Some(0), 1, 2000)
+    b.room.members.push(b.room.member(77, "friend", 5, true, 3))
+    b.settle(.Some(2), 2, 9000)
+    assert b.room.is_host()
+}
+test "a relay that does not count leaves it to silence" {
+    let a = meeting(1)
+    a.settle(.None, 1, 2000)
+    assert a.room.state == .Joining
+    a.settle(.None, 1, 1000 + 3 * SEEK)
+    assert a.room.is_host()
+}
+/// A match of two whose guest was dropped while its line was dead. It knocks again, and the host is gone.
+struct Broken { p: Party, o: Online, at: u64, tick: u32 }
+fn broken(meets: bool, ruled: bool) -> Broken {
+    let p = party(0, Weather { latency: 20 }, 11)
+    for i in 0..2u32 { p.enter(RoomDesc { authoritative: ruled, ..desc("p$i") }) }
+    p.run(200)
+    assert p.rooms[0].start(5)
+    p.run(600)
+    assert p.rooms[1].state == .Playing
+    let o = meeting(3)
+    o.meets = meets
+    let b = Broken { p, o, at: 0, tick: 0 }
+    // The host hears nothing for so long that it goes on without its guest. The guest has more patience, as somebody whose own pictures stopped.
+    b.p.rooms[1].desc.timeout = 60000
+    b.p.sea.weather.loss = 100.0
+    b.run(250)
+    b.p.sea.weather.loss = 0.0
+    b.tick = b.p.rooms[1].roll.tick
+    let k: u32 = 0
+    while b.p.rooms[1].state != .Joining && k < 200 {
+        b.run(1)
+        k += 1
+    }
+    assert b.p.said("1 dropped") && b.p.rooms[1].state == .Joining
+    b.p.rooms[1].desc.timeout = b.p.rooms[0].desc.timeout
+    b.p.off[0] = true
+    b.at = b.p.now
+    b
+}
+/// Runs both, the guest as `Online.begin` does.
+fn Broken.run(mut b: Broken, frames: u64) {
+    for _ in 0..frames {
+        std.mem.swap(mut b.o.room, mut b.p.rooms[1])
+        b.o.settle(if b.o.meets { .Some(1) } else { .None }, if b.o.meets { 1 } else { 0 }, b.p.now)
+        std.mem.swap(mut b.o.room, mut b.p.rooms[1])
+        b.p.run(1)
+    }
+}
+fn Broken.due(b: Broken) -> u64 { b.o.seeking + SEEK + b.p.rooms[1].me.to_u64() % SEEK }
+test "whoever lost the line, and then the host, goes on alone with the match they were in" {
+    for meets in [false, true] { for ruled in [false, true] {
+        let b = broken(meets, ruled)
+        let (seed, slot) = (b.p.rooms[1].seed, b.p.rooms[1].roll.me)
+        while !b.p.said("1 hosts") && b.p.now < b.at + 60000 { b.run(1) }
+        let r = b.p.rooms[1]
+        assert b.p.now > b.at + SEEK && b.p.now < b.at + 2 * SEEK + 200
+        assert r.is_host() && r.state == .Playing && r.present() == 1 && r.round == 1 && r.seed == seed && r.roll.me == slot
+        b.run(300)
+        // It went on from where it was, and waits for nobody.
+        if !ruled { assert b.p.rooms[1].roll.tick > b.tick + 250 && b.p.rooms[1].roll.confirmed + 20 > b.p.rooms[1].roll.tick && b.p.log.count({ l => l == "1 start 5" }) == 1 }
+    } }
+}
+test "a host who answers just before a guest gives up has them back" {
+    for meets in [false, true] { for ruled in [false, true] {
+        let b = broken(meets, ruled)
+        // One greeting still reaches the host, and there is no time left for all that follows it.
+        while b.p.now + 450 < b.due() { b.run(1) }
+        assert b.p.now > b.at + SEEK - 500 && b.p.rooms[1].state == .Joining
+        b.p.off[0] = false
+        b.run(600)
+        assert !b.p.said("1 hosts") && b.p.rooms[0].is_host() && b.p.rooms[1].host == b.p.rooms[0].me
+        assert b.p.rooms[1].state == .Playing && b.p.rooms[0].present() == 2
+        if !ruled { b.p.check_same(400) }
+    } }
+}
+test "on a first visit to a room that has a host one waits for them, however long" {
+    let o = meeting(1)
+    o.meets = false
+    for i in 0..400u64 { o.settle(.None, 0, 1000 + i * 500) }
+    assert o.room.state == .Joining
+}
+fn still_wire() -> Wire { Wire { handle: 0, sea: SimNet.new(Weather {}, 1), buffer: Vec.filled(64, 0u8), lines: Direct.new(RoomKey { key: [0u8; 32], tag: 0 }, 1) } }
+test "who waits for the relay reads what for, and nothing while all is well" {
+    let w = still_wire()
+    assert w.waits(90000) == ""
+    w.url = "ws://127.0.0.1:9"
+    w.down_at = 1000
+    assert w.waits(3500) == "" && w.waits(4000).contains("does not answer yet")
+    w.refused = "This relay is full."
+    assert w.waits(1000) == "The room's server says: This relay is full."
+    // Its answer: 0, our number, no port, two others.
+    for i in 0..11u64 { w.buffer[i] = [0u8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 2][i] }
+    w.heed(5000, 11)
+    assert w.waits(90000) == "" && w.visits == 1 && w.before == .Some(2)
+    w.me = 0
+    assert w.waits(5000).contains("is broken")
+}

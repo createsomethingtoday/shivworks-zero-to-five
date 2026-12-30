@@ -1,0 +1,460 @@
+namespace gputest
+
+const SIDE: u32 = 96
+
+/// A frame that looks at the origin from 4 m away, with everything automatic switched off.
+fn plain() -> gfx.Frame needs { rhi.Host } {
+    let f = gfx.Frame.new()
+    f.post = gfx.Post { auto_exposure: 0.0, ao: 0.0, bloom: 0.0, vignette: 0.0, highlights: 1.0, shadows: 1.0 }
+    f
+}
+/// Draws the batch a few times and returns the last picture. Fails the test on any GPU error.
+fn shoot(mut f: gfx.Frame, mut b: gfx.Batch, env: gfx.Environment, lights: [gfx.Light]) -> Vec<u8> needs { rhi.Host } {
+    shoot_from(mut f, mut b, gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 4.0) }, env, lights)
+}
+fn shoot_from(mut f: gfx.Frame, mut b: gfx.Batch, camera: gfx.Camera, env: gfx.Environment, lights: [gfx.Light]) -> Vec<u8> needs { rhi.Host } {
+    b.upload()
+    for i in 0..3u32 { draw_once(mut f, mut b, i.to_f64() * 0.016, camera, env, lights) }
+    assert rhi.take_error() == ""
+    rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true)
+}
+fn draw_once(mut f: gfx.Frame, mut b: gfx.Batch, time: f64, camera: gfx.Camera, env: gfx.Environment, lights: [gfx.Light]) needs { rhi.Host } {
+    f.begin(SIDE, SIDE, time, camera, env, lights)
+    let c = rhi.Cmd.new()
+    for v in f.shadows() {
+        f.begin_shadow(mut c, v)
+        b.cast(mut c)
+        c.end()
+    }
+    f.begin_opaque(mut c)
+    b.draw(mut c)
+    c.end()
+    f.begin_late(mut c)
+    b.draw_late(mut c)
+    c.end()
+    f.finish(mut c)
+    assert c.submit()
+}
+@derive(Copy, std.Eq) struct Rgb { r: i32, g: i32, b: i32 }
+fn pixel(px: [u8], x: u32, y: u32) -> Rgb {
+    let o = ((y * SIDE + x) * 4).to_u64()
+    Rgb { r: px[o].to_i32(), g: px[o + 1].to_i32(), b: px[o + 2].to_i32() }
+}
+fn middle(px: [u8]) -> Rgb { pixel(px, SIDE / 2, SIDE / 2) }
+/// No sun and a dim grey sky.
+fn dim() -> gfx.Environment {
+    let grey = math.Vec3.splat(0.02)
+    gfx.Environment { sun_color: math.Vec3.ZERO, zenith: grey, horizon: grey, ground: grey, fog_density: 0.0 }
+}
+fn glowing(c: math.Vec3) -> geo.Material { geo.Material { albedo: math.Vec3.ZERO, emissive: c } }
+
+test "pushed and placed objects show up, and leave again" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let red = b.add_mesh(geo.box(math.Vec3.ONE), glowing(math.Vec3.new(1.0, 0.0, 0.0)))
+        let green = b.add_mesh(geo.box(math.Vec3.ONE), glowing(math.Vec3.new(0.0, 1.0, 0.0)))
+        b.push(red, math.Mat4.IDENTITY)
+        let a = middle(shoot(mut f, mut b, dim(), []))
+        assert a.r > 150 && a.r > a.g + 80
+        b.clear()
+        let h = b.place(green, [math.Mat4.IDENTITY], [])
+        let c = middle(shoot(mut f, mut b, dim(), []))
+        assert c.g > 150 && c.g > c.r + 80
+        b.unplace(h)
+        let d = middle(shoot(mut f, mut b, dim(), []))
+        assert d.g < 80
+        assert b.place(green, [math.Mat4.IDENTITY], []) == h
+    }
+}
+test "textures colour a surface and cut holes in it" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        // Left half blue, right half see-through.
+        let img = geo.Image { w: 16, h: 16, pixels: [] }
+        for _ in 0..16u32 { for x in 0..16u32 { for v in [0u8, 0u8, 255u8, if x < 8 { 255u8 } else { 0u8 }] { img.pixels.push(v) } } }
+        let m = geo.Mesh {}
+        for q in [(-1.0f32, -1.0f32), (1.0f32, -1.0f32), (1.0f32, 1.0f32), (-1.0f32, 1.0f32)] { let _ = m.add(math.Vec3.new(q.0, q.1, 0.0), math.Vec3.Z, q.0 * 0.5 + 0.5, 0.5 - q.1 * 0.5) }
+        m.tri(0, 1, 2)
+        m.tri(0, 2, 3)
+        let card = b.add_textured(m, geo.Material { albedo: math.Vec3.ONE, alpha: .Mask, albedo_tex: 0 }, [img])
+        b.push(card, math.Mat4.IDENTITY)
+        let bright = gfx.Environment { sun_dir: math.Vec3.new(0.1, 0.2, 1.0), zenith: math.Vec3.new(0.5, 0.0, 0.0), horizon: math.Vec3.new(0.5, 0.0, 0.0), ground: math.Vec3.new(0.5, 0.0, 0.0), fog_density: 0.0 }
+        let px = shoot(mut f, mut b, bright, [])
+        let left = pixel(px, SIDE / 2 - 12, SIDE / 2)
+        let right = pixel(px, SIDE / 2 + 12, SIDE / 2)
+        assert left.b > left.r + 60
+        assert right.r > right.b + 60
+    }
+}
+test "models whose maps carry the same tag share one copy, until the last of them is gone" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let look = geo.Material { albedo: math.Vec3.ONE, emissive: math.Vec3.ZERO }
+        let blue = flat_picture([0, 0, 255, 255])
+        let first = b.add_maps(geo.box(math.Vec3.ONE), look, gfx.Maps { size: 128, albedo: blue, tag: 7 })
+        let arrays = [t.id for t in b.texture_arrays()]
+        // Forty more would need larger arrays, had each a copy of its own.
+        let more = [b.add_maps(geo.box(math.Vec3.ONE), look, gfx.Maps { size: 128, albedo: blue, tag: 7 }) for _ in 0..40]
+        assert [t.id for t in b.texture_arrays()] == arrays
+        rhi.destroy_texture(blue)
+        // One goes: the others keep their picture. All go: the tag is free for another.
+        b.remove(first)
+        b.push(more[39], math.Mat4.IDENTITY)
+        let a = middle(shoot(mut f, mut b, bright_front(), []))
+        assert a.b > a.r + 60
+        b.clear()
+        for m in more { b.remove(m) }
+        let red = flat_picture([255, 0, 0, 255])
+        b.push(b.add_maps(geo.box(math.Vec3.ONE), look, gfx.Maps { size: 128, albedo: red, tag: 7 }), math.Mat4.IDENTITY)
+        let c = middle(shoot(mut f, mut b, bright_front(), []))
+        assert c.r > c.b + 60
+        rhi.destroy_texture(red)
+    }
+}
+fn flat_picture(colour: [u8; 4]) -> rhi.Texture needs { rhi.Host } {
+    let t = rhi.texture(rhi.TextureDesc { w: 128, h: 128, format: rhi.Format.RGBA8_SRGB, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST })
+    let px: Vec<u8> = []
+    for _ in 0..128 * 128u32 { for v in colour { px.push(v) } }
+    rhi.write_texture(t, rhi.Region { w: 128, h: 128 }, 512, px)
+    t
+}
+fn bright_front() -> gfx.Environment { gfx.Environment { sun_dir: math.Vec3.new(0.1, 0.2, 1.0), zenith: math.Vec3.splat(0.3), horizon: math.Vec3.splat(0.3), ground: math.Vec3.splat(0.3), fog_density: 0.0 } }
+test "joints move a skinned mesh" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let m = geo.box(math.Vec3.ONE)
+        for _ in 0..m.vertex_count() {
+            for j in [0u32, 1u32, 0u32, 0u32] { m.joints.push(j) }
+            for w in [0.5f32, 0.5f32, 0.0f32, 0.0f32] { m.weights.push(w) }
+        }
+        let who = b.add_mesh(m, glowing(math.Vec3.new(0.0, 1.0, 0.0)))
+        // Half of a 2 m move: the box ends up 1 m to the right.
+        b.push_skinned(who, math.Mat4.IDENTITY, [math.Mat4.IDENTITY, math.Mat4.from_translation(math.Vec3.new(2.0, 0.0, 0.0))])
+        let px = shoot(mut f, mut b, dim(), [])
+        assert middle(px).g < 80 || pixel(px, 30, SIDE / 2).g < 80
+        assert pixel(px, SIDE / 2 + 26, SIDE / 2).g > 150
+    }
+}
+test "glass takes its colour from what is behind it and overlaps in any order" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let wall = b.add_mesh(geo.box(math.Vec3.new(6.0, 6.0, 0.1)), glowing(math.Vec3.ONE))
+        let pane = geo.box(math.Vec3.new(1.0, 1.0, 0.02))
+        let yellow = b.add_mesh(pane, geo.Material { albedo: math.Vec3.new(0.9, 0.9, 0.05), rough: 0.0, transmission: 1.0 })
+        let cyan = b.add_mesh(pane, geo.Material { albedo: math.Vec3.new(0.05, 0.9, 0.9), rough: 0.0, transmission: 1.0 })
+        b.push(wall, math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -1.0)))
+        // The near pane is pushed first: the batch has to sort them.
+        b.push(yellow, math.Mat4.from_translation(math.Vec3.new(-0.2, 0.0, 0.5)))
+        b.push(cyan, math.Mat4.from_translation(math.Vec3.new(0.2, 0.0, 0.0)))
+        let px = shoot(mut f, mut b, dim(), [])
+        let both = middle(px)
+        assert both.g > both.r + 40 && both.g > both.b + 40
+        let one = pixel(px, SIDE / 2 - 14, SIDE / 2)
+        assert one.r > one.b + 40 && one.g > one.b + 40
+    }
+}
+fn dot(c: [u8; 4]) -> geo.Image { geo.Image { w: 1, h: 1, pixels: [c[0], c[1], c[2], c[3]] } }
+test "models that come and go leave nothing behind" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let stays = b.add_mesh(geo.box(math.Vec3.splat(0.2)), glowing(math.Vec3.new(0.0, 0.0, 1.0)))
+        let first = rhi.buffer(4, rhi.BUF_STORAGE)
+        rhi.destroy_buffer(first)
+        for i in 0..200u32 {
+            let red = i % 2 == 0
+            let k = geo.Material { albedo: math.Vec3.ZERO, emissive: math.Vec3.ONE, emissive_tex: 0 }
+            let id = b.add_textured(geo.box(math.Vec3.ONE), k, [dot(if red { [255, 0, 0, 255] } else { [0, 255, 0, 255] })])
+            assert id == stays + 1
+            b.clear()
+            b.push(stays, math.Mat4.from_translation(math.Vec3.new(1.0, 1.0, 0.0)))
+            assert b.place(id, [math.Mat4.IDENTITY], []) == 1
+            b.push(id, math.Mat4.IDENTITY)
+            if i > 197 {
+                let c = middle(shoot(mut f, mut b, dim(), []))
+                assert if red { c.r > c.g + 80 } else { c.g > c.r + 80 }
+            }
+            b.remove(id)
+            b.remove(id)
+        }
+        // Pushed and placed ones went with it, the others are still there.
+        let px = shoot(mut f, mut b, dim(), [])
+        assert middle(px).r < 60 && middle(px).g < 60
+        let blue = false
+        for y in 0..SIDE { for x in 0..SIDE { if pixel(px, x, y).b > 150 { blue = true } } }
+        assert blue
+        // Slots of the host are used again: a buffer made now sits next to those of the start.
+        let last = rhi.buffer(4, rhi.BUF_STORAGE)
+        assert (last.id & 0xfffff) < (first.id & 0xfffff) + 300
+    }
+}
+
+// A new batch needs up to four layouts, two samplers, two views and a shader at once.
+// Probe their slots before and after freeing it. Ignore handle generations and the order the slots came back.
+fn spare_slots() -> Vec<u32> needs { rhi.Host } {
+    let layouts = [rhi.layout([]) for _ in 0..4]
+    let samplers = [rhi.sampler(rhi.SamplerDesc {}) for _ in 0..2]
+    let views = [rhi.view(rhi.SCREEN, rhi.ViewDesc {}) for _ in 0..2]
+    let shader = rhi.shader("@compute @workgroup_size(1) fn main() {}")
+    let slots: Vec<u32> = [shader.id & 0xfffff]
+    rhi.destroy_shader(shader)
+    for l in layouts {
+        slots.push(l.id & 0xfffff)
+        rhi.destroy_layout(l)
+    }
+    for s in samplers {
+        slots.push(s.id & 0xfffff)
+        rhi.destroy_sampler(s)
+    }
+    for v in views {
+        slots.push(v.id & 0xfffff)
+        rhi.destroy_view(v)
+    }
+    slots.sort_unstable()
+    slots
+}
+test "freeing an empty batch returns its layouts, samplers, views and shader" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let before = spare_slots()
+        for _ in 0..4 {
+            let b = gfx.Batch.new(f)
+            gfx.Batch.free(move b)
+            assert spare_slots() == before
+        }
+        assert rhi.take_error() == ""
+    }
+}
+
+test "a tracked model can be replaced by one with more parts" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let cam = gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 4.0) }
+        let first = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        b.name(first, "old", "building")
+        b.push(first, math.Mat4.IDENTITY)
+        let a = labelled(mut f, mut b, cam, SIDE, SIDE, 0.0)
+        b.clear()
+        b.remove(first)
+        let second = b.add(geo.Model { name: "pair", meshes: [geo.box(math.Vec3.ONE), geo.box(math.Vec3.splat(0.5))] })
+        assert first == second
+        b.push(second, math.Mat4.IDENTITY)
+        let z = labelled(mut f, mut b, cam, SIDE, SIDE, 0.016)
+        let i = (SIDE * SIDE / 2 + SIDE / 2).to_u64()
+        assert a.ids[i] != z.ids[i] && a.classes[i] == 8 && z.classes[i] == 5
+        assert z.flow[i * 3 + 2] == 0.0
+    }
+}
+
+test "placed labels survive a hole, then follow the replacement in a reused slot" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let cam = gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 4.0) }
+        let near = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        let far = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        let slot = b.place(near, [math.Mat4.IDENTITY], [])
+        let _ = b.place(far, [placed_at(0.0, 0.0, -2.0)], [])
+        let i = (SIDE * SIDE / 2 + SIDE / 2).to_u64()
+        let a = labelled(mut f, mut b, cam, SIDE, SIDE, 0.0)
+        b.remove(near)
+        let middle = labelled(mut f, mut b, cam, SIDE, SIDE, 0.016)
+        assert a.ids[i] != middle.ids[i] && middle.ids[i] >= 256
+        let next = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        assert b.place(next, [math.Mat4.IDENTITY], []) == slot
+        let z = labelled(mut f, mut b, cam, SIDE, SIDE, 0.032)
+        assert z.ids[i] != a.ids[i] && z.ids[i] != middle.ids[i] && z.ids[i] >= 256
+        b.unplace(slot)
+        let again = labelled(mut f, mut b, cam, SIDE, SIDE, 0.048)
+        assert again.ids[i] == middle.ids[i]
+    }
+}
+
+test "freeing a batch after removing a model leaves its buffers alone" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let id = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        b.remove(id)
+        assert b.part_info(0).vertices.id == 0 && b.part_info(0).indices.id == 0
+        gfx.Batch.free(move b)
+        assert rhi.take_error() == ""
+    }
+}
+
+test "removing a model releases all its placement slots and leaves other models in place" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let id = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        let before = b.place(id, [math.Mat4.IDENTITY], [])
+        let other = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        let stay = b.place(other, [math.Mat4.IDENTITY], [])
+        let last = b.place(id, [math.Mat4.IDENTITY], [])
+        b.remove(id)
+        assert b.lot_runs(stay.to_u64()).len() == 1
+        let a = b.place(other, [math.Mat4.IDENTITY], [])
+        let z = b.place(other, [math.Mat4.IDENTITY], [])
+        assert (a == before && z == last) || (a == last && z == before)
+        gfx.Batch.free(move b)
+        assert rhi.take_error() == ""
+    }
+}
+test "a model that comes later is seen wherever it was pushed and placed meanwhile, and one that nobody wants any more never comes" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let (red, green) = (sign(math.Vec3.new(1.0, 0.0, 0.0)), sign(math.Vec3.new(0.0, 1.0, 0.0)))
+        let id = b.reserve()
+        let known = b.mark(id)
+        b.push(id, math.Mat4.IDENTITY)
+        let h = b.place(id, [math.Mat4.IDENTITY], [])
+        let away = b.place(id, [math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, 1.0))], [])
+        b.unplace(away)
+        assert middle(shoot(mut f, mut b, dim(), [])).r < 80
+        // A first one, and then a better one: what was placed shows both.
+        b.clear()
+        b.fill(id, red, false)
+        let a = middle(shoot(mut f, mut b, dim(), []))
+        assert a.r > 150 && a.r > a.g + 80 && b.lot_runs(away.to_u64()).is_empty()
+        b.fill(id, green, true)
+        let c = middle(shoot(mut f, mut b, dim(), []))
+        assert c.g > 150 && c.g > c.r + 80 && b.mark(id) == known
+        // Nothing follows the last one, and what was placed goes with `unplace` as always.
+        b.fill(id, red, true)
+        assert middle(shoot(mut f, mut b, dim(), [])).r < 80
+        b.unplace(h)
+        assert middle(shoot(mut f, mut b, dim(), [])).g < 80
+        b.push(id, math.Mat4.IDENTITY)
+        assert middle(shoot(mut f, mut b, dim(), [])).g > 150
+        // Hidden before it came is hidden after.
+        b.clear()
+        let veiled = b.reserve()
+        b.hide(veiled, true)
+        b.fill(veiled, red, true)
+        b.push(veiled, math.Mat4.IDENTITY)
+        assert middle(shoot(mut f, mut b, dim(), [])).r < 80
+        // The number of one that was removed goes to the next, which is told apart by its mark.
+        b.clear()
+        let gone = b.reserve()
+        let was = b.mark(gone)
+        b.remove(gone)
+        assert b.mark(gone) == 0
+        b.fill(gone, red, true)
+        let next = b.reserve()
+        assert next == gone && b.mark(next) != was && b.mark(next) != 0
+        b.push(next, math.Mat4.IDENTITY)
+        assert middle(shoot(mut f, mut b, dim(), [])).r < 80
+        gfx.Batch.free(move b)
+        assert rhi.take_error() == ""
+    }
+}
+fn sign(c: math.Vec3) -> geo.Model { geo.Model { meshes: [geo.box(math.Vec3.ONE)], materials: [glowing(c)] } }
+test "a mesh takes other triangles while it is shown, more than it had and fewer" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        // Two joints, so that the skin has to come along: what is added hangs on the second.
+        let small = hung(geo.box(math.Vec3.splat(0.2)), 0)
+        let id = b.add_mesh(small, glowing(math.Vec3.new(1.0, 0.0, 0.0)))
+        let still = [math.Mat4.from_translation(math.Vec3.new(-1.0, 0.0, 0.0)), math.Mat4.IDENTITY]
+        b.push_skinned(id, math.Mat4.IDENTITY, still)
+        assert middle(shoot(mut f, mut b, dim(), [])).r < 60
+        // The second box is at the end; the first is not sent again.
+        let more = small.clone()
+        let (n, t) = (more.vertex_count(), more.idx.len())
+        let big = hung(geo.box(math.Vec3.ONE), 1)
+        for x in big.pos { more.pos.push(x) }
+        for x in big.nrm { more.nrm.push(x) }
+        for x in big.uv { more.uv.push(x) }
+        for x in big.joints { more.joints.push(x) }
+        for x in big.weights { more.weights.push(x) }
+        for x in big.idx { more.idx.push(x + n.to_u32()) }
+        b.remesh(id, 0, more, n, t)
+        b.clear()
+        b.push_skinned(id, math.Mat4.IDENTITY, still)
+        let px = shoot(mut f, mut b, dim(), [])
+        assert middle(px).r > 150
+        // And back to the small one alone.
+        b.remesh(id, 0, small, n, t)
+        b.clear()
+        b.push_skinned(id, math.Mat4.IDENTITY, still)
+        assert middle(shoot(mut f, mut b, dim(), [])).r < 60
+        b.free()
+    }
+}
+/// A mesh all of whose vertices follow one joint.
+fn hung(m: geo.Mesh, joint: u32) -> geo.Mesh {
+    let g = m.clone()
+    for _i in 0..m.vertex_count() {
+        for j in [joint, 0u32, 0u32, 0u32] { g.joints.push(j) }
+        for w in [1.0f32, 0.0f32, 0.0f32, 0.0f32] { g.weights.push(w) }
+    }
+    g
+}
+/// Whether a picture shows the red crate in its middle.
+fn crate_shown(px: [u8]) -> bool { middle(px).r > middle(px).g + 60 }
+/// The wall left of the middle, where the shadow of the crate falls, for the sun comes from the right.
+fn wall_beside(px: [u8]) -> i32 { pixel(px, SIDE / 2 - 23, SIDE / 2).g }
+test "what is hidden is not drawn, still casts its shadow, and comes back whole" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let red = geo.Material { albedo: math.Vec3.new(1.0, 0.0, 0.0), rough: 0.9 }
+        let cube = geo.box(math.Vec3.ONE)
+        let one = b.add_mesh(cube, red)
+        let other = b.add_mesh(geo.sphere(0.2, 8), red)
+        let pictured = b.add_levels([gfx.Level { model: geo.Model { meshes: [cube], materials: [red] } }], gfx.Far { tile: 128, upper: false })
+        let wall = b.add_mesh(geo.box(math.Vec3.new(9.0, 9.0, 0.1)), geo.Material { albedo: math.Vec3.ONE, rough: 0.9 })
+        b.detail = 1000.0
+        let day = gfx.Environment { sun_dir: math.Vec3.new(1.0, 0.0, 1.0), fog_density: 0.0 }
+        let behind = math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -1.5))
+        let aside = math.Mat4.from_translation(math.Vec3.new(0.0, 30.0, 0.0))
+        b.push(wall, behind)
+        let bare = shoot(mut f, mut b, day, [])
+        assert !crate_shown(bare)
+        // Pushed; with levels, so small an error allowed that its pictures show; and placed, then gathered with another mesh and with copies of itself.
+        for way in 0..4u32 {
+            let model = if way == 1 { pictured } else { one }
+            b.clear()
+            b.push(wall, behind)
+            let lots: Vec<u32> = []
+            if way < 2 { b.push(model, math.Mat4.IDENTITY) } else {
+                lots.push(b.place(model, [math.Mat4.IDENTITY], []))
+                lots.push(b.place(if way == 2 { other } else { model }, [aside], []))
+                for _ in 0..40u32 { b.upload() }
+                assert b.gathered() >= 2
+            }
+            let shown = shoot(mut f, mut b, day, [])
+            assert crate_shown(shown) && wall_beside(shown) < wall_beside(bare) - 40
+            b.hide(model, true)
+            let hidden = shoot(mut f, mut b, day, [])
+            assert !crate_shown(hidden) && (wall_beside(hidden) - wall_beside(shown)).abs() < 25
+            b.hide(model, false)
+            assert shoot(mut f, mut b, day, []) == shown
+            for h in lots { b.unplace(h) }
+        }
+        gfx.Batch.free(move b)
+        assert rhi.take_error() == ""
+    }
+}

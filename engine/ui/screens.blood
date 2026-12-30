@@ -1,0 +1,629 @@
+namespace ui
+
+/// The player's choices, ready for the settings screen, `Settings.text` and `Settings.parse`.
+pub struct Settings {
+    /// Volumes, 0..1.
+    pub master: f32 = 0.8
+    pub music: f32 = 0.6
+    pub effects: f32 = 0.8
+    pub voices: f32 = 0.9
+    /// Index into the names given to `settings_screen`. With `QUALITIES` that is the tier of `app.Quality`, or `AUTOMATIC`.
+    pub quality: u64 = 2
+    /// Index into the names given to `settings_screen`; so is `language`.
+    pub theme: u64 = 0
+    pub language: u64 = 0
+    /// 0..1, 0.5 as the game was made. So is `sensitivity`, which is how fast looking around turns.
+    pub brightness: f32 = 0.5
+    pub sensitivity: f32 = 0.5
+    pub invert_y: bool = false
+    pub vibration: bool = true
+    /// How strongly pads shake, 0 to 1, while `vibration` is on.
+    pub strength: f32 = 1.0
+    /// What was chosen for each kind of gamepad.
+    pub pads: Vec<PadFeel> = []
+    pub subtitles: bool = true
+    /// What the game makes use of. The settings screen leaves out the rest: a switch that does nothing helps nobody.
+    /// `speaks` shows the volume of voices, `subtitled` the switch for subtitles, `shakes` the one for vibration.
+    pub speaks: bool = false
+    pub subtitled: bool = false
+    pub shakes: bool = false
+    pub access: Access = Access {}
+    pub bindings: Bindings = Bindings {}
+    /// Lines a game or its modules add. With any, the screen has a tab for them.
+    pub extras: Vec<Extra> = []
+    tab: u64 = 0
+    /// Which binding waits for a key, plus one.
+    waiting: u64 = 0
+    /// Counts the changes of `pads`, and the page that asks for buttons.
+    tuned: u64 = 0
+    /// The settings screen was there in the last frame.
+    shown: bool = false
+    learn: Vec<app.Learn> = []
+}
+/// `Settings.quality` when the machine is to find the tier. A game with an `app.Quality` begins with it.
+pub const AUTOMATIC: u64 = 4
+/// Names for `settings_screen` in a game with an `app.Quality`. The screen shows Automatic first.
+pub const QUALITIES: [str; 5] = ["@ui.low", "@ui.medium", "@ui.high", "@ui.ultra", "@ui.automatic"]
+/// Hands the chosen quality to the game's: `g.settings.steer(mut g.quality)` once a frame before its `tick`. Films, tests and `BONES_QUALITY` keep theirs.
+pub fn Settings.steer(s: Settings, mut q: app.Quality) {
+    if q.fixed { return }
+    if s.quality >= AUTOMATIC { q.release() } else if q.auto || q.tier.to_u64() != s.quality { q.hold(s.quality.to_u32()) }
+}
+/// The choice of a quality, Automatic first.
+fn Ui.quality_row(mut u: Ui, names: [str], mut picked: u64) {
+    if names.len() <= AUTOMATIC {
+        let _ = u.choice("@ui.quality", names, mut picked)
+        return
+    }
+    let shown: Vec<str> = [names[AUTOMATIC].clone()]
+    for i in 0..AUTOMATIC { shown.push(names[i].clone()) }
+    let at = if picked >= AUTOMATIC { 0 } else { picked + 1 }
+    let _ = u.choice("@ui.quality", shown, mut at)
+    picked = if at == 0 { AUTOMATIC } else { at - 1 }
+}
+/// A line of settings that is not the engine's: a choice when there are `choices`, a slider when `hi` is above `lo`, else a switch.
+/// Lines with the same `group` stand together under it. `name` has no spaces and is what `Settings.text` keeps the value by.
+pub struct Extra { pub group: str, pub name: str, pub label: str, pub value: f32, pub lo: f32 = 0.0, pub hi: f32 = 0.0, pub step: f32 = 0.0, pub choices: Vec<str> = [] }
+/// The value of one of the `extras`, or 0.
+pub fn Settings.extra(s: Settings, name: str) -> f32 {
+    for e in s.extras { if e.name == name { return e.value } }
+    0.0
+}
+/// Opens the settings screen at tab 0 to 3, 4 when there are `extras`, or 5 for the gamepad.
+pub fn Settings.tab_to(mut s: Settings, tab: u64) { s.tab = if tab == 5 { 5 } else { std.num.min(tab, if s.extras.is_empty() { 3 } else { 4 }) } }
+fn flag_text(b: bool) -> str { if b { "1" } else { "0" } }
+/// One `name value` per line, for `plat.Plat.store_set` or a file.
+pub fn Settings.text(s: Settings) -> str {
+    let p: u32 = match s.access.palette { .Normal => 0, .RedGreen => 1, .BlueYellow => 2 }
+    let out = "master ${s.master}\nmusic ${s.music}\neffects ${s.effects}\nvoices ${s.voices}\ntier ${s.quality}\ntheme ${s.theme}\nlanguage ${s.language}\nbrightness ${s.brightness}\nsensitivity ${s.sensitivity}\ninvert_y ${flag_text(s.invert_y)}\nvibration ${flag_text(s.vibration)}\nstrength ${s.strength}\nsubtitles ${flag_text(s.subtitles)}\ntext_scale ${s.access.text_scale}\nui_scale ${s.access.ui_scale}\nhigh_contrast ${flag_text(s.access.high_contrast)}\nreduced_motion ${flag_text(s.access.reduced_motion)}\npalette ${p}\n"
+    for b in s.bindings.list { out.push("bind.${b.action} ${b.key} ${b.pad}\n") }
+    for e in s.extras { out.push("extra.${e.name} ${e.value}\n") }
+    for p in s.pads { out.push("pad ${p.id} ${p.line}\n") }
+    out
+}
+/// Reads what `text` wrote over the present values. Bones 0.4 wrote `quality` for what is `tier` now: in a game that begins with `AUTOMATIC` its Low and Medium
+/// still count, and all above is Automatic, for nobody can tell its High from a choice never made. Lines it does not know are skipped, so old saves keep working.
+pub fn Settings.load(mut s: Settings, text: str) {
+    for line in text.lines() {
+        let f = line.trim().split(" ")
+        if f.len() < 2 { continue }
+        let key = f[0].clone()
+        if key == "pad" {
+            // Understood where it is used. A map has 63 numbers.
+            if line.len() < 1500 { s.keep_feel(f[1], std.text.join(f.slice(2, f.len()), " ")) }
+            continue
+        }
+        let x = (std.num.parse_f64(f[1]) ?? 0.0).to_f32()
+        if !x.is_finite() { continue }
+        let u = x.clamp(0.0, 1.0)
+        let n = std.f32.max(x, 0.0).to_u64()
+        let on = x != 0.0
+        if key.starts_with("extra.") {
+            for e in mut s.extras { if key == "extra.${e.name}" { e.value = if e.choices.len() > 0 { x.clamp(0.0, (e.choices.len() - 1).to_f32()).round() } else if e.hi > e.lo { x.clamp(e.lo, e.hi) } else if on { 1.0 } else { 0.0 } } }
+        } else if key.starts_with("bind.") {
+            for b in mut s.bindings.list {
+                if key == "bind.${b.action}" {
+                    b.key = n.to_u32()
+                    if f.len() > 2 { b.pad = (std.num.parse_u64(f[2]) ?? 99).to_u32() }
+                }
+            }
+        } else if key == "master" { s.master = u } else if key == "music" { s.music = u } else if key == "effects" { s.effects = u } else if key == "voices" { s.voices = u } else if key == "tier" { s.quality = n } else if key == "quality" { s.quality = if s.quality >= AUTOMATIC && n > 1 { AUTOMATIC } else { n } } else if key == "theme" { s.theme = n } else if key == "language" { s.language = n } else if key == "brightness" { s.brightness = u } else if key == "sensitivity" { s.sensitivity = u } else if key == "invert_y" { s.invert_y = on } else if key == "vibration" { s.vibration = on } else if key == "strength" { s.strength = u } else if key == "subtitles" { s.subtitles = on } else if key == "text_scale" { s.access.text_scale = x.clamp(0.8, 2.0) } else if key == "ui_scale" { s.access.ui_scale = x.clamp(0.7, 1.5) } else if key == "high_contrast" { s.access.high_contrast = on } else if key == "reduced_motion" { s.access.reduced_motion = on } else if key == "palette" { s.access.palette = if n == 1 { Palette.RedGreen } else if n == 2 { Palette.BlueYellow } else { Palette.Normal } }
+    }
+}
+
+//# Ready screens
+/// Fills the screen behind a menu. Leave it out to show your game instead.
+pub fn Ui.backdrop(mut u: Ui) { let _ = u.add(Node { id: 0, kind: .Group, name: "backdrop", area: Area { anchor: .Fill, look: .Backdrop } }, 0) }
+
+/// A title in the letters, rims and colours of the theme, on up to `most` lines of at most `wide` units, smaller where a word needs it.
+pub fn Ui.big_title(mut u: Ui, t: str, size: f32, wide: f32, most: u32) {
+    let shown = u.shown(t)
+    let k = u.theme.clone()
+    let face = u.titled(t)
+    // It is large already: who wants larger text wants it of what is small.
+    let grown = std.f32.max(u.access.text_scale, 0.1)
+    let s = TextStyle { upper: k.upper, spacing: k.spacing * 0.6, ..u.style(size * std.f32.min(grown, 1.1) / grown, face, k.mark) }
+    if u.canvas.foreign(shown, s) || u.rtl {
+        // Scripts that are shaped elsewhere stay one text.
+        u.styled(t, TextStyle { line: 1.15, outline: std.f32.max(size * 0.05, 2.0), outline_color: k.edge, ..s }, true)
+        return
+    }
+    let words = [w.clone() for w in shown.split(" ") if !w.is_empty()]
+    let lines: Vec<str> = []
+    let share: f32 = 1.0
+    for n in 0..15u32 {
+        let q = TextStyle { size: s.size * share, ..s }
+        lines.clear()
+        let over = false
+        for w in words {
+            let last = lines.len()
+            if last > 0 && u.canvas.measure("${lines[last - 1]} $w", q, 0.0).0 <= wide { lines[last - 1].push(" $w") } else {
+                if u.canvas.measure(w, q, 0.0).0 > wide { over = true }
+                lines.push(w.clone())
+            }
+        }
+        if n == 14 || !over && lines.len() <= most.to_u64() { break }
+        share *= 0.93
+    }
+    let unit = s.size * share / 60.0
+    let still = u.access.reduced_motion
+    let glow = k.title_glow * (if k.motion is .Flicker && !still && (u.time * 0.37).sin() > 0.995 { 0.45 } else { 1.0 })
+    u.open("title lines", Area { gap: 0.0, align: u.nodes[u.top().to_u64()].area.align })
+    for l in lines {
+        u.free(l, Free {
+            style: TextStyle { size: s.size * share, glow, glow_color: k.accent.alpha(if k.title_glow > 1.5 { 0.9 } else { 0.55 }), outline: k.title_outline * unit, outline_color: k.edge, ..s }
+            fill2: if k.mark2.a > 0.0 { .Some(k.mark2) } else { .None }
+            gloss: k.gloss * 0.5
+            rim: k.title_rim * unit, rim_color: k.rim
+            turn: k.title_turn * std.f32.PI / 180.0, bend: if lines.len() == 1 { k.title_bend * std.f32.PI / 180.0 } else { 0.0 }
+            shade_x: if k.title_turn != 0.0 { k.title_drop * unit * 0.8 } else { 0.0 }, shade_y: std.f32.max(k.title_drop, 1.5) * unit
+            shade_soft: if k.title_drop > 0.0 { 0.0 } else { 9.0 * unit }
+            shade_color: if k.stuff is .Plain && k.title_rim == 0.0 && k.title_drop > 0.0 && k.title_outline == 0.0 { k.rim } else { k.edge.alpha(if k.title_drop > 0.0 { 1.0 } else { 0.7 }) }
+        })
+        // Lines of large letters stand closer than their boxes, which leave room for rims.
+        let n = u.nodes.len() - 1
+        u.nodes[n].nh -= s.size * share * (if k.title_outline > 0.0 { 0.2 } else { 0.24 })
+    }
+    u.close()
+}
+/// Words straight on the scene that a `Dusk` lies behind: heavier where a small window makes them small.
+fn Ui.veiled_words(mut u: Ui, t: str, size: f32) {
+    let small = size * u.scale < 16.0 || u.h < 560.0 || u.narrow()
+    u.styled(t, TextStyle { outline: if small { 1.9 } else { 1.6 }, outline_color: u.theme.edge.alpha(0.92), ..u.style(size, if small { BOLD } else { u.theme.body }, u.theme.mark.lighter(0.6)) }, true)
+}
+
+/// Title screen: name, tagline and a menu, in a dark that is soft and lies behind the words alone, so that the scene is seen. `Theme.place` says where they stand.
+/// Answers the chosen item's index. The first item is the main one.
+pub fn Ui.title_screen(mut u: Ui, name: str, tagline: str, items: [str], footer: str) -> Option<u64> {
+    if u.theme.old { return u.old_title(name, tagline, items, footer) }
+    let narrow = u.narrow()
+    let low = u.h < 560.0
+    let k = u.theme.place
+    let split = narrow || (k is .Middle)
+    let side = std.f32.max(u.w * 0.06, 36.0)
+    let room = u.w - u.safe.left - u.safe.right
+    let row = !narrow && !(k is .Left) && items.len() <= 4
+    // Many choices below the middle stand side by side, or they would hide it.
+    let tall = items.len().to_f32() * (u.line_height() * 1.15 + 12.0) > u.h - (if low { 200.0 } else { 300.0 })
+    let many = !narrow && !row && ((k is .Middle) || tall)
+    let main = Area { late: 0.12, appear: true, gap: 12.0, columns: if !many { 0 } else if k is .Middle { 3 } else { 2 }, w: if row { Size.Fit } else { Size.Px(std.f32.min(if !many { 290.0 } else if k is .Middle { 760.0 } else { 560.0 }, room - 40.0)) }, dir: if row { Dir.Row } else { Dir.Column } }
+    let size: f32 = if narrow { 58.0 } else if low { 62.0 } else { 82.0 }
+    let wide = if narrow { room - 48.0 } else if k is .Left { std.f32.min(u.w * 0.44, 600.0) } else { u.w * 0.74 }
+    let picked: Option<u64> = .None
+    if split {
+        u.open("title screen", Area { anchor: .Top, dy: if narrow { 38.0 } else if low { 22.0 } else { u.h * 0.075 }, align: .Some(.Center), max_w: room - 32.0, look: .Dusk, appear: true, gap: 6.0 })
+        u.big_title(name, size, wide, if narrow { 3 } else { 2 })
+        if !tagline.is_empty() { u.veiled_words(tagline, 19.0) }
+        u.close()
+        u.open("title menu", Area { anchor: .Bottom, dy: if footer.is_empty() { 34.0 } else if narrow && u.touch { 50.0 } else if narrow { 76.0 } else { 62.0 }, ..main })
+        picked = u.title_items(items, row)
+        u.close()
+    } else {
+        u.open("title screen", Area { anchor: if k is .Foot { Anchor.BottomLeft } else { Anchor.Left }, dx: side, dy: if k is .Foot { 58.0 } else { 0.0 }, gap: 20.0, align: .Some(.Start) })
+        u.open("title words", Area { look: .Dusk, appear: true, gap: 6.0, align: .Some(.Start), max_w: wide + 40.0 })
+        u.big_title(name, size, wide, if low { 2 } else { 3 })
+        if !tagline.is_empty() { u.veiled_words(tagline, 19.0) }
+        u.close()
+        u.open("title menu", main)
+        picked = u.title_items(items, row)
+        u.close()
+        u.close()
+    }
+    if !footer.is_empty() {
+        u.open("footer", Area { anchor: if split { Anchor.Bottom } else { Anchor.BottomRight }, dx: if split { 0.0 } else { 20.0 }, dy: 14.0, max_w: room - 32.0 })
+        u.scene_text(footer, 14.0)
+        u.close()
+    }
+    picked
+}
+fn Ui.title_items(mut u: Ui, items: [str], row: bool) -> Option<u64> {
+    let picked: Option<u64> = .None
+    for i in 0..items.len() { if u.button_as(items[i], Button { tone: if i == 0 { Tone.Accent } else { Tone.Normal }, size: 1.15, w: if row { if i == 0 { Size.Px(230.0) } else { Size.Fit } } else { Size.Percent(100.0) }, main: i == 0 }) || i == 0 && u.main { picked = .Some(i) } }
+    picked
+}
+/// The same as Bones 0.7 drew it: a wash over the left half.
+fn Ui.old_title(mut u: Ui, name: str, tagline: str, items: [str], footer: str) -> Option<u64> {
+    let picked: Option<u64> = .None
+    let narrow = u.narrow()
+    let _ = u.add(Node { id: 0, kind: .Group, name: "shade", area: Area { anchor: .Fill, look: .Shade } }, 0)
+    u.open("title screen", Area { anchor: if narrow { Anchor.Fill } else { Anchor.Left }, dx: if narrow { 0.0 } else { std.f32.max(u.w * 0.075, 32.0) }, w: .Px(420.0), max_w: 560.0, gap: 14.0, pad: if narrow { 28.0 } else { 0.0 }, pad_y: .Some(if narrow { u.safe.top + 40.0 } else { 0.0 }), justify: if narrow { Side.Center } else { Side.Start }, align: .Some(if narrow { Side.Center } else { Side.Start }) })
+    u.title(name)
+    if !tagline.is_empty() { u.styled(tagline, u.style(19.0, u.theme.body, u.theme.dim), true) }
+    u.space(18.0)
+    for i in 0..items.len() { if u.button_as(items[i], Button { tone: if i == 0 { Tone.Accent } else { Tone.Normal }, size: 1.15, w: .Px(280.0), main: i == 0 }) || i == 0 && u.main { picked = .Some(i) } }
+    u.close()
+    if !footer.is_empty() {
+        u.open("footer", Area { anchor: .BottomRight, dx: 20.0, dy: 14.0 })
+        u.scene_text(footer, 14.0)
+        u.close()
+    }
+    picked
+}
+
+@derive(Copy, Eq) pub enum PauseChoice { None, Resume, Restart, Settings, Quit }
+/// Pause menu over the dimmed, blurred game. Escape and a gamepad's B and Start resume, but not in the frame that opened it.
+pub fn Ui.pause_screen(mut u: Ui) -> PauseChoice { u.pause_with([]).0 }
+/// The same with items of the game below "Resume"; the second answer is which of them was chosen.
+pub fn Ui.pause_with(mut u: Ui, more: [str]) -> (PauseChoice, Option<u64>) {
+    let out = PauseChoice.None
+    let own: Option<u64> = .None
+    u.dialog("pause", Area { w: .Px(340.0), gap: 12.0 })
+    let opened = u.states[u.nodes[u.top().to_u64()].state].age <= u.dt
+    u.open("pause title", Area { align: .Some(.Center) })
+    let face = u.titled("@ui.paused")
+    u.styled("@ui.paused", TextStyle { upper: u.theme.upper, spacing: u.theme.spacing, ..u.style(34.0, face, u.theme.text) }, false)
+    if !u.notice.is_empty() { u.text(u.notice.clone()) }
+    u.close()
+    if u.theme.old { u.space(4.0) } else { u.rule() }
+    let resume = u.button_as("@ui.resume", Button { tone: .Accent, icon: .Play, main: true })
+    if opened { u.lead_pad() }
+    if resume || (u.back || u.main || u.buttons.contains(PAD_START)) && !opened { out = .Resume }
+    for i in 0..more.len() { if u.button_as(more[i], Button { icon: .User }) { own = .Some(i) } }
+    if u.button_as("@ui.restart", Button { icon: .Retry }) { out = .Restart }
+    if u.button_as("@ui.settings", Button { icon: .Gear }) { out = .Settings }
+    if u.button_as("@ui.quit", Button { icon: .Home }) { out = .Quit }
+    u.close()
+    (out, own)
+}
+
+/// Whoever opened a menu with a gamepad sees at once where they are, on the button made last: the first press on Down moves on from there.
+fn Ui.lead_pad(mut u: Ui) { if u.pad {
+    u.focus_last()
+    u.nav = true
+} }
+
+/// A pause for games that have no `kit`. Keep one, call `step` once a frame, and run no ticks while it is `on`.
+@derive(Copy) pub struct Pause { pub on: bool = false }
+/// Between `Ui.begin` and `Ui.finish`. Escape, Start on a gamepad, the button that a touch screen shows, or going to another
+/// window opens it; Escape, gamepad B and "Resume" close it. Answers which of `more`, such as ["Restart"], was chosen, and closes then too.
+pub fn Pause.step(mut p: Pause, mut u: Ui, more: [str]) -> Option<u64> needs { plat.Plat } {
+    if !p.on {
+        // Under tools/dev.sh the window is seldom the active one, and must go on.
+        p.on = u.keys.contains(app.KEY_ESCAPE) || u.buttons.contains(PAD_START) || u.touch_button("pause", .Pause, .TopRight, 20.0, 20.0, 48.0) || u.away && app.env("BONES_HOT").is_none() || u.unplugged
+        if u.unplugged { u.notice = u.strings.get("ui.pad_gone") } else if p.on { u.notice = "" }
+        // The dialog begins with the next frame, or this Escape would close it again.
+        return .None
+    }
+    let out: Option<u64> = .None
+    u.dialog("paused", Area { w: .Px(300.0), gap: 12.0 })
+    let opened = u.states[u.nodes[u.top().to_u64()].state].age <= u.dt
+    u.open("paused title", Area { align: .Some(.Center) })
+    u.heading("@ui.paused")
+    if !u.notice.is_empty() { u.text(u.notice.clone()) }
+    u.close()
+    let resume = u.button_as("@ui.resume", Button { tone: .Accent, icon: .Play })
+    if opened { u.lead_pad() }
+    if resume || u.back || u.main || u.buttons.contains(PAD_START) { p.on = false }
+    for i in 0..more.len() { if u.button(more[i]) {
+        p.on = false
+        out = .Some(i)
+    } }
+    u.close()
+    out
+}
+
+/// Settings with four tabs and key rebinding, and one for the gamepad while there is one (`Pad.tune` hands on what is chosen there). Changes `s` as the player moves things and returns true when they leave.
+/// `themes`, `languages` and `qualities` are names to choose from; an empty list hides that row. For `qualities` see `QUALITIES`.
+/// Give look changes on to `Ui.set_look` yourself.
+pub fn Ui.settings_screen(mut u: Ui, mut s: Settings, themes: [str], languages: [str], qualities: [str]) -> bool {
+    // In browsers `pads_page` shows these, if the game calls it.
+    if std.os.target() is .Wasm {
+        s.shown = true
+        if u.teaches() && (s.learning() || s.tab == 5) { return false }
+    } else if s.learning() {
+        u.learn_page(mut s)
+        return false
+    }
+    let narrow = u.narrow()
+    let leave = u.back && s.waiting == 0 && u.padded == 0
+    u.dialog("settings", Area { w: .Px(if narrow { std.f32.min(u.w - 24.0, 520.0) } else { 720.0 }), h: .Px(std.f32.min(u.h - u.safe.top - u.safe.bottom - 24.0, 600.0)), pad: if narrow { 16.0 } else { 28.0 }, gap: 14.0 })
+    u.open("settings head", Area { dir: .Row, justify: .Between })
+    u.heading("@ui.settings")
+    if u.icon_button("close", .Close) { leave = true }
+    u.close()
+    let tabs: Vec<str> = ["@ui.sound", "@ui.display", "@ui.controls", "@ui.access"]
+    let ids: Vec<u64> = [0, 1, 2, 3]
+    if s.extras.len() > 0 {
+        tabs.push("@ui.extras")
+        ids.push(4)
+    }
+    if u.teaches() && (u.device.is_some() || s.tab == 5) {
+        tabs.push("@ui.pad")
+        ids.push(5)
+    }
+    let at: u64 = 0
+    for k in 0..ids.len() { if ids[k] == s.tab { at = k } }
+    let _ = u.tabs(tabs, mut at)
+    s.tab = ids[at]
+    u.open("settings body ${s.tab}", Area { h: .Grow(1.0), scroll: true, gap: 4.0, pad: 4.0 })
+    if s.tab == 0 {
+        let _ = u.slider("@ui.master", mut s.master, 0.0, 1.0, 0.0)
+        let _ = u.slider("@ui.music", mut s.music, 0.0, 1.0, 0.0)
+        let _ = u.slider("@ui.effects", mut s.effects, 0.0, 1.0, 0.0)
+        if s.speaks { let _ = u.slider("@ui.voices", mut s.voices, 0.0, 1.0, 0.0) }
+        if s.subtitled { let _ = u.toggle("@ui.subtitles", mut s.subtitles) }
+    } else if s.tab == 1 {
+        if languages.len() > 0 { let _ = u.choice("@ui.language", languages, mut s.language) }
+        if themes.len() > 0 { let _ = u.choice("@ui.theme", themes, mut s.theme) }
+        if qualities.len() > 0 { u.quality_row(qualities, mut s.quality) }
+        let _ = u.slider("@ui.brightness", mut s.brightness, 0.0, 1.0, 0.0)
+        let _ = u.slider("@ui.ui_scale", mut s.access.ui_scale, 0.7, 1.5, 0.1)
+    } else if s.tab == 2 {
+        let _ = u.slider("@ui.sensitivity", mut s.sensitivity, 0.0, 1.0, 0.0)
+        let _ = u.toggle("@ui.invert_y", mut s.invert_y)
+        if s.shakes {
+            let v = if s.vibration { s.strength } else { 0.0 }
+            if u.slider("@ui.vibration", mut v, 0.0, 1.0, 0.0) {
+                s.vibration = v > 0.0
+                if v > 0.0 { s.strength = v }
+            }
+        }
+        u.rule()
+        u.binding_rows(mut s)
+    } else if s.tab == 4 {
+        u.extra_rows(mut s)
+    } else if s.tab == 5 {
+        if std.os.target() is .Wasm {} else { u.pad_rows(mut s) }
+    } else {
+        let _ = u.slider("@ui.text_scale", mut s.access.text_scale, 0.8, 2.0, 0.1)
+        let _ = u.toggle("@ui.high_contrast", mut s.access.high_contrast)
+        let _ = u.toggle("@ui.reduced_motion", mut s.access.reduced_motion)
+        let p: u64 = match s.access.palette { .Normal => 0, .RedGreen => 1, .BlueYellow => 2 }
+        if u.choice("@ui.palette", ["@ui.palette_normal", "@ui.palette_rg", "@ui.palette_by"], mut p) { s.access.palette = if p == 1 { Palette.RedGreen } else if p == 2 { Palette.BlueYellow } else { Palette.Normal } }
+        u.open("palette sample", Area { dir: .Row, gap: 10.0, pad: 12.0, look: .Well })
+        for t in [Tone.Good, Tone.Warn, Tone.Danger] { u.icon(if t is .Good { Icon.Heart } else if t is .Warn { Icon.Bolt } else { Icon.Skull }, 24.0, u.theme.toned(t)) }
+        u.close()
+    }
+    u.close()
+    if u.button_as("@ui.back", Button { tone: .Accent }) { leave = true }
+    u.close()
+    if leave { s.waiting = 0 }
+    leave
+}
+fn Ui.extra_rows(mut u: Ui, mut s: Settings) {
+    let group = ""
+    for e in mut s.extras {
+        if e.group != group {
+            if !group.is_empty() { u.rule() }
+            u.heading(e.group)
+            group = e.group.clone()
+        }
+        if e.choices.len() > 0 {
+            let k = e.value.to_u64()
+            let _ = u.choice(e.label, e.choices, mut k)
+            e.value = k.to_f32()
+        } else if e.hi > e.lo {
+            let v = e.value
+            let _ = u.slider(e.label, mut v, e.lo, e.hi, e.step)
+            e.value = v
+        } else {
+            let on = e.value > 0.5
+            let _ = u.toggle(e.label, mut on)
+            e.value = if on { 1.0 } else { 0.0 }
+        }
+    }
+}
+fn Ui.binding_rows(mut u: Ui, mut s: Settings) {
+    if s.waiting > 0 {
+        let i = s.waiting - 1
+        if u.keys.len() > 0 {
+            if u.keys[0] != app.KEY_ESCAPE {
+                let lost = s.bindings.rebind(i, u.keys[0])
+                if !lost.is_empty() {
+                    let who = u.shown(lost)
+                    let t = u.strings.fill("ui.taken", [("who", who)])
+                    u.toast(t, .Info, .Warn)
+                }
+            }
+            s.waiting = 0
+        } else if u.buttons.len() > 0 {
+            s.bindings.rebind_pad(i, u.buttons[0])
+            s.waiting = 0
+        }
+    }
+    for i in 0..s.bindings.list.len() {
+        let b = s.bindings.list[i].clone()
+        let what: str = if s.waiting == i + 1 { u.shown("@ui.press_key") } else if b.pad == PAD_NONE { key_name(b.key) } else { "${key_name(b.key)}  /  ${pad_sign(u.family, b.pad)}" }
+        if u.option(b.label, what, .None, s.waiting == i + 1) && s.waiting == 0 { s.waiting = i + 1 }
+    }
+    if u.button_as("@ui.reset", Button { icon: .Retry, tone: .Quiet }) { s.bindings.reset() }
+}
+
+/// A line of the results screen: "Time", "1:32.40", and whether it is a new best.
+pub struct Score { pub label: str, pub value: str, pub best: bool = false }
+/// Seconds for which the results screen takes no answer: the last jump or blow of the game would otherwise close it unread.
+const UNREAD: f32 = 0.6
+/// Results after a match or level, with 0 to 3 stars. The panel stands at the side, on a phone held upright at the bottom: the picture behind it stays sharp, for it shows how the game ended. Answers which of `actions` was chosen; the first is the main one.
+pub fn Ui.results_screen(mut u: Ui, title: str, stars: u32, rows: [Score], actions: [str]) -> Option<u64> { u.ending_screen(title, "", .Some(stars), rows, actions) }
+/// The same with a sentence below the title that says what happened, and without stars for a game that gives none. Enter takes the main action, and its button says so.
+pub fn Ui.ending_screen(mut u: Ui, title: str, words: str, stars: Option<u32>, rows: [Score], actions: [str]) -> Option<u64> { u.closing_screen(title, words, stars, rows, actions, true) }
+/// The same for a game that says whether it was won. The scene stays in sight: the words stand where `Theme.place` says, what was reached and what comes next in a panel beside
+/// or below the middle. What the game itself has on the screen is left out meanwhile.
+pub fn Ui.closing_screen(mut u: Ui, title: str, words: str, stars: Option<u32>, rows: [Score], actions: [str], won: bool) -> Option<u64> {
+    if u.theme.old { return u.old_ending(title, words, stars, rows, actions) }
+    u.modal = std.num.max(u.modal, u.layer) + 10
+    u.alone = true
+    let was = u.layer
+    u.layer = u.modal
+    let narrow = u.narrow()
+    let low = u.h < 560.0
+    let k = u.theme.place
+    let split = narrow || (k is .Middle)
+    let room = u.w - u.safe.left - u.safe.right
+    let side = std.f32.max(u.w * 0.05, 30.0)
+    // Much to tell, or large letters: the title gives way.
+    let lines = rows.len().to_f32() * 38.0 * std.f32.max(u.access.text_scale, 1.0)
+    let full = !narrow && (k is .Left) && lines > 170.0
+    let size: f32 = if narrow || low { 50.0 } else if full { 46.0 } else { 68.0 }
+    let align: Side = if split { .Center } else { .Start }
+    u.stack.truncate(1)
+    // Behind all words: what falls for a victory, or dusk after a defeat, in a flat game as well.
+    if won && !u.access.reduced_motion {
+        let n = u.add(Node { id: 0, kind: .Rain, name: "rain", area: Area { anchor: .Fill } }, 0)
+        u.nodes[n].a = std.f32.min(u.states[u.nodes[n].state].age, 4.5)
+    }
+    if !won { let _ = u.add(Node { id: 0, kind: .Group, name: "dusk", area: Area { anchor: .Fill, look: .Veil, appear: true } }, 0) }
+    if !split { u.open("results", Area { anchor: if k is .Foot { Anchor.BottomLeft } else { Anchor.Left }, dx: side, dy: if k is .Foot { 36.0 } else { 0.0 }, gap: if low || full { 12.0 } else { 22.0 }, align: .Some(.Start) }) }
+    u.open("results title", Area { anchor: if split { Anchor.Top } else { Anchor.Flow }, dy: if split { if narrow { 34.0 } else if low { 14.0 } else { u.h * 0.06 } } else { 0.0 }, align: .Some(align), gap: 8.0, look: .Dusk, appear: true, max_w: room - 32.0 })
+    let age = u.states[u.nodes[u.top().to_u64()].state].age
+    u.big_title(title, size, if narrow { room - 48.0 } else if k is .Left { std.f32.min(u.w * 0.42, 540.0) } else { u.w * 0.7 }, 2)
+    if stars is .Some(count) { u.stars(count, age, if low || full { 0.75 } else { 1.0 }) }
+    if !words.is_empty() { u.veiled_words(words, 19.0) }
+    u.close()
+    // Few things reached stand side by side, large; many in lines.
+    let tiles = !narrow && rows.len() > 0 && rows.len() <= 4 && !(k is .Left)
+    // As wide as its buttons need, so that no word touches the cap of a key.
+    let need: f32 = 40.0
+    for i in 0..actions.len() { need = std.f32.max(need, (u.button_room(actions[i], i == 0) * 1.1 + 24.0) * actions.len().to_f32() + 40.0) }
+    // One or two of them share a line with the buttons, so that the panel stays low and the scene large.
+    let flat = tiles && rows.len() <= 2
+    let one = Area { dir: if flat { Dir.Row } else { Dir.Column }, align: if flat { .Some(Side.Center) } else { .None }, anchor: if split { Anchor.Bottom } else { Anchor.Flow }, dy: if split { if low { 14.0 } else { 34.0 } } else { 0.0 }, late: 0.25, appear: true, gap: if full { 8.0 } else { 14.0 }, pad: if low || full { 14.0 } else { 20.0 }, look: .Panel, w: if tiles { Size.Fit } else { Size.Px(std.f32.min(if narrow { 430.0 } else { std.f32.max(430.0, need) }, room - 24.0)) }, max_w: room - 24.0 }
+    u.open("results panel", one)
+    if tiles {
+        u.open("rows", Area { dir: .Row, gap: 34.0, justify: .Center, pad: 6.0, pad_y: .Some(0.0) })
+        for r in rows {
+            u.open("row", Area { align: .Some(.Center), gap: 0.0 })
+            u.styled(r.label, u.style(15.0, u.theme.body, u.theme.dim), false)
+            u.open("value", Area { dir: .Row, gap: 6.0 })
+            if r.best { u.icon(.Trophy, 24.0, u.theme.warn) }
+            let digits = u.counted(r.value)
+            u.styled(r.value, u.style(30.0, digits, u.theme.text), false)
+            u.close()
+            u.close()
+        }
+        u.close()
+        if !flat { u.rule() }
+    } else if rows.len() > 0 {
+        for r in rows {
+            u.open("row", Area { dir: .Row, gap: 12.0, pad: 6.0, pad_y: .Some(0.0) })
+            u.styled(r.label, u.style(17.0, u.theme.body, u.theme.dim), false)
+            u.spring()
+            if r.best { u.icon(.Trophy, 20.0, u.theme.warn) }
+            let digits = u.counted(r.value)
+            u.styled(r.value, u.style(24.0, digits, u.theme.text), false)
+            u.close()
+        }
+        u.rule()
+    }
+    let out: Option<u64> = .None
+    u.open("actions", Area { dir: if narrow { Dir.Column } else { Dir.Row }, gap: 12.0 })
+    for i in 0..actions.len() { if u.button_as(actions[i], Button { tone: if i == 0 { Tone.Accent } else { Tone.Normal }, size: if low { 1.0 } else { 1.1 }, w: if narrow { Size.Fit } else if flat { Size.Px(u.button_room(actions[i], i == 0) * 1.1 + 34.0) } else { Size.Grow(1.0) }, main: i == 0 }) || i == 0 && u.main { out = .Some(i) } }
+    u.close()
+    u.close()
+    if !split { u.close() }
+    u.layer = was
+    if age < UNREAD { .None } else { out }
+}
+/// Stars that pop in one after another.
+fn Ui.stars(mut u: Ui, count: u32, age: f32, size: f32) {
+    u.open("stars", Area { dir: .Row })
+    for k in 0..3u32 {
+        let t = if u.access.reduced_motion { 1.0 } else { ((age - 0.25 - k.to_f32() * 0.22) / 0.3).clamp(0.0, 1.0) }
+        let on = k < count
+        let big: f32 = (if k == 1 { 64.0 } else { 52.0 }) * size
+        let pop = 1.0 + (t * std.f32.PI).sin() * 0.25
+        let none = u.theme.edge.alpha(0.55)
+        u.open("star", Area { w: .Px(big * 1.25), h: .Px(big * 1.25), dir: .Stack, justify: .Center })
+        if on { u.icon_rimmed(.Star, big * 1.14, none.mix(rgb(0xffc933), t), none, (0.55 + 0.45 * t) * pop * 0.88) } else { u.icon_rimmed(.Star, big * 1.14, u.theme.mark.alpha(0.24), none, 0.75) }
+        u.close()
+    }
+    u.close()
+}
+fn Ui.old_ending(mut u: Ui, title: str, words: str, stars: Option<u32>, rows: [Score], actions: [str]) -> Option<u64> {
+    let out: Option<u64> = .None
+    let upright = u.narrow()
+    let wide = if upright { std.f32.min(480.0, u.w - 24.0) } else { std.f32.min(420.0, u.w * 0.42) }
+    let inner = wide - 2.0 * (if upright { 18.0 } else { 28.0 })
+    u.dialog_over("results", Area { anchor: if upright { Anchor.Bottom } else { Anchor.Right }, dx: if upright { 0.0 } else { std.f32.max(u.w * 0.04, 16.0) }, dy: if upright { 16.0 } else { 0.0 }, w: .Px(wide), gap: if upright { 10.0 } else { 14.0 }, pad: if upright { 18.0 } else { 28.0 } }, .Veil)
+    let age = u.states[u.nodes[u.top().to_u64()].state].age
+    u.open("results title", Area { align: .Some(.Center), gap: if upright { 6.0 } else { 12.0 } })
+    let face = u.titled(title)
+    u.styled(title, TextStyle { upper: u.theme.upper, spacing: u.theme.spacing, glow: u.theme.title_glow, glow_color: u.theme.accent.alpha(0.6), ..u.style(if upright { 30.0 } else { 38.0 }, face, u.theme.text) }, false)
+    if stars is .Some(count) {
+        u.open("stars", Area { dir: .Row })
+        for k in 0..3u32 {
+            // Stars pop in one after another.
+            let t = if u.access.reduced_motion { 1.0 } else { ((age - 0.25 - k.to_f32() * 0.22) / 0.3).clamp(0.0, 1.0) }
+            let on = k < count
+            let big: f32 = (if k == 1 { 64.0f32 } else { 52.0 }) * (if upright { 0.7 } else { 1.0 })
+            let pop = 1.0 + (t * std.f32.PI).sin() * 0.25
+            u.open("star", Area { w: .Px(big * 1.25), h: .Px(big * 1.25), dir: .Stack, justify: .Center })
+            u.icon(.Star, big * (if on { 0.55 + 0.45 * t } else { 1.0 }) * (if on { pop } else { 1.0 }), if on { u.theme.dim.alpha(0.3).mix(rgb(0xffc933), t) } else { u.theme.dim.alpha(0.3) })
+            u.close()
+        }
+        u.close()
+    }
+    if !words.is_empty() { u.styled(words, TextStyle { align: .Center, ..u.style(18.0, u.theme.body, u.theme.text) }, true) }
+    u.close()
+    if rows.len() > 0 {
+        u.open("rows", Area { look: .Well, pad: 14.0, gap: 8.0 })
+        for r in rows {
+            u.open("row", Area { dir: .Row, gap: 12.0 })
+            u.styled(r.label, u.style(16.0, u.theme.body, u.theme.dim), false)
+            u.spring()
+            if r.best { u.icon(.Trophy, 18.0, u.theme.warn) }
+            let digits = u.counted(r.value)
+            u.styled(r.value, u.style(18.0, digits, u.theme.text), false)
+            u.close()
+        }
+        u.close()
+    }
+    // Side by side, so that more of the picture is seen, as long as their words have room.
+    let each = (inner + 10.0) / std.num.max(actions.len(), 1).to_f32() - 10.0
+    let column = false
+    for i in 0..actions.len() { if u.button_room(actions[i], i == 0) > each { column = true } }
+    u.open("actions", Area { dir: if column { Dir.Column } else { Dir.Row }, gap: 10.0 })
+    for i in 0..actions.len() { if u.button_as(actions[i], Button { tone: if i == 0 { Tone.Accent } else { Tone.Normal }, w: if column { Size.Fit } else { Size.Grow(1.0) }, main: i == 0 }) || i == 0 && u.main { out = .Some(i) } }
+    u.close()
+    u.close()
+    if age < UNREAD { .None } else { out }
+}
+
+/// Loading screen with a tip. `progress` from 0 to 1.
+pub fn Ui.loading_screen(mut u: Ui, progress: f32, tip: str) {
+    u.backdrop()
+    u.open("loading", Area { anchor: .Bottom, dy: 48.0, w: .Percent(80.0), max_w: 640.0, gap: 12.0 })
+    if !tip.is_empty() {
+        u.open("tip", Area { dir: .Row, gap: 12.0, pad: 14.0, look: .Panel })
+        u.icon(.Info, 24.0, u.theme.accent)
+        u.text(tip)
+        u.close()
+    }
+    u.open("loading row", Area { dir: .Row, justify: .Between })
+    u.heading("@ui.loading")
+    u.heading("${(progress.clamp(0.0, 1.0) * 100.0).floor().to_u32()}%")
+    u.close()
+    u.progress("loading bar", progress)
+    u.close()
+}
+
+/// A character speaking: name, words typed out over time, and up to a few answers. `shown` is seconds since the line began.
+/// Answers which reply was chosen, or 0 for "go on" when there are none.
+pub fn Ui.dialogue(mut u: Ui, name: str, words: str, replies: [str], shown: f32) -> Option<u64> {
+    let out: Option<u64> = .None
+    let t = u.shown(words)
+    let letters: u64 = 0
+    let tag = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '<' { tag = true }
+        if !tag && b & 0xc0 != 0x80 { letters += 1 }
+        if b == '>' { tag = false }
+    }
+    let reveal: u64 = if u.access.reduced_motion { letters } else { (shown * 42.0).to_u64() }
+    let done = reveal >= letters
+    u.open("dialogue", Area { anchor: .Bottom, dy: 24.0, w: .Percent(92.0), max_w: 820.0, gap: 0.0 })
+    u.open("name", Area { dir: .Row, pad: 18.0, pad_y: .Some(8.0), look: .Panel, w: .Fit, max_w: 260.0 })
+    u.styled(name, u.style(18.0, u.theme.strong, u.theme.accent), false)
+    u.close()
+    u.panel("words", Area { gap: 14.0, pad: 22.0 })
+    u.styled(t, TextStyle { reveal, ..u.style(18.0, u.theme.body, u.theme.text) }, true)
+    if replies.len() > 0 && done { for i in 0..replies.len() { if u.option(replies[i], "", .Right, false) { out = .Some(i) } } } else if replies.len() == 0 {
+        u.open("go on", Area { dir: .Row, justify: .End })
+        if u.button_as("@ui.next", Button { tone: .Quiet, icon: .Right }) { out = .Some(0) }
+        u.close()
+    }
+    u.close()
+    u.close()
+    out
+}

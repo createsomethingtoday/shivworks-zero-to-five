@@ -1,0 +1,227 @@
+/// The check of a set before anything is built: what the plan can ask for and no piece answers, what cannot stand beside or on what, and words without use.
+/// Each finding says which line to change and, where a piece is missing, the line to add.
+namespace pieces
+
+pub struct Finding {
+    /// Line in the text, 0 when it is about the whole.
+    pub line: u32 = 0
+    pub text: str
+    /// Without it nothing can be built for certain; the others are hints.
+    pub hard: bool = true
+}
+pub fn Finding.print(f: Finding) -> str { "${if f.hard { "fault" } else { "hint" }}${if f.line > 0 { ", line ${f.line}" } else { "" }}: ${f.text}" }
+
+/// Something the plan can ask for: a role with the kinds of its four sides, one turn of it standing for all four.
+struct Ask { role: u8, kinds: [Kind; 4], what: str, must: bool }
+fn asks_of(s: Set) -> Vec<Ask> {
+    let (o, x, j) = (Kind.Open, Kind.Shut, Kind.Joins)
+    let out: Vec<Ask> = [
+        Ask { role: BASE, kinds: [x, x, x, x], what: "what carries ways and houses above storey 0", must: true }
+        Ask { role: WAY, kinds: [o, x, x, x], what: "a way that ends", must: true }
+        Ask { role: WAY, kinds: [o, x, o, x], what: "a way straight on", must: true }
+        Ask { role: WAY, kinds: [o, o, x, x], what: "a way round a corner", must: true }
+        Ask { role: WAY, kinds: [o, o, o, x], what: "a way that branches", must: true }
+        Ask { role: WAY, kinds: [o, o, o, o], what: "a crossing, and the middle of a square", must: true }
+        Ask { role: STAIR, kinds: [o, x, x, x], what: "a stair", must: true }
+        Ask { role: BRIDGE, kinds: [o, x, o, x], what: "a bridge", must: s.has(BRIDGE) || s.asks("high") }
+        Ask { role: PASSAGE, kinds: [o, x, o, x], what: "a way under a house", must: s.has(PASSAGE) || s.asks("passages") }
+        Ask { role: HOUSE, kinds: [o, x, x, x], what: "a storey with a door", must: s.asks("houses") }
+        Ask { role: HOUSE, kinds: [x, x, x, x], what: "a storey without a door", must: s.asks("houses") }
+        Ask { role: GARDEN, kinds: [o, x, x, x], what: "a garden beside a way", must: s.has(GARDEN) || s.asks("gardens") }
+        Ask { role: WILD, kinds: [x, x, x, x], what: "what is left over", must: s.has(WILD) }
+        Ask { role: LANDMARK, kinds: [o, x, x, x], what: "a landmark with its door", must: s.has(LANDMARK) || s.asks("landmark") }
+        Ask { role: SQUARE, kinds: [o, o, o, o], what: "what stands in the middle of a square", must: s.has(SQUARE) }
+        Ask { role: CAP, kinds: [x, x, x, x], what: "the roof of a house alone", must: s.asks("houses") }
+    ]
+    // Roofs, and storeys, that go on from column to column of one house need every way of going on.
+    for role in [HOUSE, CAP] { if s.joins(role) {
+        let t = if role == CAP { "roof" } else { "storey" }
+        for (k, w) in [([j, x, x, x], "at one side"), ([j, x, j, x], "at two sides, straight"), ([j, j, x, x], "at two sides, round a corner"), ([j, j, j, x], "at three sides"), ([j, j, j, j], "at all sides")] { out.push(Ask { role, kinds: k, what: "a $t that goes on $w", must: true }) }
+        if role == HOUSE { for (k, w) in [([o, j, x, x], "right"), ([o, x, j, x], "behind"), ([o, x, x, j], "left"), ([o, j, x, j], "right and left"), ([o, j, j, x], "right and behind"), ([o, x, j, j], "left and behind"), ([o, j, j, j], "all round")] { out.push(Ask { role, kinds: k, what: "a storey with a door that goes on $w", must: true }) } }
+    } }
+    let need: Vec<Ask> = []
+    for a in move out { if a.must { need.push(move a) } }
+    need
+}
+pub fn Set.has(s: Set, role: u8) -> bool { s.pieces.any { p => p.role == role } }
+fn Set.asks(s: Set, verb: str) -> bool { s.plan.any { o => o.verb == verb && o.count.hi > 0 && o.share > 0.0 } }
+/// Whether pieces for a role go on into their neighbours.
+pub fn Set.joins(s: Set, role: u8) -> bool { s.pieces.any { p => p.role == role && p.sides.any { r => s.sides[r[0].to_u64()].kind == Kind.Joins || s.sides[r[1].to_u64()].kind == Kind.Joins || s.sides[r[2].to_u64()].kind == Kind.Joins || s.sides[r[3].to_u64()].kind == Kind.Joins } } }
+/// All ways to choose from the picks, at most 64: the tiles left out and the words chosen.
+fn Set.choices(s: Set) -> Vec<(Mask, str)> {
+    let out: Vec<(Mask, str)> = [(Mask {}, "")]
+    let first: u64 = 0
+    for p in s.picks {
+        // Only choices that some piece names make a difference here.
+        let used = s.pieces.any { q => q.cond >= first.to_i32() && q.cond < (first + p.words.len()).to_i32() }
+        if used && out.len() * p.words.len() <= 64 {
+            let next: Vec<(Mask, str)> = []
+            for o in out { for w in 0..p.words.len() {
+                let m = o.0
+                for k in 0..p.words.len() { if k != w { m = m.join(s.rules.cond[first + k]) } }
+                next.push((m, if o.1 == "" { p.words[w].clone() } else { "${o.1}, ${p.words[w]}" }))
+            } }
+            out = move next
+        }
+        first += p.words.len()
+    }
+    out
+}
+fn shown(s: Set, k: [Kind; 4], role: u8) -> str {
+    // The words that pieces for this role show already, else the first of that kind.
+    let t = ""
+    for i in 0..4u64 {
+        let w = ""
+        for p in s.pieces { if p.role == role && w == "" { for x in p.sides[0] { if s.sides[x.to_u64()].kind == k[i] && w == "" { w = s.sides[x.to_u64()].name.clone() } } } }
+        for x in s.sides { if w == "" && x.kind == k[i] && x.name != "air" { w = x.name.clone() } }
+        if w == "" { w = if k[i] == Kind.Shut { "air" } else { "WORD" } }
+        t.push(" ${WAYS[i]}=$w")
+    }
+    t
+}
+fn words_of(s: Set, m: Mask, k: u64) -> str {
+    let out: Vec<str> = []
+    for i in m.list() { let n = s.sides[s.tiles[i.to_u64()].sides[k].to_u64()].name; if !out.contains(n) { out.push(n.clone()) } }
+    std.text.join(out, ", ")
+}
+fn names_of(s: Set, m: Mask) -> str {
+    let out: Vec<str> = []
+    for i in m.list() { let n = s.name_of(i.to_u64()); if !out.contains(n) { out.push(n) } }
+    if out.len() > 4 { "${std.text.join([out[i].clone() for i in 0..3u64], ", ")} and ${out.len() - 3} more" } else { std.text.join(out, ", ") }
+}
+fn Set.name_of(s: Set, i: u64) -> str { if i == 0 { "air" } else { s.pieces[s.tiles[i].piece.to_u64()].name.clone() } }
+fn Set.line_of(s: Set, m: Mask) -> u32 { for i in m.list() { if i > 0 { return s.pieces[s.tiles[i.to_u64()].piece.to_u64()].line } }; 0 }
+/// The tops that pieces for a role show.
+fn Set.shown_by(s: Set, role: u8) -> Vec<str> { [s.tops[i].clone() for i in 1..s.tops.len() if s.pieces.any { p => p.role == role && p.top.to_u64() == i }] }
+/// What a piece for this role has to stand on, as the words after `on=`.
+fn Set.tops_for(s: Set, role: u8) -> str {
+    if role == BRIDGE { return "air" }
+    let list: Vec<str> = []
+    if role != CAP { list.push("ground"); for t in s.shown_by(BASE) { list.push(t.clone()) } }
+    if role == CAP || role == HOUSE { for t in s.shown_by(HOUSE) { list.push(t.clone()) } }
+    if list.len() == 0 { "house" } else { std.text.join(list, ",") }
+}
+/// The lowest storeys of all pieces for a role.
+fn Set.of_role(s: Set, role: u8) -> Mask {
+    let m = Mask {}
+    for k in 0..81u64 { m = m.join(s.rules.fit[role.to_u64() * 81 + k]) }
+    m
+}
+/// The pieces for a role whose sides are of the same kinds as those of this tile.
+fn Set.alike(s: Set, role: u8, tile: u64) -> Mask { s.rules.fit[role.to_u64() * 81 + pattern(s.kinds(s.tiles[tile]))] }
+pub fn Set.kinds(s: Set, t: Tile) -> [Kind; 4] { [s.sides[t.sides[0].to_u64()].kind, s.sides[t.sides[1].to_u64()].kind, s.sides[t.sides[2].to_u64()].kind, s.sides[t.sides[3].to_u64()].kind] }
+/// The second storeys of these tiles.
+fn Set.above(s: Set, low: Mask) -> Mask {
+    let m = Mask {}
+    for i in low.list() { let j = i.to_u64() + 1; if j < s.tiles.len() && s.tiles[j].storey == 1 { m = m.with(j) } }
+    m
+}
+fn shut_at(s: Set, m: Mask) -> Mask {
+    let out = Mask {}
+    for i in m.list() { if s.sides[s.tiles[i.to_u64()].sides[0].to_u64()].kind == Kind.Shut { out = out.with(i.to_u64()) } }
+    out
+}
+fn Set.open(s: Set, w: u8) -> bool { s.sides[w.to_u64()].kind == Kind.Open }
+fn turned_kinds(k: [Kind; 4], t: u64) -> [Kind; 4] { [k[(4 - t) % 4], k[(5 - t) % 4], k[(6 - t) % 4], k[(7 - t) % 4]] }
+
+/// What does not fit and what is missing, faults first. Empty when every plan can be built, as far as rules can tell; `Shapes.check` looks at the shapes.
+pub fn Set.check(s: Set) -> Vec<Finding> {
+    let (hard, soft): (Vec<Finding>, Vec<Finding>) = ([], [])
+    let asks = asks_of(s)
+    let choices = s.choices()
+    // 1. What nothing answers to.
+    for a in asks {
+        let without: Vec<str> = []
+        let all = s.rules.fit[a.role.to_u64() * 81 + pattern(a.kinds)]
+        for (out, w) in choices { if all.but(out).empty() { without.push(w.clone()) } }
+        if without.len() == 0 { continue }
+        let when = if all.empty() { "" } else { " when the choice is ${std.text.join([without[i].clone() for i in 0..std.num.min(without.len(), 3)], " or ")}" }
+        // Where a piece like it stands and what it carries, or else what the plan will ask.
+        let (on, top) = (s.tops_for(a.role), "")
+        let line: u32 = 0
+        for p in s.pieces { if p.role == a.role && line == 0 {
+            line = p.line
+            on = std.text.join([s.tops[i].clone() for i in 0..s.tops.len() if (p.on >> i.to_u32()) & 1 == 1], ",")
+            if p.top != AIR { top = " top=${s.tops[p.top.to_u64()]}" }
+        } }
+        if line == 0 && (a.role == BASE || a.role == PASSAGE || a.role == HOUSE) {
+            let own = s.shown_by(if a.role == HOUSE { HOUSE } else { BASE })
+            top = " top=${if own.len() > 0 { own[0].clone() } else if a.role == HOUSE { "house" } else { "rock" }}"
+        }
+        let more = if a.role == STAIR { " tall=2 up.back=${shown(s, [Kind.Open, Kind.Open, Kind.Open, Kind.Open], WAY).trim().replace("front=", "").split(" ")[0]}" } else { "" }
+        hard.push(Finding { line, text: "${a.what} is missing$when. Add: piece NAME for=${ROLES[a.role.to_u64()]}${shown(s, a.kinds, a.role)}$more on=$on$top" })
+    }
+    // 2. Stairs lead up: open below in front, open above behind.
+    for p in s.pieces { if p.role == STAIR {
+        let ok = p.sides.len() == 2 && s.open(p.sides[0][0]) && s.open(p.sides[1][2]) && !s.open(p.sides[0][2]) && !s.open(p.sides[1][0]) && !s.open(p.sides[1][1]) && !s.open(p.sides[1][3])
+        if !ok { hard.push(Finding { line: p.line, text: "the stair ${p.name} must climb from its front to its back over two storeys: front= open, tall=2, up.back= open, everything else shut" }) }
+    } else if p.role != LANDMARK && p.role != CAP && p.sides.len() > 1 { hard.push(Finding { line: p.line, text: "${p.name} is ${p.sides.len()} storeys tall; only stairs, caps and landmarks may be" }) } }
+    // 3. What stands on what: a role on the ground (255) or on another role.
+    let need: Vec<(u8, u8)> = [(NOTHING, BASE), (NOTHING, WAY), (NOTHING, STAIR), (BASE, BASE), (BASE, WAY), (BASE, STAIR), (HOUSE, HOUSE), (HOUSE, CAP), (PASSAGE, HOUSE)]
+    for r in [PASSAGE, HOUSE, GARDEN, WILD, SQUARE, LANDMARK] {
+        need.push((NOTHING, r))
+        need.push((BASE, r))
+    }
+    for (low, up) in need { for (out, w) in choices {
+        let (under, over) = (if low == NOTHING { Mask {} } else { s.of_role(low).but(out) }, s.of_role(up).but(out))
+        if over.empty() || low != NOTHING && under.empty() { continue }
+        let bad = Mask {}
+        for i in over.list() { if if low == NOTHING { !s.rules.low.has(i.to_u64()) } else { !s.rules.under[i.to_u64()].meets(under) } { bad = bad.with(i.to_u64()) } }
+        // One piece of each pattern that may stand there is enough.
+        let lost = Mask {}
+        for i in bad.list() { if s.alike(up, i.to_u64()).but(out).but(bad).empty() { lost = lost.with(i.to_u64()) } }
+        if lost.empty() { continue }
+        let tops = [s.tops[t].clone() for t in 0..s.tops.len() if under.list().any({ i => s.tiles[i.to_u64()].top.to_u64() == t })]
+        let (where_, top) = if low == NOTHING { ("the ground", "ground") } else { ("what is for=${ROLES[low.to_u64()]}", std.text.join(tops, " or ")) }
+        hard.push(Finding { line: s.line_of(lost), text: "${names_of(s, lost)} may not stand on $where_${if w == "" { "" } else { " ($w)" }}, but the plan puts it there. Add $top to its on=" })
+        break
+    } }
+    // 4. What stands beside what: for each two things the plan may put side by side, one pair of pieces that meet.
+    let told: Vec<str> = []
+    for a in asks { for q in 0..2u64 { for turn in 0..4u64 {
+        let ka = turned_kinds(a.kinds, turn)
+        if ka[0] != Kind.Shut && q == 0 { continue }
+        for (out, _) in choices {
+            let low = s.rules.fit[a.role.to_u64() * 81 + pattern(ka)].but(out)
+            let mine = if q == 0 { low } else { s.above(low) }
+            if mine.empty() { continue }
+            if q == 1 {
+                mine = shut_at(s, mine)
+                if mine.empty() { continue }
+            }
+            let beside: Vec<(Mask, str)> = []
+            if a.role == STAIR && turn == 2 && q == 0 { beside.push((s.rules.fit[pattern([Kind.Shut, Kind.Shut, Kind.Shut, Kind.Shut])].but(out), "for=base")) } else {
+                beside.push((Mask {}.with(0), "air"))
+                for b in asks { for t in 0..4u64 { let kb = turned_kinds(b.kinds, t); if kb[2] == Kind.Shut && (b.role != STAIR || t != 0 || a.role == BASE) { beside.push((s.rules.fit[b.role.to_u64() * 81 + pattern(kb)].but(out), "for=${ROLES[b.role.to_u64()]}")) } } }
+            }
+            for (theirs, name) in beside {
+                if theirs.empty() { continue }
+                let ok = false
+                for i in mine.list() { if s.rules.meets[2 * s.sides.len() + s.tiles[i.to_u64()].sides[0].to_u64()].meets(theirs) { ok = true } }
+                if ok { continue }
+                let (x, y) = (words_of(s, mine, 0), words_of(s, theirs, 2))
+                let key = if x < y { "$x|$y" } else { "$y|$x" }
+                if told.contains(key) { continue }
+                told.push(key)
+                hard.push(Finding { line: s.line_of(mine), text: "a side '$x' of ${names_of(s, mine)} may come to stand beside '$y' of ${if name == "air" { "open air" } else { "${names_of(s, theirs)} ($name)" }}, and they do not meet. Widen meets= of one of them, or show another word there" })
+            }
+        }
+    } } }
+    // 5. Open sides that meet nothing, and words without use.
+    for i in 0..s.sides.len() {
+        let (used, meets) = (false, false)
+        for k in 0..4u64 { if !s.rules.has[k * s.sides.len() + i].empty() { used = true }; if !s.rules.meets[k * s.sides.len() + i].empty() { meets = true } }
+        if i > 0 && !used { soft.push(Finding { line: s.sides[i].line, text: "no piece shows the side '${s.sides[i].name}'" }) } else if used && !meets { hard.push(Finding { line: s.sides[i].line, text: "nothing in the set can stand beside a side '${s.sides[i].name}'${if s.sides[i].kind == Kind.Joins { ": what joins meets only what joins" } else { "" }}" }) }
+    }
+    if s.has(WAY) && !s.has(HOUSE) && s.asks("houses") { hard.push(Finding { text: "the plan wants houses, and no piece is for=house" }) }
+    let n: i32 = 0
+    for p in s.picks { for w in p.words {
+        let used = s.pieces.any({ q => q.cond == n }) || s.plan.any({ q => q.cond == n }) || s.paints.any({ q => q.cond == n })
+        // One choice of a pick may be "as usual".
+        if !used && w != p.words[0] { soft.push(Finding { text: "the choice '$w' of 'pick ${p.name}' changes nothing: no line says if=$w" }) }
+        n += 1
+    } }
+    for p in s.pieces { if p.recipe == "" { soft.push(Finding { line: p.line, text: "${p.name} has no lines that draw it, so nobody sees it" }) } }
+    for f in soft { hard.push(Finding { line: f.line, text: f.text.clone(), hard: false }) }
+    hard
+}

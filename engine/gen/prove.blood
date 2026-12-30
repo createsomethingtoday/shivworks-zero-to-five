@@ -1,0 +1,206 @@
+/// The proof from above. It plays: every order in which keys can be had and doors opened, one-way doors and keys that are used up included, and asks of each state whether the goal can still be reached.
+namespace gen
+
+/// A step of a tester's way: `take` a key, `open` a gate, or reach the `goal`.
+pub struct Step { pub what: str, pub name: str, pub x: i32, pub y: i32 }
+pub struct Proof {
+    pub ok: bool = false
+    /// What is wrong, a sentence each; and what one should know although it is no fault.
+    pub faults: Vec<str> = [], pub notes: Vec<str> = []
+    /// From above: keys and gates in the order of the shortest way.
+    pub steps: Vec<Step> = []
+    /// From the side: what the hero presses to get to the goal, one byte a tick.
+    pub presses: Vec<u8> = []
+    /// For each cell whether somebody can ever be there; and cells from which nobody gets to the goal any more.
+    pub reached: Vec<bool> = [], pub stuck: Vec<(i32, i32)> = []
+}
+/// Most keys and used-up gates that the proof follows, and most states it looks at.
+const KEYS_MOST: u64 = 24
+const STATES_MOST: u64 = 40000
+
+/// A gate is a door that asks for a key or lets through one way only. Areas and gates are the places of the game that the proof plays.
+struct Game { own: Vec<i32>, areas: u64, next: Vec<Vec<(u64, u8)>>, keys: Vec<(str, u64)>, gates: Vec<u64>, spent: Vec<u64> }
+fn Level.game(l: Level) -> Game {
+    let shut: Vec<bool> = Vec.filled(l.cells.len(), false)
+    let gates: Vec<u64> = []
+    for i in 0..l.doors.len() { let d = l.doors[i]; if (!d.key.is_empty() || d.way != 0) && l.has(d.x, d.y) { let k = (d.y * l.w + d.x).to_u64(); if !shut[k] { shut[k] = true; gates.push(i) } } }
+    let (own, sizes) = l.areas(shut)
+    let n = sizes.len()
+    for g in 0..gates.len() { own[(l.doors[gates[g]].y * l.w + l.doors[gates[g]].x).to_u64()] = (n + g).to_i32() + 1 }
+    let next: Vec<Vec<(u64, u8)>> = [[] for _ in 0..n + gates.len()]
+    for g in 0..gates.len() {
+        let d: view Door = l.doors[gates[g]]
+        for s in 0..4u64 {
+            let (x, y) = (d.x + SIDES[s].1, d.y + SIDES[s].2)
+            if !l.has(x, y) { continue }
+            let o = own[(y * l.w + x).to_u64()]
+            if o == 0 { continue }
+            // Into a one-way door only from behind it, out of it only ahead.
+            let side = s.to_u8() + 1
+            if d.way == 0 || side == d.way { next[n + g].push((o.to_u64() - 1, side)) }
+            if o.to_u64() <= n && (d.way == 0 || (side + 1) % 4 + 1 == d.way) { let to = (n + g, side); if !next[o.to_u64() - 1].contains(to) { next[o.to_u64() - 1].push(to) } }
+        }
+    }
+    let keys: Vec<(str, u64)> = []
+    for s in l.spots { if l.has(s.x, s.y) && l.doors.any({ d => d.key == s.name && !s.name.is_empty() }) { let o = own[(s.y * l.w + s.x).to_u64()]; if o > 0 { keys.push((s.name.clone(), o.to_u64() - 1)) } } }
+    let spent = [g for g in 0..gates.len() if l.doors[gates[g]].spent && !l.doors[gates[g]].key.is_empty()]
+    Game { own, areas: n, next, keys, gates, spent }
+}
+/// A moment of the game: where, which keys were taken, which gates have used one up. `from` is the moment before.
+@derive(Copy, Eq, Hash) struct Moment { at: u64, taken: u32, used: u32 }
+fn Game.held(g: Game, l: Level, m: Moment, key: str) -> bool {
+    let n = 0i32
+    for k in 0..g.keys.len() { if m.taken >> k.to_u32() & 1 != 0 && g.keys[k].0 == key { n += 1 } }
+    for k in 0..g.spent.len() { if m.used >> k.to_u32() & 1 != 0 && l.doors[g.gates[g.spent[k]]].key == key { n -= 1 } }
+    n > 0
+}
+/// All moments that can come about, from the start on, each with the one before it; `lost` is a key that lies nowhere for this once. The moves between them go into `moves`.
+fn Game.play(g: Game, l: Level, start: u64, lost: str, mut moves: Vec<(u32, u32)>) -> (Vec<Moment>, Vec<u32>) {
+    let (list, back, seen): (Vec<Moment>, Vec<u32>, Map<Moment, u32>) = ([], [], Map.new())
+    let enter: Vec<(Moment, u32)> = [(Moment { at: start, taken: 0, used: 0 }, 0)]
+    let i: u64 = 0
+    while true {
+        for e in enter {
+            let m = e.0
+            for k in 0..g.keys.len() { if g.keys[k].1 == m.at && g.keys[k].0 != lost { m.taken |= 1u32 << k.to_u32() } }
+            let id = seen.lookup(m) ?? list.len().to_u32()
+            if id.to_u64() == list.len() {
+                if list.len() >= STATES_MOST { return (list, back) }
+                seen.insert(m, id)
+                list.push(m)
+                back.push(e.1)
+            }
+            if list.len() > 1 { moves.push((e.1, id)) }
+        }
+        enter.clear()
+        if i >= list.len() { break }
+        let m = list[i]
+        for n in g.next[m.at] {
+            let to = Moment { at: n.0, ..m }
+            if n.0 >= g.areas {
+                let gate = n.0 - g.areas
+                let key: view str = l.doors[g.gates[gate]].key
+                if !key.is_empty() {
+                    let j: Option<u64> = .None
+                    for k in 0..g.spent.len() { if g.spent[k] == gate { j = .Some(k) } }
+                    if j is .Some(k) {
+                        if m.used >> k.to_u32() & 1 == 0 { if !g.held(l, m, key) { continue }; to.used |= 1u32 << k.to_u32() }
+                    } else if !g.held(l, m, key) { continue }
+                }
+            }
+            enter.push((to, i.to_u32()))
+        }
+        i += 1
+    }
+    (list, back)
+}
+fn cell(x: i32, y: i32) -> str { "$x,$y" }
+/// Plays a level seen from above from its start and says whether it can be won: `faults` is empty then. Works for levels drawn by hand as well.
+/// A fault is: no way to the goal; a state from which the goal cannot be reached any more, whatever order the keys were taken in; a key that can be had nowhere.
+pub fn Level.prove(l: Level) -> Proof {
+    let p = Proof { reached: Vec.filled(l.cells.len(), false) }
+    if !l.open(l.start.0, l.start.1) { p.faults.push("the start at ${cell(l.start.0, l.start.1)} lies in a wall"); return p }
+    if !l.open(l.goal.0, l.goal.1) { p.faults.push("the goal at ${cell(l.goal.0, l.goal.1)} lies in a wall"); return p }
+    let g = l.game()
+    if g.keys.len() > KEYS_MOST || g.spent.len() > KEYS_MOST { p.faults.push("more than $KEYS_MOST keys or doors that use one up: too many for a proof"); return p }
+    let (start, goal) = (g.own[(l.start.1 * l.w + l.start.0).to_u64()].to_u64() - 1, g.own[(l.goal.1 * l.w + l.goal.0).to_u64()].to_u64() - 1)
+    let moves: Vec<(u32, u32)> = []
+    let (list, back) = g.play(l, start, "", mut moves)
+    if list.len() >= STATES_MOST { p.faults.push("more than $STATES_MOST ways to play it: too many for a proof"); return p }
+    let been: Vec<bool> = Vec.filled(g.next.len(), false)
+    for m in list { been[m.at] = true }
+    for k in 0..g.own.len() { p.reached[k] = g.own[k] > 0 && been[g.own[k].to_u64() - 1] }
+    // From which moments is there a way on to the goal? Backwards along the moves.
+    let good = [m.at == goal for m in list]
+    let (into, work): (Vec<Vec<u32>>, Vec<u32>) = ([[] for _ in 0..list.len()], [k.to_u32() for k in 0..list.len() if good[k]])
+    for m in moves { into[m.1.to_u64()].push(m.0) }
+    while (try work.pop()).ok() is .Some(k) { for a in into[k.to_u64()] { if !good[a.to_u64()] { good[a.to_u64()] = true; work.push(a) } } }
+    if !been[goal] {
+        p.faults.push("no way from the start to the goal at ${cell(l.goal.0, l.goal.1)}${g.shut(l, list, been)}")
+    } else {
+        for k in 0..list.len() { if list[k].at == goal { p.steps = g.steps(l, list, back, k); break } }
+        p.steps.push(Step { what: "goal", name: "", x: l.goal.0, y: l.goal.1 })
+        for k in 0..list.len() {
+            if good[k] || list[k].at >= g.areas { continue }
+            let at = g.spot(l, list[k].at)
+            if p.stuck.is_empty() {
+                let after: str = ""
+                for s in g.steps(l, list, back, k) { after.push("${if after.is_empty() { " after: " } else { ", " }}${s.what} ${if s.name.is_empty() { "gate" } else { s.name }} at ${cell(s.x, s.y)}") }
+                p.faults.push("one can be stuck at ${cell(at.0, at.1)}, without a way to the goal$after")
+            }
+            if !p.stuck.contains(at) && p.stuck.len() < 32 { p.stuck.push(at) }
+        }
+    }
+    let told: Vec<str> = []
+    for i in g.gates {
+        let d: view Door = l.doors[i]
+        if d.key.is_empty() || told.contains(d.key) { continue }
+        told.push(d.key.clone())
+        if !l.spots.any({ s => s.name == d.key }) { p.faults.push("the door at ${cell(d.x, d.y)} wants ${d.key}, which lies nowhere"); continue }
+        // A lock that one can walk around is no lock: without its key something must stay shut.
+        let none: Vec<(u32, u32)> = []
+        let (bare, _b) = g.play(l, start, d.key, mut none)
+        let got: Vec<bool> = Vec.filled(g.areas, false)
+        for m in bare { if m.at < g.areas { got[m.at] = true } }
+        let more = false
+        for k in 0..g.areas { more = more || been[k] && !got[k] }
+        if !more { p.notes.push("one can walk around the door at ${cell(d.x, d.y)}: ${d.key} opens nothing new") }
+    }
+    let gone: u32 = 0
+    for s in l.spots { if l.has(s.x, s.y) && !p.reached[(s.y * l.w + s.x).to_u64()] && l.open(s.x, s.y) { gone += 1; if gone <= 5 { p.notes.push("${s.name} at ${cell(s.x, s.y)} cannot be reached") } } }
+    if gone > 5 { p.notes.push("and ${gone - 5} things more cannot be reached") }
+    let narrow = if l.spots.any({ s => s.role == "foe" }) { l.narrows() } else { [] }
+    for s in l.spots { if s.role == "foe" && l.has(s.x, s.y) && narrow[(s.y * l.w + s.x).to_u64()] { p.notes.push("${s.name} at ${cell(s.x, s.y)} stands in a pass one cell wide on the way to the goal: it has to be beaten there, one cannot walk around it") } }
+    p.ok = p.faults.is_empty()
+    p
+}
+/// What stands before a goal that cannot be reached: the gates one comes to and cannot open.
+fn Game.shut(g: Game, l: Level, list: [Moment], been: [bool]) -> str {
+    for k in 0..g.gates.len() {
+        if been[g.areas + k] { continue }
+        for m in list { for n in g.next[m.at] { if n.0 == g.areas + k {
+            let d: view Door = l.doors[g.gates[k]]
+            return ": the door at ${cell(d.x, d.y)} stays shut, and ${d.key} is ${if l.spots.any({ s => s.name == d.key }) { "out of reach or used up" } else { "nowhere" }}"
+        } } }
+    }
+    ""
+}
+fn Game.spot(g: Game, l: Level, at: u64) -> (i32, i32) { for k in 0..g.own.len() { if g.own[k] == at.to_i32() + 1 { return (k.to_i32() % l.w, k.to_i32() / l.w) } }; (0, 0) }
+/// The keys and gates on the way to a moment.
+fn Game.steps(g: Game, l: Level, list: [Moment], back: [u32], to: u64) -> Vec<Step> {
+    let (line, k): (Vec<u64>, u64) = ([to], to)
+    while k != 0 { k = back[k].to_u64(); line.push(k) }
+    line.reverse()
+    let out: Vec<Step> = []
+    let taken: u32 = 0
+    for i in line {
+        let m = list[i]
+        if m.at >= g.areas { let d: view Door = l.doors[g.gates[m.at - g.areas]]; out.push(Step { what: "open", name: d.key.clone(), x: d.x, y: d.y }) }
+        for q in 0..g.keys.len() { if (m.taken & ~taken) >> q.to_u32() & 1 != 0 {
+            let n = g.keys[q].0.clone()
+            for s in l.spots { if s.name == n && g.own[(s.y * l.w + s.x).to_u64()].to_u64() == g.keys[q].1 + 1 { out.push(Step { what: "take", name: n, x: s.x, y: s.y }); break } }
+        } }
+        taken = m.taken
+    }
+    out
+}
+/// The cells that everybody has to go through on the way to the goal, all in one go: along one way, how far ahead does all that hangs on its cells so far come without the next one?
+pub fn Level.narrows(l: Level) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(l.cells.len(), false)
+    let way = l.way_back(l.steps([l.start]), l.goal.0, l.goal.1)
+    let order: Vec<i32> = Vec.filled(l.cells.len(), -1)
+    for i in 0..way.len() { order[(way[i].1 * l.w + way[i].0).to_u64()] = i.to_i32() }
+    let seen: Vec<bool> = Vec.filled(l.cells.len(), false)
+    let (far, list): (i32, Vec<(i32, i32)>) = (0, [])
+    for i in 0..way.len() {
+        if i > 0 && i + 1 < way.len() && far <= i.to_i32() { out[(way[i].1 * l.w + way[i].0).to_u64()] = true }
+        list.push(way[i])
+        while (try list.pop()).ok() is .Some(c) { for s in SIDES {
+            let (x, y) = (c.0 + s.1, c.1 + s.2)
+            if !l.open(x, y) { continue }
+            let k = (y * l.w + x).to_u64()
+            if order[k] >= 0 { far = std.num.max(far, order[k]) } else if !seen[k] { seen[k] = true; list.push((x, y)) }
+        } }
+    }
+    out
+}

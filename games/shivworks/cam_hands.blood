@@ -1,0 +1,771 @@
+/// Pure-Blood Camera + Hands Control, One-Euro Filtering, ShivWorks Gesture Recognition,
+/// Head-Turn 360° Scan, Torso-Lean Footwork, and 1:1 Direct First-Person Hand-IK Engine
+/// for SHIVWORKS // ZERO-TO-FIVE.
+///
+/// Consumes the 40-float Apple Vision hand/body/head telemetry buffer and produces filtered,
+/// hysteresis-debounced tactical controls and EYE-relative camera-local hand IK targets.
+namespace shivworks
+
+pub const CAM_TELEMETRY_LEN: u64 = 40
+
+@derive(Copy, Eq)
+pub enum CamStatus {
+    Off
+    Starting
+    Live
+    Unavailable
+}
+
+pub struct CamHandOutput {
+    pub active: bool = false
+    pub status: CamStatus = .Off
+    pub left_tracked: bool = false
+    pub right_tracked: bool = false
+    pub head_tracked: bool = false
+    pub calibrated: bool = false
+    // Desired movement & camera deltas
+    pub move_right: f32 = 0.0   // -1..+1 (torso lean left/right -> arc/sidestep)
+    pub move_fwd: f32 = 0.0     // -1..+1 (torso lean back/forward -> step back/in)
+    pub yaw_delta: f32 = 0.0    // radians to add to rig heading this tick
+    pub pitch_delta: f32 = 0.0  // radians to add to rig pitch this tick
+    // Desired ShivWorks posture & one-shot tactical triggers
+    pub want_posture: Option<Posture> = .None
+    pub trigger_disrupt: bool = false
+    pub trigger_oc: bool = false
+    pub trigger_fire: bool = false
+    // Direct 1:1 camera-local first-person hand IK overrides (weight 0..1)
+    pub l_weight: f32 = 0.0
+    pub r_weight: f32 = 0.0
+    pub l_pos: math.Vec3 = math.Vec3.ZERO
+    pub r_pos: math.Vec3 = math.Vec3.ZERO
+    pub l_aim: math.Vec3 = math.Vec3.new(0.0, 0.2, -1.0)
+    pub r_aim: math.Vec3 = math.Vec3.new(0.0, 0.2, -1.0)
+    pub l_shape: HandShape = .Fence
+    pub r_shape: HandShape = .Fence
+    pub l_grip: f32 = 0.2
+    pub r_grip: f32 = 0.2
+    pub gesture_label: str = "OFF"
+}
+
+/// Casiez et al. (CHI 2012) One-Euro adaptive low-pass filter.
+/// Holds steady at `min_cutoff` when stationary and ramps cutoff proportionally to
+/// `beta * |dx/dt|` during fast motion to eliminate lag during punches, blocks, and draws.
+@derive(Copy)
+pub struct OneEuro {
+    pub min_cutoff: f32 = 1.5
+    pub beta: f32 = 4.5
+    pub d_cutoff: f32 = 1.0
+    pub initialized: bool = false
+    pub x_prev: f32 = 0.0
+    pub dx_prev: f32 = 0.0
+}
+
+pub fn OneEuro.new(min_cutoff: f32, beta: f32, d_cutoff: f32) -> OneEuro {
+    OneEuro {
+        min_cutoff: min_cutoff.max(0.05)
+        beta: beta.max(0.0)
+        d_cutoff: d_cutoff.max(0.05)
+        initialized: false
+        x_prev: 0.0
+        dx_prev: 0.0
+    }
+}
+
+pub fn OneEuro.reset(mut f: OneEuro) {
+    f.initialized = false
+    f.x_prev = 0.0
+    f.dx_prev = 0.0
+}
+
+priv fn one_euro_alpha(cutoff: f32, dt: f32) -> f32 {
+    let tau = 1.0 / (TWO_PI * cutoff.max(0.01))
+    1.0 / (1.0 + tau / dt.max(0.0005))
+}
+
+pub fn OneEuro.filter(mut f: OneEuro, x: f32, dt: f32) -> f32 {
+    let dt_s = dt.clamp(0.001, 0.25)
+    if !f.initialized {
+        f.initialized = true
+        f.x_prev = x
+        f.dx_prev = 0.0
+        return x
+    }
+    let dx = (x - f.x_prev) / dt_s
+    let a_d = one_euro_alpha(f.d_cutoff, dt_s)
+    let edx = a_d * dx + (1.0 - a_d) * f.dx_prev
+    let cutoff = f.min_cutoff + f.beta * edx.abs()
+    let a = one_euro_alpha(cutoff, dt_s)
+    let x_hat = a * x + (1.0 - a) * f.x_prev
+    f.x_prev = x_hat
+    f.dx_prev = edx
+    x_hat
+}
+
+/// Filtered state for a single tracked hand (left or right).
+@derive(Copy)
+struct HandFilter {
+    fx: OneEuro
+    fy: OneEuro
+    fd: OneEuro
+    f_pdx: OneEuro
+    f_pdy: OneEuro
+    f_proll: OneEuro
+    f_curls: [OneEuro; 5]
+    f_pinch: OneEuro
+    f_spread: OneEuro
+    f_facing: OneEuro
+    x: f32 = 0.5
+    y: f32 = 0.45
+    depth: f32 = 0.14
+    palm_dx: f32 = 0.0
+    palm_dy: f32 = 0.0
+    palm_roll: f32 = 0.0
+    curls: [f32; 5] = [0.2; 5]
+    pinch: f32 = 0.0
+    spread: f32 = 0.2
+    facing: f32 = 0.5
+    was_tracked: bool = false
+    trk_frames: u32 = 0
+    depth_prev: f32 = 0.14
+    depth_vel: f32 = 0.0
+    weight: f32 = 0.0
+    last_pos: math.Vec3 = math.Vec3.ZERO
+    last_aim: math.Vec3 = math.Vec3.new(0.0, 0.2, -1.0)
+    last_shape: HandShape = .Fence
+    last_grip: f32 = 0.2
+}
+
+priv fn HandFilter.new(is_left: bool) -> HandFilter {
+    let def_pos = if is_left {
+        math.Vec3.new(-0.22, -0.15, -0.45)
+    } else {
+        math.Vec3.new(0.22, -0.15, -0.45)
+    }
+    let def_aim = if is_left {
+        math.Vec3.new(0.20, 0.45, -0.87).normalize_or_zero()
+    } else {
+        math.Vec3.new(-0.20, 0.45, -0.87).normalize_or_zero()
+    }
+    HandFilter {
+        fx: OneEuro.new(1.5, 4.5, 1.0)
+        fy: OneEuro.new(1.5, 4.5, 1.0)
+        fd: OneEuro.new(1.5, 4.5, 1.0)
+        f_pdx: OneEuro.new(2.0, 3.0, 1.0)
+        f_pdy: OneEuro.new(2.0, 3.0, 1.0)
+        f_proll: OneEuro.new(2.0, 3.0, 1.0)
+        f_curls: [OneEuro.new(2.5, 4.0, 1.0); 5]
+        f_pinch: OneEuro.new(2.5, 4.0, 1.0)
+        f_spread: OneEuro.new(2.2, 3.0, 1.0)
+        f_facing: OneEuro.new(2.2, 3.0, 1.0)
+        x: if is_left { 0.34 } else { 0.66 }
+        last_pos: def_pos
+        last_aim: def_aim
+    }
+}
+
+priv fn HandFilter.reset_filters(mut h: HandFilter) {
+    h.fx.reset()
+    h.fy.reset()
+    h.fd.reset()
+    h.f_pdx.reset()
+    h.f_pdy.reset()
+    h.f_proll.reset()
+    for i in 0..5u64 {
+        h.f_curls[i].reset()
+    }
+    h.f_pinch.reset()
+    h.f_spread.reset()
+    h.f_facing.reset()
+    h.was_tracked = false
+    h.trk_frames = 0
+    h.depth_vel = 0.0
+}
+
+priv fn HandFilter.update(mut h: HandFilter, raw: [f32; 40], base_idx: u64, dt: f32) -> bool {
+    let conf = raw[base_idx]
+    let tracked = conf >= 0.45
+    if tracked {
+        let rx = raw[base_idx + 1].clamp(0.0, 1.0)
+        let ry = raw[base_idx + 2].clamp(0.0, 1.0)
+        let rd = raw[base_idx + 3].clamp(0.02, 1.2)
+        let pdx = raw[base_idx + 4].clamp(-1.0, 1.0)
+        let pdy = raw[base_idx + 5].clamp(-1.0, 1.0)
+        let proll = raw[base_idx + 6].clamp(-PI, PI)
+
+        if !h.was_tracked {
+            h.reset_filters()
+        }
+        h.x = h.fx.filter(rx, dt)
+        h.y = h.fy.filter(ry, dt)
+        h.depth = h.fd.filter(rd, dt)
+        h.palm_dx = h.f_pdx.filter(pdx, dt)
+        h.palm_dy = h.f_pdy.filter(pdy, dt)
+        h.palm_roll = h.f_proll.filter(proll, dt)
+        for i in 0..5u64 {
+            let c = raw[base_idx + 7 + i].clamp(0.0, 1.0)
+            h.curls[i] = h.f_curls[i].filter(c, dt).clamp(0.0, 1.0)
+        }
+        h.pinch = h.f_pinch.filter(raw[base_idx + 12].clamp(0.0, 1.0), dt).clamp(0.0, 1.0)
+        h.spread = h.f_spread.filter(raw[base_idx + 13].clamp(0.0, 1.0), dt).clamp(0.0, 1.0)
+        h.facing = h.f_facing.filter(raw[base_idx + 14].clamp(0.0, 1.0), dt).clamp(0.0, 1.0)
+
+        if !h.was_tracked {
+            h.was_tracked = true
+            h.trk_frames = 1
+            h.depth_prev = h.depth
+            h.depth_vel = 0.0
+        } else {
+            let inst_v = (h.depth - h.depth_prev) / dt
+            let alpha_v = dt / (0.035 + dt)
+            h.depth_vel = h.depth_vel + alpha_v * (inst_v - h.depth_vel)
+            h.depth_prev = h.depth
+            if h.trk_frames < 10000 { h.trk_frames += 1 }
+        }
+        h.weight = (h.weight + dt / 0.12).min(1.0)
+    } else {
+        h.was_tracked = false
+        h.trk_frames = 0
+        h.depth_vel = 0.0
+        h.weight = (h.weight - dt / 0.30).max(0.0)
+    }
+    tracked
+}
+
+priv fn HandFilter.avg4(h: HandFilter) -> f32 {
+    (h.curls[1] + h.curls[2] + h.curls[3] + h.curls[4]) * 0.25
+}
+
+priv fn HandFilter.avg3_lower(h: HandFilter) -> f32 {
+    (h.curls[2] + h.curls[3] + h.curls[4]) * (1.0 / 3.0)
+}
+
+priv fn HandFilter.classify_shape(h: HandFilter) -> (HandShape, f32) {
+    let avg4 = h.avg4()
+    let avg3 = h.avg3_lower()
+    let thumb = h.curls[0]
+    let idx = h.curls[1]
+    let grip = (avg4 * 0.85 + thumb * 0.15).clamp(0.0, 1.0)
+    let shape = if idx <= 0.34 && avg3 >= 0.60 && thumb <= 0.55 {
+        HandShape.WeaponGrip
+    } else if avg4 >= 0.60 {
+        HandShape.Fist
+    } else if avg4 >= 0.36 {
+        HandShape.CClamp
+    } else if h.facing >= 0.35 {
+        HandShape.Fence
+    } else {
+        HandShape.Relaxed
+    }
+    (shape, grip)
+}
+
+const CALIB_TARGET_FRAMES: u32 = 12
+const POSTURE_DWELL_S: f32 = 0.12
+const POSTURE_DROP_S: f32 = 0.20
+
+const DEFAULT_SH_X: f32 = 0.50
+const DEFAULT_SH_Y: f32 = 0.42
+const DEFAULT_SH_W: f32 = 0.34
+const DEFAULT_BASE_DEPTH: f32 = 0.14
+
+pub struct CamHandsEngine {
+    enabled: bool = false
+    calibrated: bool = false
+    cal_total_n: u32 = 0
+    cal_head_n: u32 = 0
+    cal_sh_n: u32 = 0
+    sum_head_yaw: f32 = 0.0
+    sum_head_pitch: f32 = 0.0
+    sum_sh_x: f32 = 0.0
+    sum_sh_y: f32 = 0.0
+    sum_sh_w: f32 = 0.0
+
+    base_head_yaw: f32 = 0.0
+    base_head_pitch: f32 = 0.0
+    base_sh_x: f32 = DEFAULT_SH_X
+    base_sh_y: f32 = DEFAULT_SH_Y
+    base_sh_w: f32 = DEFAULT_SH_W
+    base_depth: f32 = DEFAULT_BASE_DEPTH
+
+    f_head_yaw: OneEuro = OneEuro.new(1.5, 3.5, 1.0)
+    f_head_pitch: OneEuro = OneEuro.new(1.5, 3.5, 1.0)
+    f_sh_x: OneEuro = OneEuro.new(1.2, 2.5, 1.0)
+    f_sh_y: OneEuro = OneEuro.new(1.2, 2.5, 1.0)
+    f_sh_w: OneEuro = OneEuro.new(1.2, 2.5, 1.0)
+    head_yaw: f32 = 0.0
+    head_pitch: f32 = 0.0
+    sh_x: f32 = DEFAULT_SH_X
+    sh_y: f32 = DEFAULT_SH_Y
+    sh_w: f32 = DEFAULT_SH_W
+
+    left: HandFilter = HandFilter.new(true)
+    right: HandFilter = HandFilter.new(false)
+
+    // Hysteresis posture state
+    cand_posture: Option<Posture> = .None
+    cand_dwell: f32 = 0.0
+    none_dwell: f32 = 0.0
+    latched_posture: Option<Posture> = .None
+
+    // One-shot trigger edge detectors & refractory cooldowns
+    r_idx_armed: bool = false
+    r_pinch_armed: bool = false
+    r_thumb_armed: bool = false
+    r_thumb_low_t: f32 = 0.0
+    fire_cd: f32 = 0.0
+    oc_cd: f32 = 0.0
+    disrupt_cd: f32 = 0.0
+
+    // Transient HUD flash label
+    flash_label: str = ""
+    flash_t: f32 = 0.0
+}
+
+pub fn CamHandsEngine.new() -> CamHandsEngine {
+    CamHandsEngine {}
+}
+
+pub fn CamHandsEngine.set_enabled(mut e: CamHandsEngine, on: bool) {
+    if e.enabled == on { return }
+    e.enabled = on
+    if !on {
+        e.left.weight = 0.0
+        e.right.weight = 0.0
+        e.left.reset_filters()
+        e.right.reset_filters()
+        e.cand_posture = .None
+        e.cand_dwell = 0.0
+        e.none_dwell = 0.0
+        e.latched_posture = .None
+        e.r_idx_armed = false
+        e.r_pinch_armed = false
+        e.r_thumb_armed = false
+        e.flash_t = 0.0
+    } else {
+        e.recenter()
+    }
+}
+
+pub fn CamHandsEngine.is_enabled(e: CamHandsEngine) -> bool {
+    e.enabled
+}
+
+pub fn CamHandsEngine.recenter(mut e: CamHandsEngine) {
+    e.calibrated = false
+    e.cal_total_n = 0
+    e.cal_head_n = 0
+    e.cal_sh_n = 0
+    e.sum_head_yaw = 0.0
+    e.sum_head_pitch = 0.0
+    e.sum_sh_x = 0.0
+    e.sum_sh_y = 0.0
+    e.sum_sh_w = 0.0
+    e.base_head_yaw = 0.0
+    e.base_head_pitch = 0.0
+    e.base_sh_x = DEFAULT_SH_X
+    e.base_sh_y = DEFAULT_SH_Y
+    e.base_sh_w = DEFAULT_SH_W
+    e.base_depth = DEFAULT_BASE_DEPTH
+    e.f_head_yaw.reset()
+    e.f_head_pitch.reset()
+    e.f_sh_x.reset()
+    e.f_sh_y.reset()
+    e.f_sh_w.reset()
+}
+
+priv fn decode_status(code: f32) -> CamStatus {
+    if code < -0.5 { CamStatus.Unavailable }
+    else if code < 0.5 { CamStatus.Off }
+    else if code < 1.5 { CamStatus.Starting }
+    else { CamStatus.Live }
+}
+
+priv fn same_posture_opt(a: Option<Posture>, b: Option<Posture>) -> bool {
+    match (a, b) {
+        (.Some(pa), .Some(pb)) => pa == pb
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn posture_gesture_label(p: Posture) -> str {
+    match p {
+        .DefaultGuard => "GUARD (FISTS UP)"
+        .Retention2 => "RETENTION #2 (TPI)"
+        .OcReady => "OC SPRAY READY"
+        .Frame2on1 => "2-ON-1 FRAME"
+        .Fence => "THE FENCE"
+        .GroundedGuard => "GROUNDED GUARD"
+        .Neutral => "NEUTRAL"
+    }
+}
+
+/// Maps filtered mirrored hand coordinates `(x, y, depth)` relative to shoulder anchor
+/// into EYE-relative camera-local Bones IK coordinates matching `hand_pose(...)`.
+priv fn map_hand_ik(
+    h: HandFilter,
+    is_left: bool,
+    anchor_x: f32,
+    anchor_y: f32,
+    anchor_w: f32,
+    base_depth: f32,
+    cur_posture: Posture,
+) -> (math.Vec3, math.Vec3) {
+    let w_safe = anchor_w.clamp(0.16, 0.65)
+    let nx = (h.x - anchor_x) / w_safe
+    let ny = (h.y - anchor_y) / w_safe
+    let depth_ratio = h.depth / base_depth.max(0.06)
+
+    let raw_x = nx * 0.36
+    let cam_x = if is_left { raw_x.clamp(-0.36, 0.20) } else { raw_x.clamp(-0.20, 0.36) }
+    let cam_y = (-0.16 + ny * 0.24).clamp(-0.30, 0.06)
+    let cam_z = (-0.43 - (depth_ratio - 1.0) * 0.22).clamp(-0.58, -0.28)
+    let pos = math.Vec3.new(cam_x, cam_y, cam_z)
+
+    let aim_x = (h.palm_dx * 0.55 + if is_left { 0.18 } else { -0.18 }).clamp(-0.65, 0.65)
+    let aim_y = (0.28 + h.palm_dy * 0.55).clamp(-0.35, 0.85)
+    let raw_aim = math.Vec3.new(aim_x, aim_y, -0.88)
+    let aim = if raw_aim.length_sq() > 1.0e-6 {
+        raw_aim.normalize_or_zero()
+    } else {
+        math.Vec3.new(0.0, 0.2, -1.0)
+    }
+
+    // Keep right hand anchored cleanly around pectoral index / OC canister pocket
+    // during Retention #2 and OC Ready so held 3D tools stay rock-steady downrange.
+    if !is_left && (cur_posture is .Retention2) {
+        let p_anc = math.Vec3.new(0.145, -0.108, -0.41)
+        let clamped_p = math.Vec3.new(
+            pos.x.clamp(p_anc.x - 0.08, p_anc.x + 0.08),
+            pos.y.clamp(p_anc.y - 0.07, p_anc.y + 0.07),
+            pos.z.clamp(p_anc.z - 0.07, p_anc.z + 0.07),
+        )
+        let steer_aim = math.Vec3.new(
+            (-0.08 + h.palm_dx * 0.20).clamp(-0.30, 0.14),
+            (0.03 + h.palm_dy * 0.18).clamp(-0.18, 0.24),
+            -1.0,
+        ).normalize_or_zero()
+        return (clamped_p, steer_aim)
+    }
+    if !is_left && (cur_posture is .OcReady) {
+        let p_anc = math.Vec3.new(0.16, -0.14, -0.48)
+        let clamped_p = math.Vec3.new(
+            pos.x.clamp(p_anc.x - 0.09, p_anc.x + 0.08),
+            pos.y.clamp(p_anc.y - 0.08, p_anc.y + 0.08),
+            pos.z.clamp(p_anc.z - 0.08, p_anc.z + 0.08),
+        )
+        let steer_aim = math.Vec3.new(
+            (-0.08 + h.palm_dx * 0.22).clamp(-0.32, 0.16),
+            (0.18 + h.palm_dy * 0.20).clamp(-0.05, 0.42),
+            -1.0,
+        ).normalize_or_zero()
+        return (clamped_p, steer_aim)
+    }
+
+    (pos, aim)
+}
+
+pub fn CamHandsEngine.step(mut e: CamHandsEngine, raw: [f32; 40], dt: f32, cur_posture: Posture) -> CamHandOutput {
+    let dt_s = dt.clamp(0.001, 0.25)
+    let out = CamHandOutput {}
+
+    if !e.enabled {
+        out.status = .Off
+        out.gesture_label = "OFF"
+        return out
+    }
+
+    let status = decode_status(raw[0])
+    out.status = status
+    if !(status is .Live) {
+        e.left.weight = (e.left.weight - dt_s / 0.30).max(0.0)
+        e.right.weight = (e.right.weight - dt_s / 0.30).max(0.0)
+        out.l_weight = e.left.weight
+        out.r_weight = e.right.weight
+        out.l_pos = e.left.last_pos
+        out.r_pos = e.right.last_pos
+        out.l_aim = e.left.last_aim
+        out.r_aim = e.right.last_aim
+        out.l_shape = e.left.last_shape
+        out.r_shape = e.right.last_shape
+        out.l_grip = e.left.last_grip
+        out.r_grip = e.right.last_grip
+        out.calibrated = e.calibrated
+        out.gesture_label = match status {
+            .Starting => "CAMERA STARTING"
+            .Unavailable => "CAMERA UNAVAILABLE"
+            _ => "OFF"
+        }
+        return out
+    }
+
+    out.active = true
+    e.fire_cd = (e.fire_cd - dt_s).max(0.0)
+    e.oc_cd = (e.oc_cd - dt_s).max(0.0)
+    e.disrupt_cd = (e.disrupt_cd - dt_s).max(0.0)
+    e.flash_t = (e.flash_t - dt_s).max(0.0)
+
+    // 1. Filter head & shoulder telemetry
+    let head_scale = raw[4]
+    let head_tracked = head_scale > 0.015
+    if head_tracked {
+        e.head_yaw = e.f_head_yaw.filter(raw[5].clamp(-1.6, 1.6), dt_s)
+        e.head_pitch = e.f_head_pitch.filter(raw[6].clamp(-1.2, 1.2), dt_s)
+    }
+
+    let raw_sh_x = raw[7]
+    let raw_sh_y = raw[8]
+    let raw_sh_w = raw[9]
+    let shoulders_valid = raw_sh_w > 0.05 && raw_sh_x > 0.01 && raw_sh_x < 0.99 && raw_sh_y > 0.01 && raw_sh_y < 0.99
+    if shoulders_valid {
+        e.sh_x = e.f_sh_x.filter(raw_sh_x.clamp(0.05, 0.95), dt_s)
+        e.sh_y = e.f_sh_y.filter(raw_sh_y.clamp(0.05, 0.95), dt_s)
+        e.sh_w = e.f_sh_w.filter(raw_sh_w.clamp(0.10, 0.80), dt_s)
+    }
+
+    // 2. Automatic neutral baseline calibration over first 12 valid frames (or after recenter)
+    if !e.calibrated && (head_tracked || shoulders_valid) {
+        if head_tracked {
+            e.sum_head_yaw += e.head_yaw
+            e.sum_head_pitch += e.head_pitch
+            e.cal_head_n += 1
+        }
+        if shoulders_valid {
+            e.sum_sh_x += e.sh_x
+            e.sum_sh_y += e.sh_y
+            e.sum_sh_w += e.sh_w
+            e.cal_sh_n += 1
+        }
+        e.cal_total_n += 1
+        if e.cal_total_n >= CALIB_TARGET_FRAMES {
+            if e.cal_head_n > 0 {
+                let nh = e.cal_head_n.to_f32()
+                e.base_head_yaw = e.sum_head_yaw / nh
+                e.base_head_pitch = e.sum_head_pitch / nh
+            }
+            if e.cal_sh_n > 0 {
+                let ns = e.cal_sh_n.to_f32()
+                e.base_sh_x = e.sum_sh_x / ns
+                e.base_sh_y = e.sum_sh_y / ns
+                e.base_sh_w = (e.sum_sh_w / ns).clamp(0.14, 0.70)
+                e.base_depth = (e.base_sh_w * 0.44).clamp(0.08, 0.24)
+            }
+            e.calibrated = true
+        }
+    } else if e.calibrated && shoulders_valid {
+        // Gently track baseline hand depth from shoulder width when sitting near neutral
+        let near_neutral_w = (e.sh_w - e.base_sh_w).abs() < 0.04
+        if near_neutral_w {
+            let target_depth = (e.sh_w * 0.44).clamp(0.08, 0.24)
+            e.base_depth = e.base_depth + (target_depth - e.base_depth) * (dt_s * 0.5).clamp(0.0, 0.1)
+        }
+    }
+
+    // 3. Filter both hands (wrist, depth, palm, 5 finger curls, pinch/spread/palm_facing)
+    let l_trk = e.left.update(raw, 10, dt_s)
+    let r_trk = e.right.update(raw, 25, dt_s)
+
+    out.head_tracked = head_tracked
+    out.left_tracked = l_trk
+    out.right_tracked = r_trk
+    out.calibrated = e.calibrated
+
+    // 4. Head-turn look (360° Assess & Scan) + Torso-lean footwork
+    if e.calibrated && head_tracked {
+        let dyaw = e.head_yaw - e.base_head_yaw
+        if dyaw.abs() > 0.10 {
+            let excess = dyaw.abs() - 0.10
+            let sign = if dyaw > 0.0 { 1.0f32 } else { -1.0f32 }
+            let rate = (excess * 2.4).min(2.6)
+            out.yaw_delta = sign * rate * dt_s
+        }
+        let dpitch = e.head_pitch - e.base_head_pitch
+        if dpitch.abs() > 0.12 {
+            let excess = dpitch.abs() - 0.12
+            let sign = if dpitch > 0.0 { 1.0f32 } else { -1.0f32 }
+            let rate = (excess * 1.4).min(1.5)
+            out.pitch_delta = sign * rate * dt_s
+        }
+    }
+
+    if e.calibrated && shoulders_valid {
+        let bw = e.base_sh_w.max(0.10)
+        let norm_x = (e.sh_x - e.base_sh_x) / bw
+        if norm_x.abs() > 0.22 {
+            let mag = ((norm_x.abs() - 0.22) / 0.45).clamp(0.0, 1.0)
+            out.move_right = if norm_x > 0.0 { mag } else { -mag }
+        }
+        let norm_w = (e.sh_w - e.base_sh_w) / bw
+        if norm_w.abs() > 0.14 {
+            let mag = ((norm_w.abs() - 0.14) / 0.30).clamp(0.0, 1.0)
+            out.move_fwd = if norm_w > 0.0 { mag } else { -mag }
+        }
+    }
+
+    // 5. 1:1 Direct camera-local hand IK & live finger-derived hand shapes
+    let anchor_x = if shoulders_valid { e.sh_x } else { e.base_sh_x }
+    let anchor_y = if shoulders_valid { e.sh_y } else { e.base_sh_y }
+    let anchor_w = if shoulders_valid { e.sh_w } else { e.base_sh_w }
+
+    if l_trk {
+        let (lp, la) = map_hand_ik(e.left, true, anchor_x, anchor_y, anchor_w, e.base_depth, cur_posture)
+        let (ls, lg) = e.left.classify_shape()
+        e.left.last_pos = lp
+        e.left.last_aim = la
+        e.left.last_shape = ls
+        e.left.last_grip = lg
+    }
+    if r_trk {
+        let (rp, ra) = map_hand_ik(e.right, false, anchor_x, anchor_y, anchor_w, e.base_depth, cur_posture)
+        let (rs, rg) = e.right.classify_shape()
+        e.right.last_pos = rp
+        e.right.last_aim = ra
+        e.right.last_shape = rs
+        e.right.last_grip = rg
+    }
+
+    out.l_pos = e.left.last_pos
+    out.r_pos = e.right.last_pos
+    out.l_aim = e.left.last_aim
+    out.r_aim = e.right.last_aim
+    out.l_shape = e.left.last_shape
+    out.r_shape = e.right.last_shape
+    out.l_grip = e.left.last_grip
+    out.r_grip = e.right.last_grip
+    out.l_weight = e.left.weight
+    out.r_weight = if cur_posture is .Retention2 | .OcReady {
+        e.right.weight.min(0.55)
+    } else {
+        e.right.weight
+    }
+
+    // 6. ShivWorks Posture Classification with Hysteresis Debounce (dwell >= 0.12 s)
+    let l_avg4 = e.left.avg4()
+    let r_avg4 = e.right.avg4()
+    let r_avg3 = e.right.avg3_lower()
+    let r_thumb = e.right.curls[0]
+    let r_idx = e.right.curls[1]
+
+    let is_guard = l_trk && r_trk && e.left.y >= 0.54 && e.right.y >= 0.54 && l_avg4 >= 0.60 && r_avg4 >= 0.60
+
+    let r_pistol_entry = r_trk && r_idx <= 0.34 && r_avg3 >= 0.60 && r_thumb <= 0.55 && (!l_trk || e.left.y < 0.56)
+    let r_pistol_trigger_hold = (cur_posture is .Retention2) && r_trk && r_avg3 >= 0.55 && r_thumb <= 0.60 && (e.r_idx_armed || e.fire_cd > 0.15) && (!l_trk || (e.left.y < 0.56 && (e.right.x - e.left.x).abs() > 0.24 && l_avg4 > 0.40))
+    let is_retention = r_pistol_entry || r_pistol_trigger_hold
+
+    let r_oc_entry = r_trk && e.right.y >= 0.42 && r_avg4 >= 0.62 && r_thumb <= 0.38 && l_trk && l_avg4 <= 0.40
+    let r_oc_press_hold = (cur_posture is .OcReady) && r_trk && e.right.y >= 0.42 && r_avg4 >= 0.60 && l_trk && l_avg4 <= 0.40 && (e.r_thumb_armed || e.oc_cd > 0.25)
+    let is_oc = r_oc_entry || r_oc_press_hold
+
+    let is_frame = l_trk && r_trk && e.left.y >= 0.34 && e.left.y <= 0.66 && e.right.y >= 0.34 && e.right.y <= 0.66 && (e.right.x - e.left.x).abs() <= 0.24 && l_avg4 >= 0.36 && l_avg4 <= 0.78 && r_avg4 >= 0.36 && r_avg4 <= 0.78
+
+    let l_fence = l_trk && e.left.y >= 0.30 && l_avg4 <= 0.38 && e.left.facing >= 0.40
+    let r_fence = r_trk && e.right.y >= 0.30 && r_avg4 <= 0.38 && e.right.facing >= 0.40
+    let is_fence = l_fence || r_fence
+
+    let raw_cand: Option<Posture> = if is_guard {
+        .Some(.DefaultGuard)
+    } else if is_retention {
+        .Some(.Retention2)
+    } else if is_oc {
+        .Some(.OcReady)
+    } else if is_frame {
+        .Some(.Frame2on1)
+    } else if is_fence {
+        .Some(.Fence)
+    } else {
+        .None
+    }
+
+    if raw_cand is .Some(p) {
+        e.none_dwell = 0.0
+        if same_posture_opt(e.cand_posture, .Some(p)) {
+            e.cand_dwell += dt_s
+        } else {
+            e.cand_posture = .Some(p)
+            e.cand_dwell = dt_s
+        }
+        if e.cand_dwell >= POSTURE_DWELL_S {
+            e.latched_posture = .Some(p)
+        }
+    } else {
+        e.cand_posture = .None
+        e.cand_dwell = 0.0
+        e.none_dwell += dt_s
+        if e.none_dwell >= POSTURE_DROP_S {
+            e.latched_posture = .None
+        }
+    }
+    out.want_posture = e.latched_posture
+
+    // 7. One-Shot Tactical Triggers (Trigger Pull, OC Thumb Press, Velocity Disrupt Shove)
+    if r_trk {
+        // Retention #2 trigger pull: index curl crosses upward < 0.36 -> > 0.56 (or pinch > 0.72)
+        if r_idx < 0.36 { e.r_idx_armed = true }
+        if e.right.pinch < 0.52 { e.r_pinch_armed = true }
+        if (cur_posture is .Retention2) && e.fire_cd <= 0.0 {
+            let idx_fired = e.r_idx_armed && r_idx > 0.56
+            let pinch_fired = e.r_pinch_armed && e.right.pinch > 0.72
+            if idx_fired || pinch_fired {
+                out.trigger_fire = true
+                e.fire_cd = 0.35
+                e.r_idx_armed = false
+                e.r_pinch_armed = false
+                e.flash_label = "RETENTION FIRE!"
+                e.flash_t = 0.35
+            }
+        }
+
+        // OC Spray thumb press: thumb curl jumps rapidly < 0.42 -> > 0.58
+        if r_thumb < 0.42 {
+            e.r_thumb_armed = true
+            e.r_thumb_low_t = 0.0
+        } else if e.r_thumb_armed {
+            e.r_thumb_low_t += dt_s
+            if e.r_thumb_low_t > 0.45 {
+                e.r_thumb_armed = false
+            }
+        }
+        if (cur_posture is .OcReady) && e.oc_cd <= 0.0 && e.r_thumb_armed && r_thumb > 0.58 {
+            out.trigger_oc = true
+            e.oc_cd = 0.60
+            e.r_thumb_armed = false
+            e.flash_label = "OC SPRAY DEPLOY!"
+            e.flash_t = 0.45
+        }
+    } else {
+        e.r_idx_armed = false
+        e.r_pinch_armed = false
+        e.r_thumb_armed = false
+        e.r_thumb_low_t = 0.0
+    }
+
+    // Velocity Disrupt / Shove: rapid forward thrust toward laptop camera on either hand
+    if e.disrupt_cd <= 0.0 {
+        let depth_thresh = e.base_depth * 1.12
+        let l_shove = l_trk && e.left.trk_frames >= 3 && e.left.depth_vel >= 0.52 && e.left.depth >= depth_thresh
+        let r_shove = r_trk && e.right.trk_frames >= 3 && e.right.depth_vel >= 0.52 && e.right.depth >= depth_thresh
+        if l_shove || r_shove {
+            out.trigger_disrupt = true
+            e.disrupt_cd = 0.70
+            e.flash_label = "DISRUPT SHOVE!"
+            e.flash_t = 0.55
+        }
+    }
+
+    // 8. Gesture HUD Label
+    if e.flash_t > 0.0 {
+        out.gesture_label = e.flash_label.clone()
+    } else if out.want_posture is .Some(p) {
+        out.gesture_label = posture_gesture_label(p)
+    } else if !e.calibrated && (head_tracked || shoulders_valid) {
+        out.gesture_label = "CALIBRATING..."
+    } else if l_trk || r_trk {
+        out.gesture_label = "HANDS LIVE"
+    } else if head_tracked {
+        out.gesture_label = "HEAD LIVE"
+    } else {
+        out.gesture_label = "READY (SHOW HANDS)"
+    }
+
+    out
+}

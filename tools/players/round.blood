@@ -1,0 +1,138 @@
+/// A round: one player in one game of its own, from the start to its end, its time or its fall.
+namespace players
+
+/// What all rounds of a run have in common.
+pub struct Setup {
+    launch: record.Launch
+    model: pilot.Model
+    level: str
+    seed: u64
+    variant: u64
+}
+/// The line that begins a round, and its replay. A figure that falls or is put back plays on: hence no `cut`.
+pub fn Setup.line(s: Setup, round: u64) -> str { "${s.seed + round} ${s.variant} senses=1 cut=1000000" }
+
+/// A new game that has begun the episode of the line.
+pub fn begin(l: record.Launch, line: str, name: str) -> record.Game needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } fails { pilot.Gone } {
+    let mine = l.clone()
+    mine.env.push("BONES_EPISODE=$line")
+    let g = mine.start(name)?
+    let begun = try {
+        for _ in 0..4u32 {
+            let v = g.need("episode $line")?
+            if v.get_view("again") is .None { break }
+        }
+    }
+    if begun is .Err(e) {
+        g.end()
+        fail e
+    }
+    g
+}
+/// Plays lines of verbs, one after another, and gives what the player was told after each.
+pub fn by_lines(s: Setup, lines: [str], each: |str, str| -> ()) -> tester.Body needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } fails { pilot.Gone } {
+    let g = begin(s.launch, s.line(0), "lines")?
+    defer record.Game.end(move g)
+    let b = tester.Body.new(s.model, s.level, s.seed, s.launch.w.to_f64(), s.launch.h.to_f64())
+    b.wake({ q => try { g.ask(q)? } })?
+    each("", b.line({ q => try { g.ask(q)? } })?)
+    for l in lines {
+        if b.over() { break }
+        b.answer({ q => try { g.ask(q)? } }, l)?
+        each(l, b.line({ q => try { g.ask(q)? } })?)
+    }
+    b
+}
+
+/// Who sits where.
+pub struct Who { name: str, kind: Option<tester.Kind>, cmd: str = "" }
+/// Limits of a run, for each player.
+pub struct Plan {
+    setup: Setup
+    who: Vec<Who>
+    /// Ticks of play in all and in one round, lines, notes, and seconds to think about one line.
+    ticks: u64
+    round: u64
+    lines: u64
+    notes: u64
+    think: f64
+    out: str
+    /// Whether every round is written down.
+    keep: bool = false
+}
+/// All rounds of one player.
+pub fn sit(m: std.sync.Mutex<tester.Team>, p: Plan, place: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } {
+    let w = p.who[place].clone()
+    let s = tester.Seat { who: w.name.clone(), journal: tester.Journal { most: p.notes }, score: tester.Score { who: w.name.clone() } }
+    let r = try {
+        if w.kind is .Some(k) {
+            let role = tester.Role.new(k, p.setup.seed * 31 + place)
+            p.rounds(m, mut s) { line, _ =>
+                let l = role.next(std.json.Value.parse(line) ?? std.json.Value.Null)
+                let last = l.pop() ?? ""
+                (l, .Words(last))
+            }?
+        } else {
+            let c = Program.start(w.cmd, "${p.setup.launch.logs}/program-${w.name}.log")?
+            defer Program.end(move c)
+            p.rounds(m, mut s) { line, wait =>
+                if wait { c.ask(line, p.think) } else {
+                    let _ = c.tell(line)
+                    ([], .Silent)
+                }
+            }?
+        }
+    }
+    if r is .Err(e) { s.score.ended = pilot.clean(e.why) }
+    std.sys.Fs.write_atomic("${p.out}/journal-${w.name}.jsonl", std.bytes.of_str(std.text.join(["${std.json.encode(n)}\n" for n in s.journal.notes], ""))) catch { std.sys.IoError { .. } => {} }
+    m.with { mut t => t.scores.push(s.score.clone()) }
+}
+fn Plan.rounds(p: Plan, m: std.sync.Mutex<tester.Team>, mut s: tester.Seat, ask: |str, bool| -> (Vec<str>, Said)) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } fails { pilot.Gone } {
+    // A game that breaks at once in every round is not worth a hundred of them.
+    let short = 0u32
+    while s.score.ticks + 60 < p.ticks && s.score.lines < p.lines && short < 4 && s.score.ended.is_empty() {
+        let b = s.sit(p.setup.model, p.setup.level, p.setup.seed, p.setup.launch.w.to_f64(), p.setup.launch.h.to_f64())
+        b.until = std.num.min(p.round, p.ticks - s.score.ticks)
+        let line = p.setup.line(s.round - 1)
+        let r = try { p.one(m, mut s, mut b, line, ask)? }
+        let broke = if r is .Err(e) { e.why.clone() } else { "" }
+        // That is our mistake and no fault of the game.
+        if !broke.is_empty() && !tester.is_fault(broke) && !broke.starts_with("a number") { fail pilot.Gone { why: broke } }
+        s.rise(b)
+        m.with { mut t => t.close(mut s, b, line, broke) }
+        short = if b.tick < 300 { short + 1 } else { 0 }
+        // Every hang costs time, and the third says nothing new.
+        let hung = m.with { mut t => t.hung }
+        if hung >= 2 && broke.starts_with("the game hangs") { s.score.ended = "the game hung twice" }
+    }
+    if s.score.ended.is_empty() { s.score.ended = if short >= 4 { "four rounds in a row ended at once" } else if s.score.lines >= p.lines { "its lines are used up" } else { "its time is up" } }
+}
+fn Plan.one(p: Plan, m: std.sync.Mutex<tester.Team>, mut s: tester.Seat, mut b: tester.Body, line: str, ask: |str, bool| -> (Vec<str>, Said)) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Poll, std.os.Libc } fails { pilot.Gone } {
+    let g = begin(p.setup.launch, line, "game-${s.who}")?
+    defer record.Game.end(move g)
+    b.wake({ q => try { g.ask(q)? } })?
+    loop {
+        let told = b.ready({ q => try { g.ask(q)? } }, mut s, s.score.lines >= p.lines)?
+        let up = !b.over() && (b.tick >= b.until || s.score.lines >= p.lines)
+        let line = m.with { mut t => t.tell(mut s, b, told, if up { "the time of this round is up" } else { "" }) }
+        if b.over() || up {
+            // The last line of a round. A program reads it; nobody waits for an answer.
+            let _ = ask(line, false)
+            return
+        }
+        s.score.lines += 1
+        let (beside, said) = ask(line, true)
+        m.with { mut t => for l in beside { t.side(mut s, b, l) } }
+        match said {
+            .Words(t) => b.answer({ q => try { g.ask(q)? } }, t)?
+            .Silent => {
+                s.score.ended = "it did not answer within ${pilot.plain(p.think)} s"
+                return
+            }
+            .Ended => {
+                s.score.ended = "it ended"
+                return
+            }
+        }
+    }
+}

@@ -1,0 +1,67 @@
+namespace fuzz
+
+test "every parser accepts its own samples" {
+    provide { std.tasks.PoolTasks } {
+        for n in names() {
+            let t = Target.new(n)
+            let why = t.refusal(t.input(0))
+            if !why.is_empty() { dbg("$n: $why") }
+            assert why.is_empty()
+        }
+    }
+}
+
+/// A short run over every parser of one package. Builders and renderers take longer, so they get fewer.
+fn brush(group: str) -> str needs { std.tasks.Tasks } {
+    let out = ""
+    for n in names() {
+        if !n.starts_with("$group/") { continue }
+        let slow = n.ends_with("build") || n.ends_with("render") || n == "town/house" || n == "town/sketch" || n == "town/drawing" || n == "vfx/describe" || n == "vfx/refine" || n == "cloth/rubble" || n.starts_with("ruin/") || n == "globe/house" || n == "puppet/recipe" || n == "pieces/set"
+        out.push(sweep(n, if slow { 25 } else { 400 }))
+    }
+    out
+}
+test "broken input: gltf" { provide { std.tasks.PoolTasks } { assert brush("gltf") == "" } }
+test "broken input: asset" { provide { std.tasks.PoolTasks } { assert brush("asset") == "" } }
+test "broken input: scene" { provide { std.tasks.PoolTasks } { assert brush("scene") == "" } }
+test "broken input: terrain" { provide { std.tasks.PoolTasks } { assert brush("terrain") == "" } }
+test "broken input: worlds" { provide { std.tasks.PoolTasks } { assert brush("worlds") == "" } }
+test "broken input: town" { provide { std.tasks.PoolTasks } { assert brush("town") == "" } }
+test "broken input: dungeon" { provide { std.tasks.PoolTasks } { assert brush("dungeon") == "" } }
+test "broken input: city" { provide { std.tasks.PoolTasks } { assert brush("city") == "" } }
+test "broken input: model" { provide { std.tasks.PoolTasks } { assert brush("model") == "" } }
+test "broken input: draw" { provide { std.tasks.PoolTasks } { assert brush("draw") == "" } }
+test "broken input: style" { provide { std.tasks.PoolTasks } { assert brush("style") == "" } }
+test "broken input: vfx" { provide { std.tasks.PoolTasks } { assert brush("vfx") == "" } }
+test "broken input: mixer" { provide { std.tasks.PoolTasks } { assert brush("mixer") == "" } }
+test "broken input: ui" { provide { std.tasks.PoolTasks } { assert brush("ui") == "" } }
+test "broken input: anim" { provide { std.tasks.PoolTasks } { assert brush("anim") == "" } }
+test "broken input: seq" { provide { std.tasks.PoolTasks } { assert brush("seq") == "" } }
+test "broken input: mat" { provide { std.tasks.PoolTasks } { assert brush("mat") == "" } }
+test "broken input: logic" { provide { std.tasks.PoolTasks } { assert brush("logic") == "" } }
+test "broken input: phys" { provide { std.tasks.PoolTasks } { assert brush("phys") == "" } }
+test "broken input: cloth" { provide { std.tasks.PoolTasks } { assert brush("cloth") == "" } }
+test "broken input: ruin" { provide { std.tasks.PoolTasks } { assert brush("ruin") == "" } }
+test "broken input: gen" { provide { std.tasks.PoolTasks } { assert brush("gen") == "" } }
+test "broken input: voxel" { provide { std.tasks.PoolTasks } { assert brush("voxel") == "" } }
+test "broken input: net" { provide { std.tasks.PoolTasks } { assert brush("net") == "" } }
+test "broken input: vgeo" { provide { std.tasks.PoolTasks } { assert brush("vgeo") == "" } }
+test "broken input: fluid" { provide { std.tasks.PoolTasks } { assert brush("fluid") == "" } }
+test "broken input: app" { provide { std.tasks.PoolTasks } { assert brush("app") == "" } }
+test "broken input: sprite" { provide { std.tasks.PoolTasks } { assert brush("sprite") == "" } }
+test "broken input: lamp" { provide { std.tasks.PoolTasks } { assert brush("lamp") == "" } }
+test "broken input: globe" { provide { std.tasks.PoolTasks } { assert brush("globe") == "" } }
+test "broken input: residents" { provide { std.tasks.PoolTasks } { assert brush("residents") == "" } }
+test "broken input: blocks" { provide { std.tasks.PoolTasks } { assert brush("blocks") == "" } }
+test "broken input: predictions" { provide { std.tasks.PoolTasks } { assert brush("predictions") == "" } }
+test "broken input: film" { provide { std.tasks.PoolTasks } { assert brush("film") == "" } }
+test "broken input: bench" { provide { std.tasks.PoolTasks } { assert brush("bench") == "" } }
+test "broken input: wasm" { provide { std.tasks.PoolTasks } { assert brush("wasm") == "" } }
+test "broken input: wgsl" { provide { std.tasks.PoolTasks } { assert brush("wgsl") == "" } }
+test "broken input: lines" { provide { std.tasks.PoolTasks } { assert brush("lines") == "" } }
+test "broken input: letters" { provide { std.tasks.PoolTasks } { assert brush("letters") == "" } }
+test "broken input: puppet" { provide { std.tasks.PoolTasks } { assert brush("puppet") == "" } }
+test "broken input: art" { provide { std.tasks.PoolTasks } { assert brush("art") == "" } }
+test "broken input: rtc" { provide { std.tasks.PoolTasks } { assert brush("rtc") == "" } }
+test "broken input: pieces" { provide { std.tasks.PoolTasks } { assert brush("pieces") == "" } }
+test "broken input: p256" { provide { std.tasks.PoolTasks } { assert brush("p256") == "" } }

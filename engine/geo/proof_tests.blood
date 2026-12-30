@@ -1,0 +1,101 @@
+namespace geo
+
+/// What `Judge` says, and never by its way out: whether the proof alone comes to an end.
+fn proved(m: Mesh) -> Backed {
+    let first = places_of(m.pos, [])
+    if !seamless(m.idx, first) { return .NotAll }
+    let (s, most) = (Proof.of(m.idx, m.pos, first), std.u64.MAX)
+    s.step(false, mut most) ?? .Unclear
+}
+/// The first mesh with the second in it, moved, turned about y and each triangle the other way round if so wished.
+fn with(m: Mesh, q: Mesh, by: math.Vec3, yaw: f32, turned: bool) -> Mesh {
+    let out = m.clone()
+    let n = m.vertex_count().to_u32()
+    let turn = math.Quat.from_rotation_y(yaw)
+    for i in 0..q.vertex_count() { let _ = out.add(turn.mul_vec3(q.at(i)).add(by), math.Vec3.Y, 0.0, 0.0) }
+    for i in 0..q.idx.len() / 3 {
+        let (a, b, c) = (n + q.idx[i * 3], n + q.idx[i * 3 + 1], n + q.idx[i * 3 + 2])
+        if turned { out.tri(a, c, b) } else { out.tri(a, b, c) }
+    }
+    out
+}
+test "something solid is behind every triangle of what is put together from solids" {
+    let (block, ball) = (box(math.Vec3.new(1.0, 2.0, 1.0)), sphere(1.0, 16))
+    assert proved(block) == .All && proved(ball) == .All
+    // Beside each other, one through the other at an angle, one in the other.
+    assert proved(with(ball, ball, math.Vec3.new(3.0, 0.0, 0.0), 0.0, false)) == .All
+    assert proved(with(block, block, math.Vec3.new(0.4, 0.3, 0.2), 0.5, false)) == .All
+    assert proved(with(ball, block, math.Vec3.new(0.3, 0.4, 0.1), 0.3, false)) == .All
+    assert proved(with(ball, ball, math.Vec3.ZERO, 0.0, true)) != .All
+}
+test "what is inside out is found, also where only a corner of it sticks out" {
+    let (block, small) = (box(math.Vec3.splat(2.0)), box(math.Vec3.splat(0.5)))
+    assert proved(with(Mesh {}, block, math.Vec3.ZERO, 0.0, true)) == .NotAll
+    // A hollow in a solid harms nobody.
+    assert proved(with(block, small, math.Vec3.new(0.1, 0.2, 0.0), 0.3, true)) == .All
+    // The same hollow, moved until a corner breaks through the wall: 0.05 of it, with whole triangles inside.
+    assert proved(with(block, small, math.Vec3.new(0.75, 0.2, 0.0), 0.7853982, true)) == .NotAll
+    assert proved(with(block, small, math.Vec3.new(0.6, 0.2, 0.0), 0.7853982, true)) == .All
+}
+test "a mesh with a verdict keeps it until it changes" {
+    let m = with(box(math.Vec3.splat(2.0)), box(math.Vec3.splat(0.5)), math.Vec3.new(0.1, 0.0, 0.0), 0.3, true)
+    assert m.settled() is .None && m.settle() && m.settled() == .Some(true)
+    // Colours, names and materials do not matter to it.
+    m.name = "another"
+    m.color = Vec.filled(m.vertex_count() * 4, 0.5f32)
+    assert m.settled() == .Some(true)
+    let moved = m.clone()
+    moved.pos[0] = moved.pos[0] + 0.001
+    assert moved.settled() is .None
+    // The same places, and one triangle the other way round.
+    let turned = m.clone()
+    turned.idx[1] = m.idx[2]
+    turned.idx[2] = m.idx[1]
+    assert turned.settled() is .None && !turned.settle() && turned.settled() == .Some(false)
+    let open = m.clone()
+    open.idx.truncate(open.idx.len() - 3)
+    assert !open.settle() && open.settled() == .Some(false)
+    let nothing = Mesh {}
+    assert !nothing.settle()
+}
+/// A closed tube from y = 0 to 4, wrung about itself and then bent about its middle, as a card does with two joints: matrices mixed by weights that go from one to the other over `soft` metres.
+fn wrung(by: f32, bend: f32, soft: f32) -> Mesh {
+    let (m, sides, rings) = (Mesh {}, 12u32, 32u32)
+    let hinge = math.Vec3.new(0.0, 2.0, 0.0)
+    let turn = math.Quat.from_rotation_z(bend).mul(math.Quat.from_rotation_y(by))
+    for r in 0..rings + 1 { for i in 0..sides {
+        let a = i.to_f32() / sides.to_f32() * 6.2831855
+        let p = math.Vec3.new(a.cos() * 0.4, r.to_f32() / rings.to_f32() * 4.0, a.sin() * 0.4)
+        let w = ((p.y - 2.0) / soft + 0.5).clamp(0.0, 1.0)
+        let _ = m.add(p.scale(1.0 - w).add(turn.mul_vec3(p.sub(hinge)).add(hinge).scale(w)), math.Vec3.Y, 0.0, 0.0)
+    } }
+    for r in 0..rings { for i in 0..sides {
+        let (a, b) = (r * sides + i, r * sides + (i + 1) % sides)
+        m.tri(a, a + sides, b)
+        m.tri(b, a + sides, b + sides)
+    } }
+    for i in 1..sides - 1 {
+        m.tri(0, i, i + 1)
+        m.tri(rings * sides, rings * sides + i + 1, rings * sides + i)
+    }
+    m
+}
+test "a verdict does not hold for a mesh that joints or blended shapes have moved" {
+    let straight = wrung(0.0, 0.0, 0.2)
+    assert straight.settle()
+    // Bent alone it goes through itself on the inner side, and still nobody sees a far side.
+    for soft in [0.05f32, 0.6f32, 3.0f32] { for bend in [0.5f32, 1.5f32, 3.0f32] { assert proved(wrung(0.0, bend, soft)) == .All } }
+    // Wrung by 150 degrees or more and bent a little it shows some, though only one of 4,000 rays finds them: mixed matrices draw it together, and what bends then turns inside out.
+    for (by, bend, soft) in [(2.6f32, 0.3f32, 0.2f32), (3.1f32, 0.1f32, 0.6f32)] {
+        let m = wrung(by, bend, soft)
+        assert proved(m) == .NotAll && !m.settle()
+        // Nobody can take the verdict of the one for the other.
+        m.verdict = straight.verdict
+        assert m.settled() is .None
+    }
+    // A shape that blends may turn a thing inside out altogether.
+    let ball = sphere(1.0, 12)
+    assert ball.settle()
+    for x in mut ball.pos { x = -x }
+    assert ball.settled() is .None && !ball.settle()
+}

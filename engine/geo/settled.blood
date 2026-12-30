@@ -1,0 +1,50 @@
+namespace geo
+
+// A verdict that a mesh carries: whether a card may leave out the far sides of its triangles. It is one number, a sum of the places and the order of the triangles with the
+// answer in its last bit. Whoever changes a mesh need not think of it: the sum is another one then, and the verdict says nothing any more.
+
+/// Goes into every sum. Another number here makes all verdicts of old files void: for the day on which `settle` is found to have been wrong.
+const VERDICTS: u64 = 1
+@inline(always) @overflow(wrap) fn stir(h: u64, w: u64) -> u64 {
+    let g = (h ^ w) * 0x9e3779b97f4a7c15
+    g ^ (g >> 32)
+}
+/// A sum of places, three numbers each, and of triangles in their order. Its last bit is 0.
+pub fn sum_of(pos: [f32], idx: [u32]) -> u64 {
+    let h = stir(stir(VERDICTS, pos.len()), idx.len())
+    let i: u64 = 0
+    while i + 1 < pos.len() {
+        h = stir(h, pos[i].to_bits().to_u64() << 32 | pos[i + 1].to_bits().to_u64())
+        i += 2
+    }
+    if i < pos.len() { h = stir(h, pos[i].to_bits().to_u64()) }
+    i = 0
+    while i + 1 < idx.len() {
+        h = stir(h, idx[i].to_u64() << 32 | idx[i + 1].to_u64())
+        i += 2
+    }
+    if i < idx.len() { h = stir(h, idx[i].to_u64()) }
+    let s = stir(h, 0) & ANSWERED
+    // 0 stands for nothing.
+    if s == 0 { 2 } else { s }
+}
+/// All but the bit with the answer.
+pub const ANSWERED: u64 = 0xffff_ffff_ffff_fffe
+/// What is known of its far sides: `true` when nobody outside it can see one, `.None` when nobody has settled it or it has changed since.
+pub fn Mesh.settled(m: Mesh) -> Option<bool> { if m.verdict == 0 || m.verdict & ANSWERED != sum_of(m.pos, m.idx) { .None } else { .Some(m.verdict & 1 == 1) } }
+/// Finds out whether anybody outside a mesh can see a far side of one of its triangles, and notes it in `verdict`, so that nobody has to when it is drawn. For tools that make
+/// files, and for games while they load: some hundred nanoseconds a triangle. Of a mesh that bones bend it speaks as it lies there.
+pub fn Mesh.settle(mut m: Mesh) -> bool {
+    if m.settled() is .Some(shut) { return shut }
+    let first = places_of(m.pos, [])
+    let shut = m.idx.len() > 0 && seamless(m.idx, first) && (outward(m.idx, m.pos, first) || judged(m.idx, m.pos, first, false))
+    m.verdict = sum_of(m.pos, m.idx) | if shut { 1 } else { 0 }
+    shut
+}
+/// The answer of a `Judge` in one go.
+pub fn judged(idx: [u32], pos: [f32], first: [u32], hurry: bool) -> bool {
+    let (judge, most) = (Judge.of(idx, pos, first, hurry), std.u64.MAX)
+    loop { if judge.step(mut most) is .Some(shut) { return shut } }
+}
+/// `settle` for every mesh of a model.
+pub fn Model.settle(mut m: Model) { for g in mut m.meshes { let _ = g.settle() } }

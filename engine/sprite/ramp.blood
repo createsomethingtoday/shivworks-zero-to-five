@@ -1,0 +1,256 @@
+namespace sprite
+
+// Colours of pixel art: ramps whose hue shifts, and palettes. Only plain arithmetic and square roots, so every machine gives the same bytes.
+
+/// `x` to one third.
+fn third(x: f32) -> f32 {
+    if x <= 0.0 { return 0.0 }
+    // Two square roots land near it, Newton's steps do the rest.
+    let y = x.sqrt().sqrt() + 0.02
+    for _ in 0..7u32 { y = (y + y + x / (y * y)) / 3.0 }
+    y
+}
+fn to_light(v: f32) -> f32 {
+    if v <= 0.04045 { return v / 12.92 }
+    // To 2.4: the square times the fourth power of the root to 10, which is a fifth root of a square root.
+    let x = (v + 0.055) / 1.055
+    let r = x.sqrt()
+    let y = r * 0.5 + 0.5
+    for _ in 0..7u32 { y = (4.0 * y + r / (y * y * y * y)) / 5.0 }
+    x * x * y * y * y * y
+}
+fn to_shown(v: f32) -> f32 {
+    if v <= 0.0031308 { return v.max(0.0) * 12.92 }
+    let y = third(v.sqrt().sqrt())
+    (1.055 * y * y * y * y * y - 0.055).min(1.0)
+}
+/// A colour as the eye orders it (Oklab, Björn Ottosson 2020): how light it is, then red against green and yellow against blue.
+@derive(Copy) struct Eye { l: f32, a: f32, b: f32 }
+fn Eye.of(c: u32) -> Eye {
+    let (r, g, b) = (to_light((c >> 16 & 255).to_f32() / 255.0), to_light((c >> 8 & 255).to_f32() / 255.0), to_light((c & 255).to_f32() / 255.0))
+    let l = third(0.4122215 * r + 0.5363325 * g + 0.0514460 * b)
+    let m = third(0.2119035 * r + 0.6806995 * g + 0.1073970 * b)
+    let s = third(0.0883025 * r + 0.2817188 * g + 0.6299787 * b)
+    Eye { l: 0.2104543 * l + 0.7936178 * m - 0.0040721 * s, a: 1.9779985 * l - 2.4285922 * m + 0.4505937 * s, b: 0.0259040 * l + 0.7827718 * m - 0.8086758 * s }
+}
+fn Eye.color(e: Eye) -> u32 {
+    // A colour that no screen shows loses strength, not hue.
+    let k: f32 = 1.0
+    let out = (0.0f32, 0.0f32, 0.0f32)
+    for _ in 0..12u32 {
+        let (a, b) = (e.a * k, e.b * k)
+        let (p, q, s) = (e.l + 0.3963378 * a + 0.2158038 * b, e.l - 0.1055613 * a - 0.0638542 * b, e.l - 0.0894842 * a - 1.2914855 * b)
+        let (l, m, n) = (p * p * p, q * q * q, s * s * s)
+        out = (4.0767417 * l - 3.3077116 * m + 0.2309699 * n, -1.2684380 * l + 2.6097574 * m - 0.3413194 * n, -0.0041961 * l - 0.7034186 * m + 1.7076147 * n)
+        if out.0.min(out.1).min(out.2) > -0.002 && out.0.max(out.1).max(out.2) < 1.004 { break }
+        k *= 0.92
+    }
+    let byte = [(to_shown(v) * 255.0 + 0.5).to_u32() for v in [out.0, out.1, out.2]]
+    byte[0] << 16 | byte[1] << 8 | byte[2]
+}
+fn Eye.far(e: Eye, o: Eye) -> f32 { ((e.l - o.l) * (e.l - o.l) + (e.a - o.a) * (e.a - o.a) + (e.b - o.b) * (e.b - o.b)).sqrt() }
+fn Eye.strength(e: Eye) -> f32 { (e.a * e.a + e.b * e.b).sqrt() }
+/// Turns the hue towards that of `x`, `y` (a unit vector) and gives the colour another lightness and strength.
+fn Eye.turned(e: Eye, x: f32, y: f32, by: f32, l: f32, strength: f32) -> Eye {
+    let s = e.strength()
+    // What has hardly a colour of its own takes that of the light quickly.
+    let own = s / (s + 0.02)
+    let (ux, uy) = if s > 0.0001 { (e.a / s, e.b / s) } else { (0.0f32, 0.0f32) }
+    let (vx, vy) = (ux * own * (1.0 - by) + x * by, uy * own * (1.0 - by) + y * by)
+    let n = (vx * vx + vy * vy).sqrt().max(0.0001)
+    Eye { l, a: vx / n * strength, b: vy / n * strength }
+}
+
+/// How a ramp moves away from its middle colour.
+@derive(Copy) pub struct Shift {
+    /// How dark the first colour gets and how light the last, 0..1; the last stays within 0.4 of the middle one.
+    pub dark: f32 = 0.24
+    pub light: f32 = 0.93
+    /// How far the hue goes over, 0..1: 0 keeps it, as in plain shades of one colour.
+    pub hue: f32 = 0.45
+    /// The colours that shadows and lights lean to. For a scene by moonlight turn them round.
+    pub shade: u32 = 0x3a2a78
+    pub glow: u32 = 0xffe9a0
+}
+/// `n` colours of one stuff from dark to light with `c` in the middle. The dark ones lean to violet, the light ones to gold. Take 4 to 7: `sprite.ramp(0xb83c42, 5)`.
+pub fn ramp(c: u32, n: u32) -> Vec<u32> { ramp_with(c, n, Shift {}) }
+pub fn ramp_with(c: u32, n: u32, s: Shift) -> Vec<u32> {
+    let e = Eye.of(c)
+    let (cold, warm) = (Eye.of(s.shade), Eye.of(s.glow))
+    let (cs, ws) = (cold.strength().max(0.0001), warm.strength().max(0.0001))
+    // The colour keeps its place by its own lightness, so a dark stuff has more steps up than down.
+    // Its light end is not white: a black coat in the sun is grey.
+    let (lo, hi) = (s.dark.min(e.l * 0.72), s.light.min(e.l + 0.40).max(e.l + (1.0 - e.l) * 0.35))
+    let out: Vec<u32> = []
+    let last = std.num.max(n, 2) - 1
+    let mid = std.num.clamp(((e.l - lo) / (hi - lo) * last.to_f32()).round().to_i32(), 0, last.to_i32()).to_u32()
+    for i in 0..std.num.max(n, 1) {
+        if i == mid || n < 2 {
+            out.push(c)
+        } else if i < mid {
+            let t = (mid - i).to_f32() / mid.to_f32()
+            out.push(e.turned(cold.a / cs, cold.b / cs, s.hue * t, e.l + (lo - e.l) * t, (e.strength() * (1.0 - 0.42 * t)).max(cold.strength() * 0.45 * t * s.hue)).color())
+        } else {
+            let t = (i - mid).to_f32() / (last - mid).to_f32()
+            out.push(e.turned(warm.a / ws, warm.b / ws, s.hue * t, e.l + (hi - e.l) * t, (e.strength() * (1.0 - 0.38 * t * t)).max(warm.strength() * 0.5 * t * s.hue)).color())
+        }
+    }
+    out
+}
+/// The colour of a ramp for a brightness from 0 to 1.
+pub fn tone(ramp: [u32], t: f32) -> u32 { ramp[std.num.min((t.max(0.0) * ramp.len().to_f32()).to_u64(), ramp.len() - 1)] }
+
+/// The colours a picture may have.
+pub struct Palette {
+    pub name: str
+    pub colors: Vec<u32> = []
+    /// Colours come in this many steps a channel, 0 for any: 32 for a 16-bit console.
+    pub steps: u32 = 0
+    /// How many colours one picture may have, 0 for any number.
+    pub most: u32 = 0
+}
+const PALETTES: str = """
+handheld | four greens of an early handheld | 14261e 3c6446 86ab5a d9e8a2
+handheld grey | the same in grey | 16181c 50565c a0a69e e6e8da
+8-bit | 52 colours of an 8-bit console: greys, then each hue in four steps | 000000 3c3c44 7c7c84 b8b8c0 f8f8f8 | ramps 1c3cc0 3c2cc8 7424b8 a81c84 b41c44 b43414 9c5808 747000 288010 0c8838 087c70 086ca0
+home computer | 16 colours of an 8-bit home computer | 000000 fcfcf4 8c3c34 6cbcc4 8c4898 58a450 403c98 ccd080 90602c 605008 bc746c 54545c 7c8080 98dc8c 7c78c8 a8a8a8
+16-bit | any colour in 32 steps a channel, 15 to a picture | steps 32 most 15
+dusk | evening at a harbour, 32 colours | 22162e fff4d8 | six b83c42 4e8a4a 7c6cac c48438 40589a
+meadow | a bright day outdoors, 32 colours | 1c2430 fffbe8 | six 58a048 a87040 4c94d0 d85848 c8b070
+ember | iron, fire and night, 26 colours | 100c14 fff6cc | six c4502c 7a6e74 d8942c 4c4a78
+frost | snow and cold water, 20 colours | 141a30 ffffff | six 6c94c4 8894a8 e08868
+candy | loud and friendly, 26 colours | 2a1c3c ffffff | six e8508c 40b8d0 f0a030 8858c8
+"""
+/// A palette by its name: `handheld`, `handheld grey`, `8-bit`, `home computer`, `16-bit`, `dusk`, `meadow`, `ember`, `frost`, `candy`. The values are our own, close to what those machines showed.
+pub fn palette(name: str) -> Option<Palette> {
+    for line in PALETTES.lines() {
+        let part = line.split("|")
+        if part.len() < 3 || part[0].trim() != name { continue }
+        let p = Palette { name: name.clone() }
+        for k in 2..part.len() {
+            let words = part[k].trim().split(" ")
+            let i: u64 = 0
+            // `six` and `ramps` begin a list of middle colours; a number of steps or of colours stands behind its word.
+            let each: u32 = if words[0] == "six" { 6 } else if words[0] == "ramps" { 4 } else { 0 }
+            while i < words.len() {
+                if words[i] == "steps" || words[i] == "most" {
+                    let v = (std.num.parse_u64(words[i + 1]) ?? 0).to_u32()
+                    if words[i] == "steps" { p.steps = v } else { p.most = v }
+                    i += 1
+                } else if hex_of(words[i]) is .Some(c) {
+                    if each == 0 { p.colors.push(c) } else { p.add(ramp(c, each)) }
+                }
+                i += 1
+            }
+        }
+        return .Some(p)
+    }
+    .None
+}
+/// The names `palette` knows, each with a line about it.
+pub fn palettes() -> Vec<(str, str)> { [(l.split("|")[0].trim(), l.split("|")[1].trim()) for l in PALETTES.lines() if l.contains("|")] }
+/// `#a81c84` or `a81c84`.
+fn hex_of(t: str) -> Option<u32> {
+    let from: u64 = if t.starts_with("#") { 1 } else { 0 }
+    if t.len() != from + 6 { return .None }
+    let out: u32 = 0
+    for i in from..t.len() {
+        let c = t.byte(i)
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        out = out << 4 | v.to_u32()
+    }
+    .Some(out)
+}
+fn hex_text(c: u32) -> str {
+    let out: str = "#"
+    for k in 0..6u32 {
+        let d = (c >> (20 - k * 4) & 15).to_u64()
+        out.push("0123456789abcdef"[d..d + 1])
+    }
+    out
+}
+/// A palette of ramps, one after another: `Palette.of("quay", [red, green, stone])`.
+pub fn Palette.of(name: str, ramps: [Vec<u32>]) -> Palette {
+    let p = Palette { name: name.clone() }
+    for r in ramps { p.add(r) }
+    p
+}
+/// Adds colours that are not in it yet.
+pub fn Palette.add(mut p: Palette, colors: [u32]) { for c in colors { if !p.colors.contains(c & 0xffffff) { p.colors.push(c & 0xffffff) } } }
+/// Whether a colour may be used.
+pub fn Palette.has(p: Palette, c: u32) -> bool { if p.colors.is_empty() { p.nearest(c) == c & 0xffffff } else { p.colors.contains(c & 0xffffff) } }
+/// The allowed colour that looks most like `c`.
+pub fn Palette.nearest(p: Palette, c: u32) -> u32 { p.closest(c, 1.0) }
+/// `hue`: how much more a wrong hue counts than a wrong brightness.
+fn Palette.closest(p: Palette, c: u32, hue: f32) -> u32 {
+    if p.colors.is_empty() {
+        if p.steps < 2 { return c & 0xffffff }
+        let n = p.steps - 1
+        let out: u32 = 0
+        for k in 0..3u32 {
+            let v = ((c >> (16 - k * 8) & 255) * n * 2 + 255) / 510
+            out = out << 8 | (v * 510 + n) / (n * 2)
+        }
+        return out
+    }
+    let e = Eye.of(c)
+    let (best, at): (f32, u32) = (1.0e9, 0)
+    for q in p.colors {
+        let o = Eye.of(q)
+        let d = (e.l - o.l) * (e.l - o.l) + ((e.a - o.a) * (e.a - o.a) + (e.b - o.b) * (e.b - o.b)) * hue
+        if d < best {
+            best = d
+            at = q
+        }
+    }
+    at
+}
+/// A ramp in the colours of the palette: `n` steps around the one nearest to `c`. Neighbours may be equal where the palette has too few. It keeps the hue rather than the
+/// brightness: from a palette without cream a wall becomes brown, not grey.
+pub fn Palette.ramp(p: Palette, c: u32, n: u32) -> Vec<u32> { p.ramp_with(c, n, Shift {}) }
+/// The same with a shift of your own: `Shift { dark: 0.6 }` for what stays light, such as clouds.
+pub fn Palette.ramp_with(p: Palette, c: u32, n: u32, s: Shift) -> Vec<u32> {
+    // Among a handful of tones only the brightness tells stuffs apart.
+    let hue: f32 = if p.colors.len() > 0 && p.colors.len() < 6 { 0.0 } else { 6.0 }
+    [p.closest(q, hue) for q in ramp_with(c, n, s)]
+}
+/// Gives every pixel the allowed colour nearest to its own, and makes half clear ones clear or solid. With `rough` above 0 to 1, colours between two are mixed from both in a pattern.
+pub fn Art.to_palette(mut a: Art, p: Palette, rough: f32) {
+    let seen: Map<u32, u32> = Map.new()
+    for y in 0..a.h { for x in 0..a.w {
+        let i = ((y * a.w + x) * 4).to_u64()
+        if a.px[i + 3] < 128 {
+            for k in 0..4u64 { a.px[i + k] = 0 }
+            continue
+        }
+        let c = a.hex_at(i)
+        if rough > 0.0 {
+            let by = (dither(x, y) - 0.5) * rough * 0.2 * 255.0
+            let f = [std.num.clamp((c >> k & 255).to_i32() + by.round().to_i32(), 0, 255).to_u32() for k in [16u32, 8, 0]]
+            c = f[0] << 16 | f[1] << 8 | f[2]
+        }
+        let to = if seen.get_cloned(c) is .Some(q) { q } else {
+            let q = p.nearest(c)
+            seen.insert(c, q)
+            q
+        }
+        a.px[i] = (to >> 16 & 255).to_u8()
+        a.px[i + 1] = (to >> 8 & 255).to_u8()
+        a.px[i + 2] = (to & 255).to_u8()
+        a.px[i + 3] = 255
+    } }
+}
+/// The colour whose bytes begin at `i`.
+fn Art.hex_at(a: Art, i: u64) -> u32 { a.px[i].to_u32() << 16 | a.px[i + 1].to_u32() << 8 | a.px[i + 2].to_u32() }
+/// The colours of what is not clear, the most frequent first, with how many pixels have each.
+pub fn Art.colors(a: Art) -> Vec<(u32, u32)> {
+    let n: Map<u32, u32> = Map.new()
+    for i in 0..(a.w * a.h).to_u64() { if a.px[i * 4 + 3] > 127 {
+        let c = a.hex_at(i * 4)
+        n.insert(c, (n.get_cloned(c) ?? 0) + 1)
+    } }
+    let out: Vec<(u32, u32)> = []
+    for c in n.keys_view() { out.push((c, n.get_cloned(c) ?? 0)) }
+    out.sort_by({ x, y => if x.1 > y.1 || x.1 == y.1 && x.0 < y.0 { .Less } else if x == y { .Equal } else { .Greater } })
+    out
+}

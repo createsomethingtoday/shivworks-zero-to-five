@@ -1,0 +1,120 @@
+namespace kit
+
+const WATER: str = """
+struct Pool { at: vec4f, size: vec4f, color: vec4f };  // at.w: 0 a pond … 1 the open sea; size: x, z, depth, wave height
+@group(1) @binding(0) var<storage, read> pools: array<Pool>;
+struct O { @builtin(position) p: vec4f, @location(0) w: vec3f, @location(1) @interpolate(flat) i: u32, @location(2) @interpolate(flat) sky: f32 };
+// `sky`: how bright the water itself is by the light of the sky. Any day gives it the most; from dusk on it goes dark with the land.
+const WATER_DAY = 4.4;
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O { let q = array<vec2f, 6>(vec2f(-1,-1), vec2f(-1,1), vec2f(1,1), vec2f(-1,-1), vec2f(1,1), vec2f(1,-1))[v] * 0.5; let g = pools[i]; let w = g.at.xyz + vec3f(q.x * g.size.x, 0, q.y * g.size.y); return O(bones.vp * vec4f(w, 1), w, i, 0.25 * pow(saturate(WATER_DAY * dot(bones_sky_irradiance(vec3f(0, 1, 0), w), vec3f(0.2126, 0.7152, 0.0722))), 2.0)); }
+// One swell: slope and height. q: direction times waves per metre (in radians), turns per second, share.
+fn swell(d: vec2f, bend: f32, t: f32, q: vec4f) -> vec3f { let a = dot(d, q.xy) + bend * q.w + t * q.z; return vec3f(q.xy * cos(a), sin(a)) * q.w; }
+fn h2(p: vec2f) -> vec2f { let q = vec2f(dot(p, vec2f(127.1, 311.7)), dot(p, vec2f(269.5, 183.3))); return fract(sin(q) * 43758.5) * 2.0 - 1.0; }
+fn slope(p: vec2f) -> vec2f { let i = floor(p); let f = fract(p); let u = f * f * (3.0 - 2.0 * f); return mix(mix(h2(i), h2(i + vec2f(1, 0)), u.x), mix(h2(i + vec2f(0, 1)), h2(i + vec2f(1, 1)), u.x), u.y); }
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  let g = pools[i.i]; let t = bones.eye.w; let d = i.w.xz; let far = length(i.w - bones.eye.xyz); let calm = 1.0 / (1.0 + far * 0.02);
+  var s = (slope(d * 0.45 + vec2f(t * 0.25, t * 0.11)) + slope(d * 1.1 - vec2f(t * 0.3, t * -0.22)) * 0.6 + slope(d * 2.7 + vec2f(t * -0.5, t * 0.6)) * 0.35) * g.size.w * calm;
+  // Wide water is a sea: swell from three sides that come and go together, under the ripples.
+  let sea = g.at.w; var roll = vec2f(0); var crest = 0.0;
+  if (sea > 0.0) {
+    let bend = slope(d * 0.021).x * 3.0 + slope(d * 0.07 + t * 0.02).y * 1.6;
+    let w = swell(d, bend, t, vec4f(0.24, 0.12, 1.1, 1.0)) + swell(d, bend, t, vec4f(-0.17, 0.42, 1.6, 0.6)) + swell(d, bend, t, vec4f(0.75, -0.42, 2.3, 0.4));
+    crest = w.z * 0.4 + slope(d * 0.05 + t * 0.03).x * 0.9; roll = (w.xy * 0.55 + (slope(d * 0.23 + t * 0.12) + slope(d * 0.09 - t * 0.07)) * 0.12) * sea * min(g.size.w * 9.0, 2.0) * (0.55 + 0.45 * slope(d * 0.013).y) / (1.0 + far * 0.008);
+  }
+  s += roll;
+  let n = normalize(vec3f(s.x, 1.0, s.y)); let v = bones_to_eye(i.w); let uv = i.p.xy * bones.screen.zw;
+  let z0 = textureLoad(bones_scene_depth, vec2i(i.p.xy), 0).r; let bed = bones_world_from_depth(uv, z0); let deep0 = length(bed - i.w);
+  let uv2 = clamp(uv + n.xz * 0.06 * min(deep0, 1.0), vec2f(0.001), vec2f(0.999)); let z = textureLoad(bones_scene_depth, vec2i(uv2 * bones.screen.xy), 0).r;
+  let ok = z < i.p.z; let deep = select(deep0, length(bones_world_from_depth(uv2, z) - i.w), ok); let under = textureSampleLevel(bones_scene_color, bones_linear, select(uv, uv2, ok), 0).rgb;
+  let clear = exp(-deep * vec3f(0.9, 0.45, 0.4)); let sunny = bones_shadow(i.w, vec3f(0, 1, 0)); let lit = i.sky + 0.12 * bones.sun_color.rgb * max(bones.sun_dir.y, 0.0) * sunny;
+  let body = under * clear + g.color.rgb * lit * (1.0 - clear); 
+  // Far waves show their fronts, not their backs: a sea is darker than the sky over it.
+  let blur = sea * far / (far + 90.0); let f = 0.02 + 0.98 * pow(1.0 - clamp(dot(n, v) + blur * min(g.size.w * 2.2, 0.26), 0.0, 1.0), 5.0);
+  let r = reflect(-v, n); let glint = pow(max(dot(r, bones.sun_dir.xyz), 0.0), mix(350.0, 60.0, blur)) * mix(6.0, 1.6, blur) * sunny;
+  // Foam where the water runs out, more of it the higher the waves, lit like anything else that is white. The last centimetres fade, so that the waterline is no hard edge.
+  let edge = smoothstep(0.0, 0.06, deep0); let froth = slope(d * 2.3 + t * 0.25).x * 0.6 + slope(d * 7.1 - t * 0.35).y * 0.4;
+  var foam = smoothstep(0.30, 0.04, deep0) * edge * smoothstep(-0.15, 0.55, froth) * min(g.size.w * 7.0, 0.7);
+  if (sea > 0.0) {
+    // Surf rolls in along the lines of equal depth, and the highest crests break.
+    let down = i.w.y - bed.y; let tide = down * 5.5 + slope(d * 0.11).x * 3.0 + t * 0.9; let line = pow(0.5 + 0.5 * sin(tide), 5.0);
+    let surf = line * smoothstep(1.3, 0.2, down) * smoothstep(-0.35, 0.4, froth) * edge;
+    let caps = smoothstep(0.45, 0.95, crest) * smoothstep(-0.1, 0.5, froth + crest * 0.2) * smoothstep(0.06, 0.2, g.size.w);
+    foam = max(foam, sea * max(surf * min(g.size.w * 8.0, 0.85), caps * 0.6 / (1.0 + far * 0.004)));
+  }
+//#ink
+  if (t >= 0.0) { return bones_weigh(bones_fog(look_water(ink_water(i.w, n, g.color.rgb, under, deep, foam, i.p.xy)), i.w)); }
+//#end
+  var c = mix(body, bones_reflection(vec3f(r.x, abs(r.y), r.z), 0.05 + blur * 0.3, i.w), f * edge) + bones.sun_color.rgb * glint * edge;
+  // Lamps glitter on it: a long path towards the eye, as wide as the ripples are steep.
+  var wet = bones_surface(vec3f(0), n, 0.14 + min(g.size.w, 0.3) * 0.8, 0.0); wet.ior = 1.33; c += bones_lamps(wet, v, i.w) * edge;
+  if (foam > 0.004) { c = mix(c, bones_light(bones_surface(vec3f(0.7), n, 0.9, 0.0), i.w, i.p.xy), foam); }
+  return bones_weigh(bones_fog(c, i.w));
+}
+"""
+const WATER_LABEL: str = """
+@fragment fn known_fs(i: O) -> BonesLabel { return bones_label(i.p, vec3f(0, 1, 0), BONES_WATER, BONES_WATER, vec4f(0)); }
+"""
+/// Rippled water: ponds, canals, a bay. Where the shorter side has more than 60 m it begins to be a sea, and from 160 m it is one: swell, breaking crests and surf
+/// along the shore, the more of them the higher `waves` (0.05 calm, 0.15 fresh, 0.3 rough). From 300 m it goes on for 3 km each way, to the horizon. Its surface stays flat: for waves that carry boats use `engine/water`.
+@derive(Copy) pub struct Pool { pub at: math.Vec3, pub size: math.Vec2, pub depth: f32 = 3.0, pub waves: f32 = 0.05, pub color: math.Vec3 = math.Vec3 { x: 0.012, y: 0.07, z: 0.09 } }
+/// All pools of a game, in one draw.
+@derive(Copy) pub struct Pools { pipe: rhi.Pipeline = rhi.Pipeline {}, scene: rhi.Layout, layout: rhi.Layout, buf: rhi.Buffer, group: rhi.Group, count: u32 = 0, mid: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, wide: f32 = 0.0 }
+const MAX_POOLS: u64 = 64
+/// Metres that both sides of a water need to be a sea without an end.
+const SEA: f32 = 300.0
+pub fn Pools.new(f: gfx.Frame) -> Pools needs { rhi.Host } {
+    let w = Pools.bare(f)
+    w.equip()
+    w
+}
+/// `new` without the pipeline, which `equip` makes, or the first pool.
+pub fn Pools.bare(f: gfx.Frame) -> Pools needs { rhi.Host } {
+    let layout = rhi.layout([rhi.Slot.read(0, rhi.VERTEX | rhi.FRAGMENT)])
+    let buf = rhi.buffer(MAX_POOLS * 48, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+    Pools { scene: f.layout, layout, buf, group: rhi.group(layout, [rhi.Bind.buffer(0, buf)]) }
+}
+pub fn Pools.equip(mut w: Pools) needs { rhi.Host } {
+    if w.pipe.id != 0 { return }
+    let s = rhi.shader("${gfx.PRELUDE}${WATER}")
+    w.pipe = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, layouts: [w.scene, w.layout], cull: .None, depth_format: gfx.DEPTH, depth_write: false, samples: gfx.SAMPLES, targets: [rhi.Target { format: gfx.HDR }] })
+}
+/// Replaces the pools: centre, size x and z, depth, waves, colour.
+pub fn Pools.set(mut w: Pools, all: [Pool]) needs { rhi.Host } {
+    let v: Vec<f32> = []
+    for p in all {
+        if v.len() >= MAX_POOLS * 12 { break }
+        let (least, sea) = (p.size.x.min(p.size.y), 0.0f32)
+        if least > 60.0 { sea = ((least - 60.0) / 100.0).min(1.0) }
+        // What is wider than the eye takes in goes on to the horizon.
+        let more: f32 = if least >= SEA { 6000.0 } else { 0.0 }
+        for x in [p.at.x, p.at.y, p.at.z, sea, p.size.x + more, p.size.y + more, p.depth, p.waves, p.color.x, p.color.y, p.color.z, 0.0] { v.push(x) }
+    }
+    w.count = (v.len() / 12).to_u32()
+    // A ball round all of them.
+    let (lo, hi) = (math.Vec3.splat(1.0e9), math.Vec3.splat(-1.0e9))
+    for p in all {
+        let more: f32 = if p.size.x.min(p.size.y) >= SEA { 3000.0 } else { 0.0 }
+        let half = math.Vec3.new(p.size.x * 0.5 + more, p.waves, p.size.y * 0.5 + more)
+        lo = lo.min(p.at.sub(half))
+        hi = hi.max(p.at.add(half))
+    }
+    w.mid = lo.add(hi).scale(0.5)
+    w.wide = hi.distance(lo) * 0.5
+    if w.count > 0 {
+        w.equip()
+        rhi.write_f32(w.buf, 0, v)
+    }
+}
+/// Whether the view of the pass that `c` records can show any.
+fn Pools.shows(w: Pools, c: rhi.Cmd) -> bool {
+    if w.count == 0 { return false }
+    if gfx.view_of(c) is .Some(v) { v.sees(w.mid, w.wide) } else { true }
+}
+/// Into the late pass, behind glass and particles.
+pub fn Pools.draw_late(w: Pools, mut c: rhi.Cmd) {
+    if w.count == 0 { return }
+    c.pipeline(w.pipe)
+    gfx.twin(mut c, w.pipe) { rhi.Twin { still: true, wgsl: "${WATER}${WATER_LABEL}", desc: rhi.PipelineDesc { vs: rhi.Shader {}, fs_entry: "known_fs", layouts: [w.layout], cull: .None } } }
+    c.group(1, w.group)
+    c.draw(6, w.count)
+}

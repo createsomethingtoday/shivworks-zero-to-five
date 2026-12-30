@@ -1,0 +1,17 @@
+style security-camera version=1
+about A camera under a ceiling: few pictures a second, few lines, hardly any colour, a wide lens.
+for 3d
+needs shader
+
+ground=#8f958f paper=#ece8df ink=#1c1d1f main=#b5482f second=#3f6f8f accent=#e0b040 light=#ffffff dark=#1c1d1f
+
+# a camera over the picture of a running game; own numbers are 0 where they do nothing
+own pale=0.8 0 1 how much colour is missing
+own noise=0.4 0 1 noise
+own blocks=0.5 0 1 squares that saving space leaves
+own comb=0.35 0 1 every second row is late
+own flat=0.4 0 1 dull black and white
+own dim=0.4 0 1 how much darker the corners are
+own rows=270 90 1080 lines of its picture
+own strength=1 0 1 all of it at once; 0 is the plain picture
+camera shader=security-camera bend=0.4 wide=1 rate=6

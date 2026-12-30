@@ -1,0 +1,615 @@
+namespace ui
+
+/// How a shape is filled. `fill2` makes a gradient; `angle` 0 runs left to right, a quarter turn runs down.
+@derive(Copy) pub struct Paint {
+    pub fill: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    pub fill2: Option<Color> = Option.None
+    pub angle: f32 = 1.5707964
+    /// Gradient from the centre outwards instead of along `angle`.
+    pub radial: bool = false
+    /// Width of the edge, 0 for none; the radius of the corners is `radius`. Units as the shape's own.
+    pub border: f32 = 0.0
+    pub border_color: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    pub radius: f32 = 0.0
+    /// Overrides `radius`: top left, top right, bottom right, bottom left.
+    pub radii: Option<(f32, f32, f32, f32)> = Option.None
+    /// Cuts corners straight instead of rounding them.
+    pub cut: bool = false
+    /// Turns the shape about its centre, radians.
+    pub turn: f32 = 0.0
+    /// Fills with the blurred scene behind the interface, tinted by `fill`.
+    pub blur: bool = false
+    /// The shine of glass and gel, 0 to 1: a bright cap on the upper half, a glow of its own colour at the foot, a light edge. Glass is `blur` with a `fill` that lets
+    /// much through; gel is a full colour.
+    pub gloss: f32 = 0.0
+    /// What the box is made of: grain, fibres, dots or stars over its fill, in units, so that they are as fine on every screen. For `Canvas.rect` alone.
+    pub stuff: Stuff = Stuff.Plain
+    /// How uneven its edge is, in units, and which of many such edges it has.
+    pub rough: f32 = 0.0
+    pub seed: f32 = 0.0
+}
+/// A picture in the shared image atlas, from `Canvas.add_image`, or a texture slot from `Painter.set_texture`.
+@derive(Copy) pub struct Image { pub u: f32 = 0.0, pub v: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0, pub slot: u32 = 0 }
+
+@derive(Copy) priv struct Clip { r: Rect, radius: f32 }
+@derive(Copy) priv struct Xform { s: f32 = 1.0, x: f32 = 0.0, y: f32 = 0.0, a: f32 = 1.0 }
+priv struct Cached { key: u64 = 0, text: str = "", layout: Layout = Layout {} }
+
+const WORDS: u64 = 28
+const CACHE: u64 = 2048
+const IMAGES: u32 = 2048
+/// Shape kinds, the low byte of an item's flags. The shader below has the same list.
+const K_BOX: u32 = 0
+const K_SHADOW: u32 = 1
+const K_GLYPH: u32 = 2
+const K_IMAGE: u32 = 3
+const K_LINE: u32 = 4
+const K_ARC: u32 = 5
+const K_POLY: u32 = 6
+const K_PATH: u32 = 7
+const K_FREE: u32 = 8
+/// The flag of an item with what lies behind it, blurred, for its ground. In free letters (`K_FREE`) the same bit means something else.
+const BLURRED: u32 = 8192
+
+/// A list of 2D shapes, text and images, drawn in order by `Painter` in one draw call. Works without a GPU.
+pub struct Canvas {
+    pub fonts: Fonts
+    pub markup: Markup = Markup {}
+    items: Vec<u32>
+    n: u64 = 0
+    pts: Vec<f32> = []
+    clips: Vec<Clip> = []
+    forms: Vec<Xform> = []
+    form: Xform = Xform {}
+    clip: Clip = Clip { r: Rect {}, radius: 0.0 }
+    /// Items before each mark are blurred into the backdrop of the items after it.
+    marks: Vec<u64> = []
+    /// Where the blurred panels lie, each with its stretch between marks.
+    panes: Vec<(u64, Rect)> = []
+    cache: Vec<Cached>
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    images: Vec<u8> = []
+    img_x: u32 = 0
+    img_y: u32 = 0
+    img_h: u32 = 0
+    /// Rows of the sheet of pictures that changed since the last upload.
+    img_dirty0: u32 = 0
+    img_dirty1: u32 = 0
+    /// Whether the game speaks: calls `speak` before it draws.
+    on: bool = false
+    /// Texts met this frame that need more than Latin, and where they go in the list of shapes.
+    asks: Vec<Ask> = []
+    holes: Vec<Hole> = []
+    /// Left and right change places around half of this, for widgets of an interface that runs from right to left.
+    mirror: Option<f32> = Option.None
+    /// Text for the clipboard, and where in pixels the caret of the field in use stands; `Painter.draw` tells the system.
+    copied: Option<str> = Option.None
+    typed_at: Option<Rect> = Option.None
+    /// Set while a field draws its text, in which `<b>` is no markup.
+    raw: bool = false
+    /// Pixels to a unit while `Ui` measures, before it draws: faces of points fit their size to whole pixels.
+    grain: f32 = 1.0
+}
+/// A text to lay out in `speak`; `guess` is its size until then.
+priv struct Ask { key: u64, text: str, style: TextStyle, width: f32, raw: bool, w: f32, h: f32, ready: bool = false, layout: Layout = Layout {} }
+/// A place in the list of shapes where the glyphs of an ask belong, with all it takes to draw them there.
+priv struct Hole { n: u64, marks: u64, ask: u64, x: f32, y: f32, s: TextStyle, width: f32, mid: bool, clip: Clip, form: Xform, edit: Option<Edit> = Option.None }
+/// What a field shows besides its text: caret, selection and what an input method composes, in bytes.
+@derive(Copy) priv struct Edit { r: Rect, caret: u64, lead: bool = false, from: u64, to: u64, compose0: u64 = 0, compose1: u64 = 0, blink: bool, accent: Color, mark: Color }
+pub fn Canvas.new() -> Canvas {
+    let cache: Vec<Cached> = Vec.with_capacity(CACHE)
+    for _ in 0..CACHE { cache.push(Cached {}) }
+    Canvas { fonts: Fonts.new(), items: Vec.filled(WORDS * 1024, 0u32), cache }
+}
+/// A canvas without fonts that costs nothing: it holds the place of the real one while a function has that out of its struct,
+/// `let c = std.mem.replace(mut g.ui.canvas, ui.Canvas.blank())`, and goes away when it is put back. Nothing can be drawn on it.
+pub fn Canvas.blank() -> Canvas { Canvas { fonts: Fonts { pixels: [] }, items: [], cache: [] } }
+/// Starts a frame of `w` by `h` pixels.
+pub fn Canvas.begin(mut c: Canvas, w: f32, h: f32) {
+    if c.fonts.chain.inks.len() >= INK_MOST && c.fonts.may_empty() {
+        c.fonts.empty()
+        c.forget()
+    }
+    if c.fonts.chain.crowded && c.fonts.stale_pictures() { c.fonts.drop_pictures() }
+    if c.fonts.recycle() { c.forget() }
+    c.n = 0
+    c.pts.clear()
+    c.clips.clear()
+    c.forms.clear()
+    c.marks.clear()
+    c.form = Xform {}
+    c.panes.clear()
+    c.asks.clear()
+    c.holes.clear()
+    c.mirror = .None
+    c.grain = 1.0
+    c.w = w
+    c.h = h
+    c.clip = Clip { r: rect(0.0, 0.0, w, h), radius: 0.0 }
+}
+/// Where the blurred panels between two marks lie, in few boxes.
+fn Canvas.frosted(c: Canvas, stretch: u64) -> Vec<Rect> {
+    let boxes: Vec<Rect> = []
+    for (s, r) in c.panes {
+        if s == stretch && r.w > 0.0 && r.h > 0.0 { gather(mut boxes, r) }
+    }
+    boxes
+}
+/// Shapes recorded this frame.
+pub fn Canvas.count(c: Canvas) -> u64 { c.n }
+
+/// Everything until `pop` is scaled by `s`, then moved, then faded by `alpha`.
+pub fn Canvas.push(mut c: Canvas, x: f32, y: f32, s: f32, alpha: f32) {
+    let f = c.form
+    c.forms.push(f)
+    c.form = Xform { s: f.s * s, x: f.x + x * f.s, y: f.y + y * f.s, a: f.a * alpha }
+}
+pub fn Canvas.pop(mut c: Canvas) { if (try c.forms.pop()).ok() is .Some(f) { c.form = f } }
+fn Canvas.map(c: Canvas, q: Rect) -> Rect {
+    let r = if c.mirror is .Some(m) { Rect { x: m - q.x - q.w, ..q } } else { q }
+    Rect { x: r.x * c.form.s + c.form.x, y: r.y * c.form.s + c.form.y, w: r.w * c.form.s, h: r.h * c.form.s }
+}
+/// Whole pixels, so straight edges stay sharp.
+fn snap(r: Rect) -> Rect {
+    let x = (r.x + 0.5).floor()
+    let y = (r.y + 0.5).floor()
+    Rect { x, y, w: std.f32.max((r.right() + 0.5).floor() - x, 1.0), h: std.f32.max((r.bottom() + 0.5).floor() - y, 1.0) }
+}
+/// Hides everything outside `r` until `unclip`. Nested clips intersect; the innermost radius counts.
+pub fn Canvas.clip_to(mut c: Canvas, r: Rect, radius: f32) {
+    c.clips.push(c.clip)
+    c.clip = Clip { r: snap(c.map(r)).cut(c.clip.r), radius: radius * c.form.s }
+}
+pub fn Canvas.unclip(mut c: Canvas) { if (try c.clips.pop()).ok() is .Some(k) { c.clip = k } }
+/// Panels with `Paint.blur` after this call also blur what was drawn before it. Costs one more blur pass each time.
+pub fn Canvas.backdrop(mut c: Canvas) { if c.n > 0 || c.holes.len() > 0 { c.marks.push(c.n) } }
+
+priv struct Item { r: Rect, p: math.Vec4 = math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, uv: math.Vec4 = math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, border: f32 = 0.0, soft: f32 = 0.0, turn: f32 = 0.0, a: u32, b: u32 = 0, line: u32 = 0, flags: u32, g: math.Vec4 = math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+fn Canvas.put(mut c: Canvas, i: Item, reach: f32) {
+    // Off-screen and clipped-away shapes cost nothing.
+    let k = c.clip.r
+    if i.r.x - reach >= k.right() || i.r.y - reach >= k.bottom() || i.r.right() + reach <= k.x || i.r.bottom() + reach <= k.y || k.w <= 0.0 || k.h <= 0.0 { return }
+    if (i.flags & BLURRED) != 0 && (i.flags & 255) != K_FREE && i.g.y > 0.0 {
+        // A turned panel lies within the box around its circle.
+        let round = (i.r.w * i.r.w + i.r.h * i.r.h).sqrt()
+        let all = if i.turn == 0.0 { i.r } else { i.r.middle(round) }
+        c.panes.push((c.marks.len(), all.inset(-reach - 1.0).cut(k)))
+    }
+    let o = c.n * WORDS
+    if o + WORDS > c.items.len() {
+        let more: Vec<u32> = Vec.filled(c.items.len(), 0u32)
+        c.items.append_move(move more)
+    }
+    let t = c.items.items.slice_mut(o, o + WORDS)
+    t[0] = i.r.x.to_bits()
+    t[1] = i.r.y.to_bits()
+    t[2] = i.r.w.to_bits()
+    t[3] = i.r.h.to_bits()
+    t[4] = k.x.to_bits()
+    t[5] = k.y.to_bits()
+    t[6] = k.right().to_bits()
+    t[7] = k.bottom().to_bits()
+    t[8] = i.p.x.to_bits()
+    t[9] = i.p.y.to_bits()
+    t[10] = i.p.z.to_bits()
+    t[11] = i.p.w.to_bits()
+    t[12] = i.uv.x.to_bits()
+    t[13] = i.uv.y.to_bits()
+    t[14] = i.uv.z.to_bits()
+    t[15] = i.uv.w.to_bits()
+    t[16] = i.border.to_bits()
+    t[17] = i.soft.to_bits()
+    t[18] = i.turn.to_bits()
+    t[19] = c.clip.radius.to_bits()
+    t[20] = i.a
+    t[21] = i.b
+    t[22] = i.line
+    t[23] = i.flags
+    t[24] = i.g.x.to_bits()
+    t[25] = i.g.y.to_bits()
+    t[26] = i.g.z.to_bits()
+    t[27] = i.g.w.to_bits()
+    c.n += 1
+}
+fn Canvas.tone(c: Canvas, k: Color) -> u32 { k.fade(c.form.a).pack() }
+fn Paint.flags(p: Paint, kind: u32) -> u32 {
+    let g: u32 = if p.fill2.is_none() { 0 } else if p.radial { 2 } else { 1 }
+    let s: u32 = match p.stuff { .Plain => 0, .Paper => 1, .Wood => 2, .Enamel => 3, .Neon => 4, .Chalk => 5, .Toy => 6, .Comic => 7, .Sky => 8, .Points => 9 }
+    kind | s << 20 | g << 8 | (if p.cut { 1 } else { 0 }) << 12 | (if p.blur { BLURRED } else { 0 }) | (if p.gloss > 0.0 { 1 } else { 0 }) << 14
+}
+/// A gradient's direction with left and right changed.
+fn Canvas.lean(c: Canvas, a: f32) -> f32 { if c.mirror.is_some() { std.f32.PI - a } else { a } }
+/// A rounded or cut-cornered box with border and gradient.
+pub fn Canvas.rect(mut c: Canvas, r: Rect, given: Paint) {
+    let p = if c.mirror.is_none() { given } else { Paint { turn: -given.turn, radii: if given.radii is .Some(q) { .Some((q.1, q.0, q.3, q.2)) } else { .None }, ..given } }
+    let s = c.form.s
+    let m = if p.turn == 0.0 { snap(c.map(r)) } else { c.map(r) }
+    let most = std.f32.min(m.w, m.h) * 0.5
+    let q = p.radii ?? (p.radius, p.radius, p.radius, p.radius)
+    // A blurred panel fades as a whole; other shapes carry the fade in their colours.
+    let a = if p.blur { p.fill.pack() } else { c.tone(p.fill) }
+    let border: f32 = if p.border > 0.0 { std.f32.max(p.border * s, 1.0) } else { 0.0 }
+    c.put(Item { r: m, p: math.Vec4.new(std.f32.min(q.0 * s, most), std.f32.min(q.1 * s, most), std.f32.min(q.2 * s, most), std.f32.min(q.3 * s, most)), uv: math.Vec4.new(p.rough, p.seed, 0.0, 0.0), border, turn: p.turn, a, b: if p.fill2 is .Some(k) { c.tone(k) } else { a }, line: c.tone(p.border_color), flags: p.flags(K_BOX), g: math.Vec4.new(c.lean(p.angle), c.form.a, p.gloss * c.form.a, s) }, (if p.turn == 0.0 { 1.0 } else { most }) + p.rough * s)
+}
+/// A soft shadow, or a glow when `color` is bright. `blur` is how far it fades.
+pub fn Canvas.shadow(mut c: Canvas, r: Rect, radius: f32, blur: f32, color: Color) {
+    let s = c.form.s
+    let m = c.map(r)
+    let k = std.f32.min(radius * s, std.f32.min(m.w, m.h) * 0.5)
+    let a = c.tone(color)
+    c.put(Item { r: m, p: math.Vec4.new(k, k, k, k), soft: std.f32.max(blur * s, 0.5), a, b: a, flags: K_SHADOW }, blur * s + 1.0)
+}
+pub fn Canvas.circle(mut c: Canvas, x: f32, y: f32, radius: f32, p: Paint) {
+    // A circle stays where it is put: snapping one would make it wobble when it moves.
+    let s = c.form.s
+    let m = c.map(rect(x - radius, y - radius, radius * 2.0, radius * 2.0))
+    let k = radius * s
+    let a = c.tone(p.fill)
+    c.put(Item { r: m, p: math.Vec4.new(k, k, k, k), border: p.border * s, a, b: if p.fill2 is .Some(q) { c.tone(q) } else { a }, line: c.tone(p.border_color), flags: Paint { cut: false, ..p }.flags(K_BOX), g: math.Vec4.new(c.lean(p.angle), 0.0, p.gloss * c.form.a, s) }, 1.0)
+}
+fn Canvas.side(c: Canvas, x: f32) -> f32 { if c.mirror is .Some(m) { m - x } else { x } }
+/// A straight line with round ends, blending from `a` to `b`.
+pub fn Canvas.line(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, a: Color, b: Color) {
+    let f = c.form
+    let (ax, ay, bx, by) = (c.side(x0) * f.s + f.x, y0 * f.s + f.y, c.side(x1) * f.s + f.x, y1 * f.s + f.y)
+    let w = std.f32.max(width * f.s, 1.0)
+    let m = Rect { x: std.f32.min(ax, bx) - w, y: std.f32.min(ay, by) - w, w: (ax - bx).abs() + w * 2.0, h: (ay - by).abs() + w * 2.0 }
+    c.put(Item { r: m, p: math.Vec4.new(ax, ay, bx, by), border: w, a: c.tone(a), b: c.tone(b), flags: K_LINE }, 1.0)
+}
+/// Part of a ring. Angles in radians, 0 to the right, growing clockwise on screen; `sweep` may be a full turn.
+/// The colour blends from `a` to `b` along the arc. `round` gives it round ends.
+pub fn Canvas.arc(mut c: Canvas, x: f32, y: f32, radius: f32, width: f32, start: f32, sweep: f32, a: Color, b: Color, round: bool) {
+    if sweep.abs() < 0.0001 { return }
+    if c.mirror is .Some(m) {
+        c.mirror = .None
+        c.arc(m - x, y, radius, width, std.f32.PI - start, -sweep, a, b, round)
+        c.mirror = .Some(m)
+        return
+    }
+    let s = c.form.s
+    let out = radius + width * 0.5
+    let (from, len) = if sweep < 0.0 { (start + sweep, -sweep) } else { (start, sweep) }
+    let (ca, cb) = if sweep < 0.0 { (b, a) } else { (a, b) }
+    c.put(Item { r: c.map(rect(x - out, y - out, out * 2.0, out * 2.0)), p: math.Vec4.new(radius * s, width * s * 0.5, from, std.f32.min(len, 6.2831855)), a: c.tone(ca), b: c.tone(cb), flags: K_ARC | (if round { 1 } else { 0 }) << 12 }, 1.0)
+}
+fn Canvas.points(mut c: Canvas, pts: [f32], grow: f32) -> (Rect, u32) {
+    let f = c.form
+    let first = (c.pts.len() / 2).to_u32()
+    let (x0, y0, x1, y1) = (1.0e9f32, 1.0e9f32, -1.0e9f32, -1.0e9f32)
+    for i in 0..pts.len() / 2 {
+        let x = c.side(pts[i * 2]) * f.s + f.x
+        let y = pts[i * 2 + 1] * f.s + f.y
+        c.pts.push(x)
+        c.pts.push(y)
+        x0 = std.f32.min(x0, x)
+        x1 = std.f32.max(x1, x)
+        y0 = std.f32.min(y0, y)
+        y1 = std.f32.max(y1, y)
+    }
+    (Rect { x: x0 - grow, y: y0 - grow, w: x1 - x0 + grow * 2.0, h: y1 - y0 + grow * 2.0 }, first)
+}
+/// Any simple polygon, given as x, y pairs. `Paint.radius` rounds its corners outwards. Cost grows with the points; stay below 64.
+pub fn Canvas.polygon(mut c: Canvas, pts: [f32], p: Paint) {
+    if pts.len() < 6 { return }
+    let s = c.form.s
+    let (r, first) = c.points(pts, p.radius * s)
+    let a = c.tone(p.fill)
+    c.put(Item { r, p: math.Vec4.new(first.to_f32(), (pts.len() / 2).to_f32(), p.radius * s, 0.0), border: p.border * s, a, b: if p.fill2 is .Some(k) { c.tone(k) } else { a }, line: c.tone(p.border_color), flags: p.flags(K_POLY), g: math.Vec4.new(c.lean(p.angle), 0.0, p.gloss * c.form.a, s) }, 1.0)
+}
+/// A connected line through x, y pairs, with round joins.
+pub fn Canvas.path(mut c: Canvas, pts: [f32], width: f32, color: Color, closed: bool) {
+    if pts.len() < 4 { return }
+    let w = std.f32.max(width * c.form.s, 1.0)
+    let (r, first) = c.points(pts, w)
+    let a = c.tone(color)
+    c.put(Item { r, p: math.Vec4.new(first.to_f32(), (pts.len() / 2).to_f32(), w * 0.5, if closed { 1.0 } else { 0.0 }), a, b: a, flags: K_PATH }, 1.0)
+}
+
+/// Packs an RGBA picture (sRGB, straight alpha) into the shared atlas. `None` when it does not fit.
+pub fn Canvas.add_image(mut c: Canvas, w: u32, h: u32, px: [u8]) -> Option<Image> {
+    if w + 2 > IMAGES || h + 2 > IMAGES || px.len() < (w * h * 4).to_u64() { return .None }
+    if c.images.len() == 0 { c.images = Vec.filled((IMAGES * IMAGES * 4).to_u64(), 0u8) }
+    if c.img_x + w + 2 > IMAGES {
+        c.img_x = 0
+        c.img_y += c.img_h
+        c.img_h = 0
+    }
+    if c.img_y + h + 2 > c.fonts.chain.floor { return .None }
+    let i = c.put_image(c.img_x, c.img_y, w, h, px)
+    c.img_x += w + 2
+    c.img_h = std.num.max(c.img_h, h + 2)
+    .Some(i)
+}
+/// Room for a coloured letter. They fill the sheet from its far end, never more than half of it, so that what strangers write leaves the
+/// images of the game alone. `None` when there is none: `begin` then empties their part, once a picture there is out of sight.
+fn Canvas.add_picture(mut c: Canvas, w: u32, h: u32, px: [u8]) -> Option<Image> {
+    if w + 2 > IMAGES || h + 2 > IMAGES / 2 || px.len() < (w * h * 4).to_u64() { return .None }
+    if c.images.len() == 0 { c.images = Vec.filled((IMAGES * IMAGES * 4).to_u64(), 0u8) }
+    if c.fonts.chain.row_x + w + 2 > IMAGES || h + 2 > c.fonts.chain.row_h {
+        let tall = (h + 2 + 15) / 16 * 16
+        if std.num.max(IMAGES / 2, c.img_y + c.img_h) + tall > c.fonts.chain.floor {
+            c.fonts.chain.crowded = c.fonts.chain.floor < IMAGES
+            return .None
+        }
+        c.fonts.chain.floor -= tall
+        c.fonts.chain.row_h = tall
+        c.fonts.chain.row_x = 0
+    }
+    let i = c.put_image(c.fonts.chain.row_x, c.fonts.chain.floor, w, h, px)
+    c.fonts.chain.row_x += w + 2
+    .Some(i)
+}
+fn Canvas.put_image(mut c: Canvas, at_x: u32, at_y: u32, w: u32, h: u32, px: [u8]) -> Image {
+    // One repeated texel all round stops neighbours bleeding in.
+    for y in 0..h + 2 {
+        for x in 0..w + 2 {
+            let sx = std.num.min(std.num.max(x, 1) - 1, w - 1)
+            let sy = std.num.min(std.num.max(y, 1) - 1, h - 1)
+            let from = ((sy * w + sx) * 4).to_u64()
+            let to = (((at_y + y) * IMAGES + at_x + x) * 4).to_u64()
+            let a = px[from + 3].to_u32()
+            for k in 0..3u64 { c.images[to + k] = ((px[from + k].to_u32() * a + 127) / 255).to_u8() }
+            c.images[to + 3] = px[from + 3]
+        }
+    }
+    c.img_dirty0 = if c.img_dirty1 == 0 { at_y } else { std.num.min(c.img_dirty0, at_y) }
+    c.img_dirty1 = std.num.max(c.img_dirty1, at_y + h + 2)
+    Image { u: (at_x + 1).to_f32(), v: (at_y + 1).to_f32(), w: w.to_f32(), h: h.to_f32() }
+}
+/// Draws a picture stretched over `r`, multiplied by `tint`.
+pub fn Canvas.image(mut c: Canvas, i: Image, r: Rect, tint: Color, radius: f32) {
+    let s = c.form.s
+    let k = radius * s
+    let a = c.tone(tint)
+    c.put(Item { r: c.map(r), p: math.Vec4.new(k, k, k, k), uv: math.Vec4.new(i.u, i.v, i.w, i.h), a, b: a, flags: K_IMAGE | i.slot << 16 }, 1.0)
+}
+/// Draws a picture whose `edge` source pixels at each side keep their size, `scale` units per pixel, while the middle stretches.
+pub fn Canvas.nine(mut c: Canvas, i: Image, r: Rect, edge: f32, scale: f32, tint: Color) {
+    let a = c.tone(tint)
+    c.put(Item { r: snap(c.map(r)), uv: math.Vec4.new(i.u, i.v, i.w, i.h), a, b: a, flags: K_IMAGE | i.slot << 16 | 1 << 12, g: math.Vec4.new(edge, edge * scale * c.form.s, 0.0, 0.0) }, 1.0)
+}
+
+@overflow(wrap) fn hash_text(t: str, seed: u64) -> u64 {
+    let h: u64 = seed ^ 0xcbf29ce484222325
+    for i in 0..t.len() { h = (h ^ t.byte(i).to_u64()) * 0x100000001b3 }
+    h ^ h >> 29
+}
+@overflow(wrap) fn blend_hash(h: u64, v: u32) -> u64 { (h ^ v.to_u64()) * 0x9e3779b97f4a7c15 ^ h >> 31 }
+/// Runs the layout cache: takes the layout of `t` out of its place, making it if needed. Give it back with `keep`.
+/// A text that waits for `speak` gives only its size, as well as it can be guessed.
+fn Canvas.take(mut c: Canvas, t: str, given: TextStyle, width: f32) -> (u64, Layout) {
+    let s = c.whole(given)
+    let h = blend_hash(blend_hash(blend_hash(blend_hash(7, s.font | (if s.upper { 256 } else { 0 }) | (if s.align is .Center { 512 } else if s.align is .Right { 1024 } else { 0 }) | (if c.raw { 2048 } else { 0 })), s.size.to_bits()), width.to_bits()), s.line.to_bits() ^ s.spacing.to_bits() << 1)
+    let key = hash_text(t, h ^ c.markup.accent.pack().to_u64())
+    let at = key % CACHE
+    if c.cache[at].key == key && c.cache[at].text == t { return (at, std.mem.replace(mut c.cache[at].layout, Layout {})) }
+    if c.on { for k in 0..c.asks.len() { if c.asks[k].key == key && c.asks[k].text == t { return (CACHE + k, Layout { w: c.asks[k].w, h: c.asks[k].h, waits: true }) } } }
+    c.fonts.missed = false
+    c.fonts.guess = c.on
+    let l = c.fonts.layout(t, s, std.f32.max(width, 0.0), if c.raw { .None } else { .Some(c.markup) })
+    c.fonts.guess = false
+    if c.on && (c.fonts.missed || !lines.plain_text(t)) {
+        let w = if width < 0.0 { std.f32.min(l.w, -width) } else { l.w }
+        c.asks.push(Ask { key, text: t.clone(), style: s, width, raw: c.raw, w, h: l.h })
+        return (CACHE + c.asks.len() - 1, Layout { w, h: l.h, waits: true })
+    }
+    if s.size != given.size { l.size = s.size }
+    c.cache[at] = Cached { key, text: t.clone() }
+    (at, l)
+}
+/// A face of points in the nearest size whose points are whole pixels.
+fn Canvas.whole(c: Canvas, s: TextStyle) -> TextStyle {
+    let n = s.font.to_u64()
+    if n >= c.fonts.faces.len() || c.fonts.faces[n].grid == 0 { return s }
+    let k = c.form.s * c.grain
+    let g = c.fonts.faces[n].grid.to_f32()
+    TextStyle { size: std.f32.max((s.size * k / g + 0.5).floor(), 1.0) * g / k, ..s }
+}
+fn Canvas.keep(mut c: Canvas, at: u64, move l: Layout) { if at < CACHE { c.cache[at].layout = l } }
+/// Forgets every layout, after the language or the fonts changed.
+fn Canvas.forget(mut c: Canvas) { for e in mut c.cache { e = Cached {} } }
+/// Width and height `t` would take, wrapped at `width` when that is above 0.
+/// A text that `speak` has not seen yet is only guessed, for Arabic or Thai up to half too wide; after the next `speak` it is exact. So measure
+/// each frame, as widgets do, and keep no width from the first.
+pub fn Canvas.measure(mut c: Canvas, t: str, s: TextStyle, width: f32) -> (f32, f32) {
+    let (at, l) = c.take(t, s, width)
+    let size = (l.w, l.h)
+    c.keep(at, move l)
+    size
+}
+/// Draws text with its block's top left at `x`, `y`. With `width` above 0 it wraps, and
+/// centred or right-aligned text fills that width; with 0, `x` is the middle or the right end instead.
+pub fn Canvas.text(mut c: Canvas, t: str, x: f32, y: f32, s: TextStyle, width: f32) { let _ = c.words(t, x, y, s, width, false) }
+/// `text`, with a `width` below 0 for one line that must fit into `-width`, and centred on `y` when `mid`. True when it was cut off.
+fn Canvas.words(mut c: Canvas, t: str, x0: f32, y: f32, given: TextStyle, width: f32, mid: bool) -> bool {
+    let (x, s) = if c.mirror is .Some(m) { (m - x0 - std.f32.max(width, 0.0), TextStyle { align: turned(given.align), ..given }) } else { (x0, given) }
+    let (at, l) = c.take(t, s, width)
+    if at >= CACHE {
+        c.holes.push(Hole { n: c.n, marks: c.marks.len(), ask: at - CACHE, x, y, s, width, mid, clip: c.clip, form: c.form })
+        return false
+    }
+    c.set_down(l, x, y, s, width, mid)
+    let cut = l.cut
+    c.keep(at, move l)
+    cut
+}
+fn turned(a: Align) -> Align { match a { .Left => .Right, .Right => .Left, .Center => .Center } }
+/// Draws a finished layout.
+fn Canvas.set_down(mut c: Canvas, l: Layout, x: f32, y0: f32, given: TextStyle, width: f32, mid: bool) {
+    let s = if l.size > 0.0 { TextStyle { size: l.size, ..given } } else { given }
+    let y = if mid { y0 - l.h * 0.5 } else { y0 }
+    let left = if width > 0.0 || s.align is .Left { x } else if s.align is .Center { x - l.w * 0.5 } else { x - l.w }
+    if s.glow > 0.0 { c.run(l.glyphs, l.order, left, y, s, 2) }
+    if s.outline > 0.0 { c.run(l.glyphs, l.order, left, y, s, 1) }
+    c.run(l.glyphs, l.order, left, y, s, 0)
+}
+/// Whether `t` is laid out by `speak`.
+fn Canvas.foreign(mut c: Canvas, t: str, s: TextStyle) -> bool {
+    if !c.on { return false }
+    let (at, l) = c.take(t, s, 0.0)
+    let yes = l.waits || l.spots.len() > 0
+    c.keep(at, move l)
+    yes
+}
+/// Draws glyphs you placed yourself: the way in for scripts shaped elsewhere. `Glyph.x`,`y` are pens relative to `x`,`y`.
+pub fn Canvas.glyph_run(mut c: Canvas, glyphs: [Glyph], x: f32, y: f32, s: TextStyle) { c.run(glyphs, [], x, y, s, 0) }
+fn Canvas.run(mut c: Canvas, glyphs: [Glyph], order: [u32], x: f32, y: f32, s: TextStyle, pass: u32) {
+    let f = c.form
+    let px = s.size * f.s
+    let ox = (x * f.s + f.x + 0.5).floor()
+    let oy = (y * f.s + f.y + 0.5).floor()
+    let halo = c.tone(s.glow_color)
+    let edge = c.tone(s.outline_color)
+    let base = c.tone(s.color)
+    let ordered = order.len() == glyphs.len()
+    for i in 0..(if ordered { glyphs.len() } else { std.num.min(glyphs.len(), s.reveal) }) {
+        let g = glyphs[i]
+        if ordered && order[i].to_u64() >= s.reveal { continue }
+        let face = g.face & 0xffff
+        if face == WAITING { continue }
+        let bold: f32 = if g.face & THICK != 0 { px * 0.028 } else { 0.0 }
+        let t = Slot {}
+        let image: Option<Image> = .None
+        if face == INKED {
+            if g.glyph.to_u64() >= c.fonts.chain.inks.len() { continue }
+            if c.fonts.chain.inks[g.glyph.to_u64()].state != 1 {
+                c.fonts.revive(g.glyph.to_u64())
+                continue
+            }
+            c.fonts.chain.inks[g.glyph.to_u64()].slot.seen = c.fonts.frame
+            t = c.fonts.chain.inks[g.glyph.to_u64()].slot
+            image = c.fonts.chain.inks[g.glyph.to_u64()].image
+        } else if c.fonts.faces[face.to_u64()].pictures > 0 {
+            let k = c.fonts.pict(face, g.glyph, px > 60.0)
+            image = c.fonts.chain.picts[k].image
+            if image.is_none() { continue }
+            t = Slot { w: c.fonts.chain.picts[k].w, h: c.fonts.chain.picts[k].h, x: c.fonts.chain.picts[k].x, y: c.fonts.chain.picts[k].y }
+        } else {
+            let (points, bars) = (c.fonts.faces[face.to_u64()].grid > 0, c.fonts.faces[face.to_u64()].bars > 0)
+            if points || bars || pass == 1 && s.outline * f.s + bold > reach_of(px) {
+                let tone = if pass == 2 { halo } else if pass == 1 { edge } else if g.color is .Some(k) { c.tone(k) } else { base }
+                let left = if points { (g.x * f.s + 0.01).floor() } else { g.x * f.s }
+                c.stamp(g, Stamp { x: ox + left + c.fonts.advance_of(g) * px * 0.5, y: oy + (g.y * f.s + 0.5).floor() - c.fonts.cap(face) * px * 0.5, px, a: tone, b: tone, wide: if pass == 1 { std.f32.max(s.outline * f.s, 0.7) } else { 0.0 }, soft: if pass == 2 { s.glow * px * 0.15 } else { 0.0 }, unlit: if pass == 0 { s.unlit } else { 0.0 } }, face)
+                continue
+            }
+            let slot = c.fonts.slot(face, g.glyph, px)
+            if slot < 2 { continue }
+            c.fonts.slots[slot.to_u64()].seen = c.fonts.frame
+            t = c.fonts.slots[slot.to_u64()]
+        }
+        let k = px / t.em
+        let a = if pass == 2 { halo } else if pass == 1 { edge } else if g.color is .Some(q) { c.tone(q) } else { base }
+        let r = Rect { x: ox + g.x * f.s + t.x * px, y: oy + (g.y * f.s + 0.5).floor() + t.y * px, w: t.w * k, h: t.h * k }
+        if image is .Some(m) {
+            // A coloured picture keeps its colours and has no outline.
+            let w = Color { r: 1.0, g: 1.0, b: 1.0, a: s.color.a }
+            if pass == 0 { c.put(Item { r, uv: math.Vec4.new(m.u, m.v, m.w, m.h), a: c.tone(w), b: c.tone(w), flags: K_IMAGE | m.slot << 16 }, 1.0) }
+            continue
+        }
+        let room = t.spread * k
+        let wide = if pass == 2 { std.f32.min(bold + s.glow * room * 0.9, room) } else { kept_within(bold + if pass == 1 { std.f32.max(s.outline * f.s, 0.7) } else { 0.0 }, 0.0, room) }
+        c.put(Item { r, uv: math.Vec4.new(t.u, t.v, t.w, t.h), border: wide, soft: if pass == 2 { wide } else { 0.0 }, a, b: a, flags: K_GLYPH, g: math.Vec4.new(room, 0.0, 0.0, 0.0) }, 0.0)
+    }
+}
+
+/// Text in every language. Call it each frame between `Ui.finish` and `Painter.draw`, and once before the first frame:
+/// `u.finish(); u.canvas.speak(); paint.draw(mut u.canvas, mut cmd, .None)`. With `kit` it is `k.speak()` before `k.show()`.
+/// From then on Arabic, Hebrew, the scripts of India, Thai, Chinese, Japanese, Korean and the others are shaped, ordered and broken into
+/// lines by their rules, and fonts for them load when a text first needs them. A game that never calls it carries none of this.
+pub fn Canvas.speak(mut c: Canvas) needs { rhi.Host } {
+    if !c.on {
+        c.on = true
+        c.forget()
+        // What the frames before could not show is laid out anew.
+        c.fonts.missing.clear()
+    }
+    if c.asks.len() == 0 && !c.fonts.chain.busy { return }
+    // Each round may find that it needs one more font.
+    for _ in 0..24u32 {
+        for k in 0..c.asks.len() {
+            if c.asks[k].ready { continue }
+            let l = c.fonts.arrange(c.asks[k].text.clone(), c.asks[k].style, c.asks[k].width, if c.asks[k].raw { .None } else { .Some(c.markup) })
+            c.asks[k].ready = !l.waits
+            c.asks[k].layout = l
+        }
+        if !c.fetch() { break }
+    }
+    c.fill()
+    for a in mut c.asks {
+        if !a.ready { continue }
+        c.cache[a.key % CACHE] = Cached { key: a.key, text: a.text.clone(), layout: std.mem.replace(mut a.layout, Layout {}) }
+    }
+    c.asks.clear()
+    c.holes.clear()
+}
+/// Puts the glyphs of the asks into the list of shapes where their holes are.
+fn Canvas.fill(mut c: Canvas) {
+    if c.holes.len() == 0 { return }
+    let (old, n) = (std.mem.replace(mut c.items, Vec.filled(c.items.len(), 0u32)), c.n)
+    let holes = std.mem.take(mut c.holes)
+    let (clip, form) = (c.clip, c.form)
+    let marks = c.marks.clone()
+    let mark: u64 = 0
+    let from: u64 = 0
+    c.n = 0
+    for h in holes {
+        while mark < h.marks {
+            c.copy_items(old, from, marks[mark])
+            from = marks[mark]
+            c.marks[mark] = c.n
+            mark += 1
+        }
+        c.copy_items(old, from, h.n)
+        from = h.n
+        c.clip = h.clip
+        c.form = h.form
+        let l = std.mem.replace(mut c.asks[h.ask].layout, Layout {})
+        if h.edit is .Some(e) { c.set_field(l, h.s, e) } else { c.set_down(l, h.x, h.y, h.s, h.width, h.mid) }
+        c.asks[h.ask].layout = l
+    }
+    while mark < marks.len() {
+        c.copy_items(old, from, marks[mark])
+        from = marks[mark]
+        c.marks[mark] = c.n
+        mark += 1
+    }
+    c.copy_items(old, from, n)
+    c.clip = clip
+    c.form = form
+}
+fn Canvas.copy_items(mut c: Canvas, old: [u32], from: u64, to: u64) {
+    let n = to - from
+    while (c.n + n) * WORDS > c.items.len() {
+        let more: Vec<u32> = Vec.filled(c.items.len(), 0u32)
+        c.items.append_move(move more)
+    }
+    let o = c.n * WORDS
+    for i in 0..n * WORDS { c.items[o + i] = old[from * WORDS + i] }
+    c.n += n
+}
+fn Canvas.hole_field(mut c: Canvas, at: u64, s: TextStyle, e: Edit) { c.holes.push(Hole { n: c.n, marks: c.marks.len(), ask: at - CACHE, x: 0.0, y: 0.0, s, width: 0.0, mid: false, clip: c.clip, form: c.form, edit: .Some(e) }) }
+/// Where the bytes `from..to` show, as pieces from `x0` to `x1`: one, or several where both directions meet.
+fn stretches(l: Layout, from: u64, to: u64) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for p in l.spots {
+        if p.from < from || p.to > to { continue }
+        let (x0, x1) = (std.f32.min(p.x0, p.x1), std.f32.max(p.x0, p.x1))
+        let n = out.len()
+        if n > 0 && std.f32.abs(out[n - 1].1 - x0) < 0.1 { out[n - 1].1 = x1 } else if n > 0 && std.f32.abs(out[n - 1].0 - x1) < 0.1 { out[n - 1].0 = x0 } else { out.push((x0, x1)) }
+    }
+    out
+}
+/// Draws the text of a field with caret and selection. The text begins at the side its language begins at, and moves to keep the caret in sight.
+fn Canvas.set_field(mut c: Canvas, l: Layout, s: TextStyle, e: Edit) {
+    let r = e.r
+    let x = l.edge(e.caret, e.lead)
+    let left = field_left(l, r, x)
+    c.clip_to(r.inset(-2.0), 0.0)
+    let (top, tall) = (r.cy() - s.size * 0.66, s.size * 1.32)
+    for q in stretches(l, e.from, e.to) { c.rect(rect(left + q.0, top, q.1 - q.0, tall), Paint { fill: e.mark }) }
+    for q in stretches(l, e.compose0, e.compose1) { c.rect(rect(left + q.0, r.cy() + s.size * 0.6, q.1 - q.0, 1.5), Paint { fill: s.color }) }
+    c.set_down(l, left, r.cy(), TextStyle { align: .Left, ..s }, 0.0, true)
+    c.unclip()
+    if e.blink { c.rect(rect(left + x, r.cy() - s.size * 0.62, 2.0, s.size * 1.24), Paint { fill: e.accent }) }
+}

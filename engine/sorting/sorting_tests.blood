@@ -1,0 +1,38 @@
+namespace sorting
+
+struct Row { key: f32, name: str }
+fn noise(n: u64, kinds: u32) -> Vec<(u32, u32)> {
+    let s: u32 = 7
+    let out: Vec<(u32, u32)> = []
+    for i in 0..n {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+        out.push(((s >> 8) % kinds, i.to_u32()))
+    }
+    out
+}
+test "the order is that of sort_by, equal ones as they stood" {
+    for n in [0u64, 1, 2, 3, 11, 12, 13, 24, 25, 100, 1000, 4097] { for kinds in [1u32, 2, 7, 1000000] {
+        let a = noise(n, kinds)
+        let b = a.clone()
+        a.sort_by { x, y => x.0.cmp(y.0) }
+        by(mut b) { x, y => x.0.cmp(y.0) }
+        assert a == b
+    } }
+}
+test "numbers, a few and many" {
+    for n in [0u64, 1, 2, 39, 40, 41, 300] {
+        let a = [x.0 for x in noise(n, 50)]
+        let f = [x.to_f32() - 20.0 for x in a]
+        let (b, g) = (a.clone(), f.clone())
+        a.sort()
+        f.sort()
+        few(mut b)
+        few(mut g)
+        assert a == b && f == g
+    }
+}
+test "what owns memory is moved, not copied" {
+    let rows = [Row { key: 3.0, name: "a name longer than the twenty-three bytes" }, Row { key: 1.0, name: "b" }, Row { key: 3.0, name: "c" }, Row { key: 0.5, name: "d" }]
+    by(mut rows) { x, y => if x.key > y.key { .Less } else if x.key < y.key { .Greater } else { .Equal } }
+    assert std.text.join([r.name.clone() for r in rows], " ") == "a name longer than the twenty-three bytes c b d"
+}

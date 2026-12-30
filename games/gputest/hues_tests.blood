@@ -1,0 +1,73 @@
+namespace gputest
+
+/// Fog between `near` and `far` over a wide dark plain, the horizon in the middle of the picture.
+fn foggy(on: bool) -> gfx.Environment {
+    gfx.Environment { fog_density: 0.02, fog_hues: on, fog_near: math.Vec3.new(0.9, 0.55, 0.2), fog_far: math.Vec3.new(0.1, 0.25, 0.8) }
+}
+test "fog of two colours goes from the near one to the far one, and land and sky meet in it" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let land = b.add_mesh(geo.box(math.Vec3.new(9000.0, 1.0, 9000.0)), geo.Material { rough: 1.0, albedo: math.Vec3.splat(0.01) })
+        b.push(land, math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)))
+        let eye = gfx.Camera { eye: math.Vec3.new(0.0, 3.0, 0.0), target: math.Vec3.new(0.0, 3.0, -10.0) }
+        let before = shoot_from(mut f, mut b, eye, foggy(false), [])
+        let px = shoot_from(mut f, mut b, eye, foggy(true), [])
+        // From the ground far off over the horizon into the lower sky no step is seen. Two rows further down lies ground a hundred metres off, where one colour goes over into the other.
+        for y in SIDE / 2 - 6..SIDE / 2 {
+            let (p, q) = (pixel(px, 20, y), pixel(px, 20, y + 1))
+            assert (p.r - q.r).abs() < 4 && (p.g - q.g).abs() < 4 && (p.b - q.b).abs() < 4
+        }
+        let (far, near) = (pixel(px, 20, SIDE / 2), pixel(px, 20, SIDE - 3))
+        assert far.b > far.r + 60 && near.r > near.b
+        // A game that turns it off again has the picture that it had.
+        assert shoot_from(mut f, mut b, eye, foggy(false), []) == before
+    }
+}
+test "with a sky system the two colours tint its lit fog, and land and sky still meet" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let s = sky.Sky.new(mut f, sky.SkyDesc {})
+        let land = b.add_mesh(geo.box(math.Vec3.new(9000.0, 1.0, 9000.0)), geo.Material { rough: 1.0, albedo: math.Vec3.splat(0.02) })
+        b.push(land, math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)))
+        b.upload()
+        let seen: Vec<Vec<u8>> = []
+        for on in [false, true] {
+            for i in 0..10u32 {
+                let (time, eye) = (2.5 + i.to_f64() / 60.0, math.Vec3.new(0.0, 3.0, 0.0))
+                let env = s.prepare(SIDE, SIDE, sky.View { time, eye, heavens: sky.Heavens.angles(35.0, 250.0), weather: sky.Weather { fog: 0.02, ..sky.Weather.CLEAR } })
+                env.fog_hues = on
+                env.fog_near = math.Vec3.new(0.9, 0.3, 0.2)
+                env.fog_far = math.Vec3.new(0.9, 0.3, 0.2)
+                env.exposure = 0.6
+                f.begin(SIDE, SIDE, time, gfx.Camera { eye, target: eye.add(math.Vec3.NEG_Z) }, env, [])
+                let c = rhi.Cmd.new()
+                for v in f.shadows() {
+                    f.begin_shadow(mut c, v)
+                    c.end()
+                }
+                s.compute(f, mut c)
+                f.begin_opaque(mut c)
+                b.draw(mut c)
+                s.draw(mut c)
+                c.end()
+                f.begin_late(mut c)
+                s.draw_late(mut c)
+                c.end()
+                f.finish(mut c)
+                assert c.submit()
+            }
+            assert rhi.take_error() == ""
+            seen.push(rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true))
+        }
+        let (plain_far, far) = (pixel(seen[0], 20, SIDE / 2), pixel(seen[1], 20, SIDE / 2))
+        assert far.r - far.b > plain_far.r - plain_far.b + 40
+        for y in SIDE / 2 - 4..SIDE / 2 + 3 {
+            let (p, q) = (pixel(seen[1], 20, y), pixel(seen[1], 20, y + 1))
+            assert (p.r - q.r).abs() < 14 && (p.b - q.b).abs() < 14
+        }
+    }
+}

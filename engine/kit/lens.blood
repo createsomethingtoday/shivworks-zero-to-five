@@ -1,0 +1,93 @@
+namespace kit
+
+/// The cameras that film the game, from styles with a line `camera`; see `Kit.draw_as`.
+struct Lenses {
+    filters: gfx.Filters = gfx.Filters {}
+    /// Their settings that no shader reads: stops of exposure, the lamp on the camera, and whether they film the interface.
+    stops: f32 = 0.0
+    lamp: f32 = 0.0
+    menus: bool = false
+    /// The picture of this frame lies before the first of them and waits.
+    waits: bool = false
+}
+fn Kit.film_by(mut k: Kit, films: [gfx.Filter], eyes: [style.Game]) needs { rhi.Host } {
+    k.film.filters.put(films)
+    let e = gfx.Exposing {}
+    k.film.stops = 0.0
+    k.film.lamp = 0.0
+    k.film.menus = false
+    for g in eyes {
+        if g.number("follow") >= 0.0 { e.follow = g.number("follow") }
+        e.pace *= g.number("pace")
+        e.most = std.f32.max(e.most, g.number("most"))
+        e.glow = std.f32.max(e.glow, g.number("glow"))
+        k.film.stops += g.number("expose")
+        k.film.lamp = std.f32.max(k.film.lamp, g.number("lamp"))
+        k.film.menus = k.film.menus || g.number("menus") > 0.5
+    }
+    k.frame.expose(if films.len() > 0 { .Some(e) } else { .None })
+}
+/// Whether cameras film this frame. Several players at one screen do without.
+fn Kit.filmed_by(k: Kit) -> bool { k.film.filters.on() && !k.shared() }
+/// Before a frame is drawn: what a bent lens shows more of, and the lamp on the camera.
+fn Kit.look_through(mut k: Kit) {
+    if !k.filmed_by() { return }
+    let was = k.seen.fov
+    k.seen.fov = k.film.filters.aim(was, k.app.w.to_f32() / k.app.h.to_f32().max(1.0))
+    // A parallel camera sees more by being wider, from the same distance.
+    if k.seen.wide > 0.0 && k.seen.fov != was { k.seen.wide *= (k.seen.fov * 0.5).tan() / (was * 0.5).tan() }
+    if k.film.lamp > 0.0 {
+        let ahead = k.seen.target.sub(k.seen.eye).normalize_or_zero()
+        k.lights.push(gfx.Light { pos: k.seen.eye.sub(math.Vec3.new(0.0, 0.05, 0.0)), range: 24.0, color: math.Vec3.splat(k.film.lamp), spot: true, dir: ahead, angle: 0.62, inner: 0.12 })
+    }
+}
+/// Shows the picture that waits.
+fn Kit.develop(mut k: Kit, mut c: rhi.Cmd) needs { rhi.Host } {
+    if !k.film.waits { return }
+    k.film.waits = false
+    k.film.filters.draw(mut c, k.app.time)
+}
+/// The interface over the picture, or before the first camera behind the last bent lens, which would cut it off at the sides.
+fn Kit.write_over(mut k: Kit, mut c: rhi.Cmd) needs { rhi.Host } {
+    if held.drawn() { if k.film.waits {
+        let (at, n) = (k.film.filters.flat(), k.film.filters.count())
+        k.film.waits = false
+        k.film.filters.film(mut c, k.app.time, 0, at)
+        if at < n {
+            k.paint.draw_into(mut k.ui.canvas, mut c, k.film.filters.before(at), .None)
+            k.film.filters.film(mut c, k.app.time, at, n)
+            return
+        }
+    } }
+    k.paint.draw(mut k.ui.canvas, mut c, .None)
+}
+/// The unit direction in the world of what the picture shows at a pixel, through a bent lens too: `w.ray(k.view.eye, k.towards(x, y), 100.0)`. `Kit.pointer` does it for the mouse, and also says where the line begins, which for a parallel camera is not the eye.
+pub fn Kit.towards(k: Kit, x: f32, y: f32) -> math.Vec3 { k.sight(x, y).1 }
+/// The same with where the line of sight begins: the eye, or for a parallel camera the place beside it.
+fn Kit.sight(k: Kit, x: f32, y: f32) -> (math.Vec3, math.Vec3) {
+    let (w, h) = (k.app.w.to_f32().max(1.0), k.app.h.to_f32().max(1.0))
+    if held.drawn() { if k.filmed_by() {
+        let q = k.film.filters.way(k.view.fov, w / h, math.Vec2.new(x / w * 2.0 - 1.0, 1.0 - y / h * 2.0))
+        let t = (k.view.fov * 0.5).tan()
+        if k.view.wide > 0.0 { return k.view.ray((q.x / (t * w / h) + 1.0) * 0.5, (1.0 - q.y / t) * 0.5, w / h) }
+        return (k.view.eye, k.view.rot.mul_vec3(q).normalize_or_zero())
+    } }
+    k.view.ray(x / w, y / h, w / h)
+}
+/// The pixel on which the picture shows a point of the world, through a bent lens too, for names and marks over things; none when it is behind the camera. It may lie outside the picture.
+pub fn Kit.pixel_of(k: Kit, p: math.Vec3) -> Option<math.Vec2> {
+    let (w, h) = (k.app.w.to_f32().max(1.0), k.app.h.to_f32().max(1.0))
+    let v = k.view.rot.conjugate().mul_vec3(p.sub(k.view.eye))
+    // All that a parallel camera shows has a place, also what lies behind its eye.
+    if k.view.wide > 0.0 {
+        let (q, t) = (k.view.project(p, w / h), (k.view.fov * 0.5).tan())
+        v = math.Vec3.new(q.x * t * w / h, q.y * t, -1.0)
+    }
+    if v.z > -0.0001 { return .None }
+    let at: math.Vec2 = math.Vec2.ZERO
+    if held.drawn() && k.filmed_by() { at = k.film.filters.place(k.view.fov, w / h, v) ?? math.Vec2.ZERO } else {
+        let q = k.view.project(p, w / h)
+        at = math.Vec2.new(q.x, q.y)
+    }
+    .Some(math.Vec2.new((at.x + 1.0) * 0.5 * w, (1.0 - at.y) * 0.5 * h))
+}

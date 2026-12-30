@@ -1,0 +1,197 @@
+/// One small game in every drawn look: walk with W A S D or let the hero walk, Q and E change the look, C the camera that
+/// films it, 1 to 3 the place.
+/// `BONES_STYLE="pencil line=3"` and `SHOW_PLACE=2` start with them, for pictures.
+/// What each look costs, in the yard and in the hall, against the light of the engine; `all`, or some with commas, `SHOW_TIMES="oil, clay thumb=0.5, cel + tape"`:
+/// `KIT_MENU=play BONES_HEADLESS=1 BONES_TIMES=1 BONES_SIZE=1920x1080 BONES_ASSETS=games/show_styles/assets SHOW_TIMES=all build/show_styles`
+namespace show_styles
+
+/// The looks, as `Kit.draw_as` takes them; the first is the light of the engine.
+const LOOKS: [str; 24] = ["", "cel", "comic-ink", "halftone", "clear-line", "pencil", "ink-wash", "one-bit", "woodcut", "two-tints", "folded-paper", "flow-bands", "glow-grid", "old-rpg", "watercolour", "oil", "gouache", "haze", "cut-paper", "clay", "yarn", "leaded-glass", "silhouette", "vaporwave"]
+/// The cameras, which join any of them.
+const CAMERAS: [str; 9] = ["", "fish-eye", "body-camera", "night-vision", "tape", "old-phone", "security-camera", "old-film", "early-console"]
+const PLACES: [str; 3] = ["yard", "valley", "hall"]
+
+pub struct Game {
+    k: kit.Kit
+    level: kit.Level
+    hero: kit.Hero
+    look: u64 = 1
+    camera: u64 = 0
+    place: u64 = 0
+    /// Ticks since somebody steered: after two seconds the hero walks alone.
+    alone: u32 = 200
+    times: Option<Times> = .None
+}
+/// Looks by turns, `ROUNDS` times each, while the world stands still: how long the graphics card needs for a frame.
+pub struct Times {
+    looks: Vec<str>
+    /// How many turns are over, and the frames of this one.
+    turn: u64 = 0
+    frames: u32 = 0
+    waits: u32 = 0
+    /// Milliseconds of this turn's frames: all of a frame, and what is solid in it.
+    all: Vec<f32> = []
+    solid: Vec<f32> = []
+    /// The middle one of each turn.
+    got: Vec<(f32, f32)> = []
+}
+const ROUNDS: u64 = 3
+/// Frames that a turn leaves out, for shaders to be made and for times to arrive, and those it takes.
+const LEAVE: u32 = 20
+const TAKE: u64 = 30
+fn middle(v: Vec<f32>) -> f32 {
+    let s = v.clone()
+    s.sort_by({ a, b => a.cmp(b) })
+    if s.is_empty() { 0.0 } else { s[s.len() / 2] }
+}
+fn two(ms: f32) -> f32 { (ms * 100.0).round() / 100.0 }
+fn Times.told(t: Times, place: str) needs { plat.Plat } {
+    let n = t.looks.len()
+    let plain = 0.0f32
+    for i in 0..n {
+        let all = [t.got[i + r * n].0 for r in 0..ROUNDS]
+        let solid = [t.got[i + r * n].1 for r in 0..ROUNDS]
+        all.sort_by({ a, b => a.cmp(b) })
+        let ms = middle(all)
+        if i == 0 { plain = ms }
+        app.log("ms $place, ${if i == 0 { "without a look" } else { t.looks[i].clone() }}: ${two(ms)} (${two(all[0])} to ${two(all[all.len() - 1])}), with it minus without ${two(ms - plain)}, solid things ${two(middle(solid))}")
+    }
+}
+/// After each frame: takes its time, and goes on to the next look, the next place and the end.
+fn Game.clock(mut g: Game) needs { rhi.Host, plat.Plat } {
+    let .Some(t) = g.times.take() else { return }
+    let look = t.looks[t.turn % t.looks.len()].clone()
+    // The scene settles first; then a look counts from the frame in which it is there.
+    if g.k.ticks < 60 || (t.frames == 0 && !g.k.wears(look)) {
+        t.waits += if g.k.ticks < 60 { 0 } else { 1 }
+        if t.waits > 600 {
+            app.log("ms: the look `$look` does not come")
+            g.k.app.quit = true
+        }
+        g.times = .Some(t)
+        return
+    }
+    t.frames += 1
+    if t.frames > LEAVE {
+        t.all.push(rhi.timing(rhi.TIMER_FRAME))
+        t.solid.push(rhi.timing(1))
+    }
+    if t.all.len() == TAKE {
+        t.got.push((middle(t.all), middle(t.solid)))
+        t = Times { looks: t.looks.clone(), turn: t.turn + 1, got: t.got.clone() }
+        g.k.draw_as(t.looks[t.turn % t.looks.len()])
+    }
+    if t.turn == ROUNDS * t.looks.len() {
+        t.told(PLACES[g.place])
+        if g.place == 2 { g.k.app.quit = true } else {
+            g.go(2)
+            t = Times { looks: t.looks.clone() }
+        }
+    }
+    g.times = .Some(t)
+}
+
+pub fn init() -> Game needs { rhi.Host, plat.Plat } {
+    let k = kit.Kit.open(kit.KitDesc { title: "Drawn Worlds", tagline: "One world, many hands", assets: "games/show_styles/assets", style: LOOKS[1], camera: "orbit distance 4.6 height 1.5 pitch -12 recenter 2.5" })
+    k.bind("run", "Run", app.KEY_LSHIFT, kit.PAD_X)
+    k.bind("last", "Look before", app.KEY_Q, 4)
+    k.bind("next", "Next look", app.KEY_E, 5)
+    k.bind("camera", "Next camera", app.KEY_C, 3)
+    for i in 0..PLACES.len() { k.bind("place$i", "Place: ${PLACES[i]}", app.KEY_1 + i.to_u32(), 0) }
+    k.ready()
+    let place = (std.num.parse_u64(app.env("SHOW_PLACE") ?? "0") ?? 0) % PLACES.len()
+    let l = kit.Level.open(k, PLACES[place])
+    let h = kit.Hero.cast(mut k, mut l.world, "rambler", cast.Options {}, math.Vec3.ZERO, 0.0)
+    let asked = (app.env("BONES_STYLE") ?? LOOKS[1]).split(" ")[0].clone()
+    let look = 1u64
+    for i in 0..LOOKS.len() { if LOOKS[i] == asked { look = i } }
+    let g = Game { k, level: l, hero: h, look, place }
+    if app.env("SHOW_TIMES") is .Some(w) {
+        let looks: Vec<str> = [""]
+        if w == "all" { for i in 1..LOOKS.len() { looks.push(LOOKS[i].clone()) } } else { for q in w.split(",") { looks.push(q.trim()) } }
+        g.k.draw_as("")
+        g.times = .Some(Times { looks })
+    }
+    g
+}
+fn Game.restart(mut g: Game) {
+    let (pos, yaw) = g.level.spawn_of("player")
+    g.hero.place(mut g.level.world, pos, yaw)
+    g.k.rig.face(yaw, -0.2)
+}
+fn Game.go(mut g: Game, place: u64) needs { rhi.Host, plat.Plat } {
+    g.place = place
+    g.k.fx.clear()
+    g.level = kit.Level.open(g.k, PLACES[place])
+    g.hero = kit.Hero.cast(mut g.k, mut g.level.world, "rambler", cast.Options {}, math.Vec3.ZERO, 0.0)
+    g.k.start()
+}
+fn Game.step(mut g: Game) needs { std.tasks.Tasks } {
+    if g.k.ticks == 1 { g.restart() }
+    let go = g.k.move_world()
+    g.alone = if go.length() > 0.1 { 0 } else { g.alone + 1 }
+    // Round a circle of four metres before the place where it began.
+    if g.alone > 120 {
+        let a = g.k.ticks.to_f32() / 60.0 * 0.4
+        go = math.Vec3.new(a.cos(), 0.0, a.sin()).scale(0.55)
+    }
+    g.hero.step(mut g.level.world, go, g.k.actions.held("run"), false, true)
+    g.level.step(mut g.k, g.hero.body.pos)
+}
+/// The look and the camera together, as `Kit.draw_as` takes them. The early console is a drawn look itself, so it takes the place of one.
+fn worn(look: u64, camera: u64) -> str {
+    let (a, b) = (LOOKS[look], CAMERAS[camera])
+    if a.is_empty() || b.is_empty() || b == "early-console" { return if b.is_empty() { a.clone() } else { b.clone() } }
+    "$a + $b"
+}
+fn name_of(look: str) -> str { if look.is_empty() { "as the engine draws" } else { look.clone() } }
+
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    if !g.k.begin() { return }
+    if g.level.follow(mut g.k) { g.restart() }
+    let turn: u64 = 0
+    let film: u64 = 0
+    let to = g.place
+    if g.level.ready { while g.k.tick() {
+        if g.k.actions.pressed("next") { turn = 1 }
+        if g.k.actions.pressed("camera") { film = 1 }
+        if g.k.actions.pressed("last") { turn = LOOKS.len() - 1 }
+        for i in 0..PLACES.len() { if g.k.actions.pressed("place$i") { to = i } }
+        if g.times is .None || g.k.ticks < 60 { g.step() }
+    } }
+    if turn + film > 0 {
+        g.look = (g.look + turn) % LOOKS.len()
+        g.camera = (g.camera + film) % CAMERAS.len()
+        g.k.draw_as(worn(g.look, g.camera))
+    }
+    if to != g.place { g.go(to) }
+    g.hero.film(mut g.k, g.level.world)
+    if !g.k.drawing() { return }
+    g.level.draw(mut g.k)
+    g.hero.draw(mut g.k)
+    if g.k.playing() && !g.k.app.headless {
+        let u = g.k.ui
+        u.open("look", ui.Area { anchor: .Bottom, dy: 26.0 })
+        u.scene_text("Q  ${name_of(worn(g.look, g.camera))}  E    C", 24.0)
+        u.close()
+        g.k.ui = u
+    }
+    g.k.show()
+    g.clock()
+}
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let g = init()
+        while !g.k.app.quit { frame(mut g) }
+        app.log("gpu ms: opaque ${rhi.timing(1)} late ${rhi.timing(2)} post ${rhi.timing(3)}, all ${rhi.timing(rhi.TIMER_FRAME)}, cpu ${g.k.cpu_ns / 1000} us")
+        0
+    }
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat } { std.hot.box_new(init()) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

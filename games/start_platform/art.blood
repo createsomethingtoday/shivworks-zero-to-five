@@ -1,0 +1,127 @@
+/// The pictures. Ground, sky, goat and foes are painted here once at the start; what stands on the ridge is PNG files, painted from models of the library by `pictures.sh`.
+namespace start_platform
+
+const FILES: [str; 8] = ["oak", "sunflower", "pine", "stump", "boulders", "bell", "cairn", "apple"]
+/// How a land looks: earth, its top, the sky from above to the horizon, three rows of mountains from far to near, the light, what stands about, and what drifts through the air.
+struct Land { earth: [u32; 4], top: [u32; 3], sky: [u32; 2], hills: [u32; 3], light: u32, tree: str, bush: str, drift: u32 }
+const LOOKS: [Land; 4] = [
+    Land { earth: [0x6e4a34, 0x7a543b, 0x865f43, 0x8f684a], top: [0x4f9c3c, 0x63b348, 0x86cf5e], sky: [0x4f9fe0, 0xcfeaf6], hills: [0x9cc4e0, 0x7fb3b8, 0x6aa37c], light: 0xfff8e8, tree: "oak", bush: "sunflower", drift: 0xffffff }
+    Land { earth: [0x4c3a36, 0x57433c, 0x614c43, 0x6c564b], top: [0x2f6f46, 0x3f8752, 0x5aa665], sky: [0x3f8f9e, 0xf3e3b4], hills: [0x9fbfa8, 0x6f9f8c, 0x3f7468], light: 0xf4f0d8, tree: "pine", bush: "stump", drift: 0xf0d060 }
+    Land { earth: [0x5c5262, 0x685d6e, 0x74697a, 0x827688], top: [0x8a4f86, 0xa564a0, 0xc286b8], sky: [0x3a3f86, 0xf6a878], hills: [0xc98a90, 0x8f6488, 0x574a74], light: 0xffdcc0, tree: "pine", bush: "boulders", drift: 0xffc890 }
+    Land { earth: [0x51607a, 0x5d6d88, 0x6a7b96, 0x788aa4], top: [0xb9cdea, 0xdbe8f8, 0xffffff], sky: [0x1c2850, 0x86b4d8], hills: [0x6f93bc, 0x4f719c, 0x37507c], light: 0xc8d8f4, tree: "pine", bush: "boulders", drift: 0xffffff }
+]
+/// A picture and where its foot is.
+@derive(Copy) struct Stand { cell: u32, py: f32 }
+/// A land painted: bodies of ground, tops, and what hangs down from an edge.
+struct Ground { body: Vec<u32>, top: Vec<u32> }
+pub struct Look { grounds: Vec<Ground>, plank: u32, thorns: Vec<u32>, sky: u32, hills: Vec<u32>, clouds: Vec<u32>, clover: u32, goat: Vec<u32>, beetle: Vec<u32>, wasp: Vec<u32>, files: Vec<art.Png>, things: Vec<Stand> }
+
+fn c(hex: u32) -> ui.Color { ui.rgb(hex) }
+fn shade(from: [u32], t: f32) -> ui.Color { c(from[std.num.min((t.max(0.0) * from.len().to_f32()).to_u64(), from.len() - 1)]) }
+fn earth(n: i32, from: [u32]) -> sprite.Art {
+    let a = sprite.Art.new(24, 24)
+    for y in 0..24i32 { for x in 0..24i32 { a.set(x, y, shade(from, sprite.noise(x / 3 + n * 40, y / 3, 1) * 0.55 + sprite.noise(x + n * 40, y, 2) * 0.35)) } }
+    // Stones in the earth.
+    for i in 0..3i32 { let (x, y) = (4.0 + sprite.noise(i, n, 3) * 16.0, 5.0 + sprite.noise(i, n, 4) * 14.0); a.disc(x, y + 1.0, 2.5, 2.0, shade(from, 0.0)); a.disc(x, y, 2.5, 1.7, shade(from, 0.99).lighter(0.12)) }
+    a
+}
+/// The skin of the ground: a band with tufts above and fringes below; half of it stands over the edge of the cell.
+fn skin(n: i32, from: [u32]) -> sprite.Art {
+    let a = sprite.Art.new(24, 14)
+    for x in 0..24i32 {
+        let (up, down) = ((sprite.noise(x / 2, n, 5) * 3.6).to_i32(), 7 + (sprite.noise(x / 3, n, 6) * 5.0).to_i32())
+        for y in 4 - up..down + 1 { a.set(x, y, shade(from, if y < 5 { 0.99 } else if y < 7 { 0.5 } else { 0.0 })) }
+    }
+    a
+}
+fn board() -> sprite.Art {
+    let a = sprite.Art.new(24, 9)
+    a.rect(0, 0, 24, 7, c(0x8a5c38))
+    a.rect(0, 0, 24, 2, c(0xb98452))
+    a.rect(0, 6, 24, 1, c(0x57371f))
+    for x in [5i32, 16] { a.rect(x, 2, 1, 4, c(0x6a4428)) }
+    for x in [2i32, 21] { a.rect(x, 3, 1, 1, c(0x3a2414)); a.rect(x, 7, 1, 2, c(0x57371f)) }
+    a
+}
+fn bramble(n: i32) -> sprite.Art {
+    let a = sprite.Art.new(24, 24)
+    a.rect(0, 15, 24, 9, c(0x2a1c34))
+    for i in 0..7i32 {
+        let (x, h) = (i.to_f32() * 3.8 + sprite.noise(i, n, 7) * 2.0, 12.0 + sprite.noise(i, n, 8) * 8.0)
+        for k in 0..3i32 { a.line(x + k.to_f32() - 1.0, 24.0, x + (sprite.noise(i, n, 9) - 0.5) * 6.0, 24.0 - h, c([0x4a2f5cu32, 0x6a4480, 0x8f62a4][k.to_u64()])) }
+        a.set((x + (sprite.noise(i, n, 9) - 0.5) * 6.0).to_i32(), (24.0 - h).to_i32(), c(0xf0d8ff))
+    }
+    a
+}
+/// A row of mountains in white, to be tinted; it fits to itself at both ends.
+fn range(n: u32, rough: f32) -> sprite.Art {
+    let a = sprite.Art.new(512, 200)
+    for x in 0..512i32 {
+        let h: f32 = 0.0
+        for k in 0..5u32 { let f = [2.0f32, 3.0, 7.0, 13.0, 29.0][k.to_u64()]; h += ((x.to_f32() / 512.0 * f + sprite.noise(k.to_i32(), n.to_i32(), 50)) * std.f32.TAU).sin().abs() * [46.0f32, 34.0, 20.0, 9.0, 4.0][k.to_u64()] * (if k > 1 { rough } else { 1.0 }) }
+        let top = 190 - (h * 1.1 + 20.0).to_i32()
+        for y in top..200 { let t = (y - top).to_f32() / 130.0; a.set(x, y, c(0xffffff).darker(0.16 - (t * 0.16).min(0.16)).alpha(1.0)) }
+    }
+    a
+}
+/// A stretch of sky with some clouds in it, as wide as the mountains.
+fn clouds(n: i32) -> sprite.Art {
+    let a = sprite.Art.new(512, 120)
+    for k in 0..4i32 {
+        let (x, y, size) = (50.0 + k.to_f32() * 128.0 + sprite.noise(k, n, 63) * 50.0, 34.0 + sprite.noise(k, n, 64) * 66.0, 0.5 + sprite.noise(k, n, 65) * 0.6)
+        for pass in 0..2i32 { for i in 0..6i32 { let r = (7.0 + sprite.noise(i, n * 9 + k, 61) * 9.0) * size; a.disc(x + (i.to_f32() - 2.5) * 10.0 * size, y - r * 0.8 + (1 - pass).to_f32() * 3.0, r, r * 0.75, c(if pass == 0 { 0xd2e0ee } else { 0xffffff })) } }
+        for j in y.to_i32() - 3..y.to_i32() + 6 { for i in 0..100i32 { a.set(x.to_i32() - 50 + i, j, c(0).alpha(0.0)) } }
+    }
+    a
+}
+
+/// A ball at `ahead`, `side` and height `z` of somebody who looks to the right; solids are painted for a map of diamonds, an eighth of a turn from here.
+fn part(ahead: f32, side: f32, z: f32, r: f32, h: f32, color: u32) -> sprite.Lump { sprite.Lump.ball(0.5 + (ahead + side) * 0.7071, 0.5 + (side - ahead) * 0.7071, z, r, h, color) }
+/// The goat: `s` radians into a step, or with its legs stretched by `leap`.
+fn goat(s: f32, leap: f32) -> sprite.Art {
+    let b = s.cos().abs() * 0.05
+    let (wool, horn, dark): (u32, u32, u32) = (0xf6f0e4, 0xc89a5c, 0x2a2230)
+    let all: Vec<sprite.Lump> = []
+    for l in [(0.24f32, 0.13f32, 0.0f32), (0.24, -0.13, 2.6), (-0.24, 0.13, 3.1), (-0.24, -0.13, 5.7)] {
+        let (k, out) = ((s + l.2).sin(), l.0 + l.0.signum() * leap * 0.2)
+        for j in 0..3i32 { let t = j.to_f32() * 0.5; all.push(part(out + k * 0.13 * t + l.0.signum() * leap * 0.12 * t, l.1, 0.3 - t * 0.22 + k.max(0.0) * 0.06 * t + b, 0.075, 0.09, if j == 2 { dark } else { 0xe4dac8 })) }
+    }
+    for l in [
+        part(-0.2, 0.0, 0.46 + b, 0.27, 0.22, wool), part(0.03, 0.0, 0.47 + b, 0.27, 0.23, wool), part(0.24, 0.0, 0.5 + b, 0.25, 0.23, wool), part(-0.46, 0.0, 0.62 + b, 0.08, 0.1, wool), part(0.38, 0.0, 0.68 + b, 0.15, 0.17, wool), part(0.35, 0.0, 0.62 + b, 0.21, 0.09, 0xe0483c)
+        part(0.5, 0.0, 0.88 + b, 0.17, 0.16, wool), part(0.66, 0.0, 0.82 + b, 0.1, 0.09, 0xf0d8c4), part(0.74, 0.0, 0.84 + b, 0.04, 0.035, dark), part(0.62, 0.0, 0.68 + b, 0.05, 0.08, 0xe4dac8), part(0.4, 0.2, 0.9 + b, 0.08, 0.05, 0xe8c8b0), part(0.58, 0.13, 0.94 + b, 0.035, 0.05, dark)
+        part(0.44, 0.08, 1.05 + b, 0.06, 0.07, horn), part(0.37, 0.1, 1.14 + b, 0.055, 0.06, horn), part(0.28, 0.11, 1.18 + b, 0.045, 0.05, horn)
+    ] { all.push(l) }
+    inked(all)
+}
+fn beetle(s: f32) -> sprite.Art {
+    let all: Vec<sprite.Lump> = [part(0.0, 0.0, 0.26, 0.34, 0.26, 0xd8402e), part(0.3, 0.0, 0.2, 0.14, 0.14, 0x2a2230), part(-0.1, 0.16, 0.4, 0.07, 0.06, 0x2a2230), part(0.12, 0.2, 0.36, 0.06, 0.05, 0x2a2230), part(0.02, -0.05, 0.5, 0.07, 0.04, 0x2a2230), part(0.38, 0.1, 0.24, 0.035, 0.04, 0xffffff)]
+    for k in 0..3i32 { all.push(part(-0.2 + k.to_f32() * 0.2 + (s + k.to_f32() * 2.0).sin() * 0.06, 0.26, 0.06, 0.055, 0.07, 0x2a2230)) }
+    inked(all)
+}
+fn wasp(s: f32) -> sprite.Art { inked([part(-0.16, 0.0, 0.42, 0.18, 0.15, 0x2a2230), part(-0.04, 0.0, 0.44, 0.21, 0.18, 0xffc83a), part(0.1, 0.0, 0.46, 0.2, 0.17, 0x2a2230), part(0.24, 0.0, 0.48, 0.17, 0.16, 0xffc83a), part(-0.36, 0.0, 0.38, 0.05, 0.04, 0x2a2230), part(0.34, 0.1, 0.52, 0.045, 0.06, 0x2a2230), part(-0.02, 0.1, 0.72 + s * 0.08, 0.16, 0.05, 0xe8f4ff), part(0.1, -0.1, 0.74 + s * 0.08, 0.15, 0.05, 0xd0e4f4)]) }
+fn inked(all: [sprite.Lump]) -> sprite.Art { let a = sprite.Art.solids(all, 48, 48, 12, false); a.outline(c(0x2a2230)); a }
+
+pub fn Look.new(mut s: sprite.Sheet, k: kit.Kit) -> Look needs { plat.Plat } {
+    let fade = sprite.Art.new(1, 128)
+    for y in 0..128i32 { fade.set(0, y, ui.WHITE.alpha(1.0 - y.to_f32() / 127.0)) }
+    let step = std.f32.TAU / 6.0
+    Look {
+        grounds: [Ground { body: s.add_all([earth(n, l.earth) for n in 0..5i32]), top: s.add_all([skin(n, l.top) for n in 0..5i32]) } for l in LOOKS]
+        plank: s.add(board()), thorns: s.add_all([bramble(n) for n in 0..3i32]), sky: s.add(fade), hills: s.add_all([range(1, 0.7), range(2, 1.0), range(3, 0.5)]), clouds: s.add_all([clouds(n) for n in 0..2i32])
+        clover: s.add(sprite.Art.from_text(["...gg..gg...", "..gllggllg..", "..glllgllg..", "...gllglg...", ".ggggggggg..", "gllgglggllg.", "glllgllglllg", "gllg.gg.gllg", ".gg..dg..gg.", "......dg....", "......dg....", ".......d...."], [("g", 0x3f9a3c), ("l", 0x8fe06a), ("d", 0x2f7030)]))
+        // Six steps, standing, up, down.
+        goat: s.add_all([goat(if i < 6 { i.to_f32() * step } else { 0.9 }, if i == 7 { 1.0 } else if i == 8 { 0.6 } else { 0.0 }) for i in 0..9i32]), beetle: s.add_all([beetle(i.to_f32() * step * 1.5) for i in 0..4i32]), wasp: s.add_all([wasp(-1.0), wasp(1.0)])
+        files: [art.Png.ask(k.path("$f.png")) for f in FILES], things: [Stand { cell: sprite.DOT, py: 1.0 } for _ in FILES]
+    }
+}
+fn bare(a: sprite.Art, y: i32) -> bool { for x in 0..a.w { if a.get(x, y).a > 0.5 { return false } }; true }
+/// Takes in the files as they arrive; false until all are there. A picture stands on its lowest pixel.
+pub fn Look.follow(mut l: Look, mut s: sprite.Sheet) -> bool needs { plat.Plat } {
+    for i in 0..l.files.len() { if l.files[i].take() is .Some(a) {
+        let foot = a.h
+        while foot > 1 && bare(a, foot - 1) { foot -= 1 }
+        l.things[i] = Stand { cell: s.add(a), py: foot.to_f32() / a.h.to_f32() }
+    } }
+    l.files.all { f => f.done }
+}
+fn Look.thing(l: Look, name: str) -> Stand { for i in 0..FILES.len() { if FILES[i] == name { return l.things[i] } }; Stand { cell: sprite.DOT, py: 1.0 } }

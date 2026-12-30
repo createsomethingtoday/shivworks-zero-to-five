@@ -1,0 +1,354 @@
+namespace gfx
+
+// Still things that were placed one by one, or a few at a time. Each `place` has a list of its own on the card, so a thousand of them would be a thousand calls and more
+// between them. Once nothing has changed for a moment, they are gathered in sheets. Copies of one mesh lie side by side there, however they were placed. And what stands
+// alone shares calls with its neighbours in its page: a call then goes over the triangles of many meshes, and the shader looks up whose corner it has.
+
+/// Things in a sheet at most: few enough that gathering them takes no longer than a picture has.
+const SHEET_MOST: u64 = 4096
+/// A lot with more copies is a sheet of its own already.
+const SHEET_COPIES: u32 = 32
+/// Uploads without a change before things are gathered; and where changes never end, as in a world that streams in, uploads from one time to the next.
+const SHEET_CALM: u32 = 8
+const SHEET_WAIT: u32 = 120
+/// So many single things placed between two uploads go into sheets at once, and have no lists of their own. Fewer are too few to be worth a sheet before they rest.
+const SHEET_AT_ONCE: u64 = 256
+/// The word of an item that stands for many: see `item_of` in batch.blood.
+const MANY: u32 = 0xffffffff
+
+/// `lot` has all its things; `rows` those of them that share calls.
+struct Sheet { lot: Lot, owners: rhi.Buffer = rhi.Buffer {}, rows: Vec<Row> = [], members: Vec<u32> = [], gone: u64 = 0 }
+/// Things of one page that are drawn alike, in the order of their triangles. `mark` is the item that a call names for all of them.
+/// `upright`: none is a mirror image. `front`: they show front sides only, and none is a mirror image. `shut` of a single: it is closed, see closed.blood, and worth telling
+/// from its neighbours.
+struct Row { part: u32, mark: u32, singles: Vec<Single> = [], chunks: Vec<Ball> = [], upright: bool = true, front: bool = false }
+@derive(Copy) struct Single { part: u32, from: u32, to: u32, ball: Ball, shut: bool = false }
+
+/// Lots by number: those of `place`, then the sheets.
+@inline(always) fn Batch.lot_at(b: Batch, l: u64) -> view Lot { if l < b.lots.len() { b.lots[l] } else { b.sheets[l - b.lots.len()].lot } }
+/// The lots that are drawn by themselves, in order.
+@cold fn Batch.list_loose(mut b: Batch) {
+    b.loose.clear()
+    for l in 0..b.lots.len() {
+        b.lots[l].listed = l == 0 || (b.lots[l].live && b.lots[l].sheet == NONE)
+        if b.lots[l].listed { b.loose.push(l.to_u32()) }
+    }
+}
+fn Batch.fits_sheet(b: Batch, l: Lot) -> bool {
+    if !l.live || l.sheet != NONE || l.runs.len() == 0 || l.herds.len() > 0 || l.copies > SHEET_COPIES || l.words.len() == 0 { return false }
+    for r in l.runs { if b.parts[r.part.to_u64()].heaped || b.parts[r.part.to_u64()].kind != RIGID { return false } }
+    true
+}
+/// Gathers things, at most one sheet in an upload.
+@cold fn Batch.gather(mut b: Batch) needs { rhi.Host } {
+    b.waited += 1
+    if b.changed != b.quiet_at {
+        b.quiet_at = b.changed
+        b.calm = 0
+    } else { b.calm += 1 }
+    if !b.untidy || b.traced || (b.calm < SHEET_CALM && b.waited < SHEET_WAIT) { return }
+    b.waited = 0
+    let (list, n): (Vec<u32>, u64) = ([], 0)
+    let more = for l in b.loose {
+        if l == 0 || !b.fits_sheet(b.lots[l.to_u64()]) { continue }
+        let size = b.lots[l.to_u64()].words.len() / 16
+        if n + size > SHEET_MOST { break true }
+        n += size
+        list.push(l)
+    } else { false }
+    b.untidy = more
+    // The last sheet may have room for them.
+    if list.len() > 0 && b.sheets.len() > 0 && !more {
+        let last = b.sheets.len() - 1
+        let size = b.sheets[last].lot.words.len() / 16
+        if size + n <= SHEET_MOST {
+            for l in b.sheets[last].members { if b.lots[l.to_u64()].sheet == last.to_u32() { list.push(l) } }
+            b.undo_sheet(last)
+        }
+    }
+    if list.len() < 2 { return }
+    b.make_sheet(list)
+    // The next one need not wait.
+    if more { b.waited = SHEET_WAIT }
+}
+@cold fn Batch.make_sheet(mut b: Batch, list: [u32]) needs { rhi.Host } {
+    // Every thing by its part: part, lot and place in the lot.
+    let (found, keys): (Vec<(u32, u32, u32)>, Vec<u64>) = ([], [])
+    for l in list { for r in b.lots[l.to_u64()].runs { for i in r.first..r.first + r.count {
+        keys.push(r.part.to_u64() << 32 | found.len())
+        found.push((r.part, l, i))
+    } } }
+    keys.sort()
+    let all = [found[k & 0xffffffff] for k in keys]
+    let (words, spots, singles): (Vec<u32>, Vec<Ball>, Vec<u64>) = (Vec.with_capacity((all.len() + 16) * 16), Vec.with_capacity(all.len()), [])
+    let lot = Lot { copies: all.len().to_u32() }
+    // A bare lot is drawn from here by passes that want every lot alone: its seats are in the order of its things.
+    for l in list { b.lots[l.to_u64()].seats = if b.lots[l.to_u64()].bare { Vec.filled(b.lots[l.to_u64()].words.len() / 16, 0u32) } else { [] } }
+    // What is as wide as a quarter of them all, a ground or a sky, is seen from everywhere. It keeps a call of its own, which can come after what stands before it.
+    let whole: Vec<Ball> = []
+    for l in list { for c in b.lots[l.to_u64()].chunks { whole.push(c) } }
+    let wide = group_of(whole).0.radius * 0.25
+    let at: u64 = 0
+    while at < all.len() {
+        let (part, from) = (all[at].0, at)
+        while at < all.len() && all[at].0 == part { at += 1 }
+        let q = b.parts[part.to_u64()]
+        // A mesh that shows another picture than the page was made for (`show_live`) is drawn alone.
+        if at - from == 1 && q.page != NONE && b.pages[q.page.to_u64()].kin == kin_of(q) && q.thin.len() == 0 && b.lots[all[from].1.to_u64()].chunks_hold(wide) {
+            // Page, whether it shows front sides only or is closed, place in the page and place in `all`: in this order, and each has room enough.
+            singles.push(q.page.to_u64() << 34 | (if q.front { 2u64 } else if q.seamless { 1u64 } else { 0u64 }) << 32 | q.from.to_u64() << 13 | from)
+            continue
+        }
+        let first = spots.len()
+        let places: Vec<math.Vec3> = [b.lots[all[i].1.to_u64()].place_of(all[i].2) for i in from..at]
+        for o in near_order(places) { b.seat(mut words, mut spots, all[from + o.to_u64()]) }
+        lot.add_run(part, b.parts[part.to_u64()], first.to_u32(), (at - from).to_u32(), spots, [])
+    }
+    singles.sort()
+    let (rows, owners, marks): (Vec<Row>, Vec<u32>, Vec<u32>) = ([], [], [])
+    // The item of those that are not in the sheet: it has no size.
+    let nobody = all.len().to_u32()
+    let i: u64 = 0
+    while i < singles.len() {
+        let from = i
+        while i < singles.len() && singles[i] >> 32 == singles[from] >> 32 { i += 1 }
+        let one = all[singles[from] & 0x1fff]
+        let row = Row { front: b.parts[one.0.to_u64()].front, part: one.0, mark: nobody + 1 + rows.len().to_u32() }
+        let (low, high): (u32, u32) = (PAGE_MOST, 0)
+        for s in singles[from..i] {
+            let q = b.parts[all[s & 0x1fff].0.to_u64()]
+            low = std.num.min(low, q.base / PAGE_BLOCK)
+            high = std.num.max(high, (q.base + q.vertices - 1) / PAGE_BLOCK + 1)
+        }
+        let table = owners.len()
+        for _ in low..high { owners.push(nobody) }
+        for s in singles[from..i] {
+            let who = all[s & 0x1fff]
+            let q = b.parts[who.0.to_u64()]
+            for k in q.base / PAGE_BLOCK..(q.base + q.vertices - 1) / PAGE_BLOCK + 1 { owners[table + (k - low).to_u64()] = spots.len().to_u32() }
+            b.seat(mut words, mut spots, who)
+            row.upright = row.upright && !(stand_of(words, (spots.len() - 1) * 16, math.Vec3.ZERO, math.Vec3.ZERO) is .None)
+            row.singles.push(Single { part: who.0, from: q.from, to: q.from + q.count, ball: spots[spots.len() - 1] })
+        }
+        let balls: Vec<Ball> = [x.ball for x in row.singles]
+        row.front = row.front && row.upright
+        for k in 0..(balls.len() + CHUNK - 1) / CHUNK { row.chunks.push(group_of(balls[k * CHUNK..std.num.min((k + 1) * CHUNK, balls.len())]).0) }
+        rows.push(row)
+        marks.push(less(table.to_u32(), low))
+    }
+    while owners.len() == 0 || owners.len() % 4 != 0 { owners.push(nobody) }
+    add_words(mut words, [0u32; 16])
+    for m in marks { add_words(mut words, [0u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, MANY, m, 0, 0]) }
+    b.stand(mut lot, words)
+    lot.quarter(spots)
+    lot.buf = rhi.buffer_u32(words, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+    lot.words = words
+    let number = b.sheets.len().to_u32()
+    for l in list { b.lots[l.to_u64()].sheet = number }
+    b.sheets.push(Sheet { lot, owners: rhi.buffer_u32(owners, rhi.BUF_STORAGE), rows, members: list.to_vec() })
+    b.list_loose()
+    b.bind_sheet(number.to_u64())
+    b.shut_rows(number.to_u64())
+}
+@cold fn Batch.shut_rows(mut b: Batch, s: u64) {
+    for r in 0..b.sheets[s].rows.len() { if b.sheets[s].rows[r].upright {
+        for i in 0..b.sheets[s].rows[r].singles.len() { b.sheets[s].rows[r].singles[i].shut = b.parts[b.sheets[s].rows[r].singles[i].part.to_u64()].shut }
+        part_ways(mut b.sheets[s].rows[r].singles)
+    } }
+}
+/// Closed things without their far sides need a call apart from open ones. A few closed ones between two that are open are not worth it, and go along with those.
+fn part_ways(mut all: Vec<Single>) {
+    let from: u64 = 0
+    while from < all.len() {
+        let to = from
+        while to < all.len() && all[to].shut == all[from].shut { to += 1 }
+        if all[from].shut && to - from < all.len() && all[to - 1].to - all[from].from < DRAW_WORTH { for i in from..to { all[i].shut = false } }
+        from = to
+    }
+}
+/// Whether all in it are smaller than this.
+fn Lot.chunks_hold(l: Lot, wide: f32) -> bool { l.chunks.all({ c => c.radius < wide }) }
+@overflow(wrap) fn less(a: u32, b: u32) -> u32 { a - b }
+@cold fn Lot.place_of(l: Lot, i: u32) -> math.Vec3 {
+    let o = i.to_u64() * 16
+    math.Vec3.new(std.f32.from_bits(l.words[o + 3]), std.f32.from_bits(l.words[o + 7]), std.f32.from_bits(l.words[o + 11]))
+}
+@cold fn add_words(mut to: Vec<u32>, row: [u32]) { for x in row { to.push(x) } }
+/// Gives a thing of a lot its place in the sheet that is being made.
+@cold fn Batch.seat(mut b: Batch, mut words: Vec<u32>, mut spots: Vec<Ball>, who: (u32, u32, u32)) {
+    let l = who.1.to_u64()
+    let o = who.2.to_u64() * 16
+    let q = b.parts[who.0.to_u64()]
+    if b.lots[l].bare { b.lots[l].seats[who.2.to_u64()] = spots.len().to_u32() } else { b.lots[l].seats.push(spots.len().to_u32()) }
+    add_words(mut words, b.lots[l].words[o..o + 16])
+    let ball = Shape { home: true, local: math.Mat4.IDENTITY, material: 0, centre: q.centre, radius: q.radius }.ball(words, words.len() - 16)
+    spots.push(Ball { at: ball.at, radius: ball.radius.abs() })
+}
+@cold fn Batch.bind_sheet(mut b: Batch, s: u64) needs { rhi.Host } {
+    b.sheets[s].lot.unbind()
+    let group = b.bound(b.sheets[s].lot.buf, b.sheets[s].owners)
+    b.sheets[s].lot.group = group
+    // Those without a list of their own borrow it.
+    for l in b.sheets[s].members.clone() { if b.lots[l.to_u64()].sheet == s.to_u32() && b.lots[l.to_u64()].bare {
+        b.lots[l.to_u64()].group = group
+        b.lots[l.to_u64()].lent = true
+    } }
+}
+/// A list of its own for a lot that had none: it is drawn by itself from now on.
+@cold fn Batch.own_list(mut b: Batch, l: u64) needs { rhi.Host } {
+    if !b.lots[l].live || !b.lots[l].bare || b.lots[l].sheet != NONE { return }
+    b.lots[l].bare = false
+    b.lots[l].buf = rhi.buffer_u32(b.lots[l].words, rhi.BUF_STORAGE)
+    b.sync_lot(l)
+}
+fn Batch.waits(b: Batch, l: u32) -> bool { b.lots[l.to_u64()].live && b.lots[l.to_u64()].bare && b.lots[l.to_u64()].sheet == NONE }
+/// Sees to the single things placed since the last upload. Many go into sheets at once, as many sheets as they need; a few get lists of their own, and are gathered when
+/// they rest, like all others.
+@cold fn Batch.settle_fresh(mut b: Batch) needs { rhi.Host } {
+    let fresh = std.mem.take(mut b.fresh)
+    // A handle that was freed and used again in between is here twice.
+    fresh.sort()
+    let n: u64 = 0
+    for l in fresh { if b.waits(l) && b.fits_sheet(b.lots[l.to_u64()]) { n += 1 } }
+    if n < SHEET_AT_ONCE || b.traced {
+        for l in fresh { b.own_list(l.to_u64()) }
+        return
+    }
+    let (list, size): (Vec<u32>, u64) = ([], 0)
+    for i in 0..fresh.len() {
+        let l = fresh[i]
+        if !b.waits(l) || (i > 0 && fresh[i - 1] == l) { continue }
+        if !b.fits_sheet(b.lots[l.to_u64()]) {
+            b.own_list(l.to_u64())
+            continue
+        }
+        let more = b.lots[l.to_u64()].words.len() / 16
+        if size + more > SHEET_MOST {
+            b.sheet_or_own(list)
+            list.clear()
+            size = 0
+        }
+        size += more
+        list.push(l)
+    }
+    b.sheet_or_own(list)
+}
+/// One thing alone is no sheet.
+@cold fn Batch.sheet_or_own(mut b: Batch, list: [u32]) needs { rhi.Host } { if list.len() >= 2 { b.make_sheet(list) } else { for l in list { b.own_list(l.to_u64()) } } }
+/// Takes the things of a lot out of its sheet. Until the sheet is made anew they are there without a size.
+/// A lot that stays after this and has no list of its own needs one: `own_list`.
+@cold fn Batch.unsheet(mut b: Batch, l: u64) needs { rhi.Host } {
+    let s = b.lots[l].sheet.to_u64()
+    if s == NONE.to_u64() { return }
+    let none: Vec<u32> = Vec.filled(16, 0u32)
+    for i in b.lots[l].seats { rhi.write_u32(b.sheets[s].lot.buf, i.to_u64() * 64, none) }
+    b.lots[l].seats = []
+    b.lots[l].sheet = NONE
+    if b.lots[l].lent { b.lots[l].unbind() }
+    b.sheets[s].gone += 1
+    b.untidy = true
+    if b.sheets[s].gone * 2 > b.sheets[s].members.len() { b.dissolve(s) } else if !b.lots[l].listed {
+        b.lots[l].listed = true
+        b.loose.push(l.to_u32())
+    }
+}
+/// Undoes a sheet. Its things are drawn by themselves until they are gathered again.
+@cold fn Batch.dissolve(mut b: Batch, s: u64) needs { rhi.Host } {
+    let bare = [l for l in b.sheets[s].members if b.lots[l.to_u64()].sheet == s.to_u32() && b.lots[l.to_u64()].bare]
+    b.undo_sheet(s)
+    for l in bare { b.own_list(l.to_u64()) }
+}
+/// The same for a sheet whose things go into another at once: those without lists of their own need none.
+@cold fn Batch.undo_sheet(mut b: Batch, s: u64) needs { rhi.Host } {
+    for l in 1..b.lots.len() { if b.lots[l].sheet == s.to_u32() {
+        b.lots[l].sheet = NONE
+        b.lots[l].seats = []
+        if b.lots[l].lent { b.lots[l].unbind() }
+    } }
+    b.sheets[s].free()
+    // The last one takes its number.
+    let last = b.sheets.len() - 1
+    if s < last {
+        b.sheets.swap(s, last)
+        for l in b.sheets[s].members.clone() { if b.lots[l.to_u64()].sheet == last.to_u32() { b.lots[l.to_u64()].sheet = s.to_u32() } }
+    }
+    let _ = b.sheets.try_remove(last)
+    b.untidy = true
+    b.list_loose()
+}
+@cold fn Sheet.free(s: Sheet) needs { rhi.Host } {
+    for g in [s.lot.group, s.lot.roll] { if g.id != 0 { rhi.destroy_group(g) } }
+    rhi.destroy_buffer(s.lot.buf)
+    rhi.destroy_buffer(s.owners)
+}
+/// Undoes the sheets that show a part whose mesh is about to change.
+@cold fn Batch.unsheet_part(mut b: Batch, part: u32) needs { rhi.Host } {
+    let s = b.sheets.len()
+    while s > 0 {
+        s -= 1
+        if b.sheets[s].lot.runs.any({ r => r.part == part }) || b.sheets[s].rows.any({ r => r.singles.any({ x => x.part == part }) }) { b.dissolve(s) }
+    }
+}
+/// Draws the things of a sheet that share calls, as far as a view sees them.
+fn Batch.record_row(b: Batch, mut c: rhi.Cmd, mut pen: Pen, l: u64, row: Row, look: u32, pipe: u64, view: Option<View>) {
+    let part = b.parts[row.part.to_u64()]
+    if !b.wanted(part, look, pipe, view) { return }
+    let (plain, shut) = (b.pipe_for(part, pipe), b.shut_pipe(part))
+    let with = plain
+    let shy = b.shy && pipe != 2 && pipe != 3
+    let (from, to): (u32, u32) = (0, 0)
+    for k in 0..row.chunks.len() {
+        let whole = row.chunks[k]
+        let held = if view is .Some(v) { if v.sees(whole.at, whole.radius) { v.holds(whole.at, whole.radius) } else { Held.Out } } else { Held.Whole }
+        if held is .Out && !shy { continue }
+        let ones = row.singles[k * CHUNK..std.num.min((k + 1) * CHUNK, row.singles.len())]
+        let away = pipe == 0 && !row.front && row.upright && if view is .Some(v) { v.outside([whole]) || ones.all({ x => !x.shut || v.outside([x.ball]) }) } else { false }
+        for one in ones {
+            let best = if away && one.shut || pipe == 0 && row.front { shut } else { plain }
+            let hidden = shy && b.parts[one.part.to_u64()].hidden
+            if !hidden && !(held is .Whole) && view is .Some(v) { if !v.sees(one.ball.at, one.ball.radius) { continue } }
+            // What is hidden must not come along.
+            if to > from && (hidden || best.id != with.id || one.from - to > DRAW_WORTH * 3) {
+                b.ink(mut c, mut pen, l, row.part, with)
+                c.draw_indexed(to - from, 1, from, 0, row.mark)
+                to = from
+            }
+            if hidden { continue }
+            with = best
+            if to == from { from = one.from }
+            to = one.to
+        }
+    }
+    if to > from {
+        b.ink(mut c, mut pen, l, row.part, with)
+        c.draw_indexed(to - from, 1, from, 0, row.mark)
+    }
+}
+fn in_a_row(shut: [bool], corners: u32) -> Vec<Single> {
+    [Single { part: 0, from: i.to_u32() * corners, to: (i.to_u32() + 1) * corners, ball: Ball { at: math.Vec3.ZERO, radius: 1.0 }, shut: shut[i] } for i in 0..shut.len()]
+}
+test "one open thing keeps the far sides of itself, and not of all beside it" {
+    let big = in_a_row([true, true, false, true, false], DRAW_WORTH)
+    part_ways(mut big)
+    assert [x.shut for x in big] == [true, true, false, true, false]
+    // Two of them are worth a call, one alone is not.
+    let small = in_a_row([true, true, false, true, false], DRAW_WORTH / 2)
+    part_ways(mut small)
+    assert [x.shut for x in small] == [true, true, false, false, false]
+    // Where all are closed nothing is parted, however small they are.
+    let all = in_a_row([true, true], 3)
+    part_ways(mut all)
+    assert [x.shut for x in all] == [true, true]
+}
+/// How many things placed by hand share their calls with others so far.
+pub fn Batch.gathered(b: Batch) -> u64 {
+    let n: u64 = 0
+    for l in b.lots { if l.live && l.sheet != NONE { n += l.seats.len() } }
+    n
+}
+/// How many placed lots have a list of their own on the card. A single thing that came among hundreds has none: its sheet has it.
+pub fn Batch.own_lists(b: Batch) -> u64 {
+    let n: u64 = 0
+    for l in 1..b.lots.len() { if b.lots[l].live && !b.lots[l].bare { n += 1 } }
+    n
+}

@@ -1,0 +1,61 @@
+namespace scene_view
+
+/// `export OUT light?`: the whole scene as one .glb for other programs, read back from its bytes before it counts.
+fn export(args: [str]) -> u8 needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let g = open_scene(true)
+    g.level.whole = true
+    // Extra passes find the side files of models and alternate paths.
+    for _ in 0..16u32 { if g.level.follow(mut g.k) { break } }
+    if !g.level.ready {
+        app.log("error: the scene or one of its includes could not be loaded")
+        return 1
+    }
+    let h = g.level.hand_over(g.k.env)
+    if !h.problem.is_empty() {
+        app.log("error: ${h.problem}")
+        return 1
+    }
+    let light = args.len() > 1 && args[1] == "light"
+    let bytes = h.stage.write(light) catch { e => {
+        app.log("error: cannot be written: ${e.message}")
+        return 1
+    } }
+    let found = gltf.report(gltf.check(bytes, []))
+    if !found.is_empty() { app.log(found) }
+    let r = gltf.read_any("level.glb", bytes, gltf.Options {}) catch { e => {
+        app.log("error: cannot be read again: ${e.message}")
+        return 1
+    } }
+    let why = changed(h.stage, r)
+    let shown: u64 = 0
+    for q in gltf.baked(r.model) { shown += q.triangle_count() }
+    app.log("${h.things} entities, ${r.model.nodes.len()} nodes, ${r.model.meshes.len()} meshes, ${r.model.materials.len()} materials, ${r.model.textures.len()} textures, ${r.lights.len()} lights, $shown triangles as they stand, ${bytes.len() / 1024} KB; ${if why.is_empty() { "reads back the same" } else { "error: CHANGED on the way: $why" }}")
+    app.log("same places as in the scene file: metres, Y up, a figure looks along -Z")
+    if !h.left.is_empty() { app.log("left out: ${std.text.join(h.left, ", ")}") }
+    if !why.is_empty() || plat.Plat.file_write("build/level.glb", bytes) != 0 { return 1 }
+    0
+}
+/// The first thing that differs between a stage and what its file gave back, or "".
+fn changed(s: gltf.Stage, r: gltf.Import) -> str {
+    if r.model.materials.len() != s.model.materials.len() || r.model.textures.len() != s.model.textures.len() || r.lights.len() != s.lights.len() { return "the number of materials, textures or lights" }
+    let (a, b) = (gltf.baked(s.model), gltf.baked(r.model))
+    if a.len() != b.len() { return "the number of parts" }
+    let names: Map<str, i64> = Map.new()
+    for n in s.model.nodes { names.insert(n.name.clone(), (names.get_cloned(n.name) ?? 0) + 1) }
+    for n in r.model.nodes { names.insert(n.name.clone(), (names.get_cloned(n.name) ?? 0) - 1) }
+    let lost = ""
+    names.for_each { name, n => if n != 0 && lost.is_empty() { lost = name.clone() } }
+    if !lost.is_empty() { return "node $lost" }
+    let (p, q) = (middle(a), middle(b))
+    if p.distance(q) > 0.001 * (1.0 + p.length()) { return "where the parts stand" }
+    ""
+}
+/// The mean of where the parts are.
+fn middle(parts: [geo.Mesh]) -> math.Vec3 {
+    let (s, n) = (math.Vec3.ZERO, 0.0f32)
+    for g in parts {
+        s = s.add(g.bounds().center())
+        n += 1.0
+    }
+    s.scale(1.0 / n.max(1.0))
+}

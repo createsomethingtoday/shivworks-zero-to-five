@@ -1,0 +1,111 @@
+namespace model
+
+const STOOL: str = """
+param h=0.45
+seat: cylinder 0.18 0.04 at=(0,h,0) mat=oak
+ring i 3 r=0.12
+  leg: cylinder 0.016 from=(0,0,0) to=(0,h-0.01,0) mat=oak
+lamp: ball 0.05 at=(0,h+0.06,0) mat=glow
+"""
+/// The broken promises of a recipe, and how many hold.
+fn judged(text: str) -> (Vec<Finding>, u64) needs { std.tasks.Tasks } {
+    let (_, r) = found_in(text)
+    ([f.clone() for f in r.faults if f.text.starts_with("broken promise")], r.kept)
+}
+/// What the report says of one promise about the stool; "" when it holds.
+fn of_stool(line: str) -> str needs { std.tasks.Tasks } {
+    let (f, kept) = judged("${STOOL.trim()}\n$line")
+    assert f.len() + kept == 1
+    if f.is_empty() { "" } else { f[0].text.replace("broken promise, line 6, `$line`: ", "") }
+}
+test "a promise that holds is counted, and a broken one says what is, what was wanted, by how much and in which line" {
+    provide { std.tasks.PoolTasks } {
+        for good in ["must seat.top < 0.5", "must 0.42 < seat.top <= h+0.02", "must seat.top == h+0.02", "must seat.top=0.47", "must model.height > 0.5 model.triangles < 5000", "must gap(lamp,seat) <= 0", "must gap(lamp,leg) > 0.02", "must leg on ground", "must leg on seat", "must lamp on seat", "must model.parts == 5", "must model.materials == 2", "must leg.height == leg.length", "must seat.top-seat.bottom == seat.height", "must abs(seat.left) == seat.right", "must model.width != model.height"] {
+            let t = of_stool(good)
+            if !t.is_empty() { dbg((good.clone(), t.clone())) }
+            assert t.is_empty()
+        }
+        for (bad, says) in [
+            ("must 0.5 < seat.top < 0.6", "seat.top is 0.47 m, wanted more than 0.5 m, so it is 0.03 m too little"),
+            ("must seat.top == h", "seat.top is 0.47 m, wanted h = 0.45 m, so it is 0.02 m too much"),
+            ("must model.parts == 4", "model.parts is 5, wanted 4, so it is 1 too much"),
+            ("must seat.width/seat.height < 5", "seat.width/seat.height is 9, wanted less than 5, so it is 4 too much"),
+            ("must gap(lamp,seat) > 0.01", "gap(lamp,seat) is -0.01 m, wanted more than 0.01 m, so it is 0.02 m too little"),
+            ("must lamp on ground", "`lamp` (line 5) ends 0.46 m above the ground"),
+            ("must lamp on leg", "`lamp` (line 5) is 0.077 m away from `leg` (line 4)"),
+            ("must sea.top < 1", "cannot be judged: there is no part `sea`; did you mean `seat`?"),
+            ("must seat.tops < 1", "cannot be judged: `seat.tops` is no measure; did you mean `top`?"),
+            ("must seat < 1", "cannot be judged: `seat` alone is no number; write what to measure, such as seat.height or seat.top"),
+            ("must open clear", "cannot be judged: there is no clip `open`; a line such as `anim open PART rx=90` makes one"),
+        ] {
+            let t = of_stool(bad)
+            if t != says { dbg((bad.clone(), t.clone())) }
+            assert t == says
+        }
+        assert of_stool("must seat.top").starts_with("cannot be judged: `seat.top` is nothing that can be true or false; write `must seat.top < 0.5`")
+    }
+}
+test "a name means every copy, and inside a loop or a shape of the recipe's own that of this round" {
+    provide { std.tasks.PoolTasks } {
+        let row = "repeat i 3\n  leg: box (0.1,1-i*0.1,0.1) bevel=0 at=(i,0.5-i*0.05,0)\n"
+        let (all, _) = judged("${row}must leg.height > 0.85")
+        assert all.len() == 1 && all[0].places == ["leg_2: leg.height is 0.8 m, wanted more than 0.85 m, so it is 0.05 m too little"]
+        assert judged("$row  must leg.height == 1-i*0.1").1 == 1
+        // One finding for all rounds, led by the worst.
+        let (two, _) = judged("$row  must leg.height == 1")
+        assert two.len() == 1 && two[0].places.len() == 2 && two[0].text.contains("0.2 m too little; and 1 more like it")
+        // The same names in two copies of a shape, each with sizes of its own; and a loop inside a loop.
+        let own = "shape post h=1\n  foot: box (0.3,0.1,0.3) at=(0,0.05,0)\n  pole: box (0.1,h,0.1) at=(0,h/2,0)\n  must pole.height == h\n  must foot on ground\na: post h=1\nb: post h=2 at=(2,0,0)\n"
+        assert judged(own).1 == 2
+        assert judged("${own}must b.pole.height == 2 a.pole.height == 1 a.height == 1").1 == 3
+        let deep = "repeat i 2\n  repeat j 2\n    peg: box (0.1,0.1+i*0.1,0.1) bevel=0 at=(i,0.05+i*0.05,j)\n  must peg.height == 0.1+i*0.1"
+        assert judged(deep).1 == 1
+        // A group is what its own lines made: what stands on it later is not part of it.
+        let desk = "group desk\n  plate: box (1,0.1,1) at=(0,0.75,0)\n  leg: box (0.1,0.7,0.1) at=(0,0.35,0)\nlamp: box (0.1,0.4,0.1) on=plate.top\nmust desk.top == 0.8\nmust lamp on desk"
+        assert judged(desk).1 == 2
+    }
+}
+test "with `in CLIP` a promise holds at every moment, and `clear` finds what the check lets pass" {
+    provide { std.tasks.PoolTasks } {
+        let box = "box: box (1,0.5,0.6) bevel=0 at=(0,0.25,0)\ngroup lid at=(0,0.5,0.3)\n  top: box (1,0.05,0.6) bevel=0 at=(0,0.025,-0.3)\nanim open lid rx=90 time=1\n"
+        assert judged("${box}must open clear\nmust model.height < 1.2 in open\nmust gap(top,box) >= -0.01 in open").1 == 3
+        let (low, _) = judged("${box}must model.height < 0.8 in open")
+        if low.len() == 1 { dbg(low[0].text.clone()) }
+        assert low.len() == 1 && low[0].text.contains("model.height is 1.1") && low[0].text.contains(" s of `open`")
+        let (deep, _) = judged("${box}wall: box (1,0.5,0.1) bevel=0 at=(0,0.75,0.385)\nmust gap(top,wall) >= 0 in open\nmust open clear")
+        assert deep.len() == 2 && deep[0].text.contains("gap(top,wall) is -0.0") && deep[1].text.contains("clip `open` does not run clear: `top` (line 3) goes ")
+    }
+}
+/// A model without its promises, as text: every number that a game would draw.
+fn told_all(k: Kit) -> str needs { std.tasks.Tasks } {
+    let m = k.finish(Bake { ao_rays: 4, texture: 0 })
+    std.text.join(["${g.name} ${g.pos} ${g.nrm} ${g.uv} ${g.color} ${g.idx}" for g in m.meshes], "\n")
+}
+test "a model with promises is the same to the bit as without, also when these are wrong" {
+    provide { std.tasks.PoolTasks } {
+        let text = "param n=3\nstyle seed=5\nrepeat i n\n  a: box rand(0.2,0.4) at=(i,rand(0,1),0) tint=rand(0.8,1.1)\nstack s\n  b: box 0.3\n  c: rock 0.2\nblob d mat=skin\n  x: ball 0.3\n  y: ball 0.2 at=(0.2,0.2,0)\nanim go a ry=90"
+        let more = "param n=3\nmust rand(1,2) < 9\nstyle seed=5\nrepeat i n\n  must rand(1,2) < a.width\n  a: box rand(0.2,0.4) at=(i,rand(0,1),0) tint=rand(0.8,1.1)\n  must a.top == rand()\nstack s\n  b: box 0.3\n  must nobody.top < 3\n  c: rock 0.2\nblob d mat=skin\n  x: ball 0.3\n  must s.width = 3/0\n  y: ball 0.2 at=(0.2,0.2,0)\nanim go a ry=90\nmust go clear\nmust sing(4) in never"
+        let (one, other) = (build_text(text, "") ?? Kit {}, build_text(more, "") ?? Kit {})
+        assert one.parts.len() > 5 && one.same_shapes(other) && told_all(one) == told_all(other)
+        assert other.promises.len() == 11 && report(other).faults.len() > 4
+        // Step by step as in a running game, too.
+        let m = Making.of(more, "", [], Bake { ao_rays: 0, texture: 0 })
+        let w = Weaves {}
+        while (m.step(mut w) catch { Bad { .. } => Ready.Whole }) != .Whole {}
+        assert m.parts().same_shapes(one)
+    }
+}
+test "promises are printed and read again, go with a file that others use, and a part may still be called must" {
+    provide { std.tasks.PoolTasks } {
+        let text = "a: box 1 at=(0,0.5,0)\nmust 0.4<a.top<1.2\nmust a on ground\nmust gap(a,b)>0.1 in open\n"
+        assert (parse_recipe(text) catch { Bad { .. } => Recipe {} }).print() == text
+        let k = build_files("a.txt", [File.of("a.txt", "use foot\nf: foot h=2\nmust f.height == 2"), File.of("foot.txt", "param h=1\nleg: box (0.1,h,0.1) at=(0,h/2,0)\nmust leg.height == h\nmust leg.width > h")], "") catch { Bad { text: t } => {
+            dbg(t)
+            Kit {}
+        } }
+        let r = report(k)
+        assert r.kept == 2 && r.faults.len() == 1 && r.faults[0].text.starts_with("broken promise, foot.txt line 4, `must leg.width > h`: leg.width is 0.1 m, wanted more than h = 2 m")
+        let (m, _) = found_in("body: box 1\nmust on body.top: box 0.2\nmust.x: box 1".split("\nmust.x")[0])
+        assert m.parts.len() == 2 && m.parts[1].name == "must" && (build_text("must: box 1", "") ?? Kit {}).parts.len() == 1
+    }
+}

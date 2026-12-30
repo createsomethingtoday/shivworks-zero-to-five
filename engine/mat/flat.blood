@@ -1,0 +1,90 @@
+namespace mat
+
+// Screen effects over pictures without a 3D frame, such as those of `sprite.Painter`, and effects for pixel art.
+
+/// Stands in for `gfx.PRELUDE` where there is no frame: the size of the picture and the time, and nothing else.
+const FLAT: str = """
+struct BonesFlat { screen: vec4f, eye: vec4f };
+@group(0) @binding(0) var<uniform> bones: BonesFlat;
+"""
+/// Instead of depth: everything is as far as the sky.
+const FLAT_DEPTH: str = """
+fn depth_at(uv: vec2f) -> f32 { return 10000.0; }
+fn world_at(uv: vec2f) -> vec3f { return vec3f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0); }
+fn normal_at(uv: vec2f) -> vec3f { return vec3f(0.0, 0.0, 1.0); }
+"""
+/// What a chain without a frame has of its own.
+struct Flat { layout: rhi.Layout, buf: rhi.Buffer, group: rhi.Group }
+
+/// A chain over a picture that no `gfx.Frame` made: 2D games, menus, films. The effects are the same as with `Screen.new`; those that ask for depth find none.
+///
+/// ```
+/// let tube = mat.Screen.flat()
+/// let _ = tube.add("glass tube", mat.effect_source("glass tube"))
+/// …
+/// tube.upload_flat(k.app.w, k.app.h, t, g.batch.view.points())     // before recording
+/// g.paint.draw(mut g.batch, sky, mut cmd)
+/// tube.apply_flat(mut cmd)
+/// g.k.show_flat(mut cmd)                                           // the interface stays sharp above it
+/// ```
+pub fn Screen.flat() -> Screen needs { rhi.Host } {
+    let own = rhi.layout([rhi.Slot.uniform(0, rhi.FRAGMENT)])
+    let buf = rhi.buffer(32, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST)
+    let s = Screen.on(own)
+    s.flat = .Some(Flat { layout: own, buf, group: rhi.group(own, [rhi.Bind.buffer(0, buf)]) })
+    s
+}
+/// Before recording, for a chain made by `flat`: the size of the picture, the seconds, and how the points of the art lie on the screen: their size and where the first one begins,
+/// as `sprite.View.points` says; [1, 0, 0] for a picture without points. Effects with the params `point` and `first` follow it.
+pub fn Screen.upload_flat(mut s: Screen, w: u32, h: u32, time: f32, points: [f32; 3]) needs { rhi.Host } {
+    let .Some(f) = s.flat else { return }
+    for e in mut s.effects { for n in 0..e.shader.checked.params.len() {
+        let p = e.shader.checked.params[n].clone()
+        let k: u64 = if p.name == "point" { 0 } else if p.name == "first" { 1 } else { continue }
+        for i in 0..k + 1 { if e.user[p.at + i] != points[k + i] {
+            e.user[p.at + i] = points[k + i]
+            e.dirty = true
+        } }
+    } }
+    s.send(w, h)
+    if w > 0 && h > 0 { rhi.write_f32(f.buf, 0, [w.to_f32(), h.to_f32(), 1.0 / w.to_f32(), 1.0 / h.to_f32(), 0.0, 0.0, 0.0, time]) }
+}
+/// After the picture was drawn, before the interface.
+pub fn Screen.apply_flat(s: Screen, mut c: rhi.Cmd) { if s.flat is .Some(f) { s.draw_over(mut c, f.group, 0) } }
+/// The program of an effect without a frame. The author's lines keep their numbers.
+fn Checked.wrap_flat(c: Checked) -> Wrapped {
+    let lib: str = ""
+    for l in SCREEN_LIB.lines() { if !l.contains("bones_scene_depth") && !l.starts_with("fn normal_at") { lib.push("$l\n") } }
+    let head = "$FLAT$NOISE$lib$FLAT_DEPTH\n"
+    Wrapped { first: head.lines().len(), text: "${head}${c.code}${SCREEN_ENTRY.replace("MAT_INIT", setters(c.params, "", "mat_e"))}" }
+}
+
+/// An effect that leaves only these colours in the picture, 64 at most: each pixel takes the one that looks most like it. Its params: `mix_`, how far neighbours in the
+/// palette are mixed in a pattern of the size of a point (0 not at all, 0.5 as games of the time did), `point` and `first`, how the points of the art lie on the screen.
+///
+/// `let _ = screen.add("four tones", mat.palette_effect([0x14261e, 0x3c6446, 0x86ab5a, 0xd9e8a2]))`
+pub fn palette_effect(colors: [u32]) -> str {
+    let n = std.num.min(colors.len(), 64)
+    let list = std.text.join(["vec3f(${part(c >> 16)}, ${part(c >> 8)}, ${part(c)})" for c in colors[0..n]], ", ")
+    """
+param mix_: f32 = 0.0; // @range 0 1 how far two colours are mixed in a pattern
+param point: f32 = 1.0; // @range 1 64 pixels of the screen for a point of the art
+param first: vec2f = vec2f(0.0); // @range -64 64 where the first point begins
+fn effect(in: ScreenIn) -> vec3f {
+  var tones = array<vec3f, $n>($list);
+  let k = floor((in.pixel - first) / point); let q = vec2u(k + 64.0) % 4u; let i = q.x ^ q.y; let m = ((i & 1u) << 3u) | ((q.y & 1u) << 2u) | (i & 2u) | ((q.y & 2u) >> 1u);
+  let c = scene((first + (k + 0.5) * point) / in.size) + ((f32(m) + 0.5) / 16.0 - 0.5) * mix_ * 0.5; var best = 1e9; var out = c;
+  for (var j = 0; j < $n; j++) { let d = c - tones[j]; let l = dot(d, vec3f(0.30, 0.59, 0.11)); let e = l * l * 1.5 + dot(d * d, vec3f(0.30, 0.59, 0.41)) * 0.5; if (e < best) { best = e; out = tones[j]; } }
+  return out;
+}
+"""
+}
+/// A byte of a colour as WGSL reads it, exact enough that it comes out as the same byte.
+fn part(v: u32) -> str {
+    let n = ((v & 255) * 100000 + 127) / 255
+    let t = "${n % 100000}"
+    let out = "${n / 100000}."
+    for _ in t.len()..5 { out.push("0") }
+    out.push(t)
+    out
+}

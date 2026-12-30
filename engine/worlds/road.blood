@@ -1,0 +1,378 @@
+/// Roads on a chart: the cheapest way over the land, evened out so that it nowhere climbs more than it may, with bridges over rivers.
+namespace worlds
+
+pub struct RoadDesc {
+    pub width: f32 = 3.0
+    /// Metres up for each metre ahead that it may climb at most.
+    pub grade: f32 = 0.3
+    /// Longest bridge in metres; 0 for none.
+    pub bridge: f32 = 45.0
+    /// Metres that it may be cut into the ground or stand on a bank.
+    pub dig: f32 = 5.0
+    /// Claims that it may lead through, besides those where it begins and ends.
+    pub through: Vec<str> = []
+}
+/// A deck over a river, from bank to bank at one height.
+@derive(Copy) pub struct Bridge { pub a: math.Vec3, pub b: math.Vec3, pub width: f32 }
+/// Points about two metres apart, at the height of the road.
+pub struct Road {
+    pub name: str
+    pub width: f32
+    pub points: Vec<math.Vec3>
+    /// Which points a bridge carries.
+    pub over: Vec<bool> = []
+    pub bridges: Vec<Bridge> = []
+    /// Somebody else has already shaped the ground for it, as `town` does for its streets.
+    pub made: bool = false
+}
+pub fn Road.length(r: Road) -> f32 {
+    let sum: f32 = 0.0
+    for k in 1..r.points.len() { sum += flat(r.points[k - 1], r.points[k]) }
+    sum
+}
+/// Metres from (x, z) to its middle line, and its height there.
+pub fn Road.near(r: Road, x: f32, z: f32) -> (f32, f32) {
+    let (best, y) = (FAR, 0.0f32)
+    for k in 1..r.points.len() {
+        let (d, h, _) = beside(r.points[k - 1], r.points[k], x, z)
+        if d < best {
+            best = d
+            y = h
+        }
+    }
+    (best, y)
+}
+/// Metres from (x, z) to a piece of a line, its height there, and how far along.
+fn beside(a: math.Vec3, b: math.Vec3, x: f32, z: f32) -> (f32, f32, f32) {
+    let (dx, dz) = (b.x - a.x, b.z - a.z)
+    let t = (((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz).max(0.000001)).clamp(0.0, 1.0)
+    ((a.x + dx * t - x).hypot(a.z + dz * t - z), a.y + (b.y - a.y) * t, t)
+}
+
+/// Lays a road from a place to another, or to the nearest road that is called `to`, or to the claim of that name. The chart keeps it; `Chart.bed` then shapes the
+/// ground for it. Refused with what is in the way and what to change.
+pub fn Chart.road(mut c: Chart, name: str, from: math.Vec3, to: str, d: RoadDesc) -> Road fails { Refused } {
+    let goals: Vec<math.Vec3> = []
+    for r in c.roads { if r.name == to { for k in 0..r.points.len() { if r.over.len() == 0 || !r.over[k] { goals.push(r.points[k]) } } } }
+    if goals.len() == 0 { for k in c.claims { if k.name == to { goals.push(v3(k.x, c.h[c.at(k.x, k.z)], k.z)) } } }
+    if goals.len() == 0 { fail Refused { why: "there is neither a road nor a claim called '$to' for the road '$name' to go to" } }
+    c.lay(name, from, goals, to, d)?
+}
+/// The same to a place: a door, a beach. The road ends exactly there.
+pub fn Chart.road_to(mut c: Chart, name: str, from: math.Vec3, to: math.Vec3, d: RoadDesc) -> Road fails { Refused } { c.lay(name, from, [to], c.owner(to.x, to.z), d)? }
+
+/// Cells of the search are twice those of the chart, so that two legs of a hairpin have room beside each other.
+const COARSE: i32 = 2
+struct Net { n: i32, cell: f32, shut: Vec<bool>, goal: Vec<bool>, extra: Vec<f32> }
+fn Chart.lay(mut c: Chart, name: str, from: math.Vec3, goals: [math.Vec3], to: str, d: RoadDesc) -> Road fails { Refused } {
+    if !(d.width >= 0.5 && d.width <= 30.0 && d.grade > 0.0 && d.grade <= 2.0 && d.bridge >= 0.0 && d.dig >= 0.0) { fail Refused { why: "a road is 0.5 to 30 m wide and climbs at most 2 m for each metre; bridge and dig are not below 0" } }
+    let start = c.at(from.x, from.z)
+    let home = c.holder(start)
+    let n = (c.n + COARSE - 1) / COARSE
+    let size = (n * n).to_u64()
+    let net = Net { n, cell: c.cell * COARSE.to_f32(), shut: Vec.filled(size, false), goal: Vec.filled(size, false), extra: Vec.filled(size, 1.0f32) }
+    let open: Vec<bool> = [k.name == home || k.name == to || d.through.contains(k.name) for k in c.claims]
+    let full: Vec<u32> = Vec.filled(size, 0u32)
+    for q in 0..c.h.len() {
+        let k = ((q.to_i32() / c.n) / COARSE * n + (q.to_i32() % c.n) / COARSE).to_u64()
+        if c.shut[q] || c.who[q] > 0 && !open[c.who[q].to_u64() - 1] || c.lake[q] < 2.0 || c.sea[q] < 3.0 { full[k] += 1 }
+    }
+    for k in 0..size { if full[k] > 1 { net.shut[k] = true } }
+    for g in goals { net.goal[c.coarse(n, g)] = true }
+    let first = c.coarse(n, from)
+    net.shut[first] = false
+    let why = ""
+    // Straighter ways when hairpins would cut each other off; and what went wrong at a place makes that place dearer.
+    for dear in [70.0f32, 40.0, 40.0, 20.0, 20.0, 8.0, 8.0, 3.0] {
+        let .Some(way) = c.way(net, first, dear, d) else {
+            fail Refused { why: "no way for the road '$name' from ${spot(from.x, from.z)}${if to.is_empty() { "" } else { " to '$to'" }}: water, cliffs or other people's ground lie all round; ${if d.bridge > 0.0 { "allow a steeper `grade` or name claims in `through`" } else { "allow a `bridge`" }}" }
+        }
+        let pts: Vec<math.Vec3> = [c.place(q) for q in way]
+        pts[0] = from
+        let end = c.join(mut pts, goals, to, d)
+        let r = c.shape(name, pts, end, d)
+        let (where, what) = c.faults(r, d)
+        if what.is_empty() {
+            c.roads.push(r.clone())
+            return r
+        }
+        why = what
+        for p in where {
+            let (i, j) = c.cell_of(p.x, p.z)
+            for b in j / COARSE - 1..=j / COARSE + 1 { for a in i / COARSE - 1..=i / COARSE + 1 { if a >= 0 && b >= 0 && a < n && b < n { let k = (b * n + a).to_u64(); net.extra[k] = (net.extra[k] * 1.6).min(40.0) } } }
+        }
+    }
+    fail Refused { why: "the road '$name' from ${spot(from.x, from.z)}: $why" }
+}
+fn Chart.coarse(c: Chart, n: i32, p: math.Vec3) -> u64 {
+    let (i, j) = c.cell_of(p.x, p.z)
+    (j / COARSE * n + i / COARSE).to_u64()
+}
+/// The cells of the cheapest way to the first goal (Dijkstra over 16 directions, prices in the manner of Galin et al. 2010), as cells of the chart.
+fn Chart.way(c: Chart, net: Net, first: u64, dear: f32, d: RoadDesc) -> Option<Vec<u64>> {
+    let n = net.n
+    let size = net.shut.len()
+    let best: Vec<f32> = Vec.filled(size, 1.0e12f32)
+    let back: Vec<i32> = Vec.filled(size, -1i32)
+    best[first] = 0.0
+    let heap: Vec<(f32, u64)> = [(0.0, first)]
+    let ways = [(1i32, 0i32), (-1i32, 0i32), (0i32, 1i32), (0i32, -1i32), (1i32, 1i32), (1i32, -1i32), (-1i32, 1i32), (-1i32, -1i32), (2i32, 1i32), (2i32, -1i32), (-2i32, 1i32), (-2i32, -1i32), (1i32, 2i32), (1i32, -2i32), (-1i32, 2i32), (-1i32, -2i32)]
+    while heap.len() > 0 {
+        let (f, q) = take(mut heap)
+        if f > best[q] { continue }
+        let (i, j) = (q.to_i32() % n, q.to_i32() / n)
+        if net.goal[q] {
+            let out: Vec<u64> = []
+            let k = q.to_i32()
+            while k >= 0 {
+                out.push((k / n * COARSE * c.n + k % n * COARSE).to_u64())
+                k = back[k.to_u64()]
+            }
+            out.reverse()
+            return .Some(out)
+        }
+        let here = c.h[(j * COARSE * c.n + i * COARSE).to_u64()]
+        let came = back[q]
+        let (cx, cz) = if came < 0 { (0i32, 0i32) } else { (i - came % n, j - came / n) }
+        for w in ways {
+            // A bend turns by a right angle at most and the next one a step later, so that the legs of a hairpin lie side by side and not in a wedge.
+            let ahead = cx * w.0 + cz * w.1
+            if ahead < 0 { continue }
+            let (a, b) = (i + w.0, j + w.1)
+            if a < 0 || b < 0 || a >= n || b >= n { continue }
+            let r = (b * n + a).to_u64()
+            if net.shut[r] && !net.goal[r] { continue }
+            let long = net.cell * (w.0 * w.0 + w.1 * w.1).to_f32().sqrt()
+            let o = (b * COARSE * c.n + a * COARSE).to_u64()
+            let slope = (c.h[o] - here).abs() / long
+            // No cut and no bank helps here.
+            if slope > d.grade + 2.0 * d.dig / long { continue }
+            // A long step must not hop over a brook unseen.
+            let wade = c.river[o] < 1.0
+            if !wade && c.river[o] < long { for k in 1..4i32 { if c.river[((j * COARSE + w.1 * k * COARSE / 4) * c.n + i * COARSE + w.0 * k * COARSE / 4).to_u64()] < c.cell * 0.5 { wade = true } } }
+            let wet: f32 = if wade { 9.0 } else if c.river[o] < 8.0 { 2.5 } else { 1.0 }
+            if wet > 8.0 && d.bridge <= 0.0 { continue }
+            let bend: f32 = if came < 0 || ahead * ahead * 2 >= (cx * cx + cz * cz) * (w.0 * w.0 + w.1 * w.1) { 0.0 } else { 5.0 }
+            let cost = f + bend + long * (1.0 + dear * slope * slope + 3.0 * slope + 30.0 * (slope - d.grade).max(0.0)) * wet * net.extra[r]
+            if cost < best[r] - 0.0001 {
+                best[r] = cost
+                back[r] = q.to_i32()
+                put(mut heap, (cost, r))
+            }
+        }
+    }
+    .None
+}
+fn before(a: (f32, u64), b: (f32, u64)) -> bool { a.0 < b.0 || a.0 == b.0 && a.1 < b.1 }
+fn put(mut h: Vec<(f32, u64)>, x: (f32, u64)) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 && before(h[i], h[(i - 1) / 2]) {
+        h.swap(i, (i - 1) / 2)
+        i = (i - 1) / 2
+    }
+}
+/// The least of a heap that is not empty.
+fn take(mut h: Vec<(f32, u64)>) -> (f32, u64) {
+    let top = h[0]
+    let last = h.len() - 1
+    h[0] = h[last]
+    h.truncate(last)
+    let i: u64 = 0
+    while i * 2 + 1 < h.len() {
+        let c = i * 2 + 1
+        if c + 1 < h.len() && before(h[c + 1], h[c]) { c += 1 }
+        if !before(h[c], h[i]) { break }
+        h.swap(i, c)
+        i = c
+    }
+    top
+}
+/// Moves the last point from the middle of its cell onto the road it joins, or the place it was asked for. The height there, if it is somebody's.
+fn Chart.join(c: Chart, mut pts: Vec<math.Vec3>, goals: [math.Vec3], to: str, d: RoadDesc) -> Option<f32> {
+    let end = pts[pts.len() - 1]
+    let (best, at, high): (f32, math.Vec3, Option<f32>) = (FAR, end, .None)
+    for r in c.roads { if r.name == to { for k in 1..r.points.len() {
+        let (off, y, t) = beside(r.points[k - 1], r.points[k], end.x, end.z)
+        if off < best && (r.over.len() == 0 || !r.over[k - 1] && !r.over[k]) {
+            best = off
+            at = r.points[k - 1].mix(r.points[k], t)
+            high = .Some(y)
+        }
+    } } }
+    if high is .None { for g in goals { if flat(g, end) < best {
+        best = flat(g, end)
+        at = g
+        high = .Some(g.y)
+    } } }
+    if pts.len() == 1 { pts.push(at) } else { pts[pts.len() - 1] = at }
+    high
+}
+/// Rounds a way off, gives it an even climb and lifts it over the rivers it crosses.
+fn Chart.shape(c: Chart, name: str, way: [math.Vec3], end: Option<f32>, d: RoadDesc) -> Road {
+    let p: Vec<math.Vec3> = way.to_vec()
+    // Corner cutting (Chaikin 1974).
+    for _ in 0..2u32 {
+        if p.len() < 3 { break }
+        let q: Vec<math.Vec3> = [p[0]]
+        for i in 0..p.len() - 1 {
+            if i > 0 { q.push(p[i].mix(p[i + 1], 0.25)) }
+            if i + 2 < p.len() { q.push(p[i].mix(p[i + 1], 0.75)) }
+        }
+        q.push(p[p.len() - 1])
+        p = q
+    }
+    let out: Vec<math.Vec3> = [p[0]]
+    for i in 1..p.len() {
+        let n = (flat(p[i], p[i - 1]) / 2.0).ceil().max(1.0).to_u32()
+        for k in 1..=n { out.push(p[i - 1].mix(p[i], k.to_f32() / n.to_f32())) }
+    }
+    let n = out.len()
+    let wet: Vec<bool> = [c.shore(q) < 1.0 for q in out]
+    let over: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if i > 0 { out[i].y = c.ground(out[i].x, out[i].z) }
+        // Land a step before and after the water carries the deck too.
+        if wet[i] { for k in (if i > 1 { i - 1 } else { 0 })..std.num.min(i + 2, n) { over[k] = true } }
+    }
+    if end is .Some(y) { out[n - 1].y = y }
+    let road = Road { name: name.clone(), width: d.width, points: [], over: over.clone() }
+    let held = over.clone()
+    held[0] = true
+    held[n - 1] = true
+    let i: u64 = 0
+    while i < n {
+        if !over[i] {
+            i += 1
+            continue
+        }
+        let (k, top) = (i, -1.0e9f32)
+        while true {
+            if wet[k] { top = top.max(c.level[c.at(out[k].x, out[k].z)] + 1.3) }
+            if k + 1 < n && over[k + 1] { k += 1 } else { break }
+        }
+        // Over the water by a boat's height, else as high as the banks are on average.
+        top = top.max((out[i].y + out[k].y) * 0.5)
+        let (a, b) = (v3(out[i].x, top, out[i].z), v3(out[k].x, top, out[k].z))
+        for q in i..=k { out[q] = a.mix(b, if k > i { (q - i).to_f32() / (k - i).to_f32() } else { 0.0 }) }
+        road.bridges.push(Bridge { a, b, width: d.width })
+        i = k + 1
+    }
+    // The legs of a bend that lie side by side come to one height, as in a real hairpin.
+    let bends: Vec<(u64, u64)> = []
+    for a in 0..n { for b in a + 3..std.num.min(a + 14, n) { if flat(out[a], out[b]) < d.width + 1.0 { bends.push((a, b)) } } }
+    for _ in 0..60u32 {
+        let y: Vec<f32> = [q.y for q in out]
+        for k in 1..n - 1 { if !held[k] { out[k].y = y[k] * 0.5 + (y[k - 1] + y[k + 1]) * 0.25 } }
+        for e in bends {
+            let mid = (out[e.0].y + out[e.1].y) * 0.5
+            for k in [e.0, e.1] { if !held[k] { out[k].y = out[k].y * 0.6 + mid * 0.4 } }
+        }
+    }
+    // No steeper than it may be, seen from what cannot give way.
+    let g = d.grade * 0.97
+    for _ in 0..3u32 {
+        for k in 1..n { if !held[k] { let s = flat(out[k], out[k - 1]) * g; out[k].y = out[k].y.clamp(out[k - 1].y - s, out[k - 1].y + s) } }
+        for a in 1..n { let k = n - 1 - a; if !held[k] { let s = flat(out[k], out[k + 1]) * g; out[k].y = out[k].y.clamp(out[k + 1].y - s, out[k + 1].y + s) } }
+    }
+    road.points = out
+    road
+}
+/// Height between the cells of the chart.
+pub fn Chart.ground(c: Chart, x: f32, z: f32) -> f32 {
+    let top = (c.n - 1).to_f32()
+    let (u, v) = (((x - c.origin_x) / c.cell).clamp(0.0, top), ((z - c.origin_z) / c.cell).clamp(0.0, top))
+    let (i, j) = (std.num.min(u.to_i32(), c.n - 2), std.num.min(v.to_i32(), c.n - 2))
+    let (fu, fv, q) = (u - i.to_f32(), v - j.to_f32(), (j * c.n + i).to_u64())
+    let w = c.n.to_u64()
+    (c.h[q] * (1.0 - fu) + c.h[q + 1] * fu) * (1.0 - fv) + (c.h[q + w] * (1.0 - fu) + c.h[q + w + 1] * fu) * fv
+}
+/// Metres to the bank of the nearest river, by its own line and not by cells.
+fn Chart.shore(c: Chart, p: math.Vec3) -> f32 {
+    if c.river[c.at(p.x, p.z)] > 12.0 { return FAR }
+    let best = FAR
+    for r in c.rivers { for k in 1..r.points.len() {
+        let (a, b) = (r.points[k - 1], r.points[k])
+        let (d, _, t) = beside(v3(a.x, 0.0, a.z), v3(b.x, 0.0, b.z), p.x, p.z)
+        best = best.min(d - (a.width + (b.width - a.width) * t) * 0.5)
+    } }
+    best
+}
+/// Where a road is no good, and why in words; "" when it is good.
+fn Chart.faults(c: Chart, r: Road, d: RoadDesc) -> (Vec<math.Vec3>, str) {
+    let (at, why): (Vec<math.Vec3>, str) = ([], "")
+    let n = r.points.len()
+    for b in r.bridges { if flat(b.a, b.b) > d.bridge {
+        at.push(b.a.mix(b.b, 0.5))
+        why = "a bridge at ${spot(b.a.x, b.a.z)} would be ${flat(b.a, b.b).round().to_i32()} m long, and ${d.bridge.round().to_i32()} are allowed (`bridge`)"
+    } }
+    let worst: f32 = 0.0
+    for k in 1..n {
+        let (a, b) = (r.points[k - 1], r.points[k])
+        let g = (b.y - a.y).abs() / flat(a, b).max(0.01)
+        if g > d.grade && g > worst {
+            worst = g
+            at.push(b)
+            why = "at ${spot(b.x, b.z)} it would climb ${(g * 100.0).round().to_i32()} m in 100, and ${(d.grade * 100.0).round().to_i32()} are allowed (`grade`)"
+        }
+    }
+    let deep: f32 = 0.0
+    for k in 0..n {
+        let p = r.points[k]
+        let dug = (c.ground(p.x, p.z) - p.y).abs()
+        if !r.over[k] && dug > d.dig && (k < 4 || !r.over[k - 4]) && (k + 4 >= n || !r.over[k + 4]) {
+            at.push(p)
+            if dug > deep {
+                deep = dug
+                why = "at ${spot(p.x, p.z)} the ground would have to be cut or filled by ${dug.round().to_i32()} m, and ${d.dig.round().to_i32()} are allowed (`dig`)"
+            }
+        }
+    }
+    // Two legs side by side at different heights: each needs its own width, and the grid of the land a metre to step up.
+    let room = r.width + 1.0
+    for i in 0..n {
+        let p = r.points[i]
+        for j in i + 6..n { if flat(p, r.points[j]) < room && (p.y - r.points[j].y).abs() > 1.0 {
+            at.push(p)
+            if why.is_empty() { why = "at ${spot(p.x, p.z)} two legs of a bend would cut each other off; allow a steeper `grade`" }
+        } }
+        for o in c.roads {
+            let (off, y) = o.near(p.x, p.z)
+            if off < (r.width + o.width) * 0.5 + 1.0 && (p.y - y).abs() > 1.0 {
+                at.push(p)
+                if why.is_empty() { why = "at ${spot(p.x, p.z)} it would cut off the road '${o.name}', which lies ${(p.y - y).abs().round().to_i32()} m higher or lower" }
+            }
+        }
+    }
+    (at, why)
+}
+
+/// Shapes the ground for all roads at once: cut and filled to their height, eased out over `blend` metres, with room under the bridges. Where two legs of a bend lie
+/// close, the nearer one counts. Streets of a `town` have had theirs and only keep others out. `Chart.look` afterwards.
+pub fn Chart.bed(c: Chart, mut g: geo.Heights, blend: f32) {
+    let near: Vec<(f32, f32, u32)> = Vec.filled(g.h.len(), (FAR, 0.0f32, 0u32))
+    let n = g.n.to_i32()
+    for r in c.roads {
+        let half = r.width * 0.5 + (if r.made { 0.5f32 } else { 1.3 })
+        let reach = ((half + blend) / g.cell).ceil().to_i32()
+        for i in 1..r.points.len() {
+            let (a, b) = (r.points[i - 1], r.points[i])
+            // 0: on the ground. Of a bridge 1: its ends, which the bank carries; 2: its middle.
+            let kind: u32 = if r.made { 3 } else if r.over.len() == 0 || !r.over[i - 1] || !r.over[i] { 0 } else if i > 3 && i + 2 < r.over.len() && r.over[i - 3] && r.over[i + 2] { 2 } else { 1 }
+            let (lo, hi) = (a.min(b), a.max(b))
+            let (i0, i1) = (((lo.x - g.origin_x) / g.cell).floor().to_i32() - reach, ((hi.x - g.origin_x) / g.cell).ceil().to_i32() + reach)
+            let (j0, j1) = (((lo.z - g.origin_z) / g.cell).floor().to_i32() - reach, ((hi.z - g.origin_z) / g.cell).ceil().to_i32() + reach)
+            for z in std.num.max(j0, 0)..std.num.min(j1 + 1, n) { for x in std.num.max(i0, 0)..std.num.min(i1 + 1, n) {
+                let (d, y, _) = beside(a, b, g.origin_x + x.to_f32() * g.cell, g.origin_z + z.to_f32() * g.cell)
+                let q = (z * n + x).to_u64()
+                if d - half < near[q].0 { near[q] = (d - half, y, kind) }
+            } }
+        }
+    }
+    for q in 0..g.h.len() {
+        let (d, y, kind) = near[q]
+        if d >= blend || kind == 3 { continue }
+        // Under the middle of a deck the bank gives way.
+        if kind == 2 { g.h[q] = g.h[q].min(y - 0.5 + d.max(0.0) * 1.2) } else { g.h[q] = y - (if kind == 1 { 0.06f32 } else { 0.0 }) + (g.h[q] - y) * std.f32.smoothstep(0.0, blend, d) }
+    }
+}

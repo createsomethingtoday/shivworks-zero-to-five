@@ -1,0 +1,38 @@
+namespace gputest
+
+/// A pane of 6 by 4 metres that looks along z. `odd`: with a corner of another normal that no triangle uses, so that `gfx` does not take it for a sheet and lights every pixel by itself.
+fn pane(odd: bool) -> geo.Mesh {
+    let m = geo.Mesh { pos: [-3.0, -2.0, 0.0, 3.0, -2.0, 0.0, 3.0, 2.0, 0.0, -3.0, 2.0, 0.0], nrm: [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], idx: [0, 1, 2, 0, 2, 3] }
+    if odd {
+        for x in [0.0f32, 0.0, 0.0] { m.pos.push(x) }
+        for x in [1.0f32, 0.0, 0.0] { m.nrm.push(x) }
+    }
+    m
+}
+/// Two such panes over a red ball, turned so that one shows its front and one its back.
+fn panes(mut f: gfx.Frame, odd: bool, cam: gfx.Camera, env: gfx.Environment) -> Vec<u8> needs { rhi.Host } {
+    let b = gfx.Batch.new(f)
+    b.apart = true
+    let glass = b.add_mesh(pane(odd), geo.Material { albedo: math.Vec3.new(0.5, 0.7, 0.9), rough: 0.15, alpha: .Blend, opacity: 0.4, double_sided: true, casts: false })
+    b.push(glass, math.Mat4.from_rotation_y(0.3))
+    b.push(glass, math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -1.5)).mul(math.Mat4.from_rotation_y(2.9)))
+    b.push(b.add_mesh(geo.sphere(0.7, 24), geo.Material { albedo: math.Vec3.new(0.8, 0.1, 0.1) }), math.Mat4.from_translation(math.Vec3.new(0.6, 0.5, -0.7)))
+    shoot_from(mut f, mut b, cam, env, [])
+}
+test "a sheet looks as if every pixel of it were lit by itself, from far and close and slanting, from both sides" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        // Only the light is asked about. The steps after it would make more of the last bit.
+        f.post = gfx.Post { sharpen: 0.0, fxaa: false, fine_edges: false, ..f.post }
+        // A sky that is another colour on every side, and a sun that throws the shadow of the ball on a pane.
+        let day = gfx.Environment { sun_dir: math.Vec3.new(0.3, 0.6, 0.7).normalize_or_zero(), zenith: math.Vec3.new(0.1, 0.2, 0.9), horizon: math.Vec3.new(0.7, 0.5, 0.2), ground: math.Vec3.new(0.1, 0.4, 0.05), fog_density: 0.0 }
+        let (o, up) = (math.Vec3.ZERO, math.Vec3.new(0.4, 0.3, 0.0))
+        for cam in [gfx.Camera { eye: math.Vec3.new(0.0, 0.5, 6.0), target: o }, gfx.Camera { eye: math.Vec3.new(2.0, 0.4, 0.15), target: up }, gfx.Camera { eye: math.Vec3.new(-2.4, 1.2, 1.4), target: math.Vec3.new(3.0, -0.5, -0.9) }, gfx.Camera { eye: math.Vec3.new(1.0, 0.5, -6.0), target: o }] {
+            for env in [day, gfx.Environment { fog_density: 0.05, ..day }, gfx.Environment { wetness: 0.8, ..day }] {
+                let (once, each) = (panes(mut f, false, cam, env), panes(mut f, true, cam, env))
+                assert furthest(once, each) <= 1
+            }
+        }
+    }
+}

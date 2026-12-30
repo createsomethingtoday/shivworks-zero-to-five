@@ -1,0 +1,733 @@
+namespace ui
+
+@derive(Copy, Eq) pub enum ButtonLook { Flat, Gradient, Lip, Outline }
+/// Decoration on panels.
+@derive(Copy, Eq) pub enum Ornament { None, Corners, Double, Stripe }
+/// What panels and buttons are made of. It draws their grain, frame, buttons, dividing lines and bars; `Plain` leaves that to `button` and `ornament`.
+@derive(Copy, Eq) pub enum Stuff { Plain, Paper, Wood, Enamel, Neon, Chalk, Toy, Comic, Sky, Points }
+const STUFFS: [str; 10] = ["Plain", "Paper", "Wood", "Enamel", "Neon", "Chalk", "Toy", "Comic", "Sky", "Points"]
+fn stuff_at(i: u64) -> Stuff {
+    let all: [Stuff; 10] = [.Plain, .Paper, .Wood, .Enamel, .Neon, .Chalk, .Toy, .Comic, .Sky, .Points]
+    all[i]
+}
+/// How menus come: they rise, drop and settle, pop up, slide in from the side, flicker like a tube, grow in steps, or fade in slowly.
+@derive(Copy, Eq) pub enum Motion { Rise, Drop, Pop, Slide, Flicker, Step, Drift }
+const MOTIONS: [str; 7] = ["Rise", "Drop", "Pop", "Slide", "Flicker", "Step", "Drift"]
+fn motion_at(i: u64) -> Motion {
+    let all: [Motion; 7] = [.Rise, .Drop, .Pop, .Slide, .Flicker, .Step, .Drift]
+    all[i]
+}
+/// Where the title and the closing screen stand on a wide screen, so that the scene is seen beside them: at the left, above and below its middle, or at its foot.
+@derive(Copy, Eq) pub enum Place { Left, Middle, Foot }
+
+/// Everything a theme can change, as plain data. `Theme.parse` and `Theme.text` turn it from and into text.
+pub struct Theme {
+    pub name: str = "Midnight"
+    /// Behind everything on menu screens; also the scrim over a paused game.
+    pub bg: Color = Color { r: 0.043, g: 0.055, b: 0.094, a: 1.0 }
+    pub bg2: Color = Color { r: 0.09, g: 0.12, b: 0.21, a: 1.0 }
+    /// Panels. Below 1 alpha the scene behind shows through, blurred.
+    pub surface: Color = Color { r: 0.07, g: 0.086, b: 0.14, a: 0.8 }
+    /// Buttons, cards and rows on a panel.
+    pub raised: Color = Color { r: 0.137, g: 0.165, b: 0.255, a: 1.0 }
+    /// Wells: slider tracks, text fields, empty slots.
+    pub well: Color = Color { r: 0.035, g: 0.043, b: 0.078, a: 1.0 }
+    pub border: Color = Color { r: 0.55, g: 0.66, b: 0.95, a: 0.28 }
+    pub text: Color = Color { r: 0.93, g: 0.95, b: 0.99, a: 1.0 }
+    pub dim: Color = Color { r: 0.66, g: 0.71, b: 0.82, a: 1.0 }
+    pub accent: Color = Color { r: 0.36, g: 0.78, b: 1.0, a: 1.0 }
+    pub accent2: Color = Color { r: 0.45, g: 0.52, b: 1.0, a: 1.0 }
+    /// Text on an accent-coloured button.
+    pub on_accent: Color = Color { r: 0.02, g: 0.05, b: 0.12, a: 1.0 }
+    pub good: Color = Color { r: 0.32, g: 0.86, b: 0.55, a: 1.0 }
+    pub warn: Color = Color { r: 1.0, g: 0.76, b: 0.28, a: 1.0 }
+    pub bad: Color = Color { r: 1.0, g: 0.42, b: 0.45, a: 1.0 }
+    pub shadow: Color = Color { r: 0.0, g: 0.0, b: 0.02, a: 0.5 }
+    /// How far shadows fade, and how far they drop.
+    pub shadow_blur: f32 = 28.0
+    pub shadow_drop: f32 = 10.0
+    pub radius: f32 = 14.0
+    pub border_width: f32 = 1.0
+    /// Cut corners instead of round ones.
+    pub cut: bool = false
+    pub button: ButtonLook = ButtonLook.Gradient
+    pub ornament: Ornament = Ornament.None
+    /// Faces for text, for strong text and for titles.
+    pub body: u32 = SANS
+    pub strong: u32 = BOLD
+    pub display: u32 = BOLD
+    /// Buttons and headings in capitals, and their extra letter spacing in ems.
+    pub upper: bool = false
+    pub spacing: f32 = 0.0
+    pub title_glow: f32 = 0.0
+    pub title_outline: f32 = 0.0
+    /// The shine of panels, buttons and bars, see `Paint.gloss`.
+    pub gloss: f32 = 0.0
+    /// The face of titles and counters, a name of `Canvas.face`; `KitDesc.letters` and `Ui.wear` go before it. With `labels` buttons and headings have it too.
+    pub letters: str = ""
+    pub labels: bool = false
+    pub stuff: Stuff = Stuff.Plain
+    /// How uneven edges are, as if cut or drawn by hand, in units.
+    pub rough: f32 = 0.0
+    pub motion: Motion = Motion.Rise
+    pub place: Place = Place.Left
+    /// Words straight on the picture of the game: their colour, that at the foot of a title (none while clear), and the dark that edges them and lies softly behind them.
+    pub mark: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    pub mark2: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.0 }
+    pub edge: Color = Color { r: 0.02, g: 0.027, b: 0.047, a: 1.0 }
+    /// A second rim round the letters of a title, how far their shadow drops, and how the title leans and bends, in degrees.
+    pub rim: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    pub title_rim: f32 = 0.0
+    pub title_drop: f32 = 0.0
+    pub title_turn: f32 = 0.0
+    pub title_bend: f32 = 0.0
+    /// Words for `mixer.Sfx.describe`: what a button says. Empty for silence.
+    pub sound: str = ""
+    /// Screens as Bones 0.7 drew them, see `Theme.named`.
+    pub old: bool = false
+}
+
+/// The built-in themes, in the text form of `Theme.parse`. Copy one and change it.
+pub const THEMES: str = """
+theme Midnight
+title_glow 0.7
+surface #0d1330f2
+raised #1c2550
+well #070a1c
+border #e8cf8a90
+dim #b3bcdc
+accent #f0d488
+accent2 #d9b45e
+on_accent #161022
+stuff Sky
+letters starry
+labels true
+radius 10
+border_width 1.2
+motion Drift
+place Middle
+mark #fff6da
+mark2 #e9c877
+edge #070a1e
+sound soft glass chime
+
+theme Parchment
+bg #1f140c
+bg2 #4a3019
+surface #efe1c2f7
+raised #e2cc9e
+well #cdb383
+border #7a5230
+text #2e1c0e
+dim #5d432a
+accent #8c2f1b
+accent2 #a8472a
+on_accent #fff3dc
+good #2d6632
+warn #7a4b00
+bad #a01f1f
+shadow #1a0d0499
+shadow_blur 22
+shadow_drop 8
+radius 5
+border_width 2
+button Flat
+ornament Double
+body 0
+strong 3
+display 3
+spacing 0.01
+stuff Paper
+rough 2.4
+letters carved
+labels true
+place Middle
+mark #fff1d2
+mark2 #e8c88c
+edge #22130a
+title_outline 3
+sound soft short paper rustle
+
+theme Redline
+bg #0c0c10
+bg2 #2a0d12
+surface #15151bee
+raised #26262f
+well #08080b
+border #ffffff26
+text #ffffff
+dim #b4b4c0
+accent #ffd60a
+accent2 #ff9f0a
+on_accent #141414
+good #3ddc84
+warn #ff9f0a
+bad #ff5a52
+shadow #000000a0
+shadow_blur 14
+shadow_drop 6
+radius 12
+border_width 0
+cut true
+button Gradient
+ornament Stripe
+strong 2
+display 2
+upper true
+spacing 0.05
+title_outline 0
+letters racing
+labels true
+motion Slide
+place Foot
+mark #ffffff
+mark2 #d5d5de
+edge #0a0a0e
+rim #e0202c
+title_rim 0
+title_drop 5
+title_turn -3
+sound short metal click
+
+theme Meadow
+bg #a8dcd9
+bg2 #f7e8b5
+surface #fffdf5f5
+raised #eef5e1
+well #dcE8cb
+border #b9cda0
+text #2c3a2b
+dim #55684f
+accent #2f7d4f
+accent2 #27704a
+on_accent #ffffff
+good #2f7d4f
+warn #8a5a00
+bad #b83a3a
+shadow #3d5a4a55
+shadow_blur 20
+shadow_drop 6
+radius 22
+border_width 0
+button Lip
+strong 1
+display 1
+letters bubble
+labels true
+motion Pop
+place Middle
+mark #ffffff
+mark2 #f3f7c4
+edge #1d3a26
+title_outline 5
+title_drop 4
+title_bend 10
+sound soft water drop
+
+theme Relay
+bg #06100e
+bg2 #0b201b
+surface #081714e6
+raised #0f2a24
+well #030b09
+border #3df5c080
+text #d6fff2
+dim #8cc7b5
+accent #3df5c0
+accent2 #1fc9a0
+on_accent #03140f
+good #3df5c0
+warn #ffcf5c
+bad #ff7a6b
+shadow #00000080
+shadow_blur 18
+shadow_drop 4
+radius 4
+border_width 1
+button Outline
+ornament Corners
+strong 1
+display 1
+upper true
+spacing 0.08
+title_glow 0.9
+letters future
+labels true
+motion Slide
+place Left
+mark #d6fff2
+edge #04110d
+sound short high beep
+
+theme Lagoon
+bg #7cc8ee
+bg2 #d6f3c4
+surface #f2fbffb8
+raised #dff1fa
+well #b4d3e2
+border #ffffffd0
+text #0b2a40
+dim #1f4159
+accent #064170
+accent2 #084c78
+on_accent #ffffff
+good #17602a
+warn #704400
+bad #9a1c1c
+shadow #0b3a5a66
+shadow_blur 24
+shadow_drop 8
+radius 24
+border_width 1.5
+strong 1
+display 1
+gloss 1
+letters bubble
+labels true
+motion Rise
+place Middle
+mark #ffffff
+mark2 #bfe9ff
+edge #06304f
+title_outline 4
+title_bend 6
+sound soft bubble pop
+
+theme Timber
+bg #1a0f08
+bg2 #4a2c17
+surface #5b3a22
+raised #7a5030
+well #2e1a0d
+border #2a160a
+text #fff0d2
+dim #ecd3a4
+accent #e9b44c
+accent2 #d6962e
+on_accent #2a1505
+good #b9e07a
+warn #ffd166
+bad #ffb09a
+shadow #120802a0
+shadow_blur 18
+shadow_drop 9
+radius 6
+border_width 3
+stuff Wood
+rough 1.6
+letters timber
+labels true
+motion Drop
+place Left
+mark #ffe9bd
+mark2 #e0a552
+edge #2a1408
+title_outline 5
+title_drop 5
+sound soft wooden knock
+
+theme Brass
+bg #0a1c1b
+bg2 #1d4a44
+surface #0f3a37
+raised #17524d
+well #08211f
+border #c99a45
+text #fdf3da
+dim #cfdcc4
+accent #e6bd62
+accent2 #c08f35
+on_accent #1f1304
+good #9be08e
+warn #ffcf70
+bad #ffab9a
+shadow #000000a0
+shadow_blur 20
+shadow_drop 8
+radius 16
+border_width 2
+stuff Enamel
+letters brass
+labels true
+motion Rise
+place Middle
+mark #ffeec2
+mark2 #d9a441
+edge #0b2422
+title_outline 4
+title_drop 3
+sound small bright bell
+
+theme Neon
+bg #0b0616
+bg2 #2a0b3f
+surface #0e0719ee
+raised #1b0f2e
+well #07030d
+border #ff4fd8
+text #fdeaff
+dim #cdb6ea
+accent #ff5fdc
+accent2 #38e8ff
+on_accent #1c0318
+good #5dffa8
+warn #ffd84d
+bad #ff8090
+shadow #ff4fd855
+shadow_blur 26
+shadow_drop 0
+radius 14
+border_width 2.4
+stuff Neon
+letters tube
+labels true
+motion Flicker
+place Foot
+mark #fff2fd
+mark2 #ffc9f4
+edge #12041c
+title_glow 2.4
+sound short electric buzz
+
+theme Chalk
+bg #17241f
+bg2 #2c4038
+surface #21362e
+raised #2b443a
+well #182923
+border #e9efe6
+text #f6f8f0
+dim #cfdacd
+accent #ffe27a
+accent2 #9fd8ff
+on_accent #22301f
+good #a9ec9b
+warn #ffd98a
+bad #ffb3a6
+shadow #00000088
+shadow_blur 16
+shadow_drop 7
+radius 8
+border_width 2
+stuff Chalk
+rough 1.8
+letters chalk
+labels true
+motion Drift
+place Left
+mark #fbfcf4
+edge #12201a
+title_turn -2
+sound short dry chalk tap
+
+theme Blocks
+bg #ffe27a
+bg2 #ffb84d
+surface #fff8e6
+raised #ffd23f
+well #e6dcc0
+border #2b2b3a
+text #23233a
+dim #4d4d68
+accent #c4281c
+accent2 #a81f15
+on_accent #ffffff
+good #1c7a35
+warn #8a4b00
+bad #b3201a
+shadow #00000066
+shadow_blur 14
+shadow_drop 8
+radius 8
+border_width 0
+stuff Toy
+letters toy
+labels true
+motion Pop
+place Middle
+mark #ffe14d
+mark2 #ffb01f
+edge #1c2350
+rim #ffffff
+title_outline 6
+title_rim 4
+title_drop 6
+sound short plastic click
+
+theme Comic
+bg #ffd400
+bg2 #ff7a1a
+surface #fffdf0
+raised #ffe45c
+well #e8e2c8
+border #15151a
+text #15151a
+dim #45454f
+accent #e3262e
+accent2 #c91c24
+on_accent #ffffff
+good #16703a
+warn #8a4b00
+bad #b3151c
+shadow #15151aff
+shadow_blur 0
+shadow_drop 8
+radius 6
+border_width 4
+stuff Comic
+letters comic
+labels true
+upper true
+spacing 0.03
+motion Pop
+place Foot
+mark #ffe23a
+mark2 #ff9a1f
+edge #15151a
+rim #ffffff
+title_outline 6
+title_rim 4
+title_drop 7
+title_turn -4
+sound short snappy pop
+
+theme Arcade
+bg #10102a
+bg2 #2b1a5a
+surface #1a1a3e
+raised #33337a
+well #0a0a1e
+border #f4f4ff
+text #ffffff
+dim #c2c2ee
+accent #ffcc33
+accent2 #ff9f1a
+on_accent #1a1030
+good #5ef08a
+warn #ffcc33
+bad #ff8a8a
+shadow #00000099
+shadow_blur 0
+shadow_drop 6
+radius 9
+border_width 3
+cut true
+stuff Points
+letters pixel8
+labels true
+motion Step
+place Middle
+mark #ffffff
+mark2 #ffcc33
+edge #0a0a1e
+title_outline 4
+title_drop 6
+sound short square blip
+
+theme Plain
+bg #16181d
+bg2 #262a33
+surface #f7f7f5f7
+raised #e6e6e2
+well #d9d9d4
+border #1a1c2126
+text #1a1c21
+dim #50545e
+accent #1a1c21
+accent2 #1a1c21
+on_accent #ffffff
+good #1d7040
+warn #8a4b00
+bad #b3261e
+shadow #00000055
+shadow_blur 30
+shadow_drop 12
+radius 3
+border_width 0
+button Flat
+letters block
+labels true
+upper true
+spacing 0.04
+motion Rise
+place Left
+mark #ffffff
+edge #0d0f13
+sound soft low click
+"""
+/// All built-in themes.
+pub fn themes() -> Vec<Theme> {
+    let out: Vec<Theme> = []
+    for part in THEMES.split("\n\n") {
+        if part.trim().is_empty() { continue }
+        match Theme.parse(part) {
+            .Ok(t) => { out.push(t) }
+            .Err(_) => {}
+        }
+    }
+    out
+}
+/// The built-in theme of that name. `old NAME`, or `old` alone for the first, is that theme and its screens as Bones 0.7 drew them. None for any other word.
+pub fn Theme.named(word: str) -> Option<Theme> {
+    if word == "old" { return .Some(Theme { old: true, title_glow: 0.7 }) }
+    let was = word.starts_with("old ")
+    let name = if was { word[4..word.len()].clone() } else { word.clone() }
+    if was && name == "Midnight" { return Theme.named("old") }
+    let all = themes()
+    for i in 0..all.len() {
+        if all[i].name != name { continue }
+        let t = all[i].clone()
+        if was {
+            // Only the first six were there, and only Midnight has changed its colours since.
+            if i > 5 { return .None }
+            let n = Theme {}
+            t = Theme { stuff: n.stuff, rough: 0.0, letters: "", labels: false, motion: n.motion, place: n.place, mark: n.mark, mark2: n.mark2, edge: n.edge, rim: n.rim, title_outline: 0.0, title_rim: 0.0, title_drop: 0.0, title_turn: 0.0, title_bend: 0.0, sound: "", old: true, ..t }
+        }
+        return .Some(t)
+    }
+    .None
+}
+
+/// A word quoted in a message, cut when it is very long.
+fn brief(s: str) -> str { if s.len() <= 80 { s.clone() } else { "${s[0..s.floor_char_boundary(76)]}..." } }
+/// Reads `key value` lines over the default theme. Unknown keys and bad values are reported, not ignored.
+pub fn Theme.parse(text: str) -> Result<Theme, str> {
+    let t = Theme {}
+    let row: u64 = 0
+    for line in text.lines() {
+        row += 1
+        let l = line.trim()
+        if l.is_empty() || l.starts_with("//") { continue }
+        let cut = l.find(" ") catch { _ => return .Err("theme line ${row}: `${brief(l)}` needs a value, like `radius 12`") }
+        let key = l[0..cut].clone()
+        let v = l[cut + 1..l.len()].trim()
+        if !t.set(key, v) { return .Err("theme line ${row}: cannot set `${brief(key)}` to `${brief(v)}`; see the fields of ui.Theme") }
+    }
+    .Ok(t)
+}
+fn Theme.set(mut t: Theme, key: str, v: str) -> bool {
+    if Color.parse(v) is .Some(c) {
+        if key == "bg" { t.bg = c } else if key == "bg2" { t.bg2 = c } else if key == "surface" { t.surface = c } else if key == "raised" { t.raised = c } else if key == "well" { t.well = c } else if key == "border" { t.border = c } else if key == "text" { t.text = c } else if key == "dim" { t.dim = c } else if key == "accent" { t.accent = c } else if key == "accent2" { t.accent2 = c } else if key == "on_accent" { t.on_accent = c } else if key == "good" { t.good = c } else if key == "warn" { t.warn = c } else if key == "bad" { t.bad = c } else if key == "shadow" { t.shadow = c } else if key == "mark" { t.mark = c } else if key == "mark2" { t.mark2 = c } else if key == "edge" { t.edge = c } else if key == "rim" { t.rim = c } else { return false }
+        return true
+    }
+    if key == "theme" {
+        t.name = v.clone()
+        return true
+    }
+    if key == "letters" || key == "sound" {
+        if key == "letters" { t.letters = v.clone() } else { t.sound = v.clone() }
+        return true
+    }
+    if key == "cut" || key == "upper" || key == "labels" || key == "old" {
+        if v != "true" && v != "false" { return false }
+        if key == "cut" { t.cut = v == "true" } else if key == "upper" { t.upper = v == "true" } else if key == "labels" { t.labels = v == "true" } else { t.old = v == "true" }
+        return true
+    }
+    if key == "stuff" {
+        for i in 0..STUFFS.len() { if STUFFS[i] == v {
+            t.stuff = stuff_at(i)
+            return true
+        } }
+        return false
+    }
+    if key == "motion" {
+        for i in 0..MOTIONS.len() { if MOTIONS[i] == v {
+            t.motion = motion_at(i)
+            return true
+        } }
+        return false
+    }
+    if key == "place" {
+        t.place = if v == "Left" { Place.Left } else if v == "Middle" { Place.Middle } else if v == "Foot" { Place.Foot } else { return false }
+        return true
+    }
+    if key == "button" {
+        t.button = if v == "Flat" { ButtonLook.Flat } else if v == "Gradient" { ButtonLook.Gradient } else if v == "Lip" { ButtonLook.Lip } else if v == "Outline" { ButtonLook.Outline } else { return false }
+        return true
+    }
+    if key == "ornament" {
+        t.ornament = if v == "None" { Ornament.None } else if v == "Corners" { Ornament.Corners } else if v == "Double" { Ornament.Double } else if v == "Stripe" { Ornament.Stripe } else { return false }
+        return true
+    }
+    let x = (std.num.parse_f64(v) catch { std.Malformed { .. } => return false }).to_f32()
+    if !(x.abs() < 10000.0) { return false }
+    if key == "radius" { t.radius = x } else if key == "border_width" { t.border_width = x } else if key == "shadow_blur" { t.shadow_blur = x } else if key == "shadow_drop" { t.shadow_drop = x } else if key == "spacing" { t.spacing = x } else if key == "title_glow" { t.title_glow = x } else if key == "title_outline" { t.title_outline = x } else if key == "gloss" { t.gloss = x } else if key == "rough" { t.rough = x } else if key == "title_rim" { t.title_rim = x } else if key == "title_drop" { t.title_drop = x } else if key == "title_turn" { t.title_turn = x } else if key == "title_bend" { t.title_bend = x } else if key == "body" { t.body = x.to_u32() } else if key == "strong" { t.strong = x.to_u32() } else if key == "display" { t.display = x.to_u32() } else { return false }
+    true
+}
+/// The theme as text that `Theme.parse` reads back.
+pub fn Theme.text(t: Theme) -> str {
+    let b = match t.button { .Flat => "Flat", .Gradient => "Gradient", .Lip => "Lip", .Outline => "Outline" }
+    let o = match t.ornament { .None => "None", .Corners => "Corners", .Double => "Double", .Stripe => "Stripe" }
+    let out = "theme ${t.name}\n"
+    let colors: Vec<(str, Color)> = [("bg", t.bg), ("bg2", t.bg2), ("surface", t.surface), ("raised", t.raised), ("well", t.well), ("border", t.border), ("text", t.text), ("dim", t.dim), ("accent", t.accent), ("accent2", t.accent2), ("on_accent", t.on_accent), ("good", t.good), ("warn", t.warn), ("bad", t.bad), ("shadow", t.shadow), ("mark", t.mark), ("mark2", t.mark2), ("edge", t.edge), ("rim", t.rim)]
+    for c in colors { out.push("${c.0} ${c.1.hex()}\n") }
+    let nums: Vec<(str, f32)> = [("shadow_blur", t.shadow_blur), ("shadow_drop", t.shadow_drop), ("radius", t.radius), ("border_width", t.border_width), ("spacing", t.spacing), ("title_glow", t.title_glow), ("title_outline", t.title_outline), ("gloss", t.gloss), ("rough", t.rough), ("title_rim", t.title_rim), ("title_drop", t.title_drop), ("title_turn", t.title_turn), ("title_bend", t.title_bend)]
+    for n in nums { out.push("${n.0} ${n.1}\n") }
+    out.push("body ${t.body}\nstrong ${t.strong}\ndisplay ${t.display}\ncut ${t.cut}\nupper ${t.upper}\nbutton $b\nornament $o\n")
+    let p = match t.place { .Left => "Left", .Middle => "Middle", .Foot => "Foot" }
+    let (s, m) = ("Plain", "Rise")
+    for i in 0..STUFFS.len() { if stuff_at(i) == t.stuff { s = STUFFS[i].clone() } }
+    for i in 0..MOTIONS.len() { if motion_at(i) == t.motion { m = MOTIONS[i].clone() } }
+    out.push("labels ${t.labels}\nold ${t.old}\nstuff $s\nmotion $m\nplace $p\n")
+    if !t.letters.is_empty() { out.push("letters ${t.letters}\n") }
+    if !t.sound.is_empty() { out.push("sound ${t.sound}\n") }
+    out
+}
+
+/// Colours that stay apart for people who cannot tell red from green, or blue from yellow (after Okabe and Ito).
+@derive(Copy, Eq) pub enum Palette { Normal, RedGreen, BlueYellow }
+/// What a player may ask for. Apply with `Ui.set_look`.
+@derive(Copy) pub struct Access {
+    /// 0.8 to 2. Text only; layouts make room.
+    pub text_scale: f32 = 1.0
+    /// 0.7 to 1.5. Everything.
+    pub ui_scale: f32 = 1.0
+    /// Black, white and one strong colour, with thicker edges.
+    pub high_contrast: bool = false
+    /// Nothing slides, grows or shakes.
+    pub reduced_motion: bool = false
+    pub palette: Palette = Palette.Normal
+}
+/// The theme after accessibility choices.
+pub fn Theme.adapt(t: Theme, a: Access) -> Theme {
+    let o = t.clone()
+    let dark = t.surface.luminance() < 0.3
+    if a.high_contrast {
+        let (ink, paper) = if dark { (WHITE, BLACK) } else { (BLACK, WHITE) }
+        o.surface = paper
+        o.raised = if dark { rgb(0x1a1a1a) } else { rgb(0xf0f0f0) }
+        o.well = if dark { rgb(0x000000) } else { rgb(0xe4e4e4) }
+        o.border = ink
+        o.border_width = std.f32.max(t.border_width, 2.0)
+        o.text = ink
+        o.dim = ink
+        o.accent = if dark { rgb(0xffe14d) } else { rgb(0x0a3d91) }
+        o.accent2 = o.accent
+        o.on_accent = paper
+        o.bg = if dark { BLACK } else { rgb(0xf4f4f4) }
+        o.bg2 = o.bg
+        // Grain and gold cost contrast.
+        if !(t.stuff is .Plain) {
+            o.stuff = .Plain
+            o.button = .Flat
+            o.rough = 0.0
+        }
+        o.mark = WHITE
+        o.mark2 = CLEAR
+        o.edge = BLACK
+    }
+    match a.palette {
+        .Normal => {}
+        .RedGreen => {
+            o.good = if dark { rgb(0x56b4e9) } else { rgb(0x005a94) }
+            o.bad = if dark { rgb(0xff9a3d) } else { rgb(0x9c4400) }
+            o.warn = if dark { rgb(0xf0e442) } else { rgb(0x6b5d00) }
+        }
+        .BlueYellow => {
+            o.good = if dark { rgb(0x2fd6a3) } else { rgb(0x006b4f) }
+            o.bad = if dark { rgb(0xff7f9f) } else { rgb(0xa3154a) }
+            o.warn = if dark { rgb(0xffb3d1) } else { rgb(0x7a2e5a) }
+        }
+    }
+    o
+}

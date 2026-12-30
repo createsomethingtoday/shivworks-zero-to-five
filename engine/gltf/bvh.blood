@@ -1,0 +1,440 @@
+/// Motion capture as `.bvh`: a skeleton in rest and, for every frame, a few numbers for each joint. Such a file says neither its unit
+/// nor which way is up, so both are found out: the unit from the size of the body, the way up from how it stands while it moves.
+namespace gltf
+
+/// One number of a frame: the joint it moves, along or about which axis, and how.
+@derive(Copy) struct Move { joint: u32, axis: u8, kind: u8 }
+const TURNS: u8 = 0
+const GOES: u8 = 1
+const GROWS: u8 = 2
+/// Units that such files come in, metres each, and what they are called. The sizes of a grown person in them never overlap.
+const UNITS: [(f32, str); 7] = [(1.0, "metres"), (0.01, "centimetres"), (0.0254, "inches"), (0.056444, "the units of the CMU files"), (0.001, "millimetres"), (0.3048, "feet"), (0.1, "decimetres")]
+const SHORTEST: f32 = 1.05
+const TALLEST: f32 = 2.45
+/// A skeleton as the file tells it, joints before what hangs on them.
+struct Capture {
+    names: Vec<str> = []
+    parent: Vec<i32> = []
+    at: Vec<math.Vec3> = []
+    /// Where limbs end, and on which joint: they have no name and never turn.
+    ends: Vec<(u32, math.Vec3)> = []
+    channels: Vec<Move> = []
+    /// The channels of joint i begin at `from[i]`.
+    from: Vec<u64> = []
+    /// So many joints belong to the first figure of the file, the only one that is taken.
+    own: u64 = 0
+    /// The numbers of all frames, one frame after the other.
+    rows: Vec<f32> = []
+    step: f32 = 0.0
+    /// Joints whose numbers come on top of their place at rest.
+    adds: Vec<bool> = []
+    warnings: Vec<str> = []
+}
+fn line_at(b: [u8], at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..std.num.min(at, b.len()) { if b[i] == '\n' { n += 1 } }
+    n
+}
+fn faulty<T>(b: [u8], at: u64, why: str) -> T fails { Error } { fail Error { message: "line ${line_at(b, at)}: $why" } }
+fn word_of(b: [u8], s: (u64, u64)) -> str { one_line(std.text.from_utf8_lossy(b[s.0..std.num.min(s.1, s.0 + 40)])) }
+fn small(b: [u8], s: (u64, u64)) -> str { std.text.ascii_lower_str(word_of(b, s)) }
+/// A number as programs of all countries write it, or none.
+fn told(b: [u8], s: (u64, u64)) -> Option<f32> {
+    let x = std.num.parse_f32_bytes(b[s.0..s.1]) ?? std.f32.NAN
+    if x.is_finite() { return .Some(x) }
+    let (w, comma): (Vec<u8>, bool) = ([], true)
+    for i in s.0..s.1 { if b[i] == '.' { comma = false } }
+    for i in s.0..s.1 {
+        if b[i] == ',' && i + 1 == s.1 { continue }
+        w.push(if b[i] == ',' && comma { '.' } else { b[i] })
+    }
+    x = std.num.parse_f32_bytes(w) ?? std.f32.NAN
+    if x.is_finite() { .Some(x) } else { .None }
+}
+/// Two bytes a letter, as some programs under Windows write, made one.
+fn narrow(b: [u8]) -> Option<Vec<u8>> {
+    if b.len() < 4 { return .None }
+    let big = b[0] == 0xFE && b[1] == 0xFF || b[0] == 0 && b[1] != 0
+    if !big && !(b[0] == 0xFF && b[1] == 0xFE || b[1] == 0 && b[0] != 0) { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = if b[0] >= 0xFE { 2 } else { 0 }
+    while i + 1 < b.len() {
+        let (hi, lo) = if big { (b[i], b[i + 1]) } else { (b[i + 1], b[i]) }
+        out.push(if hi == 0 && lo < 128 { lo } else { '?' })
+        i += 2
+    }
+    .Some(out)
+}
+
+/// Reads a motion capture file: a skeleton without any skin and one clip, in metres, upright, over the middle and looking the way its
+/// rest pose looks when it begins. `cast.Cast.learn` puts it on a figure. Of `o` counts `unit`, metres in one unit of the file where the size of the body does not tell, and `max_bytes`.
+pub fn read_bvh(bytes: [u8], o: Options) -> Import fails { Error } {
+    if narrow(bytes) is .Some(b) { return read_capture(b, o)? }
+    read_capture(if bytes.len() > 3 && bytes[0..3] == b"\xEF\xBB\xBF" { bytes[3..bytes.len()] } else { bytes }, o)?
+}
+fn read_capture(b: [u8], o: Options) -> Import fails { Error } {
+    let c = Capture {}
+    let w = Words {}
+    c.bones(b, mut w)?
+    c.frames(b, mut w, o.max_bytes)?
+    c.drop_rest()
+    let (up, stands) = c.upright()
+    c.build(o.unit, up, stands)
+}
+/// The tree of joints, up to the word MOTION.
+fn Capture.bones(mut c: Capture, b: [u8], mut w: Words) fails { Error } {
+    let head = w.token(b)
+    if small(b, head) != "hierarchy" { return faulty(b, head.0, "a .bvh file begins with HIERARCHY, this one with \"${word_of(b, head)}\"; is it another kind of file?")? }
+    // Joints by number, ends of limbs as -1.
+    let (open, placed, people): (Vec<i32>, Vec<bool>, u64) = ([], [], 0)
+    loop {
+        let t = w.token(b)
+        if t.0 == t.1 { return faulty(b, t.0, "the file ends before the word MOTION, so it holds no moves: export it again with its animation")? }
+        let top = if open.len() > 0 { open[open.len() - 1] } else { -2 }
+        match small(b, t) {
+            "root" | "joint" => {
+                let kind = small(b, t)
+                if (kind == "root") != (top == -2) || top == -1 { return faulty(b, t.0, if kind == "root" { "ROOT stands inside another joint; is a } missing above it?" } else { "JOINT stands outside of every joint; is a } too many above it?" })? }
+                let name = w.rest(b)
+                let opened = name.contains("{")
+                if opened { name = name[0..name.find("{") ?? name.len()].trim() }
+                if kind == "root" {
+                    people += 1
+                    if people == 2 { c.own = c.names.len() }
+                }
+                open.push(c.names.len().to_i32())
+                c.from.push(c.channels.len())
+                c.names.push(if name.is_empty() { "joint_${c.names.len()}" } else { one_line(name) })
+                c.parent.push(std.num.max(top, -1))
+                c.at.push(math.Vec3.ZERO)
+                placed.push(false)
+                if !opened { opens(b, mut w)? }
+            }
+            "end" => {
+                if top < 0 { return faulty(b, t.0, "End Site stands outside of every joint")? }
+                let name = w.rest(b)
+                open.push(-1)
+                if !name.contains("{") { opens(b, mut w)? }
+            }
+            "}" => { let _ = open.pop() ?? { return faulty(b, t.0, "a } too many")? } }
+            "offset" => {
+                if top == -2 { return faulty(b, t.0, "OFFSET stands outside of every joint")? }
+                let v: [f32; 3] = [0.0; 3]
+                for i in 0..3u64 {
+                    let s = w.word(b) ?? (w.at, w.at)
+                    let .Some(x) = told(b, s) else { return faulty(b, t.0, "OFFSET needs three numbers")? }
+                    if !(x.abs() < 1.0e7) { return faulty(b, t.0, "the OFFSET ${word_of(b, s)} is too large for a body")? }
+                    v[i] = x
+                }
+                let p = math.Vec3.new(v[0], v[1], v[2])
+                if top >= 0 {
+                    c.at[top.to_u64()] = p
+                    placed[top.to_u64()] = true
+                } else { c.ends.push((open[open.len() - 2].to_u32(), p)) }
+            }
+            "channels" => {
+                if top < 0 { return faulty(b, t.0, "CHANNELS stands outside of every joint")? }
+                let n = told(b, w.token(b)) ?? -1.0
+                if !(n >= 0.0 && n <= 9.0) { return faulty(b, t.0, "CHANNELS needs their number first, up to 9: CHANNELS 3 Zrotation Xrotation Yrotation")? }
+                if c.channels.len() > c.from[top.to_u64()] { return faulty(b, t.0, "\"${c.names[top.to_u64()]}\" has CHANNELS twice")? }
+                c.from[top.to_u64()] = c.channels.len()
+                for _i in 0..n.to_u32() {
+                    let s = w.token(b)
+                    let name = small(b, s)
+                    let axis: u8 = if name.starts_with("x") { 0 } else if name.starts_with("y") { 1 } else { 2 }
+                    let kind = if name.ends_with("rotation") { TURNS } else if name.ends_with("position") { GOES } else if name.ends_with("scale") { GROWS } else { 9 }
+                    if kind == 9 || axis == 2 && !name.starts_with("z") { return faulty(b, s.0, "\"${word_of(b, s)}\" is no channel; there are Xposition, Yposition, Zposition, Xrotation, Yrotation and Zrotation, as many as the number after CHANNELS says")? }
+                    c.channels.push(Move { joint: top.to_u32(), axis, kind })
+                }
+            }
+            "motion" => {
+                if top >= 0 { return faulty(b, t.0, "MOTION comes before \"${c.names[top.to_u64()]}\" is closed with a }")? }
+                break
+            }
+            _ => return faulty(b, t.0, "\"${word_of(b, t)}\" is not known here; a tree of joints is made of ROOT, JOINT, End Site, OFFSET, CHANNELS, { and }")?
+        }
+    }
+    if people < 2 { c.own = c.names.len() } else { c.warnings.push("the file holds $people figures; the first is taken, \"${c.names[0]}\"") }
+    if c.own == 0 { fail Error { message: "the file has no joints: ROOT is missing" } }
+    if c.channels.len() == 0 { fail Error { message: "no joint of the file has CHANNELS, so nothing in it moves" } }
+    for i in 0..c.own { if !placed[i] { c.warnings.push("\"${c.names[i]}\" has no OFFSET; it is put where its parent is") } }
+}
+fn opens(b: [u8], mut w: Words) fails { Error } {
+    let s = w.token(b)
+    if word_of(b, s) != "{" { return faulty(b, s.0, "a { is missing after the name of the joint")? }
+}
+/// What comes after MOTION: how many frames, how long each, and their numbers.
+fn Capture.frames(mut c: Capture, b: [u8], mut w: Words, most: u64) fails { Error } {
+    let (said, step) = (-1.0f32, -1.0f32)
+    // Up to the first line that begins with a number.
+    loop {
+        let here = w.at
+        let s = w.token(b)
+        if s.0 == s.1 { break }
+        let word = small(b, s)
+        if word.starts_with("frame") {
+            // "Frames: 120", "Frames:120", "Frame Time: .0083".
+            let line = w.rest(b)
+            let all = std.text.ascii_lower_str("$word $line")
+            let at = all.find(":") ?? (all.len() - 1)
+            let v = std.bytes.of_str(all[at + 1..all.len()].trim())
+            let x = told(v, (0, v.len())) ?? -1.0
+            if all.contains("time") { step = x } else { said = x }
+            continue
+        }
+        if told(b, s) is .None && !gone(word) { return faulty(b, s.0, "\"${word_of(b, s)}\" is not known here; after MOTION come \"Frames: 120\", \"Frame Time: 0.0333\" and the numbers")? }
+        w.at = here
+        break
+    }
+    if !(step > 0.0 && step.is_finite()) {
+        c.warnings.push("the file does not say how long a frame lasts: 30 frames a second are taken")
+        step = 1.0 / 30.0
+    } else if step > 1.0 {
+        c.warnings.push("a frame of ${step.round()} seconds: read as ${step.round()} frames a second")
+        step = 1.0 / step
+    }
+    c.step = step
+    let wide = c.channels.len()
+    // How many numbers there are and which line first has too few or too many, before room is made for them.
+    let (count, lines, last) = (0u64, 0u64, 0u64)
+    let odd: Option<(u64, u64, u64)> = .None
+    let look = w
+    while look.at < b.len() {
+        let (from, n) = (look.at, 0u64)
+        while look.word(b).is_some() { n += 1 }
+        look.skip_line(b)
+        if n == 0 { continue }
+        lines += 1
+        if n != wide && odd.is_none() { odd = .Some((from, n, lines)) }
+        count += n
+        last = n
+    }
+    let frames = count / wide
+    if odd is .Some(q) {
+        if count % wide == 0 && frames != lines {
+            // Lines that were broken, or never were: the numbers alone tell.
+        } else if q.2 == lines && last < wide && frames > 0 { c.warnings.push("the last frame is cut off and left out: did the whole file arrive?") } else {
+            return faulty(b, q.0, "frame ${q.2} has ${q.1} numbers, the joints need $wide, one for each of their CHANNELS")?
+        }
+    }
+    if frames == 0 { fail Error { message: "the file has a skeleton and no frames, so nothing moves: export it again with its animation" } }
+    if said >= 0.0 && said != frames.to_f32() { c.warnings.push("the file promises ${said.round()} frames and has $frames") }
+    // Every joint gets a key with its time for each frame, and all of that is moved to a figure later.
+    if frames > most / (c.own * 40 + wide * 4) { fail Error { message: "$frames frames of ${c.own} joints are too many for the ${most / 1048576} MB allowed: cut the take into parts, or raise `max_bytes`" } }
+    c.rows.reserve(frames * wide)
+    let holes: u64 = 0
+    while c.rows.len() < frames * wide {
+        let s = w.token(b)
+        let k = c.rows.len()
+        let x = told(b, s) ?? {
+            if !gone(small(b, s)) { return faulty(b, s.0, "\"${word_of(b, s)}\" is no number")? }
+            std.f32.NAN
+        }
+        if !(x.abs() < 1.0e7) {
+            holes += 1
+            x = if k >= wide { c.rows[k - wide] } else { 0.0 }
+        }
+        c.rows.push(x)
+    }
+    if holes > 0 { c.warnings.push("$holes numbers are missing or no numbers; the joints keep what they had in the frame before") }
+}
+/// Words that a broken calculation leaves in the place of a number.
+fn gone(w: str) -> bool { w.contains("nan") || w.contains("inf") || w.contains("#") }
+fn Capture.count(c: Capture) -> u64 { c.rows.len() / c.channels.len() }
+/// A first frame from which everything leaps to the second is a pose for measuring, which programs put there to be found, and no part of the move.
+fn Capture.drop_rest(mut c: Capture) {
+    let wide = c.channels.len()
+    if c.count() < 3 { return }
+    let (leap, goes, first) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..wide { if c.channels[i].kind == TURNS {
+        first = first.max(c.rows[i].abs())
+        leap += turned(c.rows[wide + i], c.rows[i])
+        goes += turned(c.rows[2 * wide + i], c.rows[wide + i])
+    } }
+    // In the rest pose nothing is turned at all.
+    if leap < 5.0 || first > 0.01 && (leap < 60.0 || leap < goes * 6.0) { return }
+    c.rows = c.rows[wide..c.rows.len()].to_vec()
+    c.warnings.push("the first frame is a pose for measuring and left out")
+}
+/// Degrees between two angles, the short way.
+fn turned(a: f32, b: f32) -> f32 {
+    let d = (a - b).abs() % 360.0
+    d.min(360.0 - d)
+}
+/// How a joint is turned in frame `f` against its parent, and where it is from there.
+fn Capture.pose(c: Capture, i: u64, f: u64) -> (math.Quat, math.Vec3) {
+    let row = f * c.channels.len()
+    let (q, p, own) = (math.Quat.IDENTITY, c.at[i], false)
+    for k in c.from[i]..c.channels.len() {
+        let h = c.channels[k]
+        if h.joint.to_u64() != i { break }
+        let v = c.rows[row + k]
+        if h.kind == TURNS {
+            let a = v % 360.0 * std.f32.PI / 180.0
+            q = q.mul(if h.axis == 0 { math.Quat.from_rotation_x(a) } else if h.axis == 1 { math.Quat.from_rotation_y(a) } else { math.Quat.from_rotation_z(a) })
+        } else if h.kind == GOES {
+            if !own && !c.adds[i] { p = math.Vec3.ZERO }
+            own = true
+            if h.axis == 0 { p.x += v } else if h.axis == 1 { p.y += v } else { p.z += v }
+        }
+    }
+    (q, p)
+}
+/// Where all joints of the figure are, then all ends of its limbs: in frame `f`, or at rest for .None.
+fn Capture.places(c: Capture, f: Option<u64>) -> Vec<math.Vec3> {
+    let (at, turn): (Vec<math.Vec3>, Vec<math.Quat>) = ([], [])
+    for i in 0..c.own {
+        let (q, p) = if f is .Some(n) { c.pose(i, n) } else { (math.Quat.IDENTITY, c.at[i]) }
+        let up = c.parent[i]
+        if up < 0 {
+            at.push(p)
+            turn.push(q)
+        } else {
+            let u = up.to_u64()
+            at.push(at[u].add(turn[u].mul_vec3(p)))
+            turn.push(turn[u].mul(q))
+        }
+    }
+    for e in c.ends { if e.0.to_u64() < c.own { at.push(at[e.0.to_u64()].add(turn[e.0.to_u64()].mul_vec3(e.1))) } }
+    at
+}
+/// The joint that is over the hips when somebody stands: the head by its name, or else the neck or the back.
+fn Capture.crown(c: Capture) -> u64 {
+    for word in ["head", "neck", "chest", "spine", "back"] { for i in 1..c.own { if std.text.ascii_lower_str(c.names[i]).contains(word) && c.at[i].length() > 0.0 { return i } } }
+    0
+}
+fn along_axis(p: math.Vec3, axis: u64) -> f32 { if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z } }
+/// The axis that `p` points along most, and its sign.
+fn main_axis(p: math.Vec3) -> (u64, f32) {
+    let a = if p.y.abs() >= p.x.abs() && p.y.abs() >= p.z.abs() { 1u64 } else if p.z.abs() >= p.x.abs() { 2 } else { 0 }
+    (a, std.f32.copysign(1.0, along_axis(p, a)))
+}
+/// Which axis is up while it moves, and which in the rest pose. Files with Z up are common, and in some the rest pose lies.
+fn Capture.upright(mut c: Capture) -> ((u64, f32), (u64, f32)) {
+    // Joints below the root say where they are by a place of their own, or by how far they are from their place at rest: the nearer one is meant.
+    c.adds = Vec.filled(c.own, false)
+    let n = std.num.min(c.count(), 64)
+    for i in 1..c.own {
+        let (own, off) = (0.0f32, 0.0f32)
+        for k in 0..n {
+            let p = c.pose(i, k * c.count() / n).1
+            own += p.distance(c.at[i])
+            off += p.length()
+        }
+        c.adds[i] = off < own
+    }
+    let top = c.crown()
+    let rest = c.places(.None)
+    let stands = if top == 0 { (1u64, 1.0f32) } else { main_axis(rest[top].sub(rest[0])) }
+    let up = if stands.0 == 0 { (1u64, 1.0f32) } else { stands }
+    let (lean, low): (math.Vec3, Vec<[f32; 3]>) = (math.Vec3.ZERO, [])
+    let seen = [c.places(.Some(k * c.count() / n)) for k in 0..n]
+    for p in seen { lean = lean.add(p[top].sub(p[0]).normalize_or_zero().scale(1.0 / n.to_f32())) }
+    let moves = main_axis(lean)
+    if top == 0 || moves == up || along_axis(lean, moves.0).abs() < 0.6 { return (up, stands) }
+    // It may crawl: then something is always at the same height above the ground along the true axis, and along no other.
+    (if unsteady(seen, moves) <= unsteady(seen, up) { moves } else { up }, stands)
+}
+/// How much the height of the lowest point changes over these frames if `up` is up.
+fn unsteady(seen: [Vec<math.Vec3>], up: (u64, f32)) -> f32 {
+    let (sum, all): (f32, Vec<f32>) = (0.0, [])
+    for p in seen {
+        let l = std.f32.INFINITY
+        for q in p { l = l.min(along_axis(q, up.0) * up.1) }
+        all.push(l)
+        sum += l / seen.len().to_f32()
+    }
+    let off: f32 = 0.0
+    for l in all { off += (l - sum).abs() }
+    off
+}
+fn onto_y(a: (u64, f32)) -> math.Quat {
+    if a.0 == 1 { return if a.1 > 0.0 { math.Quat.IDENTITY } else { math.Quat.from_rotation_x(std.f32.PI) } }
+    if a.0 == 2 { math.Quat.from_rotation_x(-std.f32.HALF_PI * a.1) } else { math.Quat.from_rotation_z(std.f32.HALF_PI * a.1) }
+}
+/// Metres in one unit of the file.
+fn Capture.unit(mut c: Capture, wish: f32, rest: [math.Vec3]) -> f32 {
+    if wish > 0.0 && wish.is_finite() { return wish }
+    let (lo, hi) = (rest[0], rest[0])
+    for p in rest {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let size = (hi.x - lo.x).max((hi.y - lo.y).max(hi.z - lo.z))
+    for u in UNITS { if size * u.0 >= SHORTEST && size * u.0 <= TALLEST {
+        if u.0 != 1.0 { c.warnings.push("the file is in ${u.1}: its joints span ${(size * u.0 * 100.0).round() / 100.0} m") }
+        return u.0
+    } }
+    if !(size > 1.0e-6) {
+        c.warnings.push("all joints of the rest pose are in one place")
+        return 1.0
+    }
+    c.warnings.push("the joints span $size units, which is no size of a person in any unit: made 1.7 m; give `unit` for another")
+    1.7 / size
+}
+fn Capture.build(move c: Capture, wish: f32, up: (u64, f32), stands: (u64, f32)) -> Import {
+    let (set, base) = (onto_y(up), onto_y(stands))
+    if up.0 != 1 || up.1 < 0.0 { c.warnings.push("${if up.1 < 0.0 { "-" } else { "" }}${["X", "Y", "Z"][up.0]} is up in the file: set upright") }
+    let rest = c.places(.None)
+    let k = c.unit(wish, rest)
+    let low = std.f32.INFINITY
+    for p in rest { low = low.min(base.mul_vec3(p.sub(rest[0])).y) }
+    let m = geo.Model {}
+    let bones = geo.Skeleton {}
+    for i in 0..c.own {
+        // The feet of the rest pose stand on the ground under the hips.
+        let p = if i == 0 { math.Vec3.new(0.0, -low * k, 0.0) } else { c.at[i].scale(k) }
+        let root = c.parent[i] < 0
+        m.nodes.push(geo.Node { name: c.names[i].clone(), parent: c.parent[i], local: math.Transform.from_scale_rotation_translation(math.Vec3.splat(1.0), if root { base } else { math.Quat.IDENTITY }, p) })
+        let world = base.mul_vec3(rest[i].sub(rest[0])).scale(k).add(math.Vec3.new(0.0, -low * k, 0.0))
+        bones.joints.push(i.to_u32())
+        bones.inverse_bind.push(math.Mat4.from_rotation_translation(base.conjugate(), base.conjugate().mul_vec3(world.neg())))
+    }
+    m.skeletons.push(bones)
+    // Whichever way it was recorded, it begins by looking where the rest pose looks: the mean of its first second, for hips sway.
+    let n = c.count()
+    let (s, w) = (0.0f32, 0.0f32)
+    for f in 0..std.num.min((1.0 / c.step).ceil().to_u64() + 1, n) {
+        let q = set.mul(c.pose(0, f).0).mul(base.conjugate())
+        let l = (q.y * q.y + q.w * q.w).sqrt()
+        // Twice the angle has no two signs.
+        if l > 0.2 {
+            s += 2.0 * q.y * q.w / l
+            w += (q.w * q.w - q.y * q.y) / l
+        }
+    }
+    let front = math.Quat.from_rotation_y(if s == 0.0 && w == 0.0 { 0.0 } else { -std.f32.atan2(s, w) }).mul(set)
+    let times = [f.to_f32() * c.step for f in 0..n]
+    let clip = geo.Clip { name: "take", duration: if n > 1 { (n - 1).to_f32() * c.step } else { c.step }, tracks: [] }
+    let (grows, begin) = (false, math.Vec3.ZERO)
+    for i in 0..c.own {
+        let turn = geo.Track { node: i.to_u32(), path: .Rotation, times: times.clone(), values: [] }
+        let go = geo.Track { node: i.to_u32(), path: .Translation, times: times.clone(), values: [] }
+        let (turns, goes, last) = (false, false, math.Quat.IDENTITY)
+        for h in c.channels { if h.joint.to_u64() == i {
+            if h.kind == TURNS { turns = true } else if h.kind == GOES { goes = true } else { grows = true }
+        } }
+        if i == 0 { turns = true }
+        if !turns && !goes { continue }
+        for f in 0..n {
+            let (q, p) = c.pose(i, f)
+            if i == 0 {
+                q = front.mul(q)
+                p = front.mul_vec3(p)
+                // And there: files begin anywhere in the room they were recorded in.
+                if f == 0 { begin = math.Vec3.new(p.x, 0.0, p.z) }
+                p = p.sub(begin)
+            }
+            // The same turn has two signs: stay near the key before.
+            if q.dot(last) < 0.0 { q = q.neg() }
+            last = q
+            if turns { for x in [q.x, q.y, q.z, q.w] { turn.values.push(x) } }
+            if goes { for x in [p.x, p.y, p.z] { go.values.push(x * k) } }
+        }
+        if turns { clip.tracks.push(turn) }
+        if goes { clip.tracks.push(go) }
+    }
+    if grows { c.warnings.push("joints that change their size keep it") }
+    m.clips.push(clip)
+    Import { model: m, warnings: c.warnings.clone() }
+}

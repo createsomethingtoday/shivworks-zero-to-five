@@ -1,0 +1,208 @@
+namespace vfx_demo
+
+// The command line of the effect loop. `VFX_DO` picks a command; the README of engine/vfx lists them all.
+
+const HELP: str = """
+VFX_DO=list                                     presets and every word describe and refine know
+VFX_DO=print    VFX=name                        an effect as text
+VFX_DO=review   VFX=a[,b]                       contact sheet build/vfx_NAME.png and measurements
+VFX_DO=gallery  VFX=a,b,c                       four moments of each in build/vfx_gallery.png
+VFX_DO=describe VFX_SAY="blue ice explosion"    a new effect, saved to build/NAME.vfx, and its review
+VFX_DO=refine   VFX=name VFX_SAY="slower"       a changed effect, saved to build/NAME.vfx, and its review
+VFX_DO=frames   VFX=name                        single frames build/NAME_00.png and on
+VFX_DO=compare  VFX=name VFX_REF=...            how far from the reference, in words
+VFX_DO=fit      [VFX=name] VFX_REF=...          searches settings; saved to build/fit.vfx
+VFX is a preset or the path of a .vfx file; several with commas. VFX_OUT is another path to save to.
+VFX_REF is a.png,b.png or frame_#.png (# counts up), an .avi, or one sheet; VFX_GRID=4x3 for a sheet that is not from review.
+VFX_TIMES="0.1 0.3 0.8" gives the reference's times in seconds, or VFX_FPS its frame rate. VFX_EMPTY is the view without the effect.
+VFX_CAMERA="5 1.2" is the camera distance and height of frames made in this studio. VFX_TRIES=1000 limits a fit (which also saves the empty view it guessed), VFX=name starts it from that effect, VFX=nothing from an empty one.
+Both give the reference above and the effect below it in one picture.
+"""
+
+fn save(path: str, m: image.Image) needs { plat.Plat } {
+    let png = image.png_encode(m) catch { _ => {
+        app.log("vfx: cannot encode $path")
+        return
+    } }
+    write(path, png)
+}
+fn write(path: str, data: Vec<u8>) needs { plat.Plat } { if plat.Plat.file_write(path, data) != 0 { app.log("vfx: cannot write $path; does its folder exist?") } else { app.log("wrote $path") } }
+/// A preset, or a file of effect text. Mistakes in the text are logged and the good lines still count.
+fn load(n: str) -> vfx.Effect needs { plat.Plat } {
+    if vfx.preset(n) is .Some(e) { return e }
+    let bytes = app.load_now(n) ?? []
+    if bytes.is_empty() {
+        app.log("vfx: `$n` is neither a file nor a preset; presets: ${std.text.join(vfx.preset_names(), " ")}")
+        return vfx.preset("fire") ?? vfx.Effect {}
+    }
+    let p = vfx.parse(std.text.from_utf8(bytes) ?? "")
+    if !p.errors.is_empty() { app.log("$n: ${p.errors}") }
+    p.effect.clone()
+}
+fn picture(path: str) -> Option<image.Image> needs { plat.Plat } {
+    let bytes = app.load_now(path) ?? []
+    if bytes.is_empty() { return .None }
+    let m = image.decode(bytes, image.Caps {}) catch { _ => {
+        app.log("vfx: `$path` is not a picture that can be read; use PNG")
+        return .None
+    } }
+    .Some(m)
+}
+fn numbers(text: str) -> Vec<f32> { [(std.num.parse_f64(w) catch { std.Malformed { .. } => 0.0 }).to_f32() for w in text.replace(",", " ").replace("x", " ").split(" ") if !w.is_empty()] }
+
+/// The reference named by VFX_REF, ready to fit.
+fn reference(w: u32, h: u32) -> Option<vfx.Goal> needs { plat.Plat } {
+    let path = app.env("VFX_REF") ?? ""
+    let frames: Vec<image.Image> = []
+    let own: f32 = 0.0
+    if path.ends_with(".avi") {
+        match vfx.avi_frames(app.load_now(path) ?? [], 60) {
+            .Ok(got) => {
+                own = got.1
+                frames = got.0.clone()
+            }
+            .Err(why) => { app.log("vfx: `$path`: $why") }
+        }
+    } else if path.contains("#") {
+        let cut = path.split("#")
+        let misses: u32 = 0
+        for i in 0..1000u32 {
+            let found = for pad in 1..5u64 {
+                let n = "$i"
+                while n.len() < pad { n = "0$n" }
+                if picture("${cut[0]}$n${cut[1]}") is .Some(m) {
+                    frames.push(m)
+                    break true
+                }
+            } else { false }
+            if !found { misses += 1 }
+            if misses > 2 { break }
+        }
+    } else { for p in path.split(",") { if picture(p) is .Some(m) { frames.push(m) } } }
+    if frames.len() == 1 {
+        let grid = numbers(app.env("VFX_GRID") ?? "")
+        let cut = if grid.len() == 2 { vfx.split_grid(frames[0], grid[0].to_u32(), grid[1].to_u32()) } else { vfx.split_sheet(frames[0]) }
+        if cut.len() > 0 { frames = cut }
+    }
+    if frames.len() == 0 {
+        app.log("vfx: no reference pictures at `$path`; set VFX_REF to PNG or JPEG files or an .avi")
+        return .None
+    }
+    let times = numbers(app.env("VFX_TIMES") ?? "")
+    if times.len() > 0 && times.len() != frames.len() { app.log("vfx: VFX_TIMES has ${times.len()} times for ${frames.len()} frames; using VFX_FPS") }
+    let fps = numbers(app.env("VFX_FPS") ?? "0")
+    let c = numbers(app.env("VFX_CAMERA") ?? "")
+    let notes: Vec<str> = []
+    let count = frames.len()
+    let camera: Option<gfx.Camera> = if c.len() == 2 { .Some(vfx.aimed(c[0], c[1])) } else { .None }
+    let goal = vfx.Goal.of(vfx.Footage { frames, times, fps: if own > 0.0 { own } else if fps.len() > 0 { fps[0] } else { 0.0 }, empty: picture(app.env("VFX_EMPTY") ?? ""), camera }, w, h, mut notes)
+    app.log("reference: $count frames, looking at ${goal.times.len()} of them. ${std.text.join(notes, "; ")}")
+    .Some(goal)
+}
+/// The reference above, the effect below, at the same moments.
+fn side_by_side(title: str, goal: vfx.Goal, shots: vfx.Shots) -> image.Image {
+    let n = goal.pictures.len()
+    let (all, labels): (Vec<image.Image>, Vec<str>) = ([], [])
+    for m in goal.pictures { all.push(m.clone()) }
+    for m in shots.frames { all.push(m.clone()) }
+    for t in goal.times { labels.push("${vfx.num((t * 100.0).round() / 100.0)} S REFERENCE") }
+    for t in shots.times { labels.push("${vfx.num((t * 100.0).round() / 100.0)} S EFFECT") }
+    vfx.sheet(title, all, labels, n.to_u32())
+}
+
+fn captions(times: Vec<f32>) -> Vec<str> { ["${vfx.num((t * 100.0).round() / 100.0)} S" for t in times] }
+fn review(mut s: vfx.Studio, e: vfx.Effect) needs { rhi.Host, plat.Plat } {
+    let times = vfx.moments(e, 12)
+    let cam = s.aim(e, times)
+    let shots = s.shoot(e, times, cam)
+    save("build/vfx_${e.name}.png", vfx.sheet(e.name, shots.frames, captions(times), 4))
+    app.log(shots.measure().report())
+}
+fn keep(e: vfx.Effect, fallback: str) needs { plat.Plat } { write(app.env("VFX_OUT") ?? fallback, std.bytes.of_str(e.print())) }
+fn said(mut s: vfx.Studio, r: vfx.Said) needs { rhi.Host, plat.Plat } {
+    app.log(r.report())
+    if r.effect.layers.len() == 0 { return }
+    keep(r.effect, "build/${r.effect.name}.vfx")
+    review(mut s, r.effect)
+}
+
+fn run_tool(a: app.App, what: str) needs { rhi.Host, plat.Plat } {
+    let say = app.env("VFX_SAY") ?? ""
+    let names: Vec<str> = (app.env("VFX") ?? "explosion").split(",")
+    if what == "list" {
+        app.log(vfx.vocabulary())
+        return
+    }
+    if what == "print" {
+        for n in names { app.log(load(n).print()) }
+        return
+    }
+    let s = vfx.Studio.new(a.w, a.h, vfx.VfxDesc { particles: 131072 })
+    match what {
+        "review" => { for n in names { review(mut s, load(n)) } }
+        "gallery" => {
+            let all: Vec<image.Image> = []
+            let labels: Vec<str> = []
+            for n in names {
+                let e = load(n)
+                let times = vfx.moments(e, 12)
+                let shots = s.shoot(e, [times[1], times[4], times[7], times[10]], s.aim(e, times))
+                for i in 0..4u64 {
+                    all.push(shots.frames[i].clone())
+                    labels.push("$n ${captions(shots.times)[i]}")
+                }
+            }
+            save("build/vfx_gallery.png", vfx.sheet("gallery", all, labels, 4))
+        }
+        "describe" => { said(mut s, vfx.Effect.describe(say)) }
+        "refine" => {
+            let r = load(names[0]).refine(say)
+            if !r.effect.name.ends_with("_2") { r.effect.name = "${r.effect.name}_2" }
+            said(mut s, r)
+        }
+        "frames" => {
+            let e = load(names[0])
+            let times = vfx.moments(e, 12)
+            let cam = s.aim(e, times)
+            let shots = s.shoot(e, times, cam)
+            for i in 0..shots.frames.len() { save("build/${e.name}_${if i < 10 { "0" } else { "" }}$i.png", shots.frames[i]) }
+            save("build/${e.name}_empty.png", shots.empty)
+            app.log("VFX_TIMES=\"${std.text.join([vfx.num(t) for t in times], " ")}\" VFX_CAMERA=\"${vfx.num(cam.eye.z)} ${vfx.num(cam.target.y)}\" VFX_EMPTY=build/${e.name}_empty.png")
+        }
+        "compare" => {
+            if reference(a.w, a.h) is .Some(goal) {
+                let e = load(names[0])
+                let shots = s.match_view(e, goal)
+                let film = shots.measure()
+                app.log("reference\n${goal.film.report()}\n${e.name}\n${film.report()}\n${goal.film.compare(film).report()}\nexplained ${vfx.num((goal.film.explained(film) * 100.0).round())} %")
+                save("build/vfx_${e.name}.png", side_by_side(e.name, goal, shots))
+            }
+        }
+        "fit" => {
+            if reference(a.w, a.h) is .Some(goal) {
+                let told: Vec<str> = []
+                let start: Option<vfx.Effect> = if app.env("VFX") is .Some(n) { .Some(if n == "nothing" { vfx.Effect {} } else { load(n) }) } else { .None }
+                let tries = numbers(app.env("VFX_TRIES") ?? "1000")[0].to_u32()
+                let r = s.fit(start, goal, tries, mut told)
+                app.log(std.text.join(told, "\n"))
+                app.log("fit: from ${r.start}, difference ${vfx.num(r.before)} -> ${vfx.num(r.after)} in ${r.tries} tries")
+                if r.recipe.len() > 0 { app.log("knobs turned: ${std.text.join(r.recipe, ", ")}") }
+                let e = r.effect.clone()
+                keep(e, "build/fit.vfx")
+                if goal.plate is .Some(m) { save("${app.env("VFX_OUT") ?? "build/fit.vfx"}".replace(".vfx", "_empty.png"), m) }
+                let out = app.env("VFX_OUT") ?? "build/fit.vfx"
+                let key: Vec<f32> = [std.f32.max(t + r.shift, 0.0167) for t in goal.times]
+                let shots = s.shoot(e, key, r.camera)
+                app.log(goal.film.compare(shots.measure()).report())
+                // Every frame of the footage, most of which the search never saw.
+                let each: Vec<f32> = [std.f32.max(q.time + r.shift, 0.0167) for q in goal.whole.frames]
+                let all = s.shoot(e, each, r.camera).measure()
+                app.log("every frame: difference ${vfx.num(goal.whole.compare(all).total)}, explained ${vfx.num((goal.whole.explained(all) * 100.0).round())} %")
+                save(if out.ends_with(".vfx") { out.replace(".vfx", ".png") } else { "build/vfx_fit.png" }, side_by_side("fit", goal, shots))
+            }
+        }
+        _ => { app.log(HELP) }
+    }
+    let q = rhi.take_error()
+    if !q.is_empty() { app.log(q) }
+}

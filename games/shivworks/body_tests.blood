@@ -1,0 +1,161 @@
+namespace shivworks
+
+test "a barrier prevents a physical disruption even at close range" {
+    let r = Rules {}
+    r.load_stage(1)
+    let p = r.player_pos
+    r.contacts[0].pos = p.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r.contacts[0].phase = .TelegraphStrike
+    r.barriers = [Barrier { cx: p.x, cz: p.z - 0.5, hw: 0.5, hd: 0.08 }]
+    let ev = FrameEvents {}
+    r.disrupt_or_standup(mut ev)
+    assert !ev.disrupted
+    assert r.contacts[0].pos.z == p.z - 1.0
+}
+
+test "a successful disruption starts motion without teleporting a contact" {
+    let r = Rules {}
+    r.load_stage(1)
+    let p = r.player_pos
+    let at = p.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r.contacts[0].pos = at
+    r.contacts[0].phase = .TelegraphStrike
+    let ev = FrameEvents {}
+    r.disrupt_or_standup(mut ev)
+    assert ev.disrupted
+    assert r.contacts[0].pos.z == at.z
+    let _ = r.tick(p, 0.0, false, false)
+    let dz = at.z - r.contacts[0].pos.z
+    assert dz > 0.0 && dz < 0.05
+}
+
+test "front protection loads only the near arm and cannot intercept from behind" {
+    for x in [-0.4f32, 0.4f32] {
+        for z in [-0.9f32, 0.9f32] {
+            let r = Rules {}
+            r.load_stage(1)
+            r.set_default()
+            let p = r.player_pos
+            r.contacts[0].pos = p.add(math.Vec3.new(x, 0.0, z))
+            r.contacts[0].phase = .TelegraphStrike
+            r.contacts[0].phase_t = 0.61
+            let ev = r.tick(p, 0.0, false, false)
+            assert r.body.events == 1
+            if z < 0.0 {
+                assert ev.default_absorb && r.body.head == 0.0
+                assert (r.body.arm_l > 0.0) == (x < 0.0)
+                assert (r.body.arm_r > 0.0) == (x > 0.0)
+            } else {
+                assert !ev.default_absorb && r.body.head > 0.0
+            }
+        }
+    }
+}
+
+test "regional mass fractions, recovery margin and impulse response" {
+    let total = fraction(.Head) + fraction(.Trunk) + 2.0 * (fraction(.LeftArm) + fraction(.LeftLeg))
+    assert (total - 1.0).abs() < 0.00001
+    let light = Body { kg: 60.0 }
+    let heavy = Body { kg: 100.0 }
+    let j = math.Vec3.new(0.0, 0.0, 36.0)
+    let a = light.receive(.Trunk, j, 0.01)
+    let b = heavy.receive(.Trunk, j, 0.01)
+    assert a > b && light.velocity.z > heavy.velocity.z
+    assert light.margin(0.0) < 0.0 && heavy.margin(0.0) > 0.0
+    for _ in 0..180 { light.advance() }
+    assert light.margin(0.0) > 0.12 && light.recoil.length() < 0.0001
+    assert light.trunk == a
+}
+
+test "saturation, leg isolation, full reset and independent contacts" {
+    let r = Rules {}
+    r.load_stage(6)
+    let _ = r.body.receive(.Head, math.Vec3.ZERO, 1.0)
+    assert r.body.events == 0
+    for _ in 0..200 {
+        let _ = r.body.receive(.LeftLeg, math.Vec3.new(0.0, -42.0, 0.0), 0.01)
+    }
+    assert r.body.leg_l > 0.99 && r.body.leg_l <= 1.0 && r.body.leg_r == 0.0
+    assert r.body.mobility() < 0.7 && r.body.hold_strength() == 1.0
+    let _ = r.contacts[0].body.receive(.Trunk, math.Vec3.new(22.0, 0.0, 0.0), 0.01)
+    assert r.contacts[1].body.events == 0
+    r.load_stage(6)
+    assert r.contacts[0].body.events == 0 && r.body.events == 0
+    assert r.body.mobility() == 1.0 && r.body.velocity.length() == 0.0
+}
+
+test "motion stops against a solid obstacle and no repeated loads occur" {
+    let r = Rules {}
+    r.load_stage(1)
+    let p = r.player_pos
+    r.contacts[0].pos = p.add(math.Vec3.new(0.0, 0.0, -1.0))
+    r.contacts[0].phase = .TelegraphStrike
+    r.barriers = [Barrier { cx: p.x, cz: p.z - 1.60, hw: 1.0, hd: 0.10 }]
+    let ev = FrameEvents {}
+    r.disrupt_or_standup(mut ev)
+    for _ in 0..90 { let _ = r.tick(p, 0.0, false, false) }
+    assert r.contacts[0].body.events == 1
+    assert r.contacts[0].pos.z > p.z - 1.16
+    assert r.contacts[0].body.velocity.z == 0.0
+}
+
+test "physical collapse stays jointed, settles on the floor and does not restart" {
+    let c = anim.HumanDesc { detail: 0 }.make()
+    provide { std.tasks.PoolTasks } {
+        let .Ok(a) = try Articulation.new(c.rig, 73.0, [], math.Vec3.ZERO) else { assert false; return }
+        assert a.chest > 0
+        let b = Body {}
+        let pose = c.rig.rest.clone()
+        let place = anim.Xf {}
+        for tick in 0..240 {
+            if tick == 6 { let _ = b.receive(.Trunk, math.Vec3.new(0.0, -5.0, 0.0), 5.0) }
+            place = a.solve(c.rig, place, mut pose, b, tick >= 6)
+            if tick > 10 {
+                assert !a.puppet.doll.steady()
+                for k in 1..a.puppet.bodies.len() {
+                    let bone = a.puppet.doll.bones[k]
+                    let up = bone.parent.to_u64()
+                    let pin = a.puppet.at[up].mul(a.puppet.old[up].inverse().mul(a.puppet.old[k])).p
+                    assert a.puppet.at[k].p.distance(pin) < 0.09
+                    assert a.puppet.at[k].p.y > -0.10
+                }
+            }
+        }
+        assert a.puppet.at[0].p.y < 0.45
+        assert a.seen == 1
+    }
+}
+
+test "the rendered loading dock rig actually drops after support loss" {
+    let r = Rules {}
+    r.load_stage(5)
+    let .Ok(model) = try cast.build("dock", contact_recipe(5), cast.Options { seed: 22 }) else { assert false; return }
+    let actor = cast.Actor.on(model, [])
+    let .Ok(joints) = try Articulation.new(actor.cast.rig, 90.0, r.barriers, stage_spec(5).origin) else { assert false; return }
+    let live = LiveActor { actor, recipe_id: 5, joints: .Some(joints) }
+    live.actor.walker.at = r.contacts[0].pos
+    live.actor.walker.yaw = PI
+    provide { std.tasks.PoolTasks } {
+        for tick in 0..200 {
+            if tick == 30 {
+                r.clearance = 0.9
+                let ev = FrameEvents {}
+                r.ifwa_retention(mut ev)
+                r.ifwa_retention(mut ev)
+                assert r.contacts[0].phase is .Incapacitated
+            }
+            follow_body(mut live.actor, r.contacts[0].pos, r.contacts[0].yaw, anim.Style {}, r.player_pos, anim.Face {}, false)
+            live.apply_body(mut r.contacts[0])
+            if tick == 10 { assert live.actor.joint("head").p.y > 1.2 }
+            if tick == 32 {
+                let .Some(state) = live.joints else { assert false; return }
+                assert state.ready
+                assert state.seen == 1
+                assert !state.puppet.doll.steady()
+            }
+        }
+        assert live.actor.joint("head").p.y < 0.65
+        let b = r.contacts[0].body
+        assert b.leg_l + b.leg_r + b.arm_l + b.arm_r + b.head > 0.0
+    }
+}

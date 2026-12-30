@@ -1,0 +1,255 @@
+/// Levels to start from: copy one and change it. Each can be made with any seed.
+namespace gen
+
+/// A floor of a dungeon crawler: a way, a one-way short cut back, a key behind a detour.
+pub const CRYPT: str = """
+level undercrypt view=top size=64x40 tries=20
+kind # wall solid
+kind . floor
+kind , rubble slow
+kind ~ water slow
+kind + door door
+
+pick mood                                     // one large choice for the whole level
+  5 dry
+  3 flooded
+  1 collapsed
+
+plan
+  start stairs_up
+  goal stairs_down
+  way start -> goal rooms=5..7
+  loop start -> goal rooms=3..5 oneway        // its last door opens from the goal's side
+  branch 2..3 rooms=1..2 ends=treasure
+  branch 1 ends=shrine chance=0.3             // rare: people remember it
+  lock goal key=bone_key behind=treasure
+
+room way size=6x5..11x8
+room branch size=4x4..6x6
+piece vault for=treasure turns once
+  #######
+  #,.$.,#
+  #.....#
+  ###+###
+piece shrine for=shrine once
+  ##~~~##
+  #..A..#
+  #.....#
+  ###+###
+join corridor width=1 doors=0.6
+
+fill
+  blobs ~ share=0.18 on=. if=flooded away=door:2
+  blobs , share=0.14 on=. if=collapsed
+
+place hero hero 1 in=start
+place item bone_key 1 in=treasure on=$
+place foe rat 4..8 in=way,branch apart=4 from=start:8
+place foe guard 1 in=goal near=door:3
+place light lamp 8..14 on=wall apart=7
+
+prove goal
+prove all rooms
+"""
+/// A farm: a yard drawn by hand, fields one can plough, a brook, a pond or a lake.
+pub const FARM: str = """
+level farm view=top size=80x65 tries=10
+kind . grass
+kind : soil
+kind ~ water solid
+kind # fence solid
+kind _ path
+kind H house solid
+kind T tree solid
+kind o stone solid
+
+keep yard at=52,6                               // the designer's own corner: never touched
+  HHHHHH....
+  HHHHHH..B.
+  HHHHHH....
+  ..__......
+keep lawn at=50,4 size=14x10                    // nothing made may come in here
+
+pick water
+  4 pond
+  3 brook
+  1 lake
+
+plan
+  start yard
+  goal gate side=south
+  way start -> goal rooms=0
+  branch 1 ends=mine side=north
+  branch 1 ends=beach if=lake
+
+piece mine for=mine once
+  #oooo#
+  #o__o#
+  ..__..
+join path width=2 kind=_ wobble=0.3
+
+fill
+  stream ~ from=north to=east width=2..3 if=brook             // roads cross it on bridges
+  blobs ~ share=0.05 count=1..2 if=pond away=_:3
+  blobs ~ share=0.18 count=1 side=west if=lake away=_:1
+  area field size=14x9..22x14 count=3 from=yard:4..45 clear     // room to farm; nothing else inside
+  scatter T share=0.12 clumps=0.7 away=_:1,field:1
+  scatter o share=0.03 away=_:1,yard:6
+  edge T depth=2..4 except=goal,mine,beach
+
+place spawn forage 6..10 on=grass near=T:2 apart=6
+prove goal
+prove reach field all
+prove open field>=350                           // cells one can really plough
+"""
+/// A level of a platformer, seen from the side: pieces in the order of a wanted tension.
+pub const RIDGE: str = """
+level ridge view=side size=240x28 tries=30
+kind . air
+kind # ground solid
+kind = plank top
+kind ^ spikes hurts
+
+pick weather
+  4 clear
+  2 storm                                      // narrower landings, fewer coins
+
+plan
+  start camp
+  goal flag
+  way start -> goal pieces=9..40 tension=0.1,0.4,0.6,0.2,0.7,0.9,0.2
+  branch 1..2 ends=secret
+
+piece camp for=start
+  ........
+  ........
+  <......>
+  ########
+piece flag for=goal
+  ......
+  ...F..
+  <.....
+  ######
+piece gap for=way tension=0.3..0.6 a=2..reach*0.7
+  %   aa
+  ..........
+  <........>
+  ####..####
+  ####^^####
+piece leap for=way tension=0.7..0.9 a=2..reach*0.95 if=storm
+  %  aa
+  ........
+  <......>
+  ###..###
+  ###..###
+piece steps for=way tension=0.2..0.4 turns
+  ........>
+  ......###
+  ...######
+  <..######
+  #########
+piece planks for=way tension=0.4..0.8 a=1..3
+  %   a
+  .........>
+  .....=..##
+  ...=....##
+  <.......##
+  ##^^^^^^##
+piece rest for=way tension=0..0.2 a=1..4
+  %  a
+  .......
+  <.....>
+  #######
+piece cave for=secret
+  ##########
+  <..$.$.$.#
+  ##########
+join touch
+
+fill
+  ground # depth=3..9
+
+place coin coin 20..35 on=jump_arc if=clear
+place coin coin 8..14 on=jump_arc if=storm
+place loot gem 1..2 in=secret on=$
+place foe crab 3..6 on=ground flat>=5 from=start:20 apart=12
+
+prove goal
+prove every coin
+"""
+/// Winding tunnels between hollows.
+pub const CAVE: str = """
+level warren view=top size=72x44 tries=20
+kind # rock solid
+kind . floor
+kind ~ water slow
+plan
+  start mouth
+  goal nest
+  way start -> goal rooms=5..7
+  loop start -> goal rooms=3..4
+  branch 2 ends=crystal
+room way size=7x6..12x9 shape=cave
+room crystal size=5x4..7x6 shape=cave
+join tunnel width=1..3 wobble=0.6
+fill
+  blobs ~ share=0.12 on=. size=7
+place loot crystal 2 in=crystal
+place foe spider 5..9 in=way apart=5 from=start:10
+prove goal
+prove all rooms
+"""
+/// An island: first the land by noise, then places on it, then roads.
+pub const ISLE: str = """
+level gull_isle view=top size=88x60 tries=20
+kind ~ sea solid
+kind . sand
+kind , grass
+kind T wood solid
+kind ^ mountain solid
+kind _ road
+fill                                            // before the plan: the land first, then the places on it
+  blobs . share=0.55 count=1 size=26
+  blobs , share=0.42 on=. size=14 away=~:2
+plan
+  start harbour
+  goal tower
+  way start -> goal rooms=2..3
+  branch 2 ends=camp
+room start size=6x4
+room goal size=5x5
+join path width=1 kind=_ wobble=0.5
+fill
+  blobs ^ share=0.08 on=, count=2 size=10 away=_:1
+  blobs T share=0.24 on=, size=9 away=_:1
+place foe wolf 3..6 on=grass near=T:3 apart=8 from=start:15
+place loot chest 3 in=camp,way apart=6
+prove goal
+prove way>=15
+prove all rooms
+"""
+/// A level drawn by hand in the same words: letters mark places, a lock names the letter of its door.
+pub const DRAWN: str = """
+level vault view=top size=20x9
+kind # wall solid
+kind . floor
+kind R red_gate door
+kind B blue_gate door
+kind > slide door
+keep all at=0,0
+  ####################
+  #@..#.b.#....#.....#
+  #...R...>....B..X..#
+  #.r.#...#....#.....#
+  #...#####....#.....#
+  ####################
+plan
+  start @
+  goal X
+  lock R key=red
+  lock B key=blue
+  lock > oneway=east
+place item red on=r
+place item blue on=b
+prove goal
+"""

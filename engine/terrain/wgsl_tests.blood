@@ -1,0 +1,23 @@
+namespace terrain
+
+// Firefox on Windows writes `textureNumLayers` of a texture that a shader stores to as HLSL that does not compile (tried with Firefox 150). The ground then stays without
+// its materials, and nothing but a line in the console says so.
+test "the paint of the materials does not ask how many layers it has" {
+    for k in 0..9u64 {
+        let t = bake_text(k)
+        assert t.contains("texture_storage_2d_array") && !t.contains("textureNumLayers")
+    }
+}
+test "each page of the ground is painted by a shader of its own" {
+    assert KINDS.len() == PAGES.to_u64() - 1
+    let seen: Vec<str> = []
+    for k in 0..PAGES.to_u64() {
+        let t = bake_text(k)
+        assert !["DEEP", "PAINTER"].any { w => t.contains(w) } && !seen.contains(t)
+        // Without WebGPU a compute shader is drawn as a picture, and only where each invocation writes the texel of its own number. Any other layer ended every game with a wide land there.
+        for w in t.split("textureStore(")[1..] { if w.starts_with("paint") || w.starts_with("grain") { assert w.contains(", i, i32(id.z), ") || w.contains(", i, l, ") } }
+        assert k == KINDS.len() || t.contains("let l = i32(id.z);")
+        if k < KINDS.len() { assert t.contains("fn ${KINDS[k].0}(uv: vec2f) -> M") && t.contains("= ${KINDS[k].0}(uv + ") }
+        seen.push(t)
+    }
+}

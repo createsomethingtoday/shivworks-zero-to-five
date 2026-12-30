@@ -1,0 +1,220 @@
+/// What is built: a use for every column of the ground plan, and the tiles that dress it.
+namespace pieces
+
+@derive(Copy, Eq) pub enum Use { None, Way, Stair, House, Garden, Wild, Landmark }
+/// What a column is for. Doors, rails and roofs are not in here: they follow from the neighbours.
+@derive(Copy, Eq) pub struct Column {
+    pub use_: Use = Use.None
+    /// Storeys that carry it.
+    pub base: u8 = 0
+    /// Storeys of house on that; over a way: of the house it leads under.
+    pub tall: u8 = 0
+    /// Sides at which a way goes on, as bits; of a stair, a garden and a landmark the one towards their way.
+    pub open: u8 = 0
+    /// A way with nothing under it.
+    pub floats: bool = false
+    /// The middle of a square, with room for a well.
+    pub centre: bool = false
+    /// Houses of the same number are one house.
+    pub lot: u16 = 0
+    pub kin: u8 = 0
+    pub quarter: u8 = 0
+    /// A bridge over all this: its storey, or 0, and its open sides.
+    pub cross: u8 = 0
+    pub cross_open: u8 = 0
+}
+pub struct Town {
+    pub set: str = ""
+    pub seed: seed.Seed = seed.Seed { n: 0 }
+    pub grid: Grid
+    pub levels: u64 = 0
+    pub columns: Vec<Column> = []
+    /// For each column, storey by storey, a number in `Set.tiles`; 0 is air.
+    pub cells: Vec<u8> = []
+    /// Columns: where one lands, the top, and the landmark or -1.
+    pub start: u32 = 0
+    pub goal: u32 = 0
+    pub landmark: i32 = -1
+    /// The word taken from each `pick`.
+    pub picked: Vec<str> = []
+    /// Tiles that the choice leaves out.
+    out: Mask = Mask {}
+    /// Whether all that `prove` asks for is true; else `why` says what is not.
+    pub ok: bool = false
+    pub why: str = ""
+    /// Wishes of the plan that could not be had.
+    pub left_out: Vec<str> = []
+    pub tries: u32 = 0
+}
+fn Column.top(c: Column) -> u8 { c.base + (if c.use_ == Use.Way && c.tall > 0 { c.tall + 1 } else { c.tall }) }
+/// Whether a column has a storey of house there.
+fn Column.home_at(c: Column, l: u64) -> bool { let b = c.base.to_u64(); if c.use_ == Use.House { l >= b && l < b + c.tall.to_u64() } else { c.use_ == Use.Way && l > b && l <= b + c.tall.to_u64() } }
+/// Side of the one bit in `open`.
+fn one_side(open: u8) -> u64 { if open & 1 != 0 { 0 } else if open & 2 != 0 { 1 } else if open & 4 != 0 { 2 } else { 3 } }
+fn straight(open: u8) -> bool { open == 5 || open == 10 }
+fn bit(k: u64) -> u8 { 1u8 << k.to_u8() }
+
+/// A way that a door may open to: not under a house, not over the water.
+fn Column.street(c: Column) -> bool { c.use_ == Use.Way && c.tall == 0 && !c.floats }
+/// The door of a house: its side and storey. One of a house's columns has one for certain, the others now and then.
+pub fn Town.door(t: Town, q: u64) -> Option<(u64, u64)> {
+    let c = t.columns[q]
+    if c.use_ != Use.House { return .None }
+    let (best, low): (Option<(u64, u64)>, f32) = (.None, 2.0)
+    for k in 0..4u64 {
+        let m = t.grid.next[q][k].0
+        if m < 0 { continue }
+        let o = t.columns[m.to_u64()]
+        if !o.street() || !c.home_at(o.base.to_u64()) { continue }
+        let r = roll(t.seed, q * 4 + k, 101)
+        if r < low {
+            low = r
+            best = .Some((k, o.base.to_u64()))
+        }
+    }
+    if best is .None || roll(t.seed, q, 102) < 0.3 { return best }
+    // Not the first of its house that could have one: it goes without.
+    for m in 0..q { if t.columns[m].use_ == Use.House && t.columns[m].lot == c.lot { for k in 0..4u64 {
+        let o = t.grid.next[m][k].0
+        if o >= 0 && t.columns[o.to_u64()].street() && t.columns[m].home_at(t.columns[o.to_u64()].base.to_u64()) { return .None }
+    } } }
+    best
+}
+/// The sides at which a way is open: to other ways, to doors, gardens and landmarks.
+pub fn Town.opening(t: Town, q: u64) -> u8 {
+    let c = t.columns[q]
+    let open = c.open
+    if !c.street() { return open }
+    for k in 0..4u64 {
+        let (m, j) = t.grid.next[q][k]
+        if m < 0 { continue }
+        let o = t.columns[m.to_u64()]
+        if (o.use_ == Use.Garden || o.use_ == Use.Landmark) && o.base == c.base && o.open == bit(j.to_u64()) { open |= bit(k) }
+        if o.use_ == Use.House && t.door(m.to_u64()) is .Some(d) && d.0 == j.to_u64() && d.1 == c.base.to_u64() { open |= bit(k) }
+    }
+    open
+}
+fn four(open: u8, yes: Kind) -> [Kind; 4] { [if open & 1 != 0 { yes } else { Kind.Shut }, if open & 2 != 0 { yes } else { Kind.Shut }, if open & 4 != 0 { yes } else { Kind.Shut }, if open & 8 != 0 { yes } else { Kind.Shut }] }
+fn Town.fit(t: Town, s: Set, role: u8, k: [Kind; 4]) -> Mask { s.rules.fit[role.to_u64() * 81 + pattern(k)].but(t.out) }
+/// The sides at which something of the same house goes on in this storey: roof to roof, room to room.
+fn Town.goes_on(t: Town, q: u64, l: u64, roof: bool) -> u8 {
+    let (c, open) = (t.columns[q], 0u8)
+    for k in 0..4u64 {
+        let m = t.grid.next[q][k].0
+        if m < 0 { continue }
+        let o = t.columns[m.to_u64()]
+        if (o.use_ == Use.House || o.use_ == Use.Way && o.tall > 0) && o.lot == c.lot && (if roof { o.top().to_u64() == l } else { o.home_at(l) }) { open |= bit(k) }
+    }
+    open
+}
+/// What each storey of a column may be, written into `left`.
+fn Town.dress(t: Town, s: Set, q: u64, mut left: [Mask]) {
+    let (n, c, b) = (t.columns.len(), t.columns[q], t.columns[q].base.to_u64())
+    let none = Mask {}.with(0)
+    for l in 0..t.levels { left[l * n + q] = none }
+    if c.cross > 0 { left[c.cross.to_u64() * n + q] = t.fit(s, BRIDGE, four(c.cross_open, .Open)) }
+    if c.use_ == Use.None { return }
+    if !c.floats { for l in 0..b { left[l * n + q] = t.fit(s, BASE, four(0, .Open)) } }
+    let roof: u64 = 0
+    match c.use_ {
+        .Way => {
+            let open = t.opening(q)
+            left[b * n + q] = if c.floats { t.fit(s, BRIDGE, four(open, .Open)) } else if c.tall > 0 { t.fit(s, PASSAGE, four(open, .Open)) } else {
+                let m = if c.centre && open == 15 { t.fit(s, SQUARE, four(open, .Open)) } else { Mask {} }
+                if m.empty() { t.fit(s, WAY, four(open, .Open)) } else { m }
+            }
+            if c.tall > 0 { roof = c.top().to_u64() }
+        }
+        .Stair => {
+            let m = t.fit(s, STAIR, four(c.open, .Open))
+            left[b * n + q] = m
+            left[(b + 1) * n + q] = s.above(m)
+        }
+        .Garden => left[b * n + q] = t.fit(s, GARDEN, four(c.open, .Open))
+        .Wild => left[b * n + q] = t.fit(s, WILD, four(0, .Open))
+        .Landmark => {
+            left[b * n + q] = t.fit(s, LANDMARK, four(c.open, .Open))
+            for l in b + 1..t.levels { left[l * n + q] = s.rules.upper.with(0) }
+        }
+        _ => roof = c.top().to_u64()
+    }
+    if roof == 0 { return }
+    let kin = s.rules.kin[c.kin.to_u64()]
+    let door = t.door(q)
+    let (rooms, roofs) = (s.joins(HOUSE), s.joins(CAP))
+    for l in b..roof { if c.home_at(l) {
+        let k = four(if rooms { t.goes_on(q, l, false) } else { 0 }, .Joins)
+        if door is .Some(d) && d.1 == l { k[d.0] = .Open }
+        let m = t.fit(s, HOUSE, k)
+        left[l * n + q] = if m.meets(kin) { m.both(kin) } else { m }
+    } }
+    let m = t.fit(s, CAP, four(if roofs { t.goes_on(q, roof, true) } else { 0 }, .Joins))
+    // A tall roof only where nothing crosses above.
+    if roof + 1 >= t.levels || c.cross > 0 { m = m.both(s.rules.bare) }
+    left[roof * n + q] = if m.meets(kin) { m.both(kin) } else { m }
+    for l in roof + 1..t.levels { if c.cross.to_u64() != l { left[l * n + q] = s.rules.upper.with(0) } }
+}
+/// Dresses these columns anew; all others keep their tiles.
+fn Town.dressed(t: Town, s: Set, near: [u32]) -> Result<Vec<u8>, Clash> {
+    let n = t.columns.len()
+    let left: Vec<Mask> = if near.len() == n { Vec.filled(n * t.levels, Mask {}) } else { [Mask {}.with(c.to_u64()) for c in t.cells] }
+    let cells: Vec<u32> = []
+    for q in near { t.dress(s, q.to_u64(), mut left) }
+    for l in 0..t.levels { for q in near { cells.push((l * n).to_u32() + q) } }
+    for c in cells { if left[c.to_u64()].empty() { return .Err(Clash { cell: c, side: 7 }) } }
+    solve(s, t.grid, move left, cells, t.seed.of("dress", 0), 300)
+}
+/// The cells one can reach on foot from the landing, by the tiles alone.
+pub fn Town.reached(t: Town, s: Set) -> Vec<bool> {
+    let n = t.columns.len()
+    let seen: Vec<bool> = Vec.filled(t.cells.len(), false)
+    let from = t.columns[t.start.to_u64()].base.to_u64() * n + t.start.to_u64()
+    let work: Vec<u64> = [from]
+    seen[from] = true
+    while work.len() > 0 {
+        let c = work.pop() ?? 0
+        let v = s.tiles[t.cells[c].to_u64()]
+        let to: Vec<u64> = []
+        for k in 0..4u64 { let (m, j) = t.grid.next[c % n][k]; if m >= 0 && s.open(v.sides[k]) {
+            let o = c / n * n + m.to_u64()
+            if s.open(s.tiles[t.cells[o].to_u64()].sides[j.to_u64()]) { to.push(o) }
+        } }
+        if v.piece != 65535 && s.pieces[v.piece.to_u64()].role == STAIR { to.push(if v.storey == 0 { c + n } else { c - n }) }
+        for x in to { if !seen[x] {
+            seen[x] = true
+            work.push(x)
+        } }
+    }
+    seen
+}
+/// How many neighbours break a rule of the set: 0 for whatever `build` and `change` give out.
+pub fn Town.faults(t: Town, s: Set) -> u32 {
+    let (n, bad) = (t.columns.len(), 0u32)
+    for c in 0..t.cells.len() {
+        let v = s.tiles[t.cells[c].to_u64()]
+        for k in 0..4u64 {
+            let (b, j) = t.grid.next[c % n][k]
+            if !s.meet(v.sides[k], if b < 0 { 0 } else { s.tiles[t.cells[c / n * n + b.to_u64()].to_u64()].sides[j.to_u64()] }) { bad += 1 }
+        }
+        if c < n { if (v.on >> GROUND.to_u32()) & 1 == 0 { bad += 1 } } else if !s.stands(t.cells[c - n].to_u64(), t.cells[c].to_u64()) { bad += 1 }
+        if c + n >= t.cells.len() && v.top != AIR { bad += 1 }
+    }
+    bad
+}
+fn Town.foot(t: Town, q: u32) -> u64 { t.columns[q.to_u64()].base.to_u64() * t.columns.len() + q.to_u64() }
+/// What of the set's `prove` lines is not true, or nothing.
+fn Town.unproved(t: Town, s: Set) -> str {
+    let (seen, n) = (t.reached(s), t.columns.len())
+    if !seen[t.foot(t.goal)] { return "one cannot walk from the landing to the top" }
+    for p in s.proofs { match p {
+        "all ways" => for q in 0..n {
+            let c = t.columns[q]
+            if (c.use_ == Use.Way || c.use_ == Use.Stair || c.use_ == Use.Garden) && !seen[c.base.to_u64() * n + q] || c.cross > 0 && !seen[c.cross.to_u64() * n + q] { return "one cannot walk to all ways" }
+        }
+        "landmark" => if t.landmark < 0 { return "there is no landmark" } else if !seen[t.foot(t.landmark.to_u32())] { return "one cannot walk to the landmark" }
+        _ => {}
+    } }
+    ""
+}
+/// A place to stand in a column, in metres: on its way, its roof is not one.
+pub fn Town.spot(t: Town, s: Set, q: u64) -> math.Vec3 { v3(t.grid.middle[q].x, t.columns[q].base.to_f32() * s.high + 0.15, t.grid.middle[q].y) }

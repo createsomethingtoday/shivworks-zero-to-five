@@ -1,0 +1,370 @@
+/// A game of blocks: dig, build, set off charges, and take the crystals out of three old vaults.
+/// Another land is one line away: change `LAND` or `SEED`. What the player changed is kept from one day to the next.
+namespace start_blocks
+
+/// Words for the land, see `bones guide voxel`: hills, mountains, islands, canyon, floating, desert, snow …
+const LAND: str = "green hills with forest and lakes"
+const SEED: u32 = 11
+/// Chunks of 32 metres that are there round the player.
+const RADIUS: i32 = 6
+/// Metres the arm reaches, ticks between two blows of the pick, and how hard one is: `hard` 4, which is stone, takes four of 1.
+const REACH: f32 = 5.0
+const BLOW: u32 = 13
+const PICK: f32 = 1.0
+/// The charge: `bursts` is how many metres it blows open and with which power. A placed one burns so many ticks before it goes off.
+const CHARGE: str = "block charge color=#c23a26 second=#2a2320 is=planks top=rings bottom=rings light=#ff7030:0.25 hard=0.5 density=900 reach=12 bursts=4.5:9 on=wood"
+const FUSE: u32 = 150
+/// Where the vaults stand, from the start. Each is a sketch: a wall of stone with a crystal in the middle.
+const VAULTS: [[i32; 2]; 3] = [[4, -22], [-26, -8], [16, 24]]
+const SHAPES: [str; 3] = ["""
+// A house without a door.
+box cobble at=-4,-3,-4 size=9,3,9
+box air at=-3,0,-3 size=7,5,7
+box stone_brick at=-3,0,-3 size=7,5,7 hollow=1
+box lamp at=-3,4,-3 size=1,1,1 n=2 step=6,0,6
+box lamp at=0,0,-2 size=1,1,1
+box powder at=2,0,1 size=1,1,2
+box powder at=2,1,2 size=1,1,1
+box crystal at=0,0,0 size=1,2,1
+""", """
+// A tower: the crystal is at the top.
+box cobble at=-3,-3,-3 size=7,3,7
+tube air at=-3,0,-3 size=7,13,7
+tube stone_brick at=-3,0,-3 size=7,13,7 hollow=1
+box air at=-1,0,2 size=2,3,3
+tube planks at=-2,9,-2 size=5,1,5
+tube slate at=-4,13,-4 size=9,1,9
+tube slate at=-3,14,-3 size=7,1,7
+box lamp at=0,8,0 size=1,1,1
+box crystal at=0,10,0 size=1,2,1
+""", """
+// A tomb under the grass: only its lamps show.
+box air at=-4,-9,-4 size=9,8,9
+box stone_brick at=-4,-9,-4 size=9,8,9 hollow=1
+box lamp at=-3,-2,-3 size=1,2,1 n=2 step=6,0,0
+box lamp at=-3,-2,3 size=1,2,1 n=2 step=6,0,0
+box crystal at=0,-8,0 size=1,2,1
+"""]
+/// A frame round the block the player points at.
+const FRAME: str = """
+model frame
+a: box (1.03,0.025,0.025) at=(0,0.51,0.51) mat=paint color=#101418
+b: box (1.03,0.025,0.025) at=(0,-0.51,0.51) mat=paint color=#101418
+c: box (1.03,0.025,0.025) at=(0,0.51,-0.51) mat=paint color=#101418
+d: box (1.03,0.025,0.025) at=(0,-0.51,-0.51) mat=paint color=#101418
+e: box (0.025,1.03,0.025) at=(0.51,0,0.51) mat=paint color=#101418
+f: box (0.025,1.03,0.025) at=(-0.51,0,0.51) mat=paint color=#101418
+g: box (0.025,1.03,0.025) at=(0.51,0,-0.51) mat=paint color=#101418
+h: box (0.025,1.03,0.025) at=(-0.51,0,-0.51) mat=paint color=#101418
+i: box (0.025,0.025,1.03) at=(0.51,0.51,0) mat=paint color=#101418
+j: box (0.025,0.025,1.03) at=(-0.51,0.51,0) mat=paint color=#101418
+k: box (0.025,0.025,1.03) at=(0.51,-0.51,0) mat=paint color=#101418
+l: box (0.025,0.025,1.03) at=(-0.51,-0.51,0) mat=paint color=#101418
+"""
+
+/// What is kept between days: the cells that were changed, the bag, and where the player stood.
+@derive(logic.State) pub struct Kept {
+    pub cells: Vec<u8> = []
+    pub names: Vec<str> = []
+    pub counts: Vec<u32> = []
+    pub pos: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+pub struct Game {
+    k: kit.Kit
+    world: phys.World
+    vox: kit.Voxels
+    hero: kit.Hero
+    /// Where the player begins.
+    home: math.Vec3
+    /// The place the vaults are counted from; `home` moves to where the player stopped last time.
+    start: math.Vec3
+    /// Who comes to the wall of a vault has its crystal: for the playtester, who walks but does not dig. Set CALM=1.
+    calm: bool = false
+    /// The crystals' cells.
+    prizes: Vec<[i32; 3]> = []
+    had: u32 = 0
+    /// Blocks the player carries, by name, and the one in the hand.
+    names: Vec<str> = []
+    counts: Vec<u32> = []
+    hand: u64 = 0
+    /// What the player points at.
+    aim: Option<voxel.Aim> = Option.None
+    /// Ticks until the held button places the next block, and until the next blow of the pick.
+    rest: u32 = 0
+    swing: u32 = 0
+    frame: Option<u32> = Option.None
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+pub fn init() -> Game needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let k = kit.Kit.open(kit.KitDesc {
+        title: "Three Vaults", tagline: "Dig, build and blast your way to the crystals", letters: "block", camera: "first", sun: 38.0, bearing: 215.0
+        weather: sky.Weather.CLEAR, song: .Some(mixer.SongDesc { mood: .Calm, key: 5, seed: 4 })
+    })
+    k.shadows = 120.0
+    k.bind("jump", "Jump", app.KEY_SPACE, kit.PAD_A)
+    k.bind("dig", "Dig", app.KEY_Q, kit.PAD_R1)
+    k.bind("build", "Build", app.KEY_E, kit.PAD_L1)
+    k.bind("next", "Next block", app.KEY_R, kit.PAD_Y)
+    k.bind("run", "Run", app.KEY_LSHIFT, kit.PAD_X)
+    // The mouse does the same, whatever keys the player chooses.
+    let _ = k.actions.add("dig_too", "Mouse1 RT")
+    let _ = k.actions.add("build_too", "Mouse3 LT")
+    k.sound("jump", "jump")
+    k.sound("step", "soft footstep on grass")
+    k.sound("place", "short soft wooden knock")
+    k.sound("swing", "quiet short whoosh")
+    k.sound("nope", "quiet dull click")
+    k.sound("take", "bright magic chime")
+    k.sound("win", "fanfare")
+    k.effect("spark", "sparks")
+    let (recipe, _odd) = voxel.describe(LAND, SEED)
+    let blocks = voxel.Palette.standard()
+    let _ = blocks.add_text(CHARGE) catch { voxel.Bad { why } => app.log("blocks: $why") }
+    // Roofs and bridges need support, the land itself does not; forests burn (150 blocks at a time, 14 metres from where it began), lakes run into holes. Each of
+    // these lines can go.
+    let map = voxel.MapDesc {
+        palette: blocks, recipe: .Some(recipe)
+        burden: 1.0
+        fires: 150, spread: 14.0
+        flow: 40
+    }
+    let v = kit.Voxels.new(mut k, kit.VoxelsDesc { map, radius: RADIUS })
+    let foot = recipe.start(v.map.palette, 0, 0)
+    let home = v3(foot[0].to_f32() + 0.5, foot[1].to_f32() + 1.0, foot[2].to_f32() + 0.5)
+    let w = phys.World.new()
+    let h = kit.Hero.new(mut k, mut w, anim.HumanDesc {}, home, 0.0)
+    h.hidden = true
+    // High enough for a block.
+    h.body.d.jump_height = 1.25
+    let g = Game { k, world: w, vox: v, hero: h, home, start: home, calm: app.env("CALM") is .Some(_) }
+    g.frame = try { .Some(g.k.batch.add(model.build_text(FRAME, "")?.finish(model.Bake {}))) } catch { model.Bad { text } => {
+        app.log("frame: $text")
+        Option.None
+    } }
+    g.vox.arrive(home)
+    g.vaults()
+    g.resume()
+    g
+}
+/// Builds the vaults into the land and remembers where the crystals are.
+fn Game.vaults(mut g: Game) needs { plat.Plat } {
+    g.prizes = []
+    let crystal = g.vox.map.palette.find("crystal") ?? 0
+    for i in 0..3u64 {
+        let (x, z) = (g.start.x.floor().to_i32() + VAULTS[i][0], g.start.z.floor().to_i32() + VAULTS[i][1])
+        let y = if g.vox.map.recipe is .Some(r) { r.top_at(g.vox.map.palette, x, z) + 1 } else { 0 }
+        let _n: u64 = g.vox.map.sketch(SHAPES[i], v3(x.to_f32(), y.to_f32(), z.to_f32())) catch { voxel.Bad { why } => {
+            app.log("vault $i: $why")
+            0u64
+        } }
+        for up in -10..12i32 { if g.vox.map.get(x, y + up, z) == crystal {
+            g.prizes.push([x, y + up, z])
+            break
+        } }
+    }
+    // The land that was cut for them is not a hole somebody dug.
+    let _ = g.vox.map.loose()
+}
+fn Game.fresh_bag(mut g: Game) {
+    g.names = ["planks", "stone_brick", "glass", "lamp", "charge"]
+    g.counts = [40, 40, 20, 12, 8]
+    g.hand = 0
+}
+/// Back to the start with a full bag. The land stays as it is, but once all crystals are taken the vaults are whole again.
+fn Game.restart(mut g: Game) needs { plat.Plat } {
+    if g.taken() == 3 { g.vaults() }
+    g.hero.place(mut g.world, g.home, 0.0)
+    g.k.rig.face(0.0, -0.05)
+    g.fresh_bag()
+}
+fn Game.keep(g: Game) needs { plat.Plat } {
+    let why = logic.save("blocks", Kept { cells: g.vox.map.save(), names: g.names.clone(), counts: g.counts.clone(), pos: g.hero.body.pos }, 1)
+    if why != "" { app.log("not saved: $why") }
+}
+fn Game.resume(mut g: Game) needs { plat.Plat } {
+    if g.k.agent.on || g.k.app.headless { return }
+    let old = Kept {}
+    if logic.load("blocks", mut old).problem != "" || old.cells.len() == 0 { return }
+    g.vox.map.load(old.cells) catch { voxel.Bad { why } => return app.log("saved land: $why") }
+    g.home = if old.pos.length_sq() > 0.0 { old.pos } else { g.home }
+}
+fn Game.taken(g: Game) -> u32 {
+    let n: u32 = 0
+    for i in 0..g.prizes.len() { if g.got(i) { n += 1 } }
+    n
+}
+fn Game.got(g: Game, i: u64) -> bool {
+    let crystal = g.vox.map.palette.find("crystal") ?? 0
+    let p = g.prizes[i]
+    g.vox.map.get(p[0], p[1], p[2]) != crystal && g.vox.map.get(p[0], p[1] + 1, p[2]) != crystal
+}
+fn Game.give(mut g: Game, name: str, n: u32) {
+    for i in 0..g.names.len() { if g.names[i] == name {
+        g.counts[i] += n
+        return
+    } }
+    if g.names.len() < 10 {
+        g.names.push(name.clone())
+        g.counts.push(n)
+    }
+}
+/// A blow of the pick every `BLOW` ticks while the button is held. Cracks show how far a block is; it heals when it is left alone.
+fn Game.dig(mut g: Game) {
+    if g.swing > 0 { return }
+    g.swing = BLOW
+    let v = g.k.view
+    let .Some(b) = g.vox.strike(mut g.world, v.eye, v.forward(), REACH, PICK) else { return g.k.hear("swing") }
+    if !b.broke { return }
+    let name = g.vox.map.palette.blocks[b.block.to_u64()].name.clone()
+    g.give(name, 1)
+}
+/// Rubble at the player's feet goes into the bag.
+fn Game.gather(mut g: Game) {
+    let got = g.vox.gather(mut g.world, g.hero.body.pos.add(v3(0.0, 0.6, 0.0)), 1.7, 3)
+    let any = false
+    for i in 1..got.len() { if got[i] > 0 {
+        g.give(g.vox.map.palette.blocks[i].name.clone(), got[i])
+        any = true
+    } }
+    if any { g.k.hear("place") }
+}
+/// Nothing there to build against, or none of it left.
+fn Game.nope(mut g: Game) {
+    g.rest = 12
+    g.k.hear("nope")
+}
+fn Game.build(mut g: Game) {
+    let .Some(a) = g.aim else { return g.nope() }
+    if g.hand >= g.names.len() || g.counts[g.hand] == 0 { return g.nope() }
+    let c = a.before
+    // Not where the player stands.
+    let (p, r) = (g.hero.body.pos, 0.36f32)
+    if c[0].to_f32() < p.x + r && c[0].to_f32() + 1.0 > p.x - r && c[2].to_f32() < p.z + r && c[2].to_f32() + 1.0 > p.z - r && c[1].to_f32() < p.y + 1.8 && c[1].to_f32() + 1.0 > p.y + 0.01 { return }
+    let .Some(b) = g.vox.map.palette.find(g.names[g.hand]) else { return }
+    let _ = g.vox.map.set(c[0], c[1], c[2], b)
+    g.counts[g.hand] -= 1
+    g.rest = 12
+    let at = g.vox.map.middle_of(c)
+    if g.names[g.hand] == "charge" {
+        let _ = g.vox.map.light_fuse(c, FUSE)
+    }
+    g.k.hear_at("place", at)
+}
+/// What the wheel and the numbers choose. Once a picture, not once a tick: `k.app.input` knows a press for one picture, and a fast screen shows pictures that have no tick.
+fn Game.choose(mut g: Game) {
+    if !g.k.playing() || g.names.is_empty() { return }
+    let wheel = g.k.app.input.wheel
+    if wheel < 0.0 { g.hand = (g.hand + 1) % g.names.len() }
+    if wheel > 0.0 { g.hand = (g.hand + g.names.len() - 1) % g.names.len() }
+    for i in 0..std.num.min(g.names.len(), 9) { if g.k.app.input.hit(app.KEY_1 + i.to_u32()) { g.hand = i } }
+}
+fn Game.step(mut g: Game) needs { plat.Plat, std.tasks.Tasks } {
+    if g.k.ticks == 1 { g.restart() }
+    let jump = g.k.actions.pressed("jump")
+    if jump && g.hero.body.grounded { g.k.hear("jump") }
+    g.hero.yaw = g.k.rig.heading()
+    // Nobody runs into land that is not there yet.
+    g.hero.step(mut g.world, g.k.move_world(), g.k.actions.held("run"), jump, false)
+    let feet = g.hero.body.pos
+    if g.hero.steps() { g.k.hear_at("step", feet) }
+    let v = g.k.view
+    g.aim = g.vox.map.ray(v.eye, v.forward(), REACH, false)
+    if g.swing > 0 { g.swing -= 1 }
+    if g.k.actions.held("dig") || g.k.actions.held("dig_too") { g.dig() }
+    if g.rest > 0 { g.rest -= 1 }
+    // Held, it goes on: look down, hold it and jump, and you climb. Charges want a press each.
+    let go = g.k.actions.pressed("build") || g.k.actions.pressed("build_too")
+    let on = (g.k.actions.held("build") || g.k.actions.held("build_too")) && g.rest == 0 && g.hand < g.names.len() && g.names[g.hand] != "charge"
+    if go || on { g.build() }
+    if g.k.actions.pressed("next") && g.names.len() > 0 { g.hand = (g.hand + 1) % g.names.len() }
+    g.vox.step(mut g.world, [feet])
+    for q in g.vox.map.news { if q.what is .Burst { g.k.rig.shake.trauma = std.f32.max(g.k.rig.shake.trauma, std.f32.clamp(1.4 - q.at.distance(feet) * 0.05, 0.0, 0.9)) } }
+    if g.k.ticks % 10 == 0 { g.gather() }
+    if g.k.ticks % 1800 == 0 { g.keep() }
+    if feet.y < -80.0 { g.restart() }
+    if g.calm && g.k.ticks % 15 == 0 { for i in 0..g.prizes.len() {
+        let at = g.vox.map.middle_of(g.prizes[i])
+        if !g.got(i) && std.f32.hypot(at.x - feet.x, at.z - feet.z) < 5.5 { let _ = g.vox.dig(mut g.world, at.add(v3(0.0, 0.5, 0.0)), 1.1, 1000.0) }
+    } }
+    let n = g.taken()
+    if n > g.had {
+        // Dug out, or brought down with all that held it.
+        g.k.hear("take")
+        let _ = g.k.burst("spark", v.eye.add(v.forward().scale(1.5)))
+    }
+    g.had = n
+    for i in 0..g.prizes.len() { g.k.agent.marker("vault_${i + 1}", g.vox.map.middle_of(g.prizes[i])) }
+    g.k.agent.goal("crystals", n == 3)
+    // What a program that plays the game sees of it: where the next crystal is, what is in the hand.
+    let near = std.f32.MAX
+    for i in 0..g.prizes.len() { if !g.got(i) {
+        let at = g.vox.map.middle_of(g.prizes[i])
+        if at.distance(feet) < near {
+            near = at.distance(feet)
+            g.k.agent.marker("crystals", at)
+        }
+    } }
+    if g.hand < g.names.len() { g.k.agent.note("hand", "${g.names[g.hand]} ${g.counts[g.hand]}") }
+    if n == 3 {
+        g.k.hear("win")
+        g.keep()
+        g.k.over("All three crystals", if g.k.ticks < 18000 { 3 } else { 2 }, [ui.Score { label: "Crystals", value: "3" }, ui.Score { label: "Time", value: ui.clock(g.k.ticks.to_f32() / 60.0) }])
+    }
+}
+fn Game.hud(mut g: Game) {
+    let n = g.taken()
+    let u = g.k.ui
+    u.open("crystals", ui.Area { anchor: .TopLeft, dx: 22.0, dy: 18.0, dir: .Row, gap: 8.0 })
+    for i in 0..3u32 { u.icon(.Gem, 32.0, if i < n { u.theme.accent } else { u.theme.accent.darker(0.7) }) }
+    u.close()
+    u.open("cross", ui.Area { anchor: .Center })
+    u.scene_text("+", 26.0)
+    u.close()
+    u.open("bag", ui.Area { anchor: .Bottom, dy: 24.0, gap: 6.0 })
+    if g.hand < g.names.len() { u.scene_text("${g.names[g.hand].replace("_", " ")}  ${g.counts[g.hand]}", 20.0) }
+    u.row(6.0)
+    let chosen: Option<u64> = Option.None
+    for i in 0..g.names.len() {
+        let c = if g.vox.map.palette.find(g.names[i]) is .Some(b) { g.vox.map.palette.blocks[b.to_u64()].color } else { math.Vec3.ONE }
+        if u.swatch(g.names[i], ui.Color { r: c.x.pow(0.4545), g: c.y.pow(0.4545), b: c.z.pow(0.4545) }, i == g.hand, 38.0) { chosen = .Some(i) }
+    }
+    u.close()
+    u.close()
+    g.k.ui = u
+    if chosen is .Some(i) { g.hand = i }
+}
+
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    if !g.k.begin() { return }
+    g.k.pads_page()
+    while g.k.tick() { g.step() }
+    g.choose()
+    g.hero.film(mut g.k, g.world)
+    if !g.k.drawing() { return }
+    g.vox.draw(mut g.k, g.world)
+    if g.k.playing() {
+        if g.aim is .Some(a) && g.frame is .Some(m) { g.k.batch.push(m, math.Mat4.from_translation(g.vox.map.middle_of(a.cell))) }
+        for f in g.vox.map.fuses { if f.left / 8 % 2 == 0 { g.k.light(gfx.Light { pos: g.vox.map.middle_of(f.cell).add(v3(0.0, 0.8, 0.0)), range: 6.0, color: v3(14.0, 5.0, 1.5), shadow: false }) } }
+        g.hud()
+    }
+    g.vox.show(mut g.k)
+}
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let g = init()
+        while !g.k.app.quit { frame(mut g) }
+        if !g.k.agent.on && !g.k.app.headless { g.keep() }
+        app.log("gpu ms: opaque ${rhi.timing(1)} late ${rhi.timing(2)} post ${rhi.timing(3)}, cpu ${g.k.cpu_ns / 1000} us")
+        0
+    }
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat, par.Web } { std.hot.box_new(init()) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

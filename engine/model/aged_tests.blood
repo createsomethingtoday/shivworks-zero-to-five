@@ -1,0 +1,85 @@
+namespace model
+
+fn aged_model(text: str) -> geo.Model needs { std.tasks.Tasks } {
+    let (k, e) = try_build(text, "")
+    assert e == ""
+    k.finish(Bake { ao_rays: 0, texture: 16 })
+}
+/// Heights of the corners of all meshes that lie within `r` of the axis.
+fn heights(m: geo.Model, r: f32) -> (f32, f32) {
+    let (lo, hi) = (std.f32.INFINITY, -std.f32.INFINITY)
+    for g in m.meshes { for i in 0..g.pos.len() / 3 { if g.pos[i * 3].abs() < r && g.pos[i * 3 + 2].abs() < r {
+        lo = fmin(lo, g.pos[i * 3 + 1])
+        hi = fmax(hi, g.pos[i * 3 + 1])
+    } } }
+    (lo, hi)
+}
+/// How many strips of the sheet the top shows.
+fn strips(text: str) -> u64 needs { std.tasks.Tasks } {
+    let seen: Vec<i32> = []
+    for g in aged_model(text).meshes { for t in 0..g.idx.len() / 3 {
+        let v = [g.idx[t * 3 + i].to_u64() for i in 0..3u64]
+        if v.any({ i => g.nrm[i * 3 + 1] < 0.8 }) { continue }
+        let y = [g.uv[i * 2 + 1] * STRIPS for i in v]
+        for at in (fmin(y[0], fmin(y[1], y[2])) + 0.01).floor().to_i32()..(fmax(y[0], fmax(y[1], y[2])) - 0.01).ceil().to_i32() { if !seen.contains(at) { seen.push(at) } }
+    } }
+    seen.len()
+}
+fn laid(text: str) -> u64 needs { std.tasks.Tasks } { try_build("model a\n$text", "").0.laid_triangles() }
+fn age(word: str) -> f32 needs { std.tasks.Tasks } {
+    let (k, e) = try_build("model a\na: box 1 iron ${word}", "")
+    assert e == ""
+    k.finishes[k.parts[0].body.mat[0].to_u64()].age
+}
+/// Lowest and highest place in the middle of a cloth on four posts.
+fn middle(more: str) -> (f32, f32) needs { std.tasks.Tasks } {
+    heights(aged_model("model a\nring i 4 r=1.2 start=45\n  post: cylinder 0.03 from=(0,0,0) to=(0,1,0) iron\nroof: box (1.8,0.01,1.8) canvas at=(0,1.005,0) ${more}"), 0.35)
+}
+test "a wide side of wood is boards, a narrow one is a single board" { provide { std.tasks.PoolTasks } {
+    assert strips("model a\ntop: box (1.2,0.04,1) oak bevel=0") >= 4
+    assert strips("model a\ntop: box (1.2,0.04,0.12) oak bevel=0") == 1
+} }
+test "boards and patches cost few triangles: thin sides and lots of boards are laid without a cut" { provide { std.tasks.PoolTasks } {
+    assert laid("bar: box (0.06,1.4,0.06) plaster bevel=0") == 12
+    assert laid("top: box (1.2,0.04,0.7) oak bevel=0") == 12
+    // A wall of a house has patches, but no more than a picture of a game can bear.
+    let wall = laid("wall: box (5.5,10.8,6) plaster bevel=0")
+    assert wall > 12 && wall < 300
+} }
+test "`new` is the look of the second edition, `old` is more than `used`" { provide { std.tasks.PoolTasks } {
+    for mat in ["oak", "iron", "stone", "fabric", "rust"] {
+        let (a, b) = (aged_model("model a\nstyle new\na: box (1,0.5,0.4) ${mat}"), aged_model("model a materials=2\na: box (1,0.5,0.4) ${mat}"))
+        assert a.materials.len() == b.materials.len() && a.materials[0].albedo == b.materials[0].albedo && a.materials[0].rough == b.materials[0].rough
+        assert a.textures.len() == b.textures.len()
+        for i in 0..a.textures.len() { assert a.textures[i].pixels == b.textures[i].pixels }
+    }
+    assert age("new") == 0.0 && age("clean") == 0.0 && age("used") == age("") && age("old") > age("used")
+} }
+test "cloth hangs between its posts, not where `sag=0` or `new` says so, and lies on what is under it" { provide { std.tasks.PoolTasks } {
+    let (flat, usual, much) = (middle("sag=0"), middle(""), middle("sag=3"))
+    // Flat, it has no corners there at all.
+    assert flat.0 == std.f32.INFINITY
+    assert usual.0 < 0.985 && much.0 < usual.0 - 0.02
+    let clean = middle("new")
+    assert clean.0 == flat.0
+    // Over a table nothing goes through the top.
+    let (k, e) = try_build("model a\ntable: box (1,0.1,1) oak at=(0,0.95,0)\ncover: box (1.8,0.01,1.8) canvas at=(0,1.006,0) sag=4", "")
+    assert e == ""
+    let cloth = k.parts[1].body
+    let at = k.world()[1]
+    for p in cloth.p {
+        let o = at.transform_point3(p)
+        // The edge of the table is round.
+        if o.x.abs() < 0.48 && o.z.abs() < 0.48 { assert o.y > 0.999 }
+    }
+} }
+fn painted(c: str) -> Kit needs { std.tasks.Tasks } { try_build("model a
+material body = paint color=${c}
+a: box (0.4,0.6,0.3) body bevel=0.02", "").0 }
+test "a model in another colour that takes the shade of the first has its own bare edges" { provide { std.tasks.PoolTasks } {
+    let (red, blue) = (painted("#c02030"), painted("#2040c0"))
+    assert blue.same_shapes(red)
+    let b = Bake { ao_rays: 8, texture: 0 }
+    let (own, shared) = (blue.finish(b), blue.finish_in(red.shade(b), b))
+    assert own.meshes[0].color == shared.meshes[0].color && own.meshes[0].color != red.finish(b).meshes[0].color
+} }

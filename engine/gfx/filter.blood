@@ -1,0 +1,337 @@
+namespace gfx
+
+// Cameras that are not perfect: passes over the finished picture, after everything that `Post` and a drawn look do. Nothing here is compiled or drawn until
+// `Filters.put`; see the README of engine/style for how one is made.
+
+/// How a lens bends the picture. An angle `a` away from the middle lands at tan(b a) / b with b = 1 - `much`: b 1 is a flat lens, 0.5 a stereographic one, 0 the
+/// fish-eye in which every degree is as wide as the next. The picture stays full to its corners, for the camera films as much more as the lens shows there.
+@derive(Copy) pub struct Bend {
+    pub much: f32 = 0.0
+    /// Tangents of half the height: `seen` as large as the middle of the picture shows the world, `filmed` for the camera behind the lens.
+    pub seen: f32 = 1.0
+    pub filmed: f32 = 1.0
+    pub aspect: f32 = 1.0
+}
+/// No camera films further from its middle than this: beyond it the rim is all stretch.
+const RIM: f32 = 1.27
+fn rate_of(much: f32) -> f32 { std.f32.max(1.0 - much, 0.02) }
+/// The lens before a camera of this `fov`. `wide` 1: the middle stays as large as without it, and more of the world comes in at the rim. 0: the camera sees no more
+/// than before, and the middle grows.
+pub fn Bend.of(fov: f32, aspect: f32, much: f32, wide: f32) -> Bend {
+    let t = (fov * 0.5).tan()
+    if much <= 0.0 { return Bend { much: 0.0, seen: t, filmed: t, aspect } }
+    let b = rate_of(much)
+    let corner = (1.0 + aspect * aspect).sqrt()
+    let most = std.f32.max(RIM.tan() / corner, t)
+    let full = std.f32.min((b * t * corner).atan() / b, RIM).tan() / corner
+    let filmed = std.f32.min(t + (std.f32.max(full, t) - t) * wide, most)
+    Bend { much, seen: (b * (filmed * corner).atan()).tan() / (b * corner), filmed, aspect }
+}
+/// The field of view of the camera behind the lens.
+pub fn Bend.fov(b: Bend) -> f32 { b.filmed.atan() * 2.0 }
+/// Where the camera filmed what the picture shows at `p`, and the way back. Both count from the middle, -1 to 1 to the right and up.
+pub fn Bend.before(b: Bend, p: math.Vec2) -> math.Vec2 {
+    if b.much <= 0.0 { return p }
+    let (x, y, k) = (p.x * b.aspect * b.seen, p.y * b.seen, rate_of(b.much))
+    let r = std.f32.max((x * x + y * y).sqrt(), 1.0e-6)
+    let s = ((k * r).atan() / k).tan() / (r * b.filmed)
+    math.Vec2.new(x * s / b.aspect, y * s)
+}
+pub fn Bend.after(b: Bend, p: math.Vec2) -> math.Vec2 {
+    if b.much <= 0.0 { return p }
+    let (x, y, k) = (p.x * b.aspect * b.filmed, p.y * b.filmed, rate_of(b.much))
+    let r = std.f32.max((x * x + y * y).sqrt(), 1.0e-6)
+    let s = (k * r.atan()).tan() / (k * r * b.seen)
+    math.Vec2.new(x * s / b.aspect, y * s)
+}
+
+/// One camera: `code` is WGSL with `fn look_shot(q: Shot) -> vec3f`, `set` the constants it reads, as for `Ink`.
+pub struct Filter {
+    pub name: str
+    pub code: str = ""
+    pub set: str = ""
+    pub bend: f32 = 0.0
+    pub wide: f32 = 1.0
+    /// Pictures a second, each kept until the next; 0 takes every picture.
+    pub rate: f32 = 0.0
+}
+/// The parts of a style's code: what a drawn look takes, and from a line `//@shot` on what belongs to its camera. Without that line all of it is both.
+pub fn film_half(code: str) -> (str, str) {
+    let at = code.find("//@shot") catch { NotFound => { return (code.clone(), code.clone()) } }
+    (code[0..at].clone(), code[at..code.len()].clone())
+}
+/// How a camera exposes, over the `Post` of the game. `follow` below 0 and the others at their first values leave the game's own.
+@derive(Copy) pub struct Exposing {
+    pub follow: f32 = -1.0
+    /// Times the pace at which exposure follows, and the most stops it brightens.
+    pub pace: f32 = 1.0
+    pub most: f32 = 5.0
+    pub glow: f32 = 0.0
+}
+fn Exposing.over(e: Exposing, p: Post) -> Post {
+    let q = p
+    if e.follow >= 0.0 {
+        q.auto_exposure = e.follow
+        q.max_ev = e.most
+        q.highlights = 1.0
+        q.shadows = 1.0
+    }
+    q.adapt_bright *= e.pace
+    q.adapt_dark *= e.pace
+    q.bloom = std.f32.max(p.bloom, e.glow)
+    q
+}
+/// How the frame exposes from now on, or as `post` says again. Under a drawn look it does nothing: that has no exposure.
+pub fn Frame.expose(mut f: Frame, e: Option<Exposing>) { f.exposing = e }
+
+const FILTER_IO: str = """
+struct Film { size: vec4f, bend: vec4f, now: vec4f };
+@group(0) @binding(0) var<uniform> film: Film;
+@group(0) @binding(1) var lin: sampler;
+@group(0) @binding(2) var seen: texture_2d<f32>;
+struct O { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O { let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return O(vec4f(q * 2.0 - 1.0, 0.0, 1.0), vec2f(q.x, 1.0 - q.y)); }
+"""
+const FILTER_COPY: str = "@fragment fn fs(i: O) -> @location(0) vec4f { return vec4f(textureLoad(seen, vec2i(i.p.xy), 0).rgb, 1.0); }\n"
+/// What the shader of a camera may use. Colours are those of the screen, 0 to 1, as they are sent to it: cameras and tapes work on the signal and not on the light.
+const FILTER_WGSL: str = """
+/// A point of the picture: its place 0 to 1 and in pixels, how far from the middle (1 in the corners), the size, how many pixels one of a picture 1080 high is, seconds.
+struct Shot { uv: vec2f, px: vec2f, r: f32, size: vec2f, scale: f32, time: f32 };
+/// Where the picture before the lens has what is seen at `uv`.
+fn shot_bent(uv: vec2f) -> vec2f {
+  if (LOOK_BEND <= 0.0) { return uv; } let p = (uv - 0.5) * 2.0 * vec2f(film.bend.w, 1.0) * film.bend.y; let r = max(length(p), 1e-6); let k = film.bend.x;
+  return p * tan(atan(k * r) / k) / (r * film.bend.z) / vec2f(film.bend.w, 1.0) * 0.5 + 0.5;
+}
+/// The picture at `uv`: between its pixels, as hard points, and with edges kept where the lens makes it larger.
+fn shot_c(uv: vec2f) -> vec3f { return textureSampleLevel(seen, lin, shot_bent(uv), 0.0).rgb; }
+fn shot_hard(uv: vec2f) -> vec3f { return textureLoad(seen, vec2i(clamp(shot_bent(uv) * film.size.xy, vec2f(0), film.size.xy - 1.0)), 0).rgb; }
+fn shot_fine(uv: vec2f) -> vec3f {
+  let q = shot_bent(uv) * film.size.xy - 0.5; let f = fract(q); let b = floor(q) + 0.5; let w0 = f * (-0.5 + f * (1.0 - 0.5 * f)); let w1 = 1.0 + f * f * (-2.5 + 1.5 * f); let w2 = f * (0.5 + f * (2.0 - 1.5 * f)); let w3 = f * f * (-0.5 + 0.5 * f); let m = w1 + w2; let e = film.size.zw;
+  let a = (b + w2 / m) * e; let l = (b - 1.0) * e; let r = (b + 2.0) * e; var c = textureSampleLevel(seen, lin, a, 0.0).rgb * m.x * m.y; var t = m.x * m.y;
+  c += textureSampleLevel(seen, lin, vec2f(l.x, a.y), 0.0).rgb * w0.x * m.y + textureSampleLevel(seen, lin, vec2f(r.x, a.y), 0.0).rgb * w3.x * m.y + textureSampleLevel(seen, lin, vec2f(a.x, l.y), 0.0).rgb * m.x * w0.y + textureSampleLevel(seen, lin, vec2f(a.x, r.y), 0.0).rgb * m.x * w3.y;
+  t += (w0.x + w3.x) * m.y + m.x * (w0.y + w3.y); return clamp(c / t, vec3f(0), vec3f(1));
+}
+fn shot_grey(c: vec3f) -> f32 { return dot(c, vec3f(0.299, 0.587, 0.114)); }
+/// Chance for a pixel, another in every picture.
+fn shot_dice(p: vec2f, seed: f32) -> f32 { return ink_hash(floor(p) + vec2f(fract(seed * 0.7548777) * 977.0, fract(seed * 0.5698403) * 1013.0)); }
+/// Wanders between -1 and 1 with `pace` turning points a second at most. Light that follows it flashes at most `pace` / 2 times a second: keep it at 5 or less.
+fn shot_drift(time: f32, pace: f32, seed: f32) -> f32 { let t = time * pace; let i = floor(t); let f = t - i; return mix(ink_hash(vec2f(i, seed)), ink_hash(vec2f(i + 1.0, seed)), f * f * (3.0 - 2.0 * f)) * 2.0 - 1.0; }
+/// Thresholds in a square of four by four, 0 to 1.
+fn shot_bayer(p: vec2f) -> f32 { let q = vec2u(vec2i(floor(p)) & vec2i(3)); let x = q.x ^ q.y; let y = q.y; return (f32(((x & 1u) << 3u) | ((y & 1u) << 2u) | (x & 2u) | ((y & 2u) >> 1u)) + 0.5) / 16.0; }
+"""
+const FILTER_END: str = """
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  var q: Shot; q.uv = i.uv; q.px = i.uv * film.size.xy; q.size = film.size.xy; q.scale = film.size.y / 1080.0; q.time = film.now.x; let p = (i.uv - 0.5) * 2.0 * vec2f(film.bend.w, 1.0); q.r = length(p) / length(vec2f(film.bend.w, 1.0));
+  return vec4f(clamp(look_shot(q), vec3f(0), vec3f(1)), 1.0);
+}
+"""
+const FILTER_PLAIN: str = "fn look_shot(q: Shot) -> vec3f { return shot_c(q.uv); }\n"
+
+/// One of `Filters` on the GPU. `held`: the picture that a slow camera keeps, and which one of its pictures that is.
+struct Pass { of: Filter, pipe: rhi.Pipeline, uni: rhi.Buffer, group: rhi.Group = rhi.Group {}, bend: Bend = Bend {}, held: rhi.Texture = rhi.Texture {}, kept: rhi.Group = rhi.Group {}, last: i64 = -1 }
+/// Cameras over the picture of a frame, one behind the other:
+/// ```
+/// s.put([gfx.Filter { name: "tape", code, set }])
+/// camera.fov = s.aim(camera.fov, aspect)     // before `Frame.begin`: a bent lens wants to see more
+/// f.through(mut s, w, h)                     // before `Frame.finish`: the picture goes to them and not to the window
+/// s.draw(mut c, time)                        // afterwards: from the first to the last, which draws into the window
+/// ```
+pub struct Filters {
+    io: rhi.Layout = rhi.Layout {}
+    lin: rhi.Sampler = rhi.Sampler {}
+    copy: rhi.Pipeline = rhi.Pipeline {}
+    copy_uni: rhi.Buffer = rhi.Buffer {}
+    passes: Vec<Pass> = []
+    /// What the first reads, and what they hand on by turns.
+    pair: [rhi.Texture; 2] = [rhi.Texture {}, rhi.Texture {}]
+    w: u32 = 0
+    h: u32 = 0
+}
+pub fn Filters.on(s: Filters) -> bool { s.passes.len() > 0 }
+pub fn Filters.count(s: Filters) -> u64 { s.passes.len() }
+/// Takes these cameras in place of those before.
+pub fn Filters.put(mut s: Filters, all: [Filter]) needs { rhi.Host } {
+    s.drop_pictures()
+    for p in s.passes {
+        rhi.destroy_pipeline(p.pipe)
+        rhi.destroy_buffer(p.uni)
+    }
+    s.passes = []
+    if all.len() == 0 { return }
+    if s.io.id == 0 {
+        s.io = rhi.layout([rhi.Slot.uniform(0, rhi.FRAGMENT), rhi.Slot.sampler(1, rhi.FRAGMENT), rhi.Slot.texture(2, rhi.FRAGMENT, .D2)])
+        s.lin = rhi.sampler(rhi.SamplerDesc {})
+        s.copy = post_pipe(rhi.shader("${FILTER_IO}${FILTER_COPY}"), "fs", s.io, rhi.Format.BGRA8, .None)
+        s.copy_uni = rhi.buffer(48, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST)
+    }
+    for f in all {
+        let code = rhi.shader("${f.set}${INK_BOTH}${FILTER_IO}${FILTER_WGSL}${unsaid(FILTER_PLAIN, f.code)}${f.code}${FILTER_END}")
+        s.passes.push(Pass { of: f.clone(), pipe: post_pipe(code, "fs", s.io, rhi.Format.BGRA8, .None), uni: rhi.buffer(48, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST) })
+    }
+}
+/// The lenses before a camera through which the player shall seem to look with this field of view, from the first to the last. The last one is what the player looks
+/// at, and films what the one before shows.
+fn Filters.bends(s: Filters, fov: f32, aspect: f32) -> Vec<Bend> {
+    let (now, out) = (fov, [Bend.of(fov, aspect, 0.0, 0.0) for _ in 0..s.passes.len()])
+    for i in 0..out.len() {
+        let k = out.len() - 1 - i
+        out[k] = Bend.of(now, aspect, s.passes[k].of.bend, s.passes[k].of.wide)
+        if out[k].much > 0.0 { now = out[k].fov() }
+    }
+    out
+}
+/// Tells the lenses through what camera the player shall seem to look; gives the field of view that the camera needs for it.
+pub fn Filters.aim(mut s: Filters, fov: f32, aspect: f32) -> f32 {
+    let all = s.bends(fov, aspect)
+    let now = fov
+    for i in 0..all.len() { s.passes[i].bend = all[i] }
+    for i in 0..all.len() { if all[i].much > 0.0 { return all[i].fov() } }
+    now
+}
+/// The way, seen from the eye (x right, y up, z towards it), to what the window shows at `p`: from the middle, -1 to 1 to the right and up. `fov` is that of the
+/// player's camera, before `aim`.
+pub fn Filters.way(s: Filters, fov: f32, aspect: f32, p: math.Vec2) -> math.Vec3 {
+    let all = s.bends(fov, aspect)
+    let (q, t) = (p, (fov * 0.5).tan())
+    for i in 0..all.len() {
+        q = all[all.len() - 1 - i].before(q)
+        t = if all[all.len() - 1 - i].much > 0.0 { all[all.len() - 1 - i].filmed } else { t }
+    }
+    math.Vec3.new(q.x * t * aspect, q.y * t, -1.0)
+}
+/// The way back: where the window shows what lies there, seen from the eye. None behind it.
+pub fn Filters.place(s: Filters, fov: f32, aspect: f32, v: math.Vec3) -> Option<math.Vec2> {
+    if v.z >= 0.0 { return .None }
+    let all = s.bends(fov, aspect)
+    let t = (fov * 0.5).tan()
+    for i in 0..all.len() { if all[i].much > 0.0 {
+        t = all[i].filmed
+        break
+    } }
+    let q = math.Vec2.new(v.x / (-v.z * t * aspect), v.y / (-v.z * t))
+    for b in all { q = b.after(q) }
+    .Some(q)
+}
+fn Filters.drop_pictures(mut s: Filters) needs { rhi.Host } {
+    for i in 0..s.passes.len() {
+        if s.passes[i].group.id != 0 { rhi.destroy_group(s.passes[i].group) }
+        if s.passes[i].kept.id != 0 { rhi.destroy_group(s.passes[i].kept) }
+        if s.passes[i].held.id != 0 { rhi.destroy_texture(s.passes[i].held) }
+        s.passes[i].group = rhi.Group {}
+        s.passes[i].kept = rhi.Group {}
+        s.passes[i].held = rhi.Texture {}
+        s.passes[i].last = -1
+    }
+    for t in s.pair { if t.id != 0 { rhi.destroy_texture(t) } }
+    s.pair = [rhi.Texture {}, rhi.Texture {}]
+    s.w = 0
+}
+fn Filters.reader(s: Filters, uni: rhi.Buffer, t: rhi.Texture) -> rhi.Group needs { rhi.Host } { rhi.group(s.io, [rhi.Bind.buffer(0, uni), rhi.Bind.sampler(1, s.lin), rhi.Bind.texture(2, t)]) }
+/// Where the picture goes that the first camera films: a view of `BGRA8`, `w` x `h`.
+pub fn Filters.view(mut s: Filters, w: u32, h: u32) -> rhi.View needs { rhi.Host } {
+    if s.w != w || s.h != h {
+        s.drop_pictures()
+        let d = rhi.TextureDesc { w: std.num.max(w, 1), h: std.num.max(h, 1), format: rhi.Format.BGRA8, usage: rhi.TEX_RENDER | rhi.TEX_BIND }
+        s.pair = [rhi.texture(d), if s.passes.len() > 1 { rhi.texture(d) } else { rhi.Texture {} }]
+        let (from, turn) = (s.pair[0], 0u64)
+        for i in 0..s.passes.len() {
+            s.passes[i].group = s.reader(s.passes[i].uni, from)
+            if s.passes[i].of.rate > 0.0 {
+                s.passes[i].held = rhi.texture(d)
+                s.passes[i].kept = s.reader(s.copy_uni, s.passes[i].held)
+                from = s.passes[i].held
+            } else {
+                turn = 1 - turn
+                from = s.pair[turn]
+            }
+        }
+        s.w = w
+        s.h = h
+    }
+    s.pair[0].view()
+}
+/// Sends the finished picture of the frame to the first camera.
+pub fn Frame.through(mut f: Frame, mut s: Filters, w: u32, h: u32) needs { rhi.Host } { f.chain.out = s.view(w, h) }
+/// The first camera behind the last bent lens, where something may be drawn into the picture that has to stay whole: a bent lens cuts off the middle of each side.
+/// The number of cameras when there is none, or when it films a picture that is kept longer than a frame.
+pub fn Filters.flat(s: Filters) -> u64 {
+    let at: u64 = 0
+    for i in 0..s.passes.len() { if s.passes[i].of.bend > 0.0 { at = i + 1 } }
+    if at > 0 && s.passes[at - 1].of.rate > 0.0 { s.passes.len() } else { at }
+}
+/// The picture that camera `at` films, one of those that `flat` gives, after `film(…, 0, at)`.
+pub fn Filters.before(s: Filters, at: u64) -> rhi.View {
+    let turn: u64 = 0
+    for i in 0..at { if s.passes[i].of.rate <= 0.0 { turn = 1 - turn } }
+    s.pair[turn].view()
+}
+/// Films the picture that lies in `view`, and shows it in the window.
+pub fn Filters.draw(mut s: Filters, mut c: rhi.Cmd, time: f64) needs { rhi.Host } { s.film(mut c, time, 0, s.passes.len()) }
+/// The cameras `from` to before `to` alone, for what is drawn between two of them.
+pub fn Filters.film(mut s: Filters, mut c: rhi.Cmd, time: f64, from: u64, to: u64) needs { rhi.Host } {
+    let n = s.passes.len()
+    if from >= to || s.w == 0 { return }
+    // Behind the last camera that waits for its next picture nothing is new.
+    let first = from
+    for i in from..to { if s.passes[i].of.rate > 0.0 {
+        let at = (time * s.passes[i].of.rate.to_f64() + 0.001).floor().to_i64()
+        if at == s.passes[i].last { first = i + 1 } else { s.passes[i].last = at }
+    } }
+    let turn: u64 = 0
+    for i in 0..to {
+        let slow = s.passes[i].of.rate > 0.0
+        if !slow { turn = 1 - turn }
+        if i < first { continue }
+        let b = s.passes[i].bend
+        let rate = s.passes[i].of.rate.to_f64()
+        let now = if slow { s.passes[i].last.to_f64() / rate } else { time }
+        rhi.write_f32(s.passes[i].uni, 0, [s.w.to_f32(), s.h.to_f32(), 1.0 / s.w.to_f32(), 1.0 / s.h.to_f32(), rate_of(b.much), b.seen, b.filmed, b.aspect, shader_seconds(now), 0.0, 0.0, 0.0])
+        let onto = if slow { s.passes[i].held.view() } else if i == n - 1 { rhi.SCREEN_VIEW } else { s.pair[turn].view() }
+        draw_to(mut c, onto, false, s.passes[i].pipe, s.passes[i].group, 0)
+    }
+    if to == n && s.passes[n - 1].of.rate > 0.0 { draw_to(mut c, rhi.SCREEN_VIEW, false, s.copy, s.passes[n - 1].kept, 0) }
+}
+
+test "a bent lens keeps its corners full, and what it shows is found again" {
+    for aspect in [0.5f32, 1.0, 1.7778, 2.4] { for fov in [0.5f32, 1.0, 1.4] { for much in [0.0f32, 0.3, 0.7, 1.0] { for wide in [0.0f32, 0.5, 1.0, 3.0] {
+        let b = Bend.of(fov, aspect, much, wide)
+        let corner = b.before(math.Vec2.new(1.0, 1.0))
+        assert (corner.x - 1.0).abs() < 0.001 && (corner.y - 1.0).abs() < 0.001
+        assert b.filmed >= (fov * 0.5).tan() * 0.9999 && b.seen <= b.filmed * 1.0001
+        for p in [math.Vec2.new(0.0, 0.0), math.Vec2.new(0.4, -0.7), math.Vec2.new(-0.9, 0.2), math.Vec2.new(0.01, 0.99)] {
+            let q = b.after(b.before(p))
+            assert (q.x - p.x).abs() < 0.001 && (q.y - p.y).abs() < 0.001
+        }
+        if much == 0.0 { assert b.fov() == (fov * 0.5).tan().atan() * 2.0 && b.before(math.Vec2.new(0.3, 0.4)) == math.Vec2.new(0.3, 0.4) }
+    } } } }
+    // Without a wall at the rim the middle keeps its size.
+    let b = Bend.of(0.8, 1.7778, 0.6, 1.0)
+    assert (b.seen / 0.4f32.tan() - 1.0).abs() < 0.001
+}
+test "lenses one behind the other lead to the camera and back" {
+    let s = Filters {}
+    for x in [0.5f32, 0.0, 0.3] { s.passes.push(Pass { of: Filter { name: "x", bend: x }, pipe: rhi.Pipeline {}, uni: rhi.Buffer {} }) }
+    let fov = s.aim(1.0, 1.6)
+    assert fov > 1.0 && fov < 2.6 && s.on()
+    let p = math.Vec2.new(0.35, -0.6)
+    let q = s.place(1.0, 1.6, s.way(1.0, 1.6, p).scale(7.0)) ?? math.Vec2.ZERO
+    assert (q.x - p.x).abs() < 0.001 && (q.y - p.y).abs() < 0.001
+    // In the middle nothing changes, and flat lenses change nothing anywhere.
+    assert s.way(1.0, 1.6, math.Vec2.ZERO).x == 0.0 && s.place(1.0, 1.6, math.Vec3.new(0.0, 0.0, 2.0)).is_none()
+    let plain = Filters { passes: [Pass { of: Filter { name: "x" }, pipe: rhi.Pipeline {}, uni: rhi.Buffer {} }] }
+    let way = plain.way(1.0, 1.6, p)
+    // Text goes behind the last bent lens; where that keeps its picture, over all.
+    assert s.flat() == 3 && plain.flat() == 0
+    s.passes[2].of.bend = 0.0
+    assert s.flat() == 1
+    s.passes[0].of.rate = 6.0
+    assert s.flat() == 3
+    assert plain.aim(1.0, 1.6) == 1.0 && way.x == p.x * 0.5f32.tan() * 1.6 && way.y == p.y * 0.5f32.tan()
+}
+test "exposure of a camera leaves the game's own where it says nothing" {
+    let p = Post { bloom: 0.2, adapt_dark: 2.0 }
+    let q = Exposing {}.over(p)
+    assert q.auto_exposure == p.auto_exposure && q.bloom == 0.2 && q.adapt_dark == 2.0 && q.highlights == p.highlights
+    let r = Exposing { follow: 1.0, pace: 0.5, most: 7.0, glow: 0.3 }.over(p)
+    assert r.auto_exposure == 1.0 && r.max_ev == 7.0 && r.bloom == 0.3 && r.adapt_dark == 1.0 && r.highlights == 1.0
+}

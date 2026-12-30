@@ -1,0 +1,92 @@
+/// Plants of a land without an end: squares come and go round somebody who walks, fells, clears and plants.
+namespace same
+
+const SQUARE: f32 = 32.0
+/// Squares on each side of the one the walker is in.
+const VIEW: i32 = 1
+pub struct Ramble { woods: foliage.Woods, ticks: u64 = 0, sum: Sum = Sum {}, kept: Vec<Ramble> = [] }
+fn wood_plan() -> foliage.Planting {
+    let kinds: Vec<foliage.Kind> = []
+    for name in ["oak", "spruce", "bush", "fern"] { if foliage.preset(name) is .Some(r) { kinds.push(r.kind()) } }
+    foliage.Planting {
+        seed: 21, kinds
+        rules: [
+            foliage.Rule { species: [foliage.Share { species: 0 }, foliage.Share { species: 1, weight: 0.5 }], spacing: 5.0, bare: 0.3, patch: 50.0, verge: 2.0 }
+            foliage.Rule { species: [foliage.Share { species: 2 }], spacing: 3.0, density: 0.5, clear: 1.2 }
+            foliage.Rule { species: [foliage.Share { species: 3 }], spacing: 1.2, near: 0, near_max: 5.0, clear: 0.5 }
+        ]
+    }
+}
+fn wood_ground(x: f32, z: f32, rule: u64) -> foliage.Soil {
+    let (a, b) = ((x * 0.021).sin(), (z * 0.017).cos())
+    foliage.Soil { y: 20.0 + 12.0 * a * b, up: 1.0 - 0.2 * a * a, room: (z - 30.0 * (x * 0.01).sin()).abs() - 2.0, share: if rule == 0 { 0.8 } else { 1.0 } }
+}
+pub fn Ramble.new() -> Ramble {
+    let p = Ramble { woods: foliage.Woods.new(wood_plan(), foliage.Changes {}) }
+    p.follow(1, 0)
+    p
+}
+/// 2 m a tick out and back, over both axes of the world.
+fn Ramble.eye(p: Ramble) -> (f32, f32) {
+    let t = (p.ticks % 600).to_f32()
+    ((if t < 300.0 { t } else { 600.0 - t }) * 2.0 - 250.0, (if t < 300.0 { t } else { 600.0 - t }) * 1.1 - 200.0)
+}
+fn square_key(i: i32, j: i32) -> u64 { (i + 32768).to_u64() << 32 | (j + 32768).to_u64() }
+/// Lets go of what is behind, and plants what is missing, all of it. `way` and `most`: in which order and in what steps, which nobody may see.
+fn Ramble.follow(mut p: Ramble, way: i32, most: u32) {
+    let (x, z) = p.eye()
+    let (ci, cj) = ((x / SQUARE).floor().to_i32(), (z / SQUARE).floor().to_i32())
+    for i in ci - VIEW - 2..=ci + VIEW + 2 { for j in cj - VIEW - 2..=cj + VIEW + 2 { if std.num.max((i - ci).abs(), (j - cj).abs()) > VIEW { let _ = p.woods.drop(square_key(i, j)) } } }
+    for a in -VIEW..=VIEW { for b in -VIEW..=VIEW {
+        let (i, j) = (ci + a * way, cj + b * way)
+        if p.woods.has(square_key(i, j)) { continue }
+        let s = p.woods.sow(foliage.Area.square(i.to_f32() * SQUARE, j.to_f32() * SQUARE, SQUARE), [0, 1, 2])
+        while !s.step(p.woods, 50 + most, { u, v, rule => wood_ground(u, v, rule) }) {}
+        let _ = p.woods.put(square_key(i, j), s)
+    } }
+}
+fn Ramble.tick(mut p: Ramble) {
+    p.ticks += 1
+    p.follow(if p.ticks % 2 == 0 { 1 } else { -1 }, (p.ticks % 7).to_u32() * 90)
+    let (d, (x, z)) = (dice(131, p.ticks), p.eye())
+    if p.ticks % 6 == 0 {
+        let by = p.woods.near(x + d.span(-20.0, 20.0), z + d.span(-20.0, 20.0), 6.0)
+        if by.len() > 0 { if p.woods.fell(by[d.below(by.len().to_u32()).to_u64()].id) is .Some(s) { p.sum.u(s.id) } }
+    }
+    if p.ticks % 40 == 20 { p.woods.clear(x + d.span(-20.0, 20.0), z + d.span(-20.0, 20.0), d.span(2.0, 7.0)) }
+    if p.ticks % 10 == 5 {
+        let (u, v) = (x + d.span(-20.0, 20.0), z + d.span(-20.0, 20.0))
+        p.sum.u(p.woods.add(0, d.below(2), v3(u, wood_ground(u, v, 0).y, v), d.span(0.0, 6.0), d.span(0.4, 1.2)))
+    }
+    p.sum.f(p.woods.cover_at(x, z))
+}
+impl Play for Ramble {
+    fn hash(mut p: Ramble) -> u64 {
+        let ((x, z), s) = (p.eye(), p.sum)
+        for q in p.woods.near(x, z, 60.0) {
+            s.u(q.id)
+            s.u(q.species.to_u64())
+            s.v(q.pos)
+            s.f(q.yaw)
+            s.f(q.scale)
+            s.f(p.woods.cover_at(q.pos.x, q.pos.z))
+        }
+        for t in p.woods.trunks(x, z, 30.0) { s.v(t.b) }
+        s.h
+    }
+    fn save(mut p: Ramble) {
+        p.kept = []
+        p.kept = [p.clone()]
+    }
+    fn load(mut p: Ramble) {
+        let old = p.kept[0].clone()
+        p = move old
+    }
+    /// As from a saved game: what was changed by hand, and all plants anew.
+    fn fresh(p: Ramble) -> Ramble {
+        let old = p.kept[0].clone()
+        let q = Ramble { woods: foliage.Woods.new(wood_plan(), old.woods.log.clone()), ticks: old.ticks, sum: old.sum }
+        q.follow(-1, 1000)
+        q
+    }
+}

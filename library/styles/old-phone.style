@@ -1,0 +1,17 @@
+style old-phone version=1
+about An early telephone's camera: light that blows out and settles late, stripes over lamps, mush in the dark.
+for 3d
+needs shader
+
+ground=#8f958f paper=#ece8df ink=#1c1d1f main=#b5482f second=#3f6f8f accent=#e0b040 light=#ffffff dark=#1c1d1f
+
+# a camera over the picture of a running game; own numbers are 0 where they do nothing
+own burn=0.8 0 1 how early bright things turn white
+own streak=0.5 0 1 stripes of light above and below lamps
+own mush=0.6 0 1 detail that is lost and squares that are left
+own noise=0.5 0 1 coloured noise in the dark
+own cast=0.5 0 1 a wrong white: cold and a little green
+own rows=480 120 1080 lines of its picture
+own strength=1 0 1 all of it at once; 0 is the plain picture
+camera shader=old-phone expose=0.5 follow=1 pace=0.22 most=6 glow=0.12
+strength expose glow burn streak mush noise cast

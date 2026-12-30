@@ -1,0 +1,203 @@
+namespace gltf
+
+priv fn close(a: [f32], b: [f32], e: f32) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if (a[i] - b[i]).abs() > e { return false } }
+    true
+}
+test "a skinned, animated, textured model survives a round trip and the checker finds nothing" {
+    let m = walker()
+    let bytes = write(m)?
+    assert report(check(bytes, [])) == ""
+    let r = read(bytes, Options {})?
+    assert r.warnings.len() == 0
+    let k = r.model
+    assert k.name == "walker"
+    assert k.meshes.len() == m.meshes.len() && k.materials.len() == 4 && k.textures.len() == 3 && k.nodes.len() == m.nodes.len()
+    assert k.skeletons[0].joints.len() == 12
+    assert k.clips.len() == 2 && k.clips[0].name == "walk" && k.clips[0].tracks.len() == m.clips[0].tracks.len()
+    for i in 0..m.meshes.len() {
+        assert k.meshes[i].name == m.meshes[i].name && k.meshes[i].idx.view_of() == m.meshes[i].idx.view_of() && k.meshes[i].pos.view_of() == m.meshes[i].pos.view_of()
+        assert close(k.meshes[i].nrm, m.meshes[i].nrm, 0.0001)
+        assert k.meshes[i].uv.view_of() == m.meshes[i].uv.view_of()
+        assert close(k.meshes[i].weights, m.meshes[i].weights, 0.0001)
+    }
+    for i in 0..3u64 { assert k.textures[i].pixels.view_of() == m.textures[i].pixels.view_of() && k.textures[i].srgb == m.textures[i].srgb }
+    assert k.meshes[0].morphs.len() == 1 && k.meshes[0].morphs[0].name == "breathe" && k.clips[1].morphs.len() == 1
+    assert k.materials[0].clearcoat == 0.6 && k.materials[0].orm_tex == 2 && (k.materials[2].emissive.z - m.materials[2].emissive.z).abs() < 0.001
+    // Writing what was read gives the same model again.
+    let again = read(write(k)?, Options {})?
+    assert close(again.model.clips[0].tracks[3].values, k.clips[0].tracks[3].values, 0.00001)
+}
+/// The head of a KTX2 file of 8 x 8 pixels in BC7, one level, and its four blocks.
+priv fn small_ktx(scheme: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in [0x58544babu32, 0xbb303220, 0x0a1a0a0d, 146, 1, 8, 8, 0, 0, 1, 1, scheme.to_u32()] { b.push_u32_le(v) }
+    while b.len() < 80 { b.push_byte(0) }
+    b.push_u64_le(104)
+    b.push_u64_le(64)
+    b.push_u64_le(64)
+    for i in 0..64u8 { b.push_byte(i) }
+    b.into_vec()
+}
+test "KTX2 files travel in a model as they are, with or without a plain copy" {
+    let m = swatches()
+    let whole = m.textures.len()
+    m.textures[1].ktx = small_ktx(0)
+    m.textures[1].w = 4
+    m.textures[1].h = 4
+    m.textures[1].pixels = Vec.filled(64, 200u8)
+    m.textures[2].ktx = small_ktx(0)
+    m.textures[2].pixels = []
+    let bytes = write(m)?
+    assert report(check(bytes, [])) == ""
+    let r = read(bytes, Options {})?
+    assert r.warnings.len() == 0 && r.model.textures.len() == whole
+    let (with, bare): (u64, u64) = (0, 0)
+    for t in r.model.textures { if t.ktx.len() > 0 {
+        assert t.ktx.view_of() == small_ktx(0).view_of()
+        if t.pixels.is_empty() { bare += 1 } else { with += 1 }
+    } }
+    assert with == 1 && bare == 1
+    // A packed one is left out, and the plain copy shown.
+    m.textures[1].ktx = small_ktx(1)
+    let q = read(write(m)?, Options {})?
+    assert q.warnings.len() == 1 && q.warnings[0].contains("ETC1S") && q.warnings[0].contains("tools/assets.sh texture")
+    let plain: u64 = 0
+    for t in q.model.textures { if t.ktx.is_empty() && t.pixels.len() == 64 { plain += 1 } }
+    assert plain == 1
+}
+test "every material feature survives a round trip" {
+    let m = swatches()
+    let bytes = write(m)?
+    assert report(check(bytes, [])) == ""
+    let k = read(bytes, Options {})?.model
+    for i in 0..m.materials.len() {
+        let (a, b) = (m.materials[i], k.materials[i])
+        assert a.albedo == b.albedo && a.rough == b.rough && a.metal == b.metal && a.clearcoat == b.clearcoat && a.sheen == b.sheen
+        assert a.transmission == b.transmission && a.translucency == b.translucency && a.ior == b.ior && a.alpha == b.alpha && a.opacity == b.opacity
+        assert a.emissive.sub(b.emissive).length() < 0.0001 && a.double_sided == b.double_sided
+        assert (a.albedo_tex >= 0) == (b.albedo_tex >= 0) && a.sides == b.sides
+    }
+}
+test "a material shows its front sides only, unless the file or a game says otherwise" {
+    let m = geo.Model { name: "four", meshes: [geo.sphere(1.0, 8) for _ in 0..4u32] }
+    for i in 0..3u32 { m.meshes[i.to_u64()].material = i }
+    m.materials = [geo.Material { sides: .Front }, geo.Material {}, geo.Material { double_sided: true }]
+    let f = write(m)?
+    assert report(check(f, [])) == ""
+    let k = read(f, Options {})?.model.materials
+    assert k[0].sides is .Front && k[1].sides is .Any && k[2].sides is .Any && !k[1].double_sided && k[2].double_sided
+    // As every other program writes it: without a word about it, or without any material.
+    let t = std.text.from_utf8_slice(f[20..20 + std.bytes.load_u32_le(f, 12).to_u64()])?
+    let bare = ",\"extras\":{\"sides\":\"any\"}"
+    assert t.contains(bare)
+    let g = f.clone()
+    let from = 20 + t.find(bare)?
+    for i in 0..bare.len() { g[from + i] = 32 }
+    assert read(g, Options {})?.model.materials[1].sides is .Front
+    let whole = std.bytes.of_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":36,\"uri\":\"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"nodes\":[{\"mesh\":0}],\"scenes\":[{\"nodes\":[0]}],\"scene\":0}")
+    let plain = read(whole, Options {})?.model
+    assert plain.materials[plain.meshes[0].material.to_u64()].sides is .Front
+}
+test "levels of detail share one file, and each reads back alone" {
+    let fine = walker()
+    let coarse = walker()
+    for g in 0..coarse.meshes.len() { coarse.meshes[g].idx = coarse.meshes[g].idx[0..coarse.meshes[g].idx.len() / 2 / 3 * 3].to_vec() }
+    let bytes = write_lods([fine.clone(), coarse.clone()])?
+    assert !report(check(bytes, [])).contains("error")
+    assert levels(bytes)? == 2 && levels(write(fine)?)? == 1
+    for l in 0..3u32 {
+        let r = read(bytes, Options { level: l })?
+        let want = if l == 0 { fine } else { coarse }
+        assert r.warnings.len() == 0
+        assert r.model.meshes.len() == want.meshes.len() && r.model.nodes.len() == want.nodes.len() + 1
+        for i in 0..want.meshes.len() { assert r.model.meshes[i].idx.view_of() == want.meshes[i].idx.view_of() }
+        assert r.model.skeletons.len() == 1 && r.model.clips.len() == 2 && r.model.clips[0].tracks.len() == want.clips[0].tracks.len() && r.model.clips[1].morphs.len() == 1
+        let j = r.model.skeletons[0].joints[3].to_u64()
+        assert r.model.nodes[j].name == want.nodes[want.skeletons[0].joints[3].to_u64()].name
+    }
+}
+test "turning a model twice gives it back" {
+    let m = walker()
+    turn(mut m)
+    let front = baked(m)[0].at(100)
+    let plain = baked(walker())[0].at(100)
+    assert (front.x + plain.x).abs() < 0.0001 && (front.y - plain.y).abs() < 0.0001 && (front.z + plain.z).abs() < 0.0001
+    turn(mut m)
+    let was = walker()
+    for i in 0..m.nodes.len() { assert m.nodes[i].local == was.nodes[i].local }
+}
+test "a note stands in the file, and the model in it is the same" {
+    let bytes = write(walker())?
+    let with = noted(bytes, "style", "{\"id\": \"plain\", \"own\": {}}")
+    assert with.len() > bytes.len() && with.len() % 4 == 0 && report(check(with, [])) == ""
+    assert (std.text.from_utf8(with[20..200].to_vec()) ?? "").contains("\"extras\":{\"style\":{\"id\": \"plain\", \"own\": {}}}")
+    assert write(read(with, Options {})?.model)? == write(read(bytes, Options {})?.model)?
+    assert noted([1, 2, 3], "style", "{}").len() == 3
+}
+
+test "a small file is a third shorter, keeps every place and rounds the rest by less than shows" {
+    let m = walker()
+    let (wide, tight) = (write(m)?, write(m, true)?)
+    assert report(check(tight, [])) == ""
+    let r = read(tight, Options {})?
+    assert r.warnings.len() == 0 && r.model.nodes.len() == m.nodes.len() && r.model.clips.len() == m.clips.len()
+    for i in 0..m.meshes.len() {
+        let (p, q) = (m.meshes[i].clone(), r.model.meshes[i].clone())
+        assert q.pos.view_of() == p.pos.view_of() && q.idx.view_of() == p.idx.view_of()
+        assert close(q.nrm, p.nrm, 0.01) && close(q.uv, p.uv, 0.00001)
+    }
+    let text = std.text.from_utf8_slice(tight[20..20 + std.bytes.load_u32_le(tight, 12).to_u64()])?
+    assert text.contains("\"extensionsRequired\":[\"KHR_mesh_quantization\"]")
+    // Only a small one asks anything of the program that reads it.
+    assert !std.text.from_utf8_slice(wide[20..20 + std.bytes.load_u32_le(wide, 12).to_u64()])?.contains("Required")
+    let g = geo.Model { name: "many", meshes: [geo.sphere(1.0, 48)] }
+    g.materials.push(geo.Material {})
+    for _i in 0..g.meshes[0].vertex_count() { for x in [0.5f32, 0.4, 0.3, 1.0] { g.meshes[0].color.push(x) } }
+    let (a, b) = (write(g)?.len(), write(g, true)?.len())
+    assert b * 3 < a * 2
+}
+/// What colours of `x`, and an alpha, are after a file: and the bytes of the file.
+priv fn sent(x: f32, alpha: f32, small: bool) -> (Vec<f32>, u64) fails { Error } {
+    let g = geo.Model { name: "one", meshes: [geo.sphere(1.0, 8)] }
+    g.materials.push(geo.Material {})
+    for _i in 0..g.meshes[0].vertex_count() { for v in [x, x, x, alpha] { g.meshes[0].color.push(v) } }
+    let f = write(g, small)?
+    assert report(check(f, [])) == ""
+    (read(f, Options {})?.model.meshes[0].color.clone(), f.len())
+}
+test "dark colours have more bits in a small file, and opaque ones no alpha in the others" {
+    // 0.7 lies between two steps of 8 bits by less than a hundredth of itself, 0.006 by a third.
+    let (light, dark) = (sent(0.7, 1.0, true)?, sent(0.006, 1.0, true)?)
+    assert (light.0[0] - 0.7).abs() < 0.002 && (dark.0[0] - 0.006).abs() < 0.00002 && light.1 < dark.1
+    let (full, half) = (sent(0.3, 1.0, false)?, sent(0.3, 0.5, false)?)
+    assert full.0[0] == 0.3 && full.0[3] == 1.0 && half.0[0] == 0.3 && half.0[3] == 0.5 && full.1 < half.1
+}
+test "materials with the same picture have it once in the file" {
+    let m = geo.Model { name: "two", meshes: [geo.sphere(1.0, 8), geo.sphere(1.0, 8)] }
+    m.meshes[1].material = 1
+    for i in 0..3u32 { m.textures.push(geo.Image { w: 16, h: 16, pixels: [((k * 37 + k / 7) % 251).to_u8() for k in 0..1024u64] }) }
+    m.textures[2].pixels[5] = 9
+    m.materials = [geo.Material { albedo_tex: 0 }, geo.Material { albedo_tex: 1, emissive_tex: 2 }]
+    let f = write(m)?
+    assert report(check(f, [])) == ""
+    let t = std.text.from_utf8_slice(f[20..20 + std.bytes.load_u32_le(f, 12).to_u64()])?
+    assert t.split("image/png").len() == 3
+    let k = read(f, Options {})?.model
+    assert k.materials[1].albedo_tex >= 0 && k.textures[k.materials[1].albedo_tex.to_u64()].pixels.view_of() == m.textures[1].pixels.view_of()
+    assert k.textures[k.materials[1].emissive_tex.to_u64()].pixels.view_of() == m.textures[2].pixels.view_of()
+}
+test "what is known of the far sides of a mesh travels in the file" {
+    let m = geo.Model { name: "ball", meshes: [geo.sphere(1.0, 12)], materials: [geo.Material { sides: .Any }] }
+    let plain = read(write(m)?, Options {})?.model
+    assert plain.meshes[0].verdict == 0
+    m.settle()
+    for light in [false, true] {
+        let back = read(write(m, light, light)?, Options {})?.model
+        assert back.meshes[0].settled() == .Some(true)
+    }
+    // Another program has moved a corner since: the words of the file count for nothing.
+    m.meshes[0].pos[4] = m.meshes[0].pos[4] + 0.25
+    assert read(write(m)?, Options {})?.model.meshes[0].settled() is .None
+}

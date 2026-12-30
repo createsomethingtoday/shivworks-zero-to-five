@@ -1,0 +1,598 @@
+namespace ui
+
+/// One frame of a page with one field.
+fn write_page(mut u: Ui, mut i: app.Input, mut text: str, events: [app.Event]) -> bool {
+    i.clear_edges()
+    for e in events { i.apply(e) }
+    u.begin(i, Pad.new(), 1280, 720, 1.0 / 60.0)
+    u.panel("page", Area { anchor: .Center, w: .Px(400.0) })
+    let done = u.field("Say", mut text, "")
+    u.focus_last()
+    u.close()
+    u.finish()
+    done
+}
+fn typed(t: str) -> Vec<app.Event> { [app.Event { kind: app.EV_TEXT, code: c } for c in t.chars()] }
+fn hit_key(k: u32) -> Vec<app.Event> { [press(k), lift(k)] }
+/// A page whose fields know every script, as after `Canvas.speak`.
+fn spoken() -> Ui {
+    let u = Ui.new()
+    u.canvas.fonts.uni = .Some(lines.Tables.new())
+    u.canvas.on = true
+    u
+}
+/// Lays out a field's line, as `Canvas.speak` does at the end of a frame, and remembers it.
+fn learn(mut c: Canvas, t: str, s: TextStyle) -> Layout {
+    let known = c.field_line(t, s)
+    if !known.waits { return known }
+    let l = c.fonts.arrange(t, s, 0.0, .None)
+    // Letters without a font take room as well.
+    l.waits = false
+    let key = c.asks[c.asks.len() - 1].key
+    c.asks.clear()
+    c.cache[key % CACHE] = Cached { key, text: t.clone(), layout: l }
+    c.field_line(t, s)
+}
+test "a field deletes and passes whole letters, with their accents and joined emoji" {
+    let (u, i, t) = (spoken(), app.Input.new(), "")
+    for _ in 0..2u32 { let _ = write_page(mut u, mut i, mut t, []) }
+    // e with a combining accent, a family of three joined by U+200D, and Devanagari kshi.
+    let _ = write_page(mut u, mut i, mut t, typed("ae\u{301}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f466}क्षि"))
+    // Of a syllable Backspace takes the sign typed last, and only then the rest.
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_BACKSPACE))
+    assert t == "ae\u{301}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f466}क्ष"
+    let _ = write_page(mut u, mut i, mut t, press_often(app.KEY_BACKSPACE, 3))
+    assert t == "ae\u{301}\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f466}"
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_LEFT))
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_BACKSPACE))
+    assert t == "a\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f466}"
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_DELETE))
+    assert t == "a"
+}
+test "a field selects, copies, cuts, replaces and jumps by words" {
+    let (u, i, t) = (Ui.new(), app.Input.new(), "")
+    for _ in 0..2u32 { let _ = write_page(mut u, mut i, mut t, []) }
+    let _ = write_page(mut u, mut i, mut t, typed("one two three"))
+    let _ = write_page(mut u, mut i, mut t, [press(app.KEY_LCTRL)])
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_LEFT))
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_C))
+    assert u.canvas.copied.is_none() && t == "one two three"
+    let _ = write_page(mut u, mut i, mut t, [press(app.KEY_LSHIFT)])
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_LEFT))
+    let _ = write_page(mut u, mut i, mut t, [lift(app.KEY_LSHIFT)])
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_X))
+    assert u.canvas.copied == .Some("two ") && t == "one three"
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_A))
+    let _ = write_page(mut u, mut i, mut t, [lift(app.KEY_LCTRL)])
+    let _ = write_page(mut u, mut i, mut t, typed("new"))
+    assert t == "new"
+}
+test "keys count with what was held when they went down, however the frames fall" {
+    let (u, i, t) = (Ui.new(), app.Input.new(), "")
+    for _ in 0..2u32 { let _ = write_page(mut u, mut i, mut t, []) }
+    let _ = write_page(mut u, mut i, mut t, typed("one"))
+    // All in one frame, then Command in one frame and the rest in the next.
+    let _ = write_page(mut u, mut i, mut t, [press(227), press(app.KEY_A), lift(app.KEY_A), lift(227)])
+    let _ = write_page(mut u, mut i, mut t, [press(227)])
+    let _ = write_page(mut u, mut i, mut t, [press(app.KEY_C), lift(app.KEY_C), lift(227)])
+    assert u.canvas.copied == .Some("one")
+    // What is pasted comes as typed text while Command is still down.
+    let _ = write_page(mut u, mut i, mut t, [press(227)])
+    let _ = write_page(mut u, mut i, mut t, typed("two é"))
+    assert t == "two é"
+}
+test "what an input method composes shows but does not count until it is chosen" {
+    let (u, i, t) = (Ui.new(), app.Input.new(), "")
+    for _ in 0..2u32 { let _ = write_page(mut u, mut i, mut t, []) }
+    let _ = write_page(mut u, mut i, mut t, [app.Event { kind: app.EV_COMPOSE, code: 2, x: 1.0 }, app.Event { kind: app.EV_COMPOSE_TEXT, code: 0x306b }, app.Event { kind: app.EV_COMPOSE_TEXT, code: 0x307b }])
+    assert t == "" && u.composing == "にほ" && u.compose_at == 3
+    let _ = write_page(mut u, mut i, mut t, [app.Event { kind: app.EV_COMPOSE }, app.Event { kind: app.EV_TEXT, code: 0x65e5 }])
+    assert t == "日" && u.composing == ""
+}
+test "the Enter that opens a field is not its own" {
+    let (u, i, t) = (Ui.new(), app.Input.new(), "")
+    let _ = write_page(mut u, mut i, mut t, [])
+    // The field goes away and keeps the focus.
+    for _ in 0..3u32 {
+        i.clear_edges()
+        u.begin(i, Pad.new(), 1280, 720, 1.0 / 60.0)
+        u.finish()
+    }
+    assert !write_page(mut u, mut i, mut t, [press(app.KEY_ENTER)])
+    assert !write_page(mut u, mut i, mut t, [lift(app.KEY_ENTER)])
+    assert write_page(mut u, mut i, mut t, [press(app.KEY_ENTER)])
+}
+test "a turned interface is the mirror image, and sliders and arrows go the other way" {
+    let (a, b, i) = (Ui.new(), Ui.new(), app.Input.new())
+    b.mirror = .Some(true)
+    let (x, y) = (0.5f32, 0.5f32)
+    for f in 0..4u32 {
+        i.clear_edges()
+        if f == 2 { i.apply(press(app.KEY_DOWN)) }
+        if f == 3 { i.apply(press(app.KEY_RIGHT)) }
+        turn_page(mut a, i, mut x)
+        turn_page(mut b, i, mut y)
+    }
+    for name in ["Loud", "Go", "Here"] {
+        let (p, q) = (a.rect_of(name) ?? Rect {}, b.rect_of(name) ?? Rect {})
+        assert p.w > 0.0 && near(p.x, a.w - q.x - q.w, 0.01) && near(p.w, q.w, 0.01) && p.y == q.y
+    }
+    assert x > 0.5 && near(x - 0.5, 0.5 - y, 0.001)
+}
+fn turn_page(mut u: Ui, i: app.Input, mut v: f32) {
+    u.begin(i, Pad.new(), 1280, 720, 1.0 / 60.0)
+    u.panel("page", Area { anchor: .Left, dx: 30.0, w: .Px(500.0) })
+    let _ = u.slider("Loud", mut v, 0.0, 1.0, 0.0)
+    u.row(10.0)
+    let _ = u.button("Go")
+    u.label("Here")
+    u.close()
+    u.close()
+    u.finish()
+}
+
+fn placed(mut f: Fonts, t: str, width: f32) -> Layout { f.arrange(t, TextStyle { size: 20.0 }, width, .None) }
+test "texts of strangers have an end" {
+    let f = Fonts.new()
+    let long = placed(mut f, "word ".repeat(30000), 400.0)
+    assert long.glyphs.len() == TEXT_MOST * 4 / 5
+    // What has to fit on one line is cut off with a sign, however long it was and however often it changes script.
+    let name = placed(mut f, "aб".repeat(30000), -200.0)
+    assert name.cut && name.w <= 200.0 && name.lines == 1 && name.glyphs.len() < 60
+}
+test "a pile of marks stays short and inside its line" {
+    let f = Fonts.new()
+    // The built-in faces have no marks, the pack has.
+    provide { std.sys.Host } {
+        let pack = std.sys.Fs.read("engine/ui/packs/latin.ttf") ?? []
+        assert f.add("latin", move pack).is_ok()
+    }
+    let t = placed(mut f, "z${"\u{301}\u{316}\u{308}\u{327}".repeat(500)}a", 0.0)
+    assert t.glyphs.len() <= 2 + PILE.to_u64() && !t.waits
+    let s = TextStyle { size: 20.0 }
+    for g in t.glyphs {
+        let o = f.faces[(g.face & 0xffff).to_u64()].outline(g.glyph)
+        for i in 0..o.pts.len() / 2 {
+            let y = g.y - o.pts[i * 2 + 1] * s.size
+            assert y > -0.1 && y < t.h + 0.1
+        }
+    }
+}
+test "direction signs do not reach out of their own text" {
+    let f = Fonts.new()
+    let mean = placed(mut f, "abc\u{202e}\u{202e}\u{2067}", 0.0)
+    let next = placed(mut f, "abc", 0.0)
+    assert !next.rtl && next.glyphs.len() == 3 && next.glyphs[0].x < next.glyphs[2].x && mean.glyphs.len() == 3
+}
+test "what the browser draws for strangers does not pile up" {
+    let c = Canvas.new()
+    let none: u64 = 0
+    for i in 0..INK_MOST * 3 { if c.fonts.ink("$i", false, false).is_none() { none += 1 } }
+    assert c.fonts.chain.inks.len() == INK_MOST * 2 && none == INK_MOST
+    c.begin(1280.0, 720.0)
+    assert c.fonts.chain.inks.len() == 0
+}
+test "a list of drawn letters that is full is forgotten when the atlas is emptied, or no new letter would ever show" {
+    let c = Canvas.new()
+    for _ in 0..INK_MOST * 2 { c.fonts.chain.inks.push(Ink { text: "x", thick: false, large: false, state: 3 }) }
+    c.fonts.kept = 0
+    for _ in 0..130 {
+        let _ = c.fonts.ink("字", false, false)
+        c.begin(1280.0, 720.0)
+    }
+    assert c.fonts.ink("字", false, false).is_some()
+}
+test "emoji without end leave room for the next ones and for the images of the game" {
+    let c = Canvas.new()
+    let px: Vec<u8> = Vec.filled(96 * 96 * 4, 200u8)
+    // Five new ones in every picture, as a chat of strangers may bring, natively and in a browser.
+    let (shown, last) = (0u64, 0u64)
+    for n in 0..600u32 {
+        c.begin(1280.0, 720.0)
+        for k in 0..5u32 {
+            let i = c.fonts.pict(7, n * 5 + k, true)
+            if c.fonts.chain.picts[i].state == 0 { c.place_picture(i, 96, 96, px) }
+            if c.fonts.chain.picts[i].state == 1 {
+                shown += 1
+                last = n.to_u64()
+            }
+        }
+        for i in 0..c.fonts.chain.picts.len() { if c.fonts.chain.picts[i].image is .Some(m) { assert m.v >= (IMAGES / 2).to_f32() } }
+    }
+    assert shown > 500 && last > 480
+    // One that went comes back when it is drawn again.
+    for n in 0..125u32 {
+        c.begin(1280.0, 720.0)
+        let i = c.fonts.pict(7, 0, true)
+        if c.fonts.chain.picts[i].state == 0 { c.place_picture(i, 96, 96, px) }
+    }
+    assert c.fonts.chain.picts[0].state == 1
+    let mine = c.add_image(IMAGES - 2, IMAGES / 4, Vec.filled((IMAGES * IMAGES).to_u64(), 9u8))
+    assert mine is .Some(m) && m.v == 1.0
+}
+test "a screen full of emoji does not blink" {
+    let c = Canvas.new()
+    let px: Vec<u8> = Vec.filled(96 * 96 * 4, 200u8)
+    let drawn: u64 = 0
+    for _ in 0..500u32 {
+        c.begin(1280.0, 720.0)
+        for k in 0..IMAGES / 8 {
+            let i = c.fonts.pict(7, k, true)
+            if c.fonts.chain.picts[i].state == 0 {
+                c.place_picture(i, 96, 96, px)
+                drawn += 1
+            }
+        }
+    }
+    assert c.fonts.chain.crowded && drawn < IMAGES.to_u64() / 4
+}
+test "glyphs a font does not have are never drawn, and a full atlas takes no more" {
+    let f = Fonts.new()
+    assert f.slot(0, 0xffffffff, 20.0) == 1 && f.slot(0, f.faces[0].glyphs, 20.0) == 1
+    f.full = true
+    let n = f.slots.len()
+    for g in 0..f.faces[0].glyphs { let _ = f.slot(0, g, 20.0) }
+    assert f.slots.len() == n
+}
+// A font of a stranger in which one letter becomes 60 of another, each of which becomes 60 of a third.
+const GREEDY: str = "AAEAAAAJAIAAAwAQR1NVQhVREhIAAAHkAAABWmNtYXAMAPr2AAABJAAAADxnbHlmszezNAAAAWwAAABYaGVhZC9JHKIAAACcAAAANmhoZWEEsgGSAAAA1AAAACRobXR4AfQAAAAAARgAAAAKbG9jYQBCACwAAAFgAAAACm1heHAABgAFAAAA+AAAACBwb3N0AAMAAAAAAcQAAAAgAAEAAAABAAAGcymaXw889QADA+gAAAAA51Fs5wAAAADnUWznAAAAAAGQAfQAAAADAAIAAAAAAAAAAQAAAyD/OAAAAfQAAABkAZAAAQAAAAAAAAAAAAAAAAAAAAEAAQAAAAQAAwABAAAAAAACAAAAAAAAAAAAAAAAAAAAAAH0AAAAAAAAAAAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAKAAAAAYABAABAAIAYQYo//8AAABhBij///+g+dkAAQAAAAAAAAAAAAsAFgAhACwAAAABAAAAAAGQAfQAAgAAMREhAZAB9AAAAQAAAAABkAH0AAIAADERIQGQAfQAAAEAAAAAAZAB9AACAAAxESEBkAH0AAABAAAAAAGQAfQAAgAAMREhAZAB9AAAAwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAACgAkADQAAkRGTFQADmFyYWIADgAEAAAAAP//AAEAAAABY2NtcAAIAAAAAgAAAAEAAgAGAJYAAgAAAAEACAABAAgAAQAOAAEAAQABADwAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgACAAIAAgAAAAEACAABAAgAAQAOAAEAAQACADwAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAwADAAMAAA=="
+test "a font that makes thousands of glyphs of one letter may keep forty" {
+    let f = Fonts.new()
+    let .Ok(who) = f.add("greedy", base64(GREEDY)) else { assert false; return }
+    assert who > 0
+    let one = f.arrange("ب", TextStyle { size: 20.0, font: who }, 0.0, .None)
+    assert one.glyphs.len() > 1 && one.glyphs.len() <= GLYPHS_MOST + 32
+    let many = f.arrange("ب".repeat(500), TextStyle { size: 20.0, font: who }, 0.0, .None)
+    assert many.glyphs.len() <= 500 * GLYPHS_MOST + 32
+}
+/// Gives `f` the packs `names` of the engine for the scripts `keys`, on a machine that has no other font.
+fn lend(mut f: Fonts, names: [str], keys: [str]) needs { std.sys.Fs } {
+    for i in 0..names.len() {
+        let .Ok(k) = f.add_face(names[i], std.sys.Fs.read("engine/ui/packs/${names[i]}.ttf") ?? [], true) else { assert false; return }
+        let w = f.wish(keys[i])
+        f.chain.wishes[w].faces.push(k)
+    }
+    for l in SOURCES.lines() { if l.contains("|") {
+        let w = f.wish(l.split("|")[0])
+        f.chain.wishes[w].done = true
+    } }
+}
+/// The letters of `t` as they stand on the line from left to right, by the glyphs of `f`'s faces.
+fn seen(mut f: Fonts, t: str) -> str {
+    let l = placed(mut f, t, 0.0)
+    let v = l.glyphs.clone()
+    v.sort_by { (a: Glyph, b: Glyph) -> Ordering => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } }
+    let out = ""
+    for g in v {
+        let c: u32 = 63
+        for k in [40u32, 41, 60, 62, 91, 93, 123, 125, 0xab, 0xbb] { if f.faces[(g.face & 0xffff).to_u64()].glyph(k) == g.glyph && g.glyph != 0 { c = k } }
+        push_char(mut out, c)
+    }
+    out
+}
+test "brackets open and close the right way beside words of the other direction" {
+    let f = Fonts.new()
+    provide { std.sys.Host } { lend(mut f, ["arabic", "hebrew"], ["Arab", "Hebr"]) }
+    f.chain.ink_off = true
+    for b in ["()", "[]", "<>", "«»", "{}"] {
+        let half = b.len() / 2
+        let (o, c) = (b[0..half].clone(), b[half..b.len()].clone())
+        // In the order one sees: what opens stands left of what closes, in every direction and behind every neighbour.
+        for t in ["אבג Ann ${o}דהו${c}", "Ann אבג ${o}Bob${c}", "אבג ${o}דהו${c}", "אבג ${o}Bob${c}", "Ann ${o}אבג${c}", "אבג ${o}Bob${c} דהו", "Ann ${o}אבג${c} Bob", "مرحبا Ann ${o}أحمد${c}", "Ann مرحبا ${o}Bob${c}"] {
+            let line = seen(mut f, t)
+            let (x, y) = (line.find("$o") ?? 999, line.find("$c") ?? 0)
+            if x >= y { assert "$t: $line" == "" }
+        }
+    }
+}
+test "the browser is told which way a bracket and a word with signs run" {
+    let f = Fonts.new()
+    provide { std.sys.Host } { lend(mut f, [], []) }
+    let _ = placed(mut f, "אבג Ann 「דהו」 مرحبا، (أحمد علي) Bob", 0.0)
+    let asked: Vec<str> = [i.text.clone() for i in f.chain.inks]
+    for w in ["א", "」", "\u{202e}مرحبا،", "أحمد", "علي"] { if !asked.any({ a => a == w }) { assert "$w ${std.text.join(asked, "|")}" == "" } }
+    let u = lines.Tables.new()
+    assert leftward_piece(u, [40], "(") == ")" && leftward_piece(u, [0xab], "«") == "»" && leftward_piece(u, [0x5d0], "א") == "א"
+}
+test "a sign of another script takes the font of that script" {
+    let f = Fonts.new()
+    f.chain.ink_off = true
+    provide { std.sys.Host } { lend(mut f, ["devanagari", "arabic"], ["Deva", "Arab"]) }
+    let .Ok(k) = f.add_face("ja", letters.sample(letters.POSTSCRIPT), true) else { assert false; return }
+    let w = f.wish("Hani-ja")
+    f.chain.wishes[w].faces.push(k)
+    for t in ["Ann।", "7॥", "Ann؟", "Bob、", "、", "Ann 7। Bob、"] {
+        let l = placed(mut f, t, 0.0)
+        if l.waits || !f.missing.is_empty() || l.glyphs.any({ g => g.glyph == 0 }) { assert t == "" }
+    }
+    // A sign nobody would look for there, when all else has failed.
+    let l = placed(mut f, "Ann日", 0.0)
+    assert !l.waits && f.missing.is_empty()
+    let _ = placed(mut f, "\u{2fe0}", 0.0)
+    assert f.missing.len() == 1
+}
+test "a sign of a gamepad stands in a text of any direction" {
+    let f = Fonts.new()
+    let _ = f.add("arabic", letters.sample(letters.ARABIC))
+    let sign = pad_sign(.Xbox, PAD_A)
+    for t in ["$sign", "a$sign", "ب$sign ب", "$sign$sign ب"] {
+        let l = placed(mut f, t, 0.0)
+        assert l.glyphs.any { g => g.glyph == f.faces[g.face.to_u64()].glyph(SIGN0) && g.glyph != 0 }
+        assert !l.glyphs.any { g => g.glyph == 0 } || !f.missing.is_empty()
+    }
+}
+test "every language counts and writes numbers in its own way" {
+    // Index of the form for 0, 1, 2, 3, 5, 11, 21, 100, 1000000, from the samples of Unicode's CLDR.
+    for r in [("en", "101111111"), ("ja", "000000000"), ("fr", "001111112"), ("pt-PT", "101111112"), ("ru", "201122022"), ("pl", "201122222"), ("cs", "201122222"), ("ar", "012334455")
+        ("cy", "012355555"), ("ga", "401224444"), ("he", "201222222"), ("sl", "301233333"), ("lt", "201112022"), ("lv", "012220100"), ("ro", "101111222"), ("hi", "001111111")] {
+        let got = ""
+        for n in [0i64, 1, 2, 3, 5, 11, 21, 100, 1000000] { got.push("${plural_form(r.0, n)}") }
+        if got != r.1 { assert "${r.0} $got" == r.1 }
+    }
+    for r in [("en", "-1,234,567"), ("de-AT", "-1.234.567"), ("fr", "-1\u{202f}234\u{202f}567"), ("hi", "-12,34,567"), ("fa", "-۱٬۲۳۴٬۵۶۷"), ("ar", "-1,234,567"), ("ar-EG", "-١٬٢٣٤٬٥٦٧")] { assert number_in(r.0, -1234567) == r.1 }
+    assert number_in("es", 1234) == "1234" && number_in("en", 999) == "999" && number_in("en", std.i64.MIN) == "-9,223,372,036,854,775,808"
+    let .Ok(s) = Strings.parse("[en]\na = 1\n[pt]\na = 2\n[zh-CN]\na = 3\n[zh-TW]\na = 4") else { assert false; return }
+    assert s.choose(["ar", "pt-BR", "en"]) == "pt" && s.choose(["zh-HK"]) == "zh-TW" && s.choose(["zh"]) == "zh-CN" && s.choose(["en-GB"]) == "en" && s.choose(["xx"]) == "en"
+}
+test "a font cut by letters.cut is drawn like the whole one, with either kind of outlines" {
+    for (face, t) in [(letters.OUTLINES, "aé"), (letters.POSTSCRIPT, "a")] {
+        let whole = letters.sample(face)
+        let chars: Vec<u32> = [97, 233]
+        let .Ok(made) = letters.cut("small", whole, letters.Keep { chars }) else { assert false; return }
+        assert made.data.len() < whole.len()
+        // No text named the H, the numbers and the ellipsis, but every line stands by the first and may end with the last.
+        for x in [t.clone(), "H…19 -."] {
+            let (a, b) = (drawn(whole.clone(), x), drawn(made.data.clone(), x))
+            assert a.len() > 50 && a == b
+        }
+    }
+}
+fn drawn(move data: Vec<u8>, t: str) -> str {
+    let f = Fonts.new()
+    let .Ok(who) = f.add("small", move data) else { return "" }
+    let out = ""
+    let made = f.arrange(t, TextStyle { size: 20.0, font: who }, 0.0, .None)
+    for g in made.glyphs {
+        out.push("${g.face}/${g.glyph}/${g.x}/${g.y}:")
+        let o = f.faces[(g.face & 0xffff).to_u64()].outline(g.glyph)
+        for p in o.pts { out.push(" $p") }
+    }
+    out
+}
+test "the display of each player turns round within its own part of the window" {
+    for corners in [false, true] {
+        let u = Ui.new()
+        u.mirror = .Some(true)
+        u.keep_corners = corners
+        u.begin(app.Input.new(), Pad.new(), 1280, 720, 0.016)
+        for p in 0..2u32 {
+            u.within("view $p", p.to_f32() * 640.0, 0.0, 640.0, 720.0)
+            u.open("corner $p", Area { anchor: .TopLeft, w: .Px(100.0), h: .Px(40.0) })
+            u.close()
+            u.whole()
+        }
+        u.finish()
+        for p in 0..2u32 {
+            let part = Rect { x: p.to_f32() * 640.0 / u.scale, y: 0.0, w: 640.0 / u.scale, h: 720.0 / u.scale }
+            let view = [n.r for n in u.nodes if n.name == "view $p"]
+            let corner = [n.r for n in u.nodes if n.name == "corner $p"]
+            assert view.len() == 1 && corner.len() == 1
+            assert (view[0].x - part.x).abs() < 0.5 && (view[0].w - part.w).abs() < 0.5
+            assert (corner[0].x - (if corners { part.x } else { part.right() - 100.0 })).abs() < 0.5
+        }
+    }
+}
+test "a letter the browser finds too large does not silence it for all others" {
+    let c = Canvas.new()
+    let (a, b) = (c.fonts.ink("a", false, false) ?? 9, c.fonts.ink("b", false, false) ?? 9)
+    c.fonts.undrawn(a.to_u64(), -2, 48.0)
+    assert c.fonts.chain.inks[a.to_u64()].state == 2 && !c.fonts.chain.ink_off
+    c.fonts.undrawn(b.to_u64(), -1, 48.0)
+    assert c.fonts.chain.ink_off
+}
+/// One frame with every glyph of the built-in faces, large: more than the atlas holds.
+fn all_glyphs(mut c: Canvas) {
+    c.begin(1280.0, 720.0)
+    for k in 0..4u32 {
+        let n = c.fonts.faces[k.to_u64()].glyphs
+        let all: Vec<Glyph> = [Glyph { x: 0.0, y: 0.0, face: k, glyph: g } for g in 0..n]
+        c.glyph_run(all, 0.0, 0.0, TextStyle { size: 150.0 })
+    }
+}
+test "a screen with more letters than the atlas holds draws what fits once and leaves it" {
+    let c = Canvas.new()
+    all_glyphs(mut c)
+    assert c.fonts.full
+    let n = c.fonts.slots.len()
+    // Nothing on it is old, so emptying would only stop the game for a moment, again and again.
+    for _ in 0..3u32 {
+        c.fonts.kept = 1000
+        all_glyphs(mut c)
+        assert c.fonts.full && c.fonts.slots.len() == n && c.fonts.kept == 1000
+    }
+    // Another screen gets the room, but not twice within two seconds.
+    c.begin(1280.0, 720.0)
+    c.begin(1280.0, 720.0)
+    assert !c.fonts.full && c.fonts.slots.len() == 2
+    all_glyphs(mut c)
+    for _ in 0..100u32 { c.begin(1280.0, 720.0) }
+    assert c.fonts.full && c.fonts.slots.len() == n
+    for _ in 0..30u32 { c.begin(1280.0, 720.0) }
+    assert !c.fonts.full && c.fonts.slots.len() == 2
+}
+/// Draws what was asked for, as a browser does, each letter 60 by 60. How many it was.
+fn browser(mut c: Canvas) -> u64 {
+    let n: u64 = 0
+    let bits: Vec<u8> = Vec.filled(3600, 255u8)
+    for i in 0..c.fonts.chain.inks.len() {
+        if c.fonts.chain.inks[i].state != 0 || c.fonts.full { continue }
+        n += 1
+        if c.fonts.store(bits, 60, 60) is .Some(at) {
+            c.fonts.chain.inks[i].state = 1
+            c.fonts.chain.inks[i].slot = Slot { u: at.0.to_f32(), v: at.1.to_f32(), w: 60.0, h: 60.0 }
+        }
+    }
+    c.fonts.chain.busy = false
+    n
+}
+test "letters of old pages do not come back when the atlas is emptied, those of this page do" {
+    let c = Canvas.new()
+    // Pages of 300 signs each; the atlas holds some 1,100.
+    for page in 0..12u32 {
+        let ids: Vec<u32> = []
+        for frame in 0..130u32 {
+            c.begin(1280.0, 720.0)
+            // A text asks when it is laid out: on a new page, once the atlas was emptied, and here now and then in between.
+            if frame < 4 || frame % 60 == 0 || frame == 129 { ids = [c.fonts.ink("$page/$k", false, false) ?? 0 for k in 0..300u32] }
+            let drawn = browser(mut c)
+            assert drawn <= 301 && (frame == 0 || frame == 1 || drawn == 0)
+            let all: Vec<Glyph> = [Glyph { x: 0.0, y: 0.0, face: INKED, glyph: i } for i in ids]
+            c.glyph_run(all, 0.0, 0.0, TextStyle {})
+            if frame > 1 { for i in ids { assert c.fonts.chain.inks[i.to_u64()].state == 1 } }
+        }
+    }
+}
+test "a letter the browser draws that finds no room is drawn once there is some" {
+    // Letters of the game's own fonts alone have filled the atlas.
+    let c = Canvas.new()
+    all_glyphs(mut c)
+    let a = c.fonts.ink("a", false, false) ?? 9
+    assert c.fonts.full && browser(mut c) == 0 && c.fonts.chain.inks[a.to_u64()].state == 0
+    c.cache[5] = Cached { key: 5 }
+    c.begin(1280.0, 720.0)
+    c.begin(1280.0, 720.0)
+    // There is room, and the text it stands in is laid out anew, which asks for it.
+    assert !c.fonts.full && c.cache[5].key == 0
+    assert c.fonts.ink("a", false, false) == .Some(a) && c.fonts.chain.busy
+    assert browser(mut c) == 1 && c.fonts.chain.inks[a.to_u64()].state == 1
+    // An atlas that is called full and holds nothing is emptied as well.
+    let d = Canvas.new()
+    d.fonts.full = true
+    d.begin(1280.0, 720.0)
+    assert !d.fonts.full
+}
+test "the name of a player turns nothing but itself" {
+    let .Ok(s) = Strings.parse("[en]\nsay = {who} opens door {n}\n[ar]\nsay = فتح {who} الباب {n}") else { assert false; return }
+    // What writes from the left alone stays as it was.
+    assert s.fill("say", [("who", "Zoë"), ("n", "7")]) == "Zoë opens door 7"
+    assert s.fill("say", [("who", "דנה"), ("n", "7")]) == "\u{2068}דנה\u{2069} opens door 7"
+    assert s.use_language("ar") && s.fill("say", [("who", "Zoë!"), ("n", "7")]) == "فتح \u{2068}Zoë!\u{2069} الباب 7"
+    // Neither a sign that turns everything, nor one that closes too early or never, nor a new line gets out.
+    let t = lines.Tables.new()
+    for bad in ["\u{202e}eve", "\u{2069}\u{202e}eve", "\u{2067}\u{2067}eve", "\u{2069}\u{2069}\u{202e}\u{2066}eve", "דנה", "eve\n\u{202e}", "\u{202b}\u{2069}\u{202e}\u{2067}"] {
+        let whole = "${name(bad)} opens door 7"
+        let x = lines.Text.of(whole)
+        let first = 0u64
+        for i in 0..x.cps.len() { if x.cps[i] == 10 || x.cps[i] == 0x2029 { first = i + 1 } }
+        let line = x.cps[first..x.cps.len()].to_vec()
+        let level = lines.levels(t, line, .Ltr).level
+        for i in line.len() - 13..line.len() { assert level[i] == 0 }
+    }
+    assert name("") == "" && name("a") == "\u{2068}a\u{2069}"
+}
+/// Presses `n` times in one frame.
+fn press_often(k: u32, n: u64) -> Vec<app.Event> {
+    let out: Vec<app.Event> = []
+    for _ in 0..n { out.append_move(hit_key(k)) }
+    out
+}
+test "arrows pass every place of a line in both directions once, from edge to edge and back" {
+    let u = spoken()
+    provide { std.sys.Host } {
+        for name in ["arabic", "hebrew", "latin", "devanagari"] { assert u.canvas.fonts.add(name, std.sys.Fs.read("engine/ui/packs/${name}.ttf") ?? []).is_ok() }
+    }
+    let words = ["Hello", "مرحبا", "Anna 25", "يا", "(7)", "שלום", "क्षि", "12.5", "سلام 3", "e\u{301}a", "-", "Bob!", "محمد (2)", "ab"]
+    let lines_: Vec<str> = ["مرحبا Anna 25 يا", "Hello مرحبا Bob"]
+    let seed: u64 = 7
+    while lines_.len() < 50 {
+        let t: str = ""
+        for _ in 0..2 + seed % 5 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            t = "$t${if t.is_empty() { "" } else { " " }}${words[seed / 64 % words.len()]}"
+        }
+        lines_.push(t)
+    }
+    let mixed: u64 = 0
+    for t in lines_ {
+        let l = learn(mut u.canvas, t, TextStyle { size: 16.0 })
+        let letters: u64 = 0
+        let (first, last) = (1.0e9f32, 0.0f32)
+        let (on, back) = (false, false)
+        for p in l.spots {
+            if (p.x1 - p.x0).abs() >= 0.1 { letters += 1 }
+            if p.x1 < p.x0 { back = true } else { on = true }
+            first = std.f32.min(first, std.f32.min(p.x0, p.x1))
+            last = std.f32.max(last, std.f32.max(p.x0, p.x1))
+        }
+        if on && back { mixed += 1 }
+        for right in [true, false] {
+            // Any place will do to begin at; then from one edge to the other.
+            let at = (0u64, false)
+            while l.beside(at.0, at.1, !right) is .Some(p) { at = p }
+            let n: u64 = 0
+            while l.beside(at.0, at.1, right) is .Some(p) {
+                assert (l.edge(p.0, p.1) > l.edge(at.0, at.1)) == right
+                at = p
+                n += 1
+            }
+            assert n == letters && near(l.edge(at.0, at.1), if right { last } else { first }, 0.1)
+        }
+    }
+    assert mixed > 30
+}
+/// Where the caret of the field in use stands in `l`.
+fn caret_x(u: Ui, l: Layout) -> f32 {
+    for s in u.states { if s.id == u.focus { return l.edge(s.caret, s.lead) } }
+    -1.0
+}
+test "arrow keys and Shift do not stop where both directions meet" {
+    for t0 in ["مرحبا Anna 25 يا", "Hello مرحبا Bob"] {
+        let (u, i, t) = (spoken(), app.Input.new(), "")
+        for _ in 0..2u32 { let _ = write_page(mut u, mut i, mut t, []) }
+        let _ = write_page(mut u, mut i, mut t, typed(t0))
+        let n = t0.char_count()
+        let s = TextStyle {}
+        for q in u.nodes { if q.kind is .Field { s = q.style } }
+        let l = learn(mut u.canvas, t, s)
+        let _ = write_page(mut u, mut i, mut t, press_often(app.KEY_LEFT, n))
+        assert near(caret_x(u, l), 0.0, 0.1)
+        let _ = write_page(mut u, mut i, mut t, press_often(app.KEY_RIGHT, n))
+        assert near(caret_x(u, l), l.w, 0.1)
+        let _ = write_page(mut u, mut i, mut t, [press(app.KEY_LSHIFT)])
+        let _ = write_page(mut u, mut i, mut t, press_often(app.KEY_LEFT, n))
+        assert near(caret_x(u, l), 0.0, 0.1) && t == t0
+    }
+}
+test "Backspace takes the last sign of a syllable, and accents, emoji and flags with their letter" {
+    let (u, i, t) = (spoken(), app.Input.new(), "")
+    for _ in 0..2u32 { let _ = write_page(mut u, mut i, mut t, []) }
+    for q in [("श्री", "श्र"), ("ผู้", "ผู"), ("ผู", "ผ"), ("مُ", "م"), ("ae\u{301}", "a"), ("aй\u{301}", "a"), ("a\u{1f1e9}\u{1f1ea}", "a"), ("a\u{1f44d}\u{1f3fd}", "a"), ("a1\u{fe0f}\u{20e3}", "a")] {
+        t = ""
+        let _ = write_page(mut u, mut i, mut t, typed(q.0))
+        let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_BACKSPACE))
+        assert t == q.1
+    }
+    // Delete takes the whole syllable, and the caret goes over it in one step.
+    t = ""
+    let _ = write_page(mut u, mut i, mut t, typed("श्री"))
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_LEFT))
+    let _ = write_page(mut u, mut i, mut t, hit_key(app.KEY_DELETE))
+    assert t == ""
+}
+test "a key cap and a flag that no font joins show their digit and letters, not a box or nothing" {
+    let f = Fonts.new()
+    f.chain.ink_off = true
+    // No font comes for anything.
+    let l = placed(mut f, "a1\u{fe0f}\u{20e3} \u{1f1e9}\u{1f1ea} #\u{fe0f}\u{20e3}2\u{20e3}b", 0.0)
+    for _ in 0..40 {
+        if !l.waits { break }
+        for w in mut f.chain.wishes { w.done = true }
+        l = placed(mut f, "a1\u{fe0f}\u{20e3} \u{1f1e9}\u{1f1ea} #\u{fe0f}\u{20e3}2\u{20e3}b", 0.0)
+    }
+    assert !l.waits && f.missing.is_empty()
+    let want = [f.faces[0].glyph(c) for c in "a1DE#2b".chars()]
+    assert [g.glyph for g in l.glyphs] == want
+    for g in l.glyphs { assert g.face == 0 }
+    // The flag is still one letter for the caret.
+    assert l.spots.len() == 8
+}

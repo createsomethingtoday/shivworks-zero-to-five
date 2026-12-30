@@ -1,0 +1,151 @@
+namespace far_sides
+
+/// A mesh, where it is from, and what is found out about it.
+struct Case { from: str, mesh: geo.Mesh, bare: bool = false, bad: u64 = 0 }
+struct Set { cases: Vec<Case> = [], levels: bool = false, rough: bool = false, baked: bool = false, all: bool = false }
+fn say(t: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str("${t}\n")) ?? () }
+fn Set.add(mut s: Set, from: str, m: geo.Model) {
+    for i in 0..m.meshes.len() {
+        let g = m.meshes[i]
+        s.cases.push(Case { from: "$from, mesh $i '${g.name}'", mesh: g.clone() })
+    }
+}
+fn Set.one(mut s: Set, name: str, g: geo.Mesh) { s.cases.push(Case { from: name.clone(), mesh: g.clone() }) }
+/// Asks `gfx` about every mesh and shoots at those that it draws without far sides, or at all if so wished.
+fn Set.judge(mut s: Set, rays: u64) needs { std.tasks.Tasks } {
+    if s.levels || s.rough {
+        let rough = s.rough
+        let made: Vec<Vec<geo.Mesh>> = [[] for _ in s.cases]
+        let from = s.cases.view_of()
+        par.chunks(mut made, 1, { i, mut l => l[0] = if rough { gfx.rough_levels_of(from[i].mesh) } else { gfx.levels_of(from[i].mesh) } })
+        let cases: Vec<Case> = []
+        for i in 0..made.len() { for k in 0..made[i].len() { cases.push(Case { from: "${s.cases[i].from}, level $k", mesh: made[i][k].clone() }) } }
+        s.cases = cases
+    }
+    let (all, baked) = (s.all, s.baked)
+    par.chunks(mut s.cases, 1, { _, mut l => {
+        if baked { let _ = l[0].mesh.settle() }
+        l[0].bare = gfx.leaves_out(l[0].mesh)
+        if l[0].bare || all { l[0].bad = seen(l[0].mesh, rays) }
+    } })
+}
+/// How many are drawn without their far sides although one of these can be seen.
+fn Set.wrong(s: Set) -> u64 {
+    let n: u64 = 0
+    for c in s.cases { if c.bare && c.bad > 0 { n += 1 } }
+    n
+}
+
+fn Set.shapes(mut s: Set) {
+    for r in [0.01f32, 1.0f32, 40.0f32] { for n in [3u32, 5u32, 16u32, 48u32] { s.one("sphere $r $n", geo.sphere(r, n)) } }
+    for x in [0.001f32, 0.1f32, 100.0f32] { for y in [0.001f32, 0.1f32, 3.0f32] { s.one("box $x $y", geo.box(math.Vec3.new(x, y, 1.0))) } }
+    for n in [2u32, 8u32] { s.one("round box $n", cloth.round_box(math.Vec3.new(1.0, 0.4, 2.0), 0.1, n)) }
+    for t in [0.05f32, 0.2f32, 0.45f32, 0.49f32] { for n in [6u32, 12u32, 32u32] { s.one("ring $t $n", cloth.torus(0.5, t, n, n / 2)) } }
+    for n in [6u32, 16u32, 48u32] { s.one("capsule $n", cloth.capsule(0.3, 0.6, n)) }
+}
+fn Set.vehicles(mut s: Set) {
+    let paint = vehicle.Paint {}
+    for c in vehicle.garage() { s.add("car", vehicle.car_model(c, paint)) }
+    s.add("kart", vehicle.kart_model(vehicle.kart_desc(), paint))
+    s.add("tank", vehicle.tank_model(vehicle.tank_desc(), paint))
+    s.add("track", vehicle.track_model(vehicle.tank_desc()))
+    s.add("wheel", vehicle.wheel_model(0.35, 0.2, 5))
+    s.add("propeller", vehicle.prop_model(1.0, 3, 0.15))
+    s.add("trainer", vehicle.plane_model(vehicle.trainer_plane(), paint))
+    s.add("jet", vehicle.plane_model(vehicle.jet_plane(), paint))
+    s.add("drone", vehicle.copter_model(vehicle.drone(), paint))
+    s.add("helicopter", vehicle.copter_model(vehicle.helicopter(), paint))
+    for b in [vehicle.speedboat(), vehicle.trawler(), vehicle.sailboat()] { s.add("boat", vehicle.boat_model(b, 0.5, paint)) }
+}
+fn Set.houses(mut s: Set) {
+    for kind in town.KINDS_OF_HOUSE { for look in town.STYLES { for seed in 1..4u32 { for ruined in [0.0f32, 0.5f32] {
+        let h = town.House { kind: kind.clone(), style: look.clone(), seed, ruined }
+        if h.problem() != "" { continue }
+        let t = h.build()
+        for i in 0..t.models.len() { s.add("house $kind $look $seed ruined $ruined, part $i", t.models[i]) }
+    } } } }
+    for n in town.PARTS { s.add("part of a house $n", town.part_model(n)) }
+    for n in floorplan.SAMPLES { if floorplan.sample(n) is .Some(p) {
+        let h = floorplan.build(p, floorplan.Build {})
+        s.add("plan $n", h.shell)
+        s.add("plan $n, roof", h.lid)
+        for l in h.leaves { s.add("plan $n, door", l.model) }
+    } }
+    for n in dungeon.STYLES { for seed in 1..4u32 {
+        let x = dungeon.Recipe { style: n.clone(), seed, storeys: 2 }.build().shape(dungeon.Look {})
+        s.add("dungeon $n $seed", x.model)
+        for p in x.parts { s.add("dungeon $n $seed, ${p.name}", p) }
+    } }
+}
+/// A figure of the cast. False when there is none of that name; so with creatures.
+fn Set.figure(mut s: Set, n: str) -> bool {
+    let c = cast.make(n, cast.Options {}) catch { cast.Bad { .. } => { return false } }
+    for l in 0..c.models.len() { s.add("figure $n, step $l", c.models[l]) }
+    true
+}
+fn Set.creature(mut s: Set, n: str) -> bool {
+    let c = cast.creature(n, cast.Options {}) catch { cast.Bad { .. } => { return false } }
+    for l in 0..c.models.len() { s.add("creature $n, step $l", c.models[l]) }
+    true
+}
+fn Set.file(mut s: Set, path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if path.ends_with(".txt") {
+        let (name, files) = model.read_recipe(path, "", model.Words {}, [])
+        let k = model.build_files(name, move files, "") catch { model.Bad { .. } => { return false } }
+        s.add(path, k.finish(model.Bake { flat: true, texture: 0 }))
+        return true
+    }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => { return false } }
+    let got = gltf.read_any(path, bytes, gltf.Options {}) catch { gltf.Error { .. } => { return false } }
+    s.add(path, got.model)
+    true
+}
+
+const HELP: str = """
+far_sides [--rays N] [--levels | --rough | --baked] [--all] shapes|vehicles|houses|figures|creatures|NAME|FILE ...
+--levels the coarser meshes that gfx makes, --rough those where the processor draws, --baked with the verdict that a mesh gets when a game is built.
+Exit 1 when a mesh is drawn without the far sides of its triangles although one can be seen.
+"""
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (s, rays, held): (Set, u64, u64) = (Set {}, 2000, 0)
+        let a = std.os.args()
+        if a.len() == 0 {
+            say(HELP.trim())
+            return 2
+        }
+        while held < a.len() {
+            let w = a[held].clone()
+            held += 1
+            match w {
+                "--rays" => {
+                    rays = if held < a.len() { std.num.parse_u64(a[held]) ?? 0 } else { 0 }
+                    if rays == 0 {
+                        say("--rays needs a number from 1")
+                        return 2
+                    }
+                    held += 1
+                }
+                "--levels" => s.levels = true
+                "--rough" => s.rough = true
+                "--baked" => s.baked = true
+                "--all" => s.all = true
+                "shapes" => s.shapes()
+                "vehicles" => s.vehicles()
+                "houses" => s.houses()
+                "figures" => for n in cast.names() { let _ = s.figure(n) }
+                "creatures" => for n in cast.creature_names() { let _ = s.creature(n) }
+                _ => if !(if w.contains(".") { s.file(w) } else { s.figure(w) || s.creature(w) }) { say("left out, for it makes no model: $w") }
+            }
+        }
+        s.judge(rays)
+        let bare: u64 = 0
+        for c in s.cases {
+            if c.bare { bare += 1 }
+            if c.bad > 0 { say("${if c.bare { "WRONG" } else { "kept" }} ${c.from}: ${c.mesh.triangle_count()} triangles, of $rays rays ${c.bad} meet a far side first") }
+        }
+        let wrong = s.wrong()
+        say("${s.cases.len()} meshes, $bare drawn without far sides, $wrong of them wrongly")
+        if wrong > 0 { 1 } else { 0 }
+    }
+}

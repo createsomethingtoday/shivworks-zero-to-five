@@ -1,0 +1,615 @@
+namespace ui
+
+const SHAPES: str = """
+struct Item { r: vec4f, clip: vec4f, p: vec4f, uv: vec4f, m: vec4f, c: vec4u, g: vec4f };
+@group(0) @binding(0) var<storage, read> items: array<Item>;
+@group(0) @binding(1) var<storage, read> pts: array<vec2f>;
+@group(0) @binding(2) var<uniform> screen: vec4f;
+@group(0) @binding(3) var smooth_: sampler;
+@group(0) @binding(4) var glyphs: texture_2d<f32>;
+@group(0) @binding(5) var pictures: texture_2d<f32>;
+@group(0) @binding(6) var back: texture_2d<f32>;
+@group(0) @binding(7) var user1: texture_2d<f32>;
+@group(0) @binding(8) var user2: texture_2d<f32>;
+@group(0) @binding(9) var user3: texture_2d<f32>;
+struct O { @builtin(position) pos: vec4f, @location(0) q: vec2f, @location(1) @interpolate(flat) i: u32 };
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O {
+  let t = items[i]; let kind = t.c.w & 255u;
+  let corner = vec2f(f32((0x32u >> v) & 1u), f32((0x2cu >> v) & 1u)) * 2.0 - 1.0;
+  let reach = select(select(select(1.0, 1.0 + t.uv.x * t.g.w, kind == 0u), 0.0, kind == 2u), t.m.y + 1.0, kind == 1u);
+  let q = corner * (t.r.zw * 0.5 + reach); let s = sin(t.m.z); let k = cos(t.m.z);
+  let p = t.r.xy + t.r.zw * 0.5 + vec2f(q.x * k - q.y * s, q.x * s + q.y * k);
+  return O(vec4f(p.x * screen.z * 2.0 - 1.0, 1.0 - p.y * screen.w * 2.0, 0.0, 1.0), q, i);
+}
+fn premul(c: u32) -> vec4f { let k = unpack4x8unorm(c); return vec4f(k.rgb * k.a, k.a); }
+fn box(q: vec2f, h: vec2f, radii: vec4f, chamfer: bool) -> f32 {
+  let top = select(radii.w, radii.x, q.y < 0.0); let bottom = select(radii.z, radii.y, q.y < 0.0); let r = select(top, bottom, q.x > 0.0);
+  let a = abs(q) - h;
+  if (chamfer && r > 0.0) { let e = max(a.x, a.y); return max(e, (a.x + a.y + r) * 0.70710678); }
+  let b = a + r; return length(max(b, vec2f(0.0))) + min(max(b.x, b.y), 0.0) - r;
+}
+fn segment(p: vec2f, a: vec2f, b: vec2f) -> vec2f { let e = b - a; let t = clamp(dot(p - a, e) / max(dot(e, e), 1e-6), 0.0, 1.0); return vec2f(length(p - a - e * t), t); }
+fn polygon(p: vec2f, first: u32, n: u32) -> f32 {
+  var d = 1e12; var s = 1.0; var b = pts[first + n - 1u];
+  for (var i = 0u; i < n; i++) {
+    let a = pts[first + i]; let e = b - a; let w = p - a; let k = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-6), 0.0, 1.0); d = min(d, dot(k, k));
+    let c = vec3<bool>((p.y >= a.y), (p.y < b.y), (e.x * w.y > e.y * w.x)); if (all(c) || !any(c)) { s = -s; } b = a;
+  }
+  return s * sqrt(d);
+}
+fn ink(at: vec2f, spread: f32) -> f32 { return (textureSampleLevel(glyphs, smooth_, at / 2048.0, 0.0).r * 255.0 - 128.0) / 127.0 * spread; }
+fn picture(slot: u32, at: vec2f) -> vec4f {
+  if (slot == 1u) { return textureSampleLevel(user1, smooth_, at / vec2f(textureDimensions(user1)), 0.0); }
+  if (slot == 2u) { return textureSampleLevel(user2, smooth_, at / vec2f(textureDimensions(user2)), 0.0); }
+  if (slot == 3u) { return textureSampleLevel(user3, smooth_, at / vec2f(textureDimensions(user3)), 0.0); }
+  return textureSampleLevel(pictures, smooth_, at / 2048.0, 0.0);
+}
+fn nine(x: f32, size: f32, src: f32, edge: f32, shown: f32) -> f32 {
+  let e = min(shown, size * 0.5); if (x < e) { return x / e * edge; } if (x > size - e) { return src - (size - x) / e * edge; }
+  return edge + (x - e) / max(size - 2.0 * e, 1e-3) * (src - 2.0 * edge);
+}
+fn cover(d: f32) -> f32 { return clamp(0.5 - d, 0.0, 1.0); }
+fn fade(d: f32, soft: f32) -> f32 { let u = clamp((d + soft) / (soft * 1.6), 0.0, 1.0); return u * u * (3.0 - 2.0 * u); }
+// Glass and gel: light on `cap`, which ends at `high`, a glow at the foot, a light edge. `d` is how deep inside.
+fn shine(c: vec4f, cap: f32, q: vec2f, h: vec2f, high: f32, d: f32, rim: f32, k: f32) -> vec4f {
+  let few = min(high / h.y, 1.0); let x = q.x / h.x; let y = q.y / h.y + 1.0; let deep = cover(rim - d);
+  let light = cap * deep * mix(0.92, (0.3 - 0.17 * few) * few, clamp(y * h.y / high, 0.0, 1.0));
+  let glow = 0.55 * k * few * smoothstep(0.9, 2.0, y) * max(1.0 - x * x, 0.0);
+  return mix(vec4f(min(c.rgb * (1.0 - 0.1 * k * few + glow) + 0.12 * glow * c.a, vec3f(c.a)), c.a), vec4f(1.0), max(light, 0.5 - 0.5 * deep) * k);
+}
+// A letter with far distances, in two bytes.
+fn far(t: Item, at: vec2f) -> f32 {
+  let q = t.uv.xy + clamp(at, vec2f(0.5), t.uv.zw - 0.5); let low = vec2f(t.uv.z + 1.0, 0.0);
+  let v = (textureSampleLevel(glyphs, smooth_, q / 2048.0, 0.0).r * 256.0 + textureSampleLevel(glyphs, smooth_, (q + low) / 2048.0, 0.0).r) / 257.0;
+  return (v * 2.0 - 1.0) * t.g.x;
+}
+// A letter of points: how much of it lies here, how far it is.
+fn points_(t: Item, at: vec2f, to: f32) -> f32 {
+  let b = at - 0.5; let f = clamp((fract(b) - 0.5) / min(to, 1.0) + 0.5, vec2f(0.0), vec2f(1.0));
+  return textureSampleLevel(glyphs, smooth_, (t.uv.xy + clamp(floor(b) + 0.5 + f, vec2f(0.5), t.uv.zw - 0.5)) / 2048.0, 0.0).r;
+}
+fn nearest(t: Item, at: vec2f, to: f32) -> f32 {
+  let n = i32(clamp(ceil((t.m.x + t.m.y) * to), 1.0, 4.0)); let mid = vec2i(floor(at)); var d = 99.0;
+  for (var y = -n; y <= n; y++) { for (var x = -n; x <= n; x++) {
+    let o = mid + vec2i(x, y); if (any(o < vec2i(0)) || any(o >= vec2i(t.uv.zw))) { continue; }
+    if (textureLoad(glyphs, vec2i(t.uv.xy) + o, 0).r > 0.5) { let e = abs(at - vec2f(o) - 0.5) - 0.5; d = min(d, max(e.x, e.y)); }
+  } }
+  return -d / to;
+}
+// What boxes are made of. Places are in units, so the grain is as fine on every screen.
+fn chance(p: vec2f) -> f32 { var q = fract(vec3f(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+fn drift(p: vec2f) -> f32 { let i = floor(p); let f = p - i; let u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(chance(i), chance(i + vec2f(1.0, 0.0)), u.x), mix(chance(i + vec2f(0.0, 1.0)), chance(i + 1.0), u.x), u.y); }
+// `p` from the middle, `h` half the size, `deep` how far inside the edge, `n` the seed.
+fn made(c: vec4f, kind: u32, p: vec2f, h: vec2f, deep: f32, n: f32) -> vec4f {
+  let q = p + h; let o = p + 500.0 + n * 37.0; var k = 1.0; var add = 0.0;
+  switch (kind) {
+    case 1u: { k = 0.97 + 0.07 * (drift(o * 0.021) - 0.5) + 0.06 * (drift(o * vec2f(0.35, 0.9)) - 0.5) - 0.13 * exp(-deep * 0.1) * drift(o * 0.05); }
+    case 2u: {
+      let boards = max(floor(h.y / 34.0), 1.0); let tall = 2.0 * h.y / boards; let b = floor(q.y / tall); let y = q.y - b * tall; let own = chance(vec2f(b + 3.0, n + 1.0));
+      let g = vec2f(o.x + own * 900.0, y + own * 50.0); let bend = drift(g * vec2f(0.009, 0.045)) * 26.0; let line = 0.5 + 0.5 * sin((g.y + bend) * 0.62);
+      k = 0.86 + 0.12 * own + 0.10 * line + 0.12 * (drift(g * vec2f(0.05, 1.3)) - 0.5);
+      let seam = min(y, tall - y); if (boards > 1.0) { k *= mix(0.5, 1.0, smoothstep(0.0, 2.2, seam)); }
+      k += 0.16 * exp(-y * 0.5) - 0.2 * exp(-(tall - y) * 0.4);
+    }
+    case 3u: { let g = (p + h * vec2f(0.45, 0.8)) / max(h, vec2f(60.0)); k = 0.94 + 0.2 * exp(-dot(g, g) * 1.6) - 0.24 * exp(-deep * 0.16); }
+    case 4u: { k = 0.96 + 0.04 * sin(q.y * 1.6); add = 0.05 * exp(-deep * 0.06); }
+    case 5u: { add = 0.07 * drift(o * vec2f(0.012, 0.03)) * drift(o * vec2f(0.05, 0.02) + 9.0) + 0.022 * (chance(floor(o * 1.5)) - 0.5); }
+    case 6u: { k = 1.0 + 0.16 * exp(-q.y * 0.45) - 0.12 * exp(-(2.0 * h.y - q.y) * 0.35); }
+    case 7u: { let g = vec2f(q.x + q.y, q.x - q.y) / 9.0; let r = 0.44 * clamp((q.x / h.x + q.y / h.y) * 0.5 - 0.55, 0.0, 1.0); k = 1.0 - 0.1 * smoothstep(0.12, -0.12, length(fract(g) - 0.5) - r) * step(0.01, r); }
+    case 8u: {
+      let g = o / 23.0; let i = floor(g); let s = vec2f(chance(i), chance(i + 40.0)); let r = length((g - i - 0.2 - s * 0.6) * 23.0);
+      k = 1.12 - 0.3 * q.y / (2.0 * h.y); add = 0.5 * s.x * s.y * smoothstep(1.3, 0.2, r) * step(6.0, deep);
+    }
+    default: { let g = floor(q / 3.0); let level = q.y / (2.0 * h.y); k = 1.0 - 0.09 * step(0.4 + 0.3 * abs(fract((g.x + g.y) * 0.5) * 2.0), level) ; }
+  }
+  return vec4f(clamp(c.rgb * k + add * c.a, vec3f(0.0), vec3f(c.a)), c.a);
+}
+@fragment fn fs(in: O) -> @location(0) vec4f {
+  let t = items[in.i]; let kind = t.c.w & 255u; let h = t.r.zw * 0.5; let p = in.pos.xy; let extra = (t.c.w & 4096u) != 0u; let a = premul(t.c.x);
+  let mid = (t.clip.xy + t.clip.zw) * 0.5; let shown = cover(box(p - mid, (t.clip.zw - t.clip.xy) * 0.5, vec4f(t.m.w), false)); if (shown <= 0.0) { discard; }
+  var c = a; var k = 0.0; let grade = (t.c.w >> 8u) & 3u;
+  if (grade != 0u) {
+    let dir = vec2f(cos(t.g.x), sin(t.g.x)); let u = select(dot(in.q, dir) / max(dot(abs(dir), h), 1e-3) * 0.5 + 0.5, length(in.q / max(h, vec2f(1e-3))), grade == 2u);
+    c = mix(a, premul(t.c.y), clamp(u, 0.0, 1.0));
+  }
+  switch (kind) {
+    case 0u, 6u: {
+      var d = 0.0; let stuff = (t.c.w >> 20u) & 15u; let s = t.g.w;
+      if (kind == 0u) {
+        var q = in.q; if (stuff == 9u) { let e = 3.0 * s; q = select(vec2f(1.0), vec2f(-1.0), q < vec2f(0.0)) * (h - (floor((h - abs(q)) / e) + 0.5) * e); }
+        d = box(q, h, t.p, extra);
+        if (t.uv.x > 0.0) { let o = in.q / s + 300.0 + t.uv.y * 91.0; d += (0.7 * drift(o * 0.09) + 0.3 * drift(o * 0.5) - 0.4) * 2.0 * t.uv.x * s; }
+      } else { d = polygon(p, u32(t.p.x), u32(t.p.y)) - t.p.z; }
+      k = cover(d);
+      if ((t.c.w & 8192u) != 0u) { let under = textureSampleLevel(back, smooth_, p * screen.zw, 0.0).rgb; c = vec4f(under * (1.0 - c.a) + c.rgb, 1.0) * t.g.y; }
+      if (stuff != 0u) { c = made(c, stuff, in.q / s, h / s, -(d + t.m.x) / s, t.uv.y); }
+      if ((t.c.w & 16384u) != 0u) {
+        let high = min(h.y, 40.0 * t.g.w); let rim = clamp(min(h.x, h.y) * 0.05, 1.0, 1.6 * t.g.w); let e = t.m.x + rim; let up = (high - e) * 0.5;
+        let cap = cover(box(in.q + vec2f(0.0, h.y - e - up), vec2f(h.x - e - high * 0.1, up), min(t.p, vec4f(up)), false));
+        c = shine(c, cap, in.q, h, high, -d - t.m.x, rim, t.g.z);
+      }
+      if (t.m.x > 0.0) { var line = premul(t.c.z); if (stuff == 5u || stuff == 1u) { let o = in.q / s + 700.0; line *= smoothstep(0.1, 0.42, drift(o * 0.75) * 0.7 + drift(o * 0.11) * 0.5 + select(0.0, 0.25, stuff == 1u)); } c = mix(line + c * (1.0 - line.a), c, cover(d + t.m.x)); }
+    }
+    case 1u: { let r = max(t.p.x, min(t.m.y * 0.6, min(h.x, h.y))); let d = box(in.q, h, vec4f(r), false); let u = clamp(0.5 - d / (2.0 * t.m.y), 0.0, 1.0); k = u * u * (3.0 - 2.0 * u); }
+    case 2u: {
+      let to = t.uv.zw / t.r.zw; let at = t.uv.xy + (in.q + h) * to;
+      if (t.m.y > 0.0) { k = fade(ink(at, t.g.x), t.m.y); }
+      else if (to.x > 1.4) {
+        // Small text: average four samples inside the pixel, which keeps thin stems even.
+        let e = to * 0.25; for (var i = 0u; i < 4u; i++) { let o = vec2f(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0; k += cover(-(ink(at + o * e, t.g.x) + t.m.x) * 1.6) * 0.25; }
+      } else { k = cover(-(ink(at, t.g.x) + t.m.x)); }
+    }
+    case 3u: {
+      let q = in.q + h; var u = q / t.r.zw * t.uv.zw;
+      if (extra) { u = vec2f(nine(q.x, t.r.z, t.uv.z, t.g.x, t.g.y), nine(q.y, t.r.w, t.uv.w, t.g.x, t.g.y)); }
+      c = picture((t.c.w >> 16u) & 3u, t.uv.xy + clamp(u, vec2f(0.0), t.uv.zw)) * vec4f(a.rgb, a.a); k = cover(box(in.q, h, t.p, false));
+    }
+    case 4u: { let s = segment(p, t.p.xy, t.p.zw); c = mix(a, premul(t.c.y), s.y); k = cover(s.x - t.m.x * 0.5); }
+    case 5u: {
+      let r = length(in.q); let half_ = t.p.w * 0.5; let turn = t.p.z + half_; let q = vec2f(in.q.x * cos(turn) + in.q.y * sin(turn), in.q.y * cos(turn) - in.q.x * sin(turn));
+      let ang = atan2(q.y, q.x); let over = abs(ang) - half_; var d = abs(r - t.p.x) - t.p.y;
+      if (t.p.w < 6.2831) { if (!extra) { d = max(d, r * sin(clamp(over, -1.5707, 1.5707))); } else if (over > 0.0) { d = length(vec2f(q.x, abs(q.y)) - t.p.x * vec2f(cos(half_), sin(half_))) - t.p.y; } }
+      c = mix(a, premul(t.c.y), clamp(ang / t.p.w + 0.5, 0.0, 1.0)); k = cover(d);
+    }
+    case 8u: {
+      let to = t.uv.z / t.r.z; let at = (in.q + h) * to; let tall = max(t.p.y - t.p.x, 1.0); let y = in.q.y - t.p.x; var d = 0.0;
+      c = mix(a, premul(t.c.y), clamp(y / tall, 0.0, 1.0));
+      if (extra) { if (t.m.x + t.m.y > 0.0) { d = nearest(t, at, to); } else { d = points_(t, at, to) - 0.5; } }
+      else if ((t.c.w & 8192u) != 0u) { d = far(t, at); } else { d = ink(t.uv.xy + clamp(at, vec2f(0.5), t.uv.zw - 0.5), t.g.x); }
+      d += t.m.x; k = cover(-d); if (t.m.y > 0.0) { k = fade(d, t.m.y); }
+      if (t.p.z > 0.0) { let m = tall * 0.5; c = shine(c, cover(y - m), vec2f(0.0, y - m), vec2f(1.0, m), m, d, 1.5, t.p.z); }
+    }
+    default: {
+      let first = u32(t.p.x); let n = u32(t.p.y); var d = 1e9; for (var i = 1u; i < n; i++) { d = min(d, segment(p, pts[first + i - 1u], pts[first + i]).x); }
+      if (t.p.w > 0.0) { d = min(d, segment(p, pts[first + n - 1u], pts[first]).x); } k = cover(d - t.p.z);
+    }
+  }
+  let noise = fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715)))) - 0.5;
+  c = c * k * shown; if (grade != 0u || kind == 1u) { c = vec4f(max(c.rgb + noise / 255.0 * c.a, vec3f(0.0)), c.a); }
+  return c;
+}
+"""
+/// What is behind frosted glass, half as large with every step down and twice with every step up again.
+const BLUR: str = """
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smooth_: sampler;
+fn s(uv: vec2f) -> vec3f { return textureSampleLevel(src, smooth_, uv, 0.0).rgb; }
+fn down_at(uv: vec2f) -> vec4f { let e = 1.0 / vec2f(textureDimensions(src));
+  return vec4f((s(uv) * 4.0 + s(uv + e) + s(uv - e) + s(uv + vec2f(e.x, -e.y)) + s(uv - vec2f(e.x, -e.y))) / 8.0, 1.0); }
+fn up_at(uv: vec2f) -> vec4f { let e = 0.5 / vec2f(textureDimensions(src));
+  let a = s(uv + vec2f(-2.0 * e.x, 0.0)) + s(uv + vec2f(2.0 * e.x, 0.0)) + s(uv + vec2f(0.0, -2.0 * e.y)) + s(uv + vec2f(0.0, 2.0 * e.y));
+  return vec4f((a + 2.0 * (s(uv + e) + s(uv - e) + s(uv + vec2f(e.x, -e.y)) + s(uv - vec2f(e.x, -e.y)))) / 12.0, 1.0); }
+"""
+const BLUR_DRAWN: str = """
+struct O { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O { let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return O(vec4f(q * 2.0 - 1.0, 0.0, 1.0), vec2f(q.x, 1.0 - q.y)); }
+@fragment fn down(i: O) -> @location(0) vec4f { return down_at(i.uv); }
+@fragment fn up(i: O) -> @location(0) vec4f { return up_at(i.uv); }
+"""
+/// The same without a pass for each step, which costs more than its pixels do.
+const BLUR_COMPUTED: str = """
+@group(0) @binding(2) var into: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(3) var<uniform> areas: array<vec4u, 4>;
+/// The areas one after the other, in groups of eight by eight.
+fn pixel(group: vec3u, own: vec3u) -> vec2u {
+  var n = group.y * 64u + group.x;
+  for (var i = 0u; i < 4u; i++) { let a = areas[i]; let all = a.z * a.w; if (n < all) { return (a.xy + vec2u(n % a.z, n / a.z)) * 8u + own.xy; } n -= all; }
+  return vec2u(0xffffffffu);
+}
+fn place(p: vec2u) -> vec2f { return (vec2f(p) + 0.5) / vec2f(textureDimensions(into)); }
+@compute @workgroup_size(8, 8) fn down(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) o: vec3u) { let p = pixel(g, o); if (all(p < textureDimensions(into))) { textureStore(into, p, down_at(place(p))); } }
+@compute @workgroup_size(8, 8) fn up(@builtin(workgroup_id) g: vec3u, @builtin(local_invocation_id) o: vec3u) { let p = pixel(g, o); if (all(p < textureDimensions(into))) { textureStore(into, p, up_at(place(p))); } }
+"""
+
+/// Every shader text of this package with its entry points, for tools that read shaders.
+pub fn shaders() -> Vec<(str, Vec<str>)> { [(SHAPES.clone(), ["vs", "fs"]), ("${BLUR}${BLUR_DRAWN}", ["vs", "down", "up"]), ("${BLUR}${BLUR_COMPUTED}", ["down", "up"])] }
+
+/// Draws a `Canvas` onto the screen. One pipeline, one bind group, one draw for everything (one more per `Canvas.backdrop`).
+pub struct Painter {
+    pipe: rhi.Pipeline
+    layout: rhi.Layout
+    group: rhi.Group = rhi.Group {}
+    items: rhi.Buffer
+    item_cap: u64 = 1024
+    pts: rhi.Buffer
+    pts_cap: u64 = 4096
+    uni: rhi.Buffer
+    /// Where each step of the blur has work, when the card computes it.
+    areas: rhi.Buffer
+    /// What the buffers above will hold when the canvas is drawn: the interface is the last thing of a picture.
+    sent: rhi.Relay
+    smooth: rhi.Sampler
+    glyphs: rhi.Texture
+    /// The sheet of pictures, or `blank` as long as the canvas has none: 16 MB that many games never need.
+    pictures: rhi.Texture
+    blank: rhi.Texture
+    user: Vec<rhi.View>
+    blur_layout: rhi.Layout
+    down: rhi.Pipeline
+    up: rhi.Pipeline
+    levels: Vec<rhi.Texture> = []
+    /// One for each step of the blur, which reads the screen or a level. Where the card computes, it writes the next one too.
+    reads: Vec<rhi.Group> = []
+    computes: bool
+    w: f32 = 0.0
+    h: f32 = 0.0
+    stale: bool = true
+    /// GPU timer slots for shapes and for blurring; 0 turns timing off.
+    pub timer: u32 = 61
+    pub blur_timer: u32 = 62
+    /// Where `draw_into` draws; the screen otherwise.
+    onto: Option<rhi.View> = Option.None
+}
+fn sampled(w: u32, h: u32, format: rhi.Format, more: u32) -> rhi.TextureDesc { rhi.TextureDesc { w, h, format, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST | more } }
+pub fn Painter.new() -> Painter needs { rhi.Host } {
+    let f = rhi.FRAGMENT
+    let layout = rhi.layout([
+        rhi.Slot.read(0, rhi.VERTEX | f),
+        rhi.Slot.read(1, f),
+        rhi.Slot.uniform(2, rhi.VERTEX | f),
+        rhi.Slot.sampler(3, f),
+        rhi.Slot.texture(4, f, .D2),
+        rhi.Slot.texture(5, f, .D2),
+        rhi.Slot.texture(6, f, .D2),
+        rhi.Slot.texture(7, f, .D2),
+        rhi.Slot.texture(8, f, .D2),
+        rhi.Slot.texture(9, f, .D2),
+    ])
+    let computes = rhi.caps().compute
+    let by = if computes { rhi.COMPUTE } else { f }
+    let slots: Vec<rhi.Slot> = [rhi.Slot.texture(0, by, .D2), rhi.Slot.sampler(1, by)]
+    if computes {
+        slots.push(rhi.Slot.image_write(2, by, .D2, rhi.Format.RGBA8))
+        slots.push(rhi.Slot.uniform(3, by))
+    }
+    let blur_layout = rhi.layout(slots)
+    let s = rhi.shader(SHAPES)
+    let b = rhi.shader(if computes { "${BLUR}${BLUR_COMPUTED}" } else { "${BLUR}${BLUR_DRAWN}" })
+    let blank = rhi.texture(sampled(1, 1, rhi.Format.RGBA8, 0))
+    Painter {
+        layout
+        pipe: rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, layouts: [layout], cull: .None, targets: [rhi.Target { format: rhi.Format.BGRA8, blend: .Premul }] })
+        items: rhi.buffer(WORDS * 4 * 1024, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        pts: rhi.buffer(4096 * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        uni: rhi.buffer(16, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST)
+        areas: rhi.buffer(STEPS * PLACE, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST)
+        sent: rhi.Relay.new(16 + 1024 * WORDS * 4 + 4096 * 4)
+        smooth: rhi.sampler(rhi.SamplerDesc {})
+        glyphs: rhi.texture(sampled(ATLAS, ATLAS, rhi.Format.R8, 0))
+        pictures: blank
+        blank
+        user: [blank.view(), blank.view(), blank.view()]
+        blur_layout
+        down: blur_pipe(b, "down", blur_layout, computes)
+        up: blur_pipe(b, "up", blur_layout, computes)
+        computes
+    }
+}
+fn blur_pipe(b: rhi.Shader, move entry: str, l: rhi.Layout, computes: bool) -> rhi.Pipeline needs { rhi.Host } {
+    if computes { return rhi.compute(b, entry, [l]) }
+    rhi.pipeline(rhi.PipelineDesc { vs: b, fs: b, fs_entry: entry, layouts: [l], targets: [rhi.Target { format: rhi.Format.RGBA8 }] })
+}
+/// Shows a texture of yours (a minimap, a 3D preview; display-encoded, premultiplied) as picture slot 1, 2 or 3.
+pub fn Painter.set_texture(mut p: Painter, slot: u32, v: rhi.View, w: u32, h: u32) -> Image {
+    if slot >= 1 && slot <= 3 && p.user[slot.to_u64() - 1].id != v.id {
+        p.user[slot.to_u64() - 1] = v
+        p.stale = true
+    }
+    Image { w: w.to_f32(), h: h.to_f32(), slot }
+}
+fn Painter.resize(mut p: Painter, w: f32, h: f32) needs { rhi.Host } {
+    for g in p.reads { rhi.destroy_group(g) }
+    for t in p.levels { rhi.destroy_texture(t) }
+    p.levels = []
+    p.reads = []
+    // Every doubling of the screen gets one more level, so the blur looks the same at any resolution.
+    let n = (4.5 + (std.f32.min(w, h) / 720.0).log2()).clamp(3.0, 6.0).to_u64()
+    let (x, y) = (w.to_u32(), h.to_u32())
+    for _ in 0..n {
+        x = std.num.max((x + 1) / 2, 1)
+        y = std.num.max((y + 1) / 2, 1)
+        p.levels.push(rhi.texture(sampled(x, y, rhi.Format.RGBA8, if p.computes { rhi.TEX_STORAGE } else { rhi.TEX_RENDER })))
+    }
+    for i in 0..n * 2 - 2 {
+        let (from, to) = step_of(i, n)
+        let binds: Vec<rhi.Bind> = [rhi.Bind.view(0, if from is .Some(k) { p.levels[k].view() } else { rhi.SCREEN_VIEW }), rhi.Bind.sampler(1, p.smooth)]
+        if p.computes {
+            binds.push(rhi.Bind.texture(2, p.levels[to]))
+            binds.push(rhi.Bind.range(3, p.areas, i * PLACE, MOST * 16))
+        }
+        p.reads.push(rhi.group(p.blur_layout, binds))
+    }
+    p.w = w
+    p.h = h
+    p.stale = true
+}
+fn Painter.upload(mut p: Painter, mut c: Canvas, mut cmd: rhi.Cmd) needs { rhi.Host } {
+    if c.fonts.arrive() { c.forget() }
+    // The first frosted panel gets the levels before its capture. Plain canvases need only a legal binding.
+    if (c.w != p.w || c.h != p.h) && (!c.panes.is_empty() || !p.levels.is_empty()) { p.resize(c.w, c.h) }
+    if c.n > p.item_cap {
+        rhi.destroy_buffer(p.items)
+        p.item_cap = c.n * 2
+        p.items = rhi.buffer(p.item_cap * WORDS * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        p.stale = true
+    }
+    if c.pts.len() > p.pts_cap {
+        rhi.destroy_buffer(p.pts)
+        p.pts_cap = c.pts.len() * 2
+        p.pts = rhi.buffer(p.pts_cap * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        p.stale = true
+    }
+    if c.img_dirty1 > c.img_dirty0 && p.pictures.id == p.blank.id {
+        p.pictures = rhi.texture(sampled(IMAGES, IMAGES, rhi.Format.RGBA8, 0))
+        p.stale = true
+    }
+    if p.stale {
+        if p.group.id != 0 { rhi.destroy_group(p.group) }
+        p.group = rhi.group(p.layout, [
+            rhi.Bind.buffer(0, p.items),
+            rhi.Bind.buffer(1, p.pts),
+            rhi.Bind.buffer(2, p.uni),
+            rhi.Bind.sampler(3, p.smooth),
+            rhi.Bind.texture(4, p.glyphs),
+            rhi.Bind.texture(5, p.pictures),
+            rhi.Bind.texture(6, if p.levels.is_empty() { p.blank } else { p.levels[1] }),
+            rhi.Bind.view(7, p.user[0]),
+            rhi.Bind.view(8, p.user[1]),
+            rhi.Bind.view(9, p.user[2]),
+        ])
+        p.stale = false
+    }
+    let (items, pts) = (c.n * WORDS * 4, c.pts.len() * 4)
+    let captures: u64 = 0
+    for s in 0..=c.marks.len() { if (c.panes.any { q => q.0 == s }) { captures += 1 } }
+    p.sent.begin(16 + items + pts + captures * STEPS * PLACE)
+    let at = p.sent.write_f32([c.w, c.h, 1.0 / c.w, 1.0 / c.h])
+    p.sent.hand(mut cmd, at, p.uni, 16)
+    if items > 0 {
+        let at = p.sent.write_u32(c.items[0..c.n * WORDS])
+        p.sent.hand(mut cmd, at, p.items, items)
+    }
+    if pts > 0 {
+        let at = p.sent.write_f32(c.pts)
+        p.sent.hand(mut cmd, at, p.pts, pts)
+    }
+    let (y0, y1) = (c.fonts.dirty0, c.fonts.dirty1)
+    if y1 > y0 {
+        rhi.write_texture(p.glyphs, rhi.Region { y: y0, w: ATLAS, h: y1 - y0 }, ATLAS, c.fonts.pixels[(y0 * ATLAS).to_u64()..(y1 * ATLAS).to_u64()])
+        c.fonts.dirty0 = 0
+        c.fonts.dirty1 = 0
+    }
+    let (i0, i1) = (c.img_dirty0, c.img_dirty1)
+    if i1 > i0 {
+        rhi.write_texture(p.pictures, rhi.Region { y: i0, w: IMAGES, h: i1 - i0 }, IMAGES * 4, c.images[(i0 * IMAGES * 4).to_u64()..(i1 * IMAGES * 4).to_u64()])
+        c.img_dirty0 = 0
+        c.img_dirty1 = 0
+    }
+}
+/// What step `i` of a blur with `n` levels reads, none for the screen, and the level that it writes: down to the last level, and up again to the second.
+fn step_of(i: u64, n: u64) -> (Option<u64>, u64) { if i == 0 { (.None, 0) } else if i < n { (.Some(i - 1), i) } else { (.Some(n * 2 - 1 - i), n * 2 - 2 - i) } }
+/// Texels across level `k` of a screen that is `size` wide.
+fn across(size: f32, k: u64) -> u32 { std.num.max((size.to_u32() + (2u32 << k.to_u32()) - 1) >> (k.to_u32() + 1), 1) }
+/// The most boxes that a step works on, the most steps, and the bytes from one step to the next in the buffer that tells them.
+const MOST: u64 = 4
+const STEPS: u64 = 10
+const PLACE: u64 = 256
+/// Adds a box to a few. Two become one where that is hardly more work than both, or when there are too many: the two that waste least.
+/// Every box takes some of its surroundings along, so near ones overlap.
+fn gather(mut boxes: Vec<Rect>, r: Rect) {
+    boxes.push(r)
+    while boxes.len() > 1 {
+        let (best, one, two) = (1.0e30f32, 0u64, 1u64)
+        for i in 0..boxes.len() { for j in i + 1..boxes.len() {
+            let more = area(around(boxes[i], boxes[j])) - area(boxes[i]) - area(boxes[j])
+            if more < best {
+                best = more
+                one = i
+                two = j
+            }
+        } }
+        if best > 0.0 && boxes.len() <= MOST { return }
+        boxes[one] = around(boxes[one], boxes[two])
+        let last = boxes.len() - 1
+        boxes[two] = boxes[last]
+        boxes.truncate(last)
+    }
+}
+fn around(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (std.f32.min(a.x, b.x), std.f32.min(a.y, b.y))
+    Rect { x, y, w: std.f32.max(a.right(), b.right()) - x, h: std.f32.max(a.bottom(), b.bottom()) - y }
+}
+/// With about as much around it as the blur reads.
+fn area(r: Rect) -> f32 { (r.w + 160.0) * (r.h + 160.0) }
+/// Texels from `x0` and `y0` to before `x1` and `y1`.
+@derive(Copy) priv struct Texels { x0: u32, y0: u32, x1: u32, y1: u32 }
+/// The texels out of `from` that the filtered looks for texels `a` to before `b` out of `to` read, when they reach `reach` texels to each side.
+fn looks(a: u32, b: u32, from: u32, to: u32, reach: f32) -> (u32, u32) {
+    let k = from.to_f32() / to.to_f32()
+    let (lo, hi) = ((a.to_f32() + 0.5) * k - 0.5 - reach, (b.to_f32() - 0.5) * k - 0.5 + reach)
+    (std.f32.max((lo - 0.02).floor(), 0.0).to_u32(), std.num.min((hi + 0.02).floor().to_u32() + 2, from))
+}
+/// Where step `i` of a blur with `n` levels has to work for what the boxes show, given what the step after it does; none for the last.
+fn needed(w: f32, h: f32, n: u64, i: u64, boxes: [Rect], after: [Texels]) -> Vec<Texels> {
+    let to = step_of(i, n).1
+    let v: Vec<Texels> = []
+    if i + 3 == n * 2 {
+        for r in boxes {
+            let (x0, x1) = looks(std.f32.max(r.x, 0.0).to_u32(), std.f32.min(r.right().ceil(), w).to_u32(), across(w, to), w.to_u32(), 0.0)
+            let (y0, y1) = looks(std.f32.max(r.y, 0.0).to_u32(), std.f32.min(r.bottom().ceil(), h).to_u32(), across(h, to), h.to_u32(), 0.0)
+            v.push(Texels { x0, y0, x1, y1 })
+        }
+        return v
+    }
+    let next = step_of(i + 1, n).1
+    for a in after {
+        let (x0, x1) = looks(a.x0, a.x1, across(w, to), across(w, next), 1.0)
+        let (y0, y1) = looks(a.y0, a.y1, across(h, to), across(h, next), 1.0)
+        v.push(Texels { x0, y0, x1, y1 })
+    }
+    v
+}
+/// Blurs what is on the screen, as far as the boxes show it: each step works on what the next one reads.
+fn Painter.capture(mut p: Painter, mut c: rhi.Cmd, boxes: [Rect]) needs { rhi.Host } {
+    let (n, steps) = (p.levels.len(), p.reads.len())
+    let plan: Vec<Vec<Texels>> = [needed(p.w, p.h, n, steps - 1, boxes, [])]
+    for k in 1..steps {
+        let now = needed(p.w, p.h, n, steps - 1 - k, boxes, plan[k - 1])
+        plan.push(now)
+    }
+    plan.reverse()
+    let groups: Vec<u32> = Vec.filled(steps, 0u32)
+    if p.computes {
+        let words: Vec<u32> = Vec.filled(steps * PLACE / 4, 0u32)
+        for i in 0..steps {
+            for k in 0..plan[i].len() {
+                let (a, o) = (plan[i][k], i * PLACE / 4 + k * 4)
+                words[o] = a.x0 / 8
+                words[o + 1] = a.y0 / 8
+                words[o + 2] = (a.x1 + 7) / 8 - a.x0 / 8
+                words[o + 3] = (a.y1 + 7) / 8 - a.y0 / 8
+                groups[i] += words[o + 2] * words[o + 3]
+            }
+        }
+        let at = p.sent.write_u32(words)
+        p.sent.hand(mut c, at, p.areas, words.len() * 4)
+        c.compute(p.blur_timer)
+    }
+    for i in 0..steps {
+        let to = p.levels[step_of(i, n).1]
+        if !p.computes { c.render([rhi.Color { view: to.view(), clear: .Some((0.0f32, 0.0f32, 0.0f32, 1.0f32)) }], .None, if i == 0 { p.blur_timer } else { 0 }) }
+        c.pipeline(if i < n { p.down } else { p.up })
+        c.group(0, p.reads[i])
+        if p.computes { c.dispatch(64, (groups[i] + 63) / 64, 1) } else {
+            for a in plan[i] {
+                c.scissor(a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0)
+                c.draw(3, 1)
+            }
+            c.end()
+        }
+    }
+    if p.computes { c.end() }
+}
+test "the blur goes down through every level and up again to the second" {
+    for n in 3..7u64 {
+        let now: Option<u64> = .None
+        for i in 0..n * 2 - 2 {
+            let (from, to) = step_of(i, n)
+            assert from == now && to < n
+            now = .Some(to)
+        }
+        assert now == .Some(1u64)
+    }
+    for size in 1..700u32 {
+        let half = size
+        for k in 0..6u64 {
+            half = (half + 1) / 2
+            assert across(size.to_f32(), k) == half
+        }
+    }
+}
+test "every step of the blur works on all that the next one reads, and on little else" {
+    for (w, h, n) in [(1920.0f32, 1080.0f32, 5u64), (1283.0, 719.0, 4), (301.0, 177.0, 3), (3840.0, 2160.0, 6)] {
+        for r in [Rect { x: 24.0, y: 24.0, w: 100.0, h: 90.0 }, Rect { x: w - 97.0, y: h - 41.0, w: 97.0, h: 41.0 }, Rect { x: 0.0, y: 0.0, w, h }] {
+            let after: Vec<Texels> = []
+            for k in 0..n * 2 - 2 {
+                let i = n * 2 - 3 - k
+                let to = step_of(i, n).1
+                let (tw, th) = (across(w, to), across(h, to))
+                let now = needed(w, h, n, i, [r], after)
+                assert now.len() == 1 && now[0].x1 <= tw && now[0].y1 <= th && now[0].x0 < now[0].x1 && now[0].y0 < now[0].y1
+                if after.len() > 0 {
+                    let next = across(w, step_of(i + 1, n).1).to_f32()
+                    for x in after[0].x0..after[0].x1 {
+                        // One texel aside, and the filter takes the two around that place.
+                        let at = (x.to_f32() + 0.5) / next * tw.to_f32() - 0.5
+                        assert now[0].x0.to_f32() <= std.f32.max((at - 1.0).floor(), 0.0) && now[0].x1.to_f32() > std.f32.min((at + 1.0).ceil(), tw.to_f32() - 1.0)
+                    }
+                }
+                if r.w == w { assert now[0].x0 == 0 && now[0].y0 == 0 && now[0].x1 == tw && now[0].y1 == th }
+                after = now
+            }
+            if w == 1920.0 && r.w < w { assert (after[0].x1 - after[0].x0) * (after[0].y1 - after[0].y0) < 960 * 540 / 6 }
+        }
+    }
+}
+test "many panels are few boxes, and those apart stay apart" {
+    let c = Canvas.new()
+    c.begin(1920.0, 1080.0)
+    let glass = Paint { fill: rgba(0xffffff, 0.5), blur: true }
+    c.rect(rect(24.0, 24.0, 460.0, 370.0), glass)
+    c.rect(rect(1820.0, 24.0, 70.0, 70.0), glass)
+    c.rect(rect(660.0, 810.0, 580.0, 220.0), glass)
+    c.rect(rect(2000.0, 810.0, 580.0, 220.0), glass)
+    assert c.frosted(0).len() == 3 && c.frosted(1).len() == 0
+    c.rect(rect(660.0, 700.0, 580.0, 100.0), glass)
+    assert c.frosted(0).len() == 3
+    c.backdrop()
+    for i in 0..40u32 { c.rect(rect((i % 8).to_f32() * 230.0, (i / 8).to_f32() * 210.0, 60.0, 60.0), glass) }
+    let few = c.frosted(1)
+    assert few.len() <= MOST
+    for (s, r) in c.panes { if s == 1 { assert (few.any { q => q.x <= r.x && q.y <= r.y && q.right() >= r.right() && q.bottom() >= r.bottom() }) } }
+}
+/// Records the canvas over what is on the screen, or over `clear` when given.
+pub fn Painter.draw(mut p: Painter, mut c: Canvas, mut cmd: rhi.Cmd, clear: Option<Color>) needs { rhi.Host } {
+    p.upload(mut c, mut cmd)
+    if c.copied is .Some(t) { rhi.Host.clip_set(std.bytes.of_str(t)) }
+    c.copied = .None
+    if c.typed_at is .Some(r) { rhi.Host.typing_at(r.x, r.y, r.w, r.h) }
+    c.typed_at = .None
+    let first: u64 = 0
+    for s in 0..=c.marks.len() {
+        let end = if s < c.marks.len() { c.marks[s] } else { c.n }
+        let boxes = if p.onto.is_none() { c.frosted(s) } else { [] }
+        if s == 0 && clear.is_some() && boxes.len() > 0 {
+            // There is no scene to blur: put the clear colour on the screen first.
+            p.pass(mut cmd, clear, 0)
+            cmd.end()
+        }
+        if boxes.len() > 0 { p.capture(mut cmd, boxes) }
+        p.pass(mut cmd, if s == 0 && boxes.len() == 0 { clear } else { .None }, if s == c.marks.len() { p.timer } else { 0 })
+        if end > first {
+            cmd.pipeline(p.pipe)
+            cmd.group(0, p.group)
+            cmd.draw_range(6, (end - first).to_u32(), 0, first.to_u32())
+        }
+        cmd.end()
+        first = end
+    }
+}
+/// The same into a texture of yours, for words on a board, a page or a screen within the 3D world: `BGRA8`, with `TEX_RENDER` and `TEX_BIND`,
+/// as large as the canvas. Colours arrive as they are written, encoded for a display. Areas that blur what is behind them stay plain.
+/// `gfx.Batch.add_maps` makes a material of it.
+pub fn Painter.draw_into(mut p: Painter, mut c: Canvas, mut cmd: rhi.Cmd, v: rhi.View, clear: Option<Color>) needs { rhi.Host } {
+    p.onto = .Some(v)
+    p.draw(mut c, mut cmd, clear)
+    p.onto = .None
+}
+/// The canvas as a picture of its own size, RGBA with straight alpha as PNG files have it: what nothing was drawn on is clear.
+/// For cards, icons and stickers that a game draws headless; `art.png` or `image.png_encode` makes a file of it. Waits for the graphics
+/// card, so not for every frame. Areas that blur what is behind them stay plain. Gives zeros on the web.
+pub fn Painter.picture(mut p: Painter, mut c: Canvas) -> Vec<u8> needs { rhi.Host } {
+    let (w, h) = (std.num.max(c.w.round().to_u32(), 1), std.num.max(c.h.round().to_u32(), 1))
+    let t = rhi.texture(rhi.TextureDesc { w, h, format: rhi.Format.BGRA8, usage: rhi.TEX_RENDER | rhi.TEX_COPY_SRC })
+    let cmd = rhi.Cmd.new()
+    p.draw_into(mut c, mut cmd, t.view(), .Some(CLEAR))
+    let _ = cmd.submit()
+    let px = rhi.read_pixels(t, w, h, true)
+    rhi.destroy_texture(t)
+    straight(mut px)
+    px
+}
+/// Divides colours by their alpha, for RGBA bytes that were multiplied by it, such as those of a screen that was cleared to `CLEAR`.
+pub fn straight(mut px: [u8]) {
+    for i in 0..px.len() / 4 {
+        let a = px[i * 4 + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for q in 0..3u64 { px[i * 4 + q] = std.num.min((px[i * 4 + q].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+    }
+}
+fn Painter.pass(p: Painter, mut cmd: rhi.Cmd, clear: Option<Color>, timer: u32) {
+    // Everything on the canvas is multiplied by its alpha, so the ground is too: `CLEAR` leaves nothing behind it.
+    let k: Option<(f32, f32, f32, f32)> = if clear is .Some(k) { .Some((k.r * k.a, k.g * k.a, k.b * k.a, k.a)) } else { .None }
+    cmd.render([rhi.Color { view: p.onto ?? rhi.SCREEN_VIEW, clear: k }], .None, timer)
+}

@@ -1,0 +1,212 @@
+namespace worlds
+
+fn sample_rules() -> Rules {
+    Rules {
+        things: [Thing { name: "oak", solids: [trunk(0.35, 5.0)] }, Thing { name: "pine", solids: [trunk(0.3, 6.0)] }, Thing { name: "fern" }, Thing { name: "stone" }, Thing { name: "hut", room: 5.0, solids: [Block { at: v3(0.0, 2.0, 0.0), half: v3(3.0, 2.0, 2.5) }] }, Thing { name: "plank" }]
+        places: [PlaceRule { name: "village", parts: [Part { thing: "hut", least: 6, most: 6, near: 15.0, yaw: 3.1415927 }, Part { thing: "oak", near: 9.0, loose: 1.0 }], radius: 26.0, rough: 6.0, seat: true }, PlaceRule { name: "ring", parts: [Part { thing: "stone", least: 9, most: 9, near: 8.0 }], radius: 12.0 }]
+        plants: [Plant { thing: "oak", tall: true, high: 70.0 }, Plant { thing: "pine", tall: true, low: 40.0 }, Plant { thing: "fern", woods: 0.8 }, Plant { thing: "stone", share: 0.05, steep: 3.0 }]
+        regions: [Region { name: "hills" }, Region { name: "peaks", height: peaks(), places: ["ring", "village"] }, Region { name: "fen", height: fens(), woods: 0.3 }]
+        deck: "plank"
+    }
+}
+fn build(t: Want, mut l: Land, r: Rules, log: Log) -> Job {
+    let j = Job { want: t }
+    while !j.step(mut l, r, log) {}
+    j
+}
+/// Some hundred metres of everything as one number, asked for in the order `turn`; with `forgets` all is forgotten in between.
+@overflow(wrap) fn sum_of(n: u64, turn: u64, forgets: bool, i0: i32, j0: i32) -> u64 {
+    let (l, r) = (Land.new(seed.Seed.new(n)), sample_rules())
+    let (log, all): (Log, Vec<Want>) = (Log.new(n, 1), [])
+    log.dig(Dig { x: i0 * 128 + 10, z: j0 * 128 + 3, r: 9, up: -150 })
+    for j in 0i32..3 { for i in 0i32..3 { for (kind, size) in [(Kind.Ground, 0i32), (Kind.Tall, 0i32), (Kind.Small, 0i32), (Kind.Goods, 0i32), (Kind.Ground, 2i32)] { all.push(Want { kind, size, i: i + i0, j: j + j0 }) } } }
+    let h: u64 = 0
+    for k in 0..all.len() {
+        let j = build(all[(k * turn + 3) % all.len()], mut l, r, log)
+        // Sums do not know an order.
+        h += j.hash() * ((std.i64.cast_unsigned(j.want.id()) | 1) * 0x9e3779b97f4a7c15)
+        if forgets && k % 20 == 7 { l.forget([v3(1.0e6, 0.0, 1.0e6)], 10.0) }
+    }
+    h
+}
+test "a piece of land is the same in any order, and after it was forgotten" {
+    assert sample_rules().problem() == ""
+    for n in 1..3u64 { assert sum_of(n, 1, false, 5, -3) == sum_of(n, 7, true, 5, -3) }
+    assert sum_of(1, 1, false, 5, -3) != sum_of(2, 1, false, 5, -3)
+}
+test "neighbouring tiles meet without a gap, dug or not" {
+    let (l, r, log) = (Land.new(seed.Seed.new(4)), sample_rules(), Log.new(4, 1))
+    log.dig(Dig { x: 128, z: 30, r: 12, up: 200 })
+    for j in -2i32..2 {
+        let a = build(Want { kind: .Ground, size: 0, i: 0, j }, mut l, r, log)
+        let b = build(Want { kind: .Ground, size: 0, i: 1, j }, mut l, r, log)
+        for k in 0..33u64 {
+            let (p, q) = (a.mesh.at(k * 33 + 32), b.mesh.at(k * 33))
+            assert p.y.to_bits() == q.y.to_bits() && a.mesh.normal_at(k * 33 + 32) == b.mesh.normal_at(k * 33)
+        }
+    }
+}
+test "great roads join the seats of neighbouring regions, in one piece" {
+    let (r, met): (Rules, u32) = (sample_rules(), 0)
+    for n in 1..4u64 {
+        let l = Land.new(seed.Seed.new(n))
+        for (i, j, way) in [(0i32, 0i32, 0i32), (0, 0, 1), (-1, -1, 0), (-1, -1, 1), (2, 1, 0)] {
+            while l.route(r, i, j, way) {}
+            let list = l.great.lookup(key(i * 2 + way, j)) ?? []
+            if list.is_empty() { continue }
+            met += 1
+            assert list.len() >= 1
+            for e in list {
+                let (a, y) = unkey(e)
+                while l.survey(r, a >> 1, y, a & 1) {}
+                if l.tracks.get_view(e) is .Some(t) { assert t.line.len() > 4 && t.half == GREAT_HALF } else { assert false }
+            }
+        }
+    }
+    assert met >= 4
+}
+test "what players changed goes into a text and comes back; broken texts are refused" {
+    let l = Log.new(7, 1)
+    l.cut.insert(key(-3, 9), (-162, 486))
+    l.dig(Dig { x: -5, z: 6, r: 4, up: -100 })
+    l.dig(Dig { x: -5, z: 6, r: 4, up: -100 })
+    l.dig(Dig { x: 50, z: 6, r: 4, up: 30 })
+    assert l.digs.len() == 2 && l.digs[0].up == -200
+    let t = l.text()
+    assert t == "land 7 maker $MAKER rules 1\ncut -3 9 -162 486\ndig -5 6 4 -200\ndig 50 6 4 30\n"
+    let back = Log.read(t, 7, 1) catch { Refused { .. } => Log.new(0, 0) }
+    assert back.text() == t && back.cut.contains(key(-3, 9))
+    // Another version keeps every change, by where it was.
+    let other = Log.read(t, 7, 2) catch { Refused { .. } => Log.new(0, 0) }
+    assert other.felled() == 1 && !other.cut.contains(key(-3, 9)) && other.bald_at(-16.0, 48.0) && other.digs.len() == 2
+    for bad in ["hello", "land 8 maker 1 rules 1", "land 7 maker 1 rules 1\ndig 1 2 0 5", "land 7 maker 1 rules 1\ndig 1 2 3", "land 7 maker 1 rules 1\ncut 99999999999 1 1 1", "land 7 maker 1 rules 1\ndig 1 2 nan 4", "land"] {
+        let r: Result<Log, Refused> = try Log.read(bad, 7, 1)
+        assert r.is_err()
+    }
+}
+test "digging and felling, seen a little later, and the same after a save" {
+    let (w, t) = (Endless.new(seed.Seed.new(3), sample_rules()), 0.0f64)
+    let share = par.Share.whole()
+    let s = w.nearest(0.0, 0.0, "", 6) ?? Site { kind: 0, i: 0, j: 0, at: v3(0.0, 0.0, 0.0), radius: 0.0, turn: 0.0 }
+    let eye = s.at
+    w.attend([eye], mut share, { => t })
+    assert w.waiting() == 0
+    let before = w.height(eye.x, eye.z)
+    w.dig(eye.x, eye.z, 4.0, -1.5)
+    w.dig(eye.x + 3.0, eye.z, 3.0, 1.0)
+    let felled = w.fell(eye.x, eye.z, 100.0)
+    assert felled.is_some() && w.log.felled() == 1
+    w.attend([eye], mut share, { => t })
+    assert w.waiting() == 0 && w.height(eye.x, eye.z) < before - 1.0
+    let saved = w.log.text()
+    let v = Endless.new(seed.Seed.new(3), sample_rules())
+    v.load(saved) catch { Refused { .. } => { assert false } }
+    v.attend([eye], mut share, { => t })
+    assert v.log.text() == saved
+    let same: u64 = 0
+    for id in w.have.keys_view() {
+        let (a, b) = (w.have.lookup(id), v.have.lookup(id))
+        if a is .Some(p) && b is .Some(q) {
+            same += 1
+            assert p.stands.len() == q.stands.len()
+            let (g, h) = (p.heights ?? geo.Heights.flat(2, 1.0), q.heights ?? geo.Heights.flat(2, 1.0))
+            assert g.h == h.h
+        }
+    }
+    assert same == w.have.len() && same > 10
+}
+
+/// Walks a body from a place along its roads and says how far it came, how often it stood in the air, and whether it ever fell through.
+test "a body walks a road from place to place, over bridges and the edges of tiles, and `nav` finds the same way" {
+    provide { std.tasks.PoolTasks } {
+        // The first land whose nearest village has a road: a few lie where none could be built.
+        let (w, roads, n): (Endless, Vec<Vec<math.Vec3>>, u64) = (Endless.new(seed.Seed.new(5), sample_rules()), [], 5)
+        while roads.is_empty() && n < 12 {
+            w = Endless.new(seed.Seed.new(n), sample_rules())
+            if w.nearest(0.0, 0.0, "village", 8) is .Some(p) { roads = w.roads_from(p) }
+            n += 1
+        }
+        assert roads.len() > 0
+        let road = roads[0]
+        let (share, t) = (par.Share.whole(), 0.0f64)
+        let (foot, body, ways) = (Footing.new(), phys.World.new(), Ways.new(Ways.bake(), 120.0))
+        w.attend([road[0]], mut share, { => t })
+        foot.follow(mut w, mut body, [road[0]])
+        let hero = body.character(phys.CharacterDesc { pos: road[0].add(v3(0.0, 0.5, 0.0)) })
+        let crowd = nav.Crowd.new()
+        ways.attend(w, hero.pos)
+        assert ways.waiting() == 0
+        let foe = crowd.add(ways.mesh, road[3], nav.Body { speed: 5.5 })
+        let (at, ticks, air, worst): (u64, u32, u32, f32) = (1, 0, 0, 0.0)
+        while at < road.len() && ticks < 12000 {
+            ticks += 1
+            let d = v3(road[at].x - hero.pos.x, 0.0, road[at].z - hero.pos.z)
+            if d.length() < 1.5 {
+                at += 1
+                continue
+            }
+            w.attend([hero.pos], mut share, { => t })
+            foot.follow(mut w, mut body, [hero.pos])
+            hero.step(mut body, phys.Walk { go: d.normalize_or_zero().scale(5.0) })
+            body.step()
+            if ticks > 60 && !hero.grounded { air += 1 }
+            worst = worst.max(w.height(hero.pos.x, hero.pos.z) - hero.pos.y)
+            if ticks % 4 == 0 {
+                ways.attend(w, hero.pos)
+                if ticks % 32 == 0 { crowd.go(foe, hero.pos) }
+            }
+            crowd.tick(ways.mesh)
+        }
+        // At the other end, and the one that ran after it is there too.
+        assert at == road.len() && worst < 0.4 && air < ticks / 20
+        for _ in 0..400u32 { crowd.tick(ways.mesh) }
+        assert crowd.pos(foe).distance(hero.pos) < 6.0
+        assert foot.late == 0
+    }
+}
+
+test "rules that cannot work are named, and every ground of the engine is one" {
+    assert sample_rules().problem() == ""
+    for w in [hills(), peaks(), fens(), moors(), mesas()] {
+        assert wrong_waves(w) == ""
+        let (low, high): (f32, f32) = (1.0e9, -1.0e9)
+        for k in 0i32..2000 {
+            let h = height_of(w, 9, (k % 50).to_f32() * 130.0, (k / 50).to_f32() * 130.0)
+            low = low.min(h)
+            high = high.max(h)
+        }
+        assert low > -60.0 && high > 3.0 && high < 450.0
+    }
+    for bad in [Rules { deck: "plank" }, Rules { plants: [Plant { thing: "oak" }] }, Rules { height: [Wave { high: 0.0 / 0.0 }] }, Rules { height: [Wave { high: 1.0, across: 0.0 }] }, Rules { places: [PlaceRule { name: "a", parts: [Part { thing: "b" }] }] }, Rules { sight: 1.0e9 }] { assert bad.problem() != "" }
+    // What says how it looks does not make it another land.
+    let r = sample_rules()
+    let n = r.mark()
+    r.sight = 2000.0
+    r.look.grass = v3(1.0, 0.0, 0.0)
+    assert r.mark() == n
+    r.places[0].parts[0].near += 1.0
+    assert r.mark() != n
+}
+
+test "a piece of land has one number, and comes back out of it" {
+    for k in [Kind.Ground, Kind.Tall, Kind.Small, Kind.Goods] { for (i, j) in [(0i32, 0i32), (-1, 5), (700000, -700000)] {
+        let w = Want { kind: k, size: if k == .Ground { 3 } else { 0 }, i, j }
+        assert Want.of(w.id()) == w
+    } }
+}
+
+/// When this number changes, the same seed gives another land than before. Then `MAKER` in `log.blood` goes up by one, so that old saves are read with care.
+test "the land is the one that MAKER stands for" { assert MAKER == 1 && land_hash(seed.Seed.new(7), sample_rules()) == 11933059647842936960 }
+test "a piece of the land is a chart with its places and roads, the same from wherever it is asked" {
+    let (w, v) = (Endless.new(seed.Seed.new(5), sample_rules()), Endless.new(seed.Seed.new(5), sample_rules()))
+    let c = w.chart(900.0, -600.0, 1200.0)
+    let _ = v.chart(-900.0, -600.0, 400.0)
+    let d = v.chart(900.0, -600.0, 1200.0)
+    assert c.h == d.h && c.who == d.who && c.roads.len() == d.roads.len()
+    assert c.claims.len() > 2 && c.roads.len() > 0
+    for p in c.claims { assert c.owner(p.x, p.z) == p.name && c.water(p.x, p.z) > 4.0 }
+    for r in c.roads { for p in r.points { if !r.over[0] { assert (c.ground(p.x, p.z) - w.spot(p.x, p.z).y).abs() < 9.0 } } }
+    // Room for something of one's own, away from all that is there.
+    let q = c.find(Wish { radius: 14.0, relief: 6.0, far: [(p.name.clone(), 20.0) for p in c.claims] }) catch { Refused { .. } => Place { pos: v3(0.0, -9.0, 0.0), level: 0.0, relief: 0.0 } }
+    assert q.pos.y > 0.0 && w.spot(q.pos.x, q.pos.z).place > 10.0
+}

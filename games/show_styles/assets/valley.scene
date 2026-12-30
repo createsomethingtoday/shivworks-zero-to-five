@@ -1,0 +1,27 @@
+// A wide valley with a lake: far hills, near trees, a mill.
+scene valley min=-320,-30,-320 max=320,140,320
+entity air
+  sun azimuth=240 height=27 power=6 color=#ffe6c4
+entity ground
+  terrain size=640 relief=62 scale=150 flat=26 seed=23 color=#5f7f3a second=#8a7f6a
+  material say=grass
+  cover meadow
+  vary
+entity start at=0,0,10
+  spawn who=player
+entity mill at=16,0,-20 yaw=-20
+  model file=windmill.txt
+  place on ground
+entity lake at=-60,-3,-90
+  water size=190,150 depth=7 waves=0.12
+entity pines tags=soft
+  model file=pine_tree.txt with="h=7"
+  place scatter 260 in -150,-170,150,60 on ground avoiding start,mill,lake seed 5 scale 0.7..1.7
+entity trees tags=soft
+  model file=tree.txt
+  place scatter 60 in -60,-70,60,30 on ground avoiding start,mill,lake seed 9 scale 0.8..1.8
+entity rocks tags=soft
+  model file=boulders.txt
+  place scatter 26 in -40,-50,40,20 on ground avoiding start,mill,lake seed 3 scale 0.8..2.6
+entity guide at=2.4,0,5 yaw=160
+  npc who=guard-1 seed=21 does=stand say="The hills go on for a while."

@@ -1,0 +1,208 @@
+namespace kit
+
+/// Textures of a material, ready for any mesh whose UVs count in metres.
+@derive(kept.Data) pub struct Skin {
+    key: str
+    images: Vec<geo.Image>
+    /// Metres a tile.
+    pub size: f32
+    traits: mat.Traits
+}
+/// Makes a material from a name of the library, words, or the text of a `.mat` file. `side` is in pixels.
+/// Weather in the words (`wet`, `mossy`, `snowy`) is painted into the textures.
+pub fn Skin.make(words: str, file: str, side: u64) -> Skin fails { mat.Bad } {
+    let over = mat.Layers {}
+    let text = file.clone()
+    if text.is_empty() {
+        let m = if mat.names().contains(words) { mat.Material { name: words.clone() } } else { mat.Material.describe(words)? }
+        over = m.layers
+        text = m.recipe()
+    }
+    let p = mat.compile(text, [], 1)?
+    let i = p.run(side).images()
+    dress(mut i, over)
+    Skin { key: "", images: [i.albedo.clone(), i.normal.clone(), i.orm.clone()], size: p.traits.size.max(0.01), traits: p.traits }
+}
+fn linear(b: u8) -> f32 {
+    let x = b.to_f32() / 255.0
+    x * x * (0.7 + 0.3 * x)
+}
+/// Weather over textures: low places fill with moss and dirt, high ones carry snow, water darkens and shines.
+pub fn dress(mut i: mat.Images, w: mat.Layers) {
+    if w.wet + w.moss + w.dirt + w.snow <= 0.0 { return }
+    for q in 0..i.albedo.pixels.len() / 4 {
+        let h = i.relief.pixels[q * 4].to_f32() / 255.0
+        let moss = (w.moss * 1.6 - h * 0.6).clamp(0.0, 1.0)
+        let dirt = (w.dirt * 1.6 - h * 0.6).clamp(0.0, 1.0)
+        let snow = (w.snow * 1.6 - (1.0 - h) * 0.6).clamp(0.0, 1.0)
+        for (k, green, brown) in [(0u64, 74.0f32, 92.0f32), (1u64, 92.0f32, 74.0f32), (2u64, 38.0f32, 54.0f32)] {
+            let x = i.albedo.pixels[q * 4 + k].to_f32() * (1.0 - 0.4 * w.wet)
+            x += (green - x) * moss
+            x += (brown - x) * dirt
+            x += (240.0 - x) * snow
+            i.albedo.pixels[q * 4 + k] = x.clamp(0.0, 255.0).to_u8()
+        }
+        let r = i.orm.pixels[q * 4 + 1].to_f32() * (1.0 - 0.8 * w.wet)
+        r += (235.0 - r) * std.f32.max(moss, std.f32.max(dirt, snow)) * (1.0 - 0.5 * w.wet)
+        i.orm.pixels[q * 4 + 1] = r.clamp(0.0, 255.0).to_u8()
+    }
+}
+/// A model of one mesh that wears the skin. `tint` multiplies its colour. UVs of the mesh count in metres.
+pub fn Skin.on(s: Skin, m: geo.Mesh, tint: math.Vec3) -> geo.Model {
+    let mesh = m.clone()
+    for v in mut mesh.uv { v = v / s.size }
+    let t = s.traits
+    let look = geo.Material { albedo: tint, rough: 1.0, metal: 1.0, albedo_tex: 0, normal_tex: 1, orm_tex: 2, clearcoat: t.clearcoat, sheen: t.sheen }
+    geo.Model { textures: s.images.clone(), materials: [look], meshes: [mesh], nodes: [geo.Node { name: "skin", local: math.Transform.IDENTITY, mesh: 0 }] }
+}
+/// The mean of a sixth of the tile around each pixel along one side, going round at the ends: `along` pixels in each of `lines`, `step` apart.
+fn blurred(p: [f32], along: u64, lines: u64, step: u64) -> Vec<f32> {
+    let o: Vec<f32> = Vec.filled(p.len(), 0.0f32)
+    let r = along / 12
+    for j in 0..lines {
+        let first = if step == 1 { j * along } else { j }
+        let sum: f32 = 0.0
+        for i in 0..2 * r + 1 { sum += p[first + (along + i - r) % along * step] }
+        for i in 0..along {
+            o[first + i * step] = sum / (2 * r + 1).to_f32()
+            sum += p[first + (i + r + 1) % along * step] - p[first + (along + i - r) % along * step]
+        }
+    }
+    o
+}
+/// The skin without its colours, for a mesh that brings its own: light and dark around a middle of 1.
+fn Skin.grain(s: Skin) -> (Skin, f32) {
+    let o = Skin { key: "", images: s.images.clone(), size: s.size, traits: s.traits }
+    let sum: f32 = 0.0
+    let n = o.images[0].pixels.len() / 4
+    // Patches of light and dark as large as the tile would show its repeats from afar, so they are evened out.
+    let grey = [(o.images[0].pixels[q * 4].to_f32() * 0.3 + o.images[0].pixels[q * 4 + 1].to_f32() * 0.59 + o.images[0].pixels[q * 4 + 2].to_f32() * 0.11) * (0.25 + 0.75 * o.images[2].pixels[q * 4].to_f32() / 255.0) for q in 0..n]
+    let (w, h) = (o.images[0].w.to_u64(), o.images[0].h.to_u64())
+    let wide = blurred(blurred(blurred(blurred(grey, w, h, 1), h, w, w), w, h, 1), h, w, w)
+    let mean: f32 = 0.0
+    for x in grey { mean += x / n.to_f32() }
+    for q in 0..n {
+        let v = o.images[0].pixels[q * 4].to_f32() * 0.3 + o.images[0].pixels[q * 4 + 1].to_f32() * 0.59 + o.images[0].pixels[q * 4 + 2].to_f32() * 0.11
+        v = (v * mean / wide[q].max(1.0)).min(255.0)
+        for k in 0..3u64 { o.images[0].pixels[q * 4 + k] = v.to_u8() }
+        sum += linear(v.to_u8()) * o.images[2].pixels[q * 4].to_f32() / 255.0
+    }
+    (o, n.to_f32() / sum.max(0.001))
+}
+/// Gives a unit solid UVs in metres for the size it will have: flat from the side each face looks at.
+fn metre_uv(mut m: geo.Mesh, size: math.Vec3) {
+    m.uv = Vec.filled(m.vertex_count() * 2, 0.0f32)
+    for t in 0..m.idx.len() / 3 {
+        // By face, not by vertex, so that a rounded edge does not smear.
+        let (a, b, c) = (m.at(m.idx[t * 3].to_u64()), m.at(m.idx[t * 3 + 1].to_u64()), m.at(m.idx[t * 3 + 2].to_u64()))
+        let n = b.sub(a).cross(c.sub(a))
+        let (x, y, z) = ((n.x / size.x.max(0.001)).abs(), (n.y / size.y.max(0.001)).abs(), (n.z / size.z.max(0.001)).abs())
+        for k in 0..3u64 {
+            let i = m.idx[t * 3 + k].to_u64()
+            let p = math.Vec3.new(m.pos[i * 3] * size.x, m.pos[i * 3 + 1] * size.y, m.pos[i * 3 + 2] * size.z)
+            let (u, v) = if y >= x && y >= z { (p.x, p.z) } else if x >= z { (p.z, -p.y) } else { (p.x, -p.y) }
+            m.uv[i * 2] = u
+            m.uv[i * 2 + 1] = v
+        }
+    }
+}
+/// Every triangle with corners of its own, keeping normals.
+fn apart(m: geo.Mesh) -> geo.Mesh {
+    let o = geo.Mesh { name: m.name.clone() }
+    for i in m.idx {
+        let q = i.to_u64()
+        o.idx.push(o.add(m.at(q), m.normal_at(q), 0.0, 0.0))
+    }
+    o
+}
+
+/// The skin a `material` block asks for, made once.
+fn Level.skin(mut l: Level, b: scene.Block) -> Option<u64> needs { plat.Plat } {
+    let s = l.schemas
+    let (words, file, side) = (b.raw("say").to_owned(), b.raw("file").to_owned(), s.num(b, "grain").to_u64())
+    let key = "$words|$file|$side|${s.num(b, "size")}"
+    for i in 0..l.skins.len() { if l.skins[i].key == key { return .Some(i) } }
+    if !held.stuffs() {
+        app.mistake("level: ${held.missing("materials")}")
+        return .None
+    }
+    let text = std.text.from_utf8(l.bytes(file)) ?? ""
+    let (kept_as, t) = (kept.key("skin").text(words).text(text).number(side), plat.Plat.now_ms())
+    let made = app.recall<Skin>(kept_as) ?? {
+        let new = try { Skin.make(words, text, side)? } catch { mat.Bad { why, .. } => {
+            app.mistake("level: material \"$words$file\": $why")
+            return .None
+        } }
+        app.keep(kept_as, new, plat.Plat.now_ms() - t)
+        new
+    }
+    made.key = key
+    if s.num(b, "size") > 0.0 { made.size = s.num(b, "size") }
+    l.skins.push(made)
+    .Some(l.skins.len() - 1)
+}
+/// The grain of ground that something grows on, for a scene that names no material: blades as they lie, or the grains of sand and snow. A tile of 2 m, made in a few milliseconds.
+@overflow(wrap)
+fn sward(kind: str) -> Skin {
+    let n: u64 = 256
+    let long: f32 = if kind == "sand" || kind == "snow" || kind == "stones" || kind == "earth" { 1.5 } else if kind == "leaves" { 6.0 } else if kind == "lawn" { 7.0 } else { 13.0 }
+    let high: Vec<f32> = Vec.filled(n * n, 0.0f32)
+    let count = (n * n * 2).to_f32() / long
+    for i in 0..count.to_u32() {
+        let (x, y, turn) = (scene.chance(i, 1, 7) * n.to_f32(), scene.chance(i, 2, 7) * n.to_f32(), scene.chance(i, 3, 7) * std.f32.PI * 2.0)
+        let (top, reach) = (0.25 + 0.75 * scene.chance(i, 4, 7), long * (0.6 + 0.8 * scene.chance(i, 5, 7)))
+        let (c, s) = (turn.cos(), turn.sin())
+        let t: f32 = 0.0
+        while t < reach {
+            // From the dark foot to the light tip.
+            let at = ((y + s * t + 512.0).to_u64() % n) * n + (x + c * t + 512.0).to_u64() % n
+            high[at] = high[at].max(top * (0.45 + 0.55 * t / reach))
+            t += 0.7
+        }
+    }
+    // What the wind leaves in sand and snow, and stones that lie in the ground. Everything goes over the rim of the tile without a seam.
+    let across: f32 = if kind == "sand" { 12.0 } else if kind == "snow" { 4.0 } else { 0.0 }
+    let crooked: f32 = if kind == "sand" { 0.30 } else { 0.16 }
+    if across > 0.0 { for j in 0..n { for i in 0..n {
+        let (u, v) = (i.to_f32() / n.to_f32() * std.f32.TAU, j.to_f32() / n.to_f32() * std.f32.TAU)
+        let bent = 0.85 * (u + 0.6 * v.sin()).sin() + 0.45 * (2.0 * u - v + 1.0).sin() + 0.25 * (3.0 * u + 2.0 * v).sin()
+        let wave = (v * across + bent * across * crooked).sin() * 0.5 + 0.5
+        // Steep on one side; and in places the wind left little. In sand it is never a clear patch: seen between slabs or walls that looks like a tile cut off.
+        let left = (u + 1.3 * v.cos() + 2.0).sin()
+        let ridge = wave * wave * if kind == "sand" { 0.70 + 0.18 * left + 0.12 * (v - 2.0 * u + 0.8 * u.cos()).sin() } else { 0.55 + 0.45 * left }
+        high[j * n + i] = if kind == "sand" { ridge * 0.34 + high[j * n + i] * 0.30 + 0.24 } else { ridge * 0.42 + high[j * n + i] * 0.10 + 0.40 }
+    } } }
+    if kind == "stones" || kind == "earth" { for s in 0..if kind == "stones" { 420u32 } else { 90u32 } {
+        let (x, y) = (scene.chance(s, 11, 7) * n.to_f32(), scene.chance(s, 12, 7) * n.to_f32())
+        let (r, q) = (2.5 + 9.0 * scene.chance(s, 13, 7) * scene.chance(s, 14, 7), 0.6 + 0.4 * scene.chance(s, 15, 7))
+        let top = 0.45 + 0.55 * scene.chance(s, 16, 7)
+        let m = r.ceil().to_i32()
+        for dy in -m..=m { for dx in -m..=m {
+            let d = ((dx * dx).to_f32() + (dy * dy).to_f32() / (q * q)).sqrt() / r
+            if d >= 1.0 { continue }
+            let at = ((y + dy.to_f32() + 512.0).to_u64() % n) * n + (x + dx.to_f32() + 512.0).to_u64() % n
+            high[at] = high[at].max(top * (1.0 - d * d * d))
+        } }
+    } }
+    // What grows, sand and snow drink the rain; on trodden earth and between stones it stands in puddles.
+    let rough: u8 = if kind == "earth" || kind == "stones" { 242 } else { 253 }
+    let (color, normal, orm): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    for j in 0..n {
+        for i in 0..n {
+            let h = high[j * n + i]
+            let (dx, dy) = (high[j * n + (i + 1) % n] - high[j * n + (i + n - 1) % n], high[((j + 1) % n) * n + i] - high[((j + n - 1) % n) * n + i])
+            let grey = (112.0 + 118.0 * h).to_u8()
+            for v in [grey, grey, grey, 255u8] { color.push(v) }
+            for v in [(127.5 - 46.0 * dx).to_u8(), (127.5 - 46.0 * dy).to_u8(), 236u8, 255u8] { normal.push(v) }
+            for v in [(150.0 + 105.0 * h).to_u8(), rough, 0u8, 255u8] { orm.push(v) }
+        }
+    }
+    let side = n.to_u32()
+    let wide: f32 = if kind == "snow" { 4.0 } else if kind == "sand" { 3.0 } else { 2.0 }
+    Skin { key: "sward $kind", images: [geo.Image { w: side, h: side, pixels: color }, geo.Image { w: side, h: side, srgb: false, pixels: normal }, geo.Image { w: side, h: side, srgb: false, pixels: orm }], size: wide, traits: mat.Traits { size: wide } }
+}
+fn Level.sward(mut l: Level, kind: str) -> u64 {
+    for i in 0..l.skins.len() { if l.skins[i].key == "sward $kind" { return i } }
+    l.skins.push(sward(kind))
+    l.skins.len() - 1
+}

@@ -1,0 +1,22 @@
+namespace model
+
+test "walls after a cut hold, and those that fit nowhere are refused with what fits" {
+    let b = box(v3(1.0, 1.0, 1.0), 0.0, 0)
+    let c = box(v3(0.4, 0.4, 2.0), 0.0, 0)
+    c.translate(v3(0.25, 0.25, 0.0))
+    let s = boolean(b, c, .Cut)
+    for w in [0.02f32, 0.04, 0.08] {
+        let .Some(o) = s.hollowed(w, math.Vec3.ZERO) else { assert false }
+        assert o.whole() && o.volume() < s.volume() * (w * 9.0) && o.volume() > s.volume() * (w * 4.0)
+    }
+    assert b.hollowed(0.7, math.Vec3.ZERO) is .None
+    assert near(b.roominess(math.Vec3.ZERO), 0.5, 0.01)
+    let same = b.clone()
+    same.shell(0.7, math.Vec3.ZERO)
+    assert near(same.volume(), 1.0, 0.0001)
+    provide { std.tasks.PoolTasks } {
+        let (said, bad) = try_build("a: box 1 bevel=0 shell=0.7", "")
+        let _ = said
+        assert bad.contains("line 1") && bad.contains("shell=0.7") && bad.contains("0.47")
+    }
+}

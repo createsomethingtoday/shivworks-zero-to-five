@@ -1,0 +1,75 @@
+namespace together
+
+/// The shapes of a set. One look for all pieces is enough here, so nothing is baked.
+fn shapes_of(s: pieces.Set) -> pieces.Shapes needs { std.tasks.Tasks } {
+    let k = pieces.Shapes.new(s)
+    for i in 0..s.pieces.len() {
+        match try model.build_text(s.recipe(i), "") {
+            .Ok(x) => k.take(s, i, x.finish(model.Bake { apart: true, ao_rays: 0, texture: 16 }))
+            .Err(e) => { dbg(s.told(i, e.text)); assert false }
+        }
+    }
+    for f in k.check(s) { if f.hard { dbg(f.print()); assert false } }
+    k
+}
+/// The first fault that the shapes of a text have.
+fn shape_fault(text: str) -> str needs { std.tasks.Tasks } {
+    let s = pieces.Set.parse(text) catch { pieces.Bad { text } => return text }
+    let k = pieces.Shapes.new(s)
+    for i in 0..s.pieces.len() { if s.pieces[i].role == pieces.STAIR || s.pieces[i].role == pieces.WAY { match try model.build_text(s.recipe(i), "") {
+        .Ok(x) => k.take(s, i, x.finish(model.Bake { apart: true, ao_rays: 0, texture: 16 }))
+        .Err(e) => return s.told(i, e.text)
+    } } }
+    for f in k.check(s) { if f.hard { return f.print() } }
+    ""
+}
+/// Every piece of way can be reached over the real triangles, and a body walks from the landing to the top.
+fn stroll(s: pieces.Set, k: pieces.Shapes, t: pieces.Town) needs { std.tasks.Tasks } {
+    let (map, world) = (nav.World.new(), phys.World.new())
+    for i in 0..t.parts() {
+        let m = k.solid(s, t, i)
+        if m.pos.len() == 0 { continue }
+        let _ = map.place(map.mesh(m), math.Mat4.IDENTITY, nav.WALK, false)
+        let _ = world.add(phys.BodyDesc { shape: world.mesh(m, [geo.ROCK.to_u8()]), kind: .Static })
+    }
+    let mesh = nav.Mesh.bake(map, nav.Bake { cell: 0.1, walker: nav.Walker { radius: 0.35, jump_up: 0.0, jump_far: 0.0, drop: 0.0 } })
+    let (find, start) = (nav.Search.new(), t.spot(s, t.start.to_u64()))
+    for q in 0..t.columns.len() { if t.columns[q].use_ == pieces.Use.Way { assert !mesh.path(mut find, start, t.spot(s, q), nav.Filter {}).partial } }
+    let me = world.character(phys.CharacterDesc { radius: 0.28, step: 0.35 })
+    me.teleport(mut world, start.add(math.Vec3 { x: 0.0, y: 0.05, z: 0.0 }))
+    let top = t.spot(s, t.goal.to_u64())
+    let ticks: u32 = 0
+    for p in mesh.path(mut find, start, top, nav.Filter {}).turns { while ticks < 12000 && std.f32.hypot(p.pos.x - me.pos.x, p.pos.z - me.pos.z) > 0.12 {
+        let w = math.Vec3 { x: p.pos.x - me.pos.x, y: 0.0, z: p.pos.z - me.pos.z }
+        me.step(mut world, phys.Walk { go: w.normalize_or_zero().scale((w.length() * 8.0).min(4.0)) })
+        world.step()
+        ticks += 1
+    } }
+    if ticks >= 12000 { dbg("stuck at ${me.pos.x} ${me.pos.y} ${me.pos.z} on the way to ${top.x} ${top.y} ${top.z}") }
+    assert ticks < 12000 && (me.pos.y - top.y).abs() < 0.4
+}
+fn strolls(text: str) needs { std.tasks.Tasks } {
+    let s = pieces.Set.parse(text) catch { pieces.Bad { text } => { dbg(text); assert false; return } }
+    let k = shapes_of(s)
+    for n in 1..=3u64 {
+        let t = s.build(seed.Seed.new(n))
+        assert t.ok
+        stroll(s, k, t)
+        // And after somebody built on it.
+        let d = seed.Seed.new(n).of("player", 0).dice()
+        for _i in 0..60u32 { let _ = t.change(s, d.index(t.columns.len()), [pieces.Wish.Up, pieces.Wish.Down, pieces.Wish.Way, pieces.Wish.Garden][d.pick([4, 5, 2, 1])]) }
+        stroll(s, k, t)
+    }
+}
+test "a harbour of pieces can be walked from the landing to the top, also when it was changed" { provide { std.tasks.PoolTasks } { strolls(pieces.HARBOUR) } }
+test "a station of pieces can be walked from the landing to the top, also when it was changed" { provide { std.tasks.PoolTasks } { strolls(pieces.STATION) } }
+test "the check of a set says where its shapes stop who walks" { provide { std.tasks.PoolTasks } {
+    let t = pieces.STATION
+    assert shape_fault(t) == ""
+    // A rail that sticks out into the way, one that stands across it, steps too high to climb, and a mistake in a recipe.
+    assert shape_fault(t.replace("box (0.1,0.12,4.85)", "box (0.1,0.12,5)")).contains("something of ramp sticks out 0.04 m")
+    assert shape_fault(t.replace("piece hub for=way all=deck on=ground,plinth\n  s: plate", "piece hub for=way all=deck on=ground,plinth\n  s: plate\n  a: fence")).contains("hub is open at front, but one cannot walk in there")
+    assert shape_fault(t.replace("  repeat i 12\n    s: box (4,0.25*(i+1),0.3334) at=(0,0.125*(i+1),-1.8333+i*0.3333)", "  repeat i 6\n    s: box (4,0.5*(i+1),0.6668) at=(0,0.25*(i+1),-1.6667+i*0.6667)")).contains("ramp")
+    let wrong = shape_fault(t.replace("piece hub for=way all=deck on=ground,plinth\n  s: plate", "piece hub for=way all=deck on=ground,plinth\n  s: plat"))
+    assert wrong.starts_with("line ") && wrong.contains("in hub")
+} }

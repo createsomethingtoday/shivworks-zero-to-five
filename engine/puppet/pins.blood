@@ -1,0 +1,218 @@
+/// Flat pictures bent by pins. A recipe says where the pins are in the picture and what they do:
+///
+///     picture flag tall=90 at=6,118
+///     pin foot 6 112
+///     pin pole 6 10
+///     pin mid 50 30 on=pole stiff=0.12
+///     pin tip 96 30 on=mid stiff=0.08
+///     move wave 1.6 loop: 0 mid up 3 tip down 1; 0.4 tip up 4; 0.8 mid down 3 tip up 1; 1.2 tip down 4; 1.6 mid up 3 tip down 1
+///
+/// Every pin is a bone, so clips, layers, springs and `Player` treat such a picture like any figure. How a corner of the net follows its pins, `tie`,
+/// is taken from Bloodshot, src/character/rig/puppet.blood: MIT, Copyright (c) 2026 Anomaly; the notice stands in THIRD_PARTY.md.
+namespace puppet
+
+/// A bone that moves the picture around it: where it is at rest, how far around it a turn of it reaches, and where it is seen from the pin it is `on`, 0, 0 without one.
+@derive(Copy) pub struct Pin { pub bone: u32, pub x: f32, pub y: f32, pub reach: f32, pub off: (f32, f32) }
+/// How much of what a pin does a corner does too: of its way, and of its turn. Two numbers each, a size and a turn in one as with complex numbers.
+@derive(Copy) pub struct Tie { pub pin: u32, pub way: (f32, f32), pub turn: (f32, f32) }
+/// A corner follows this many pins at most, the nearest.
+const NEAREST: u64 = 8
+const MOST_PINS: u64 = 64
+
+/// A picture that bends where its pins move it. `recipe` has a line `picture NAME [tall=UNITS] [at=X,Y] [net=12]`, one `pin NAME X Y [on=PIN] [stiff=0.12]` for each pin,
+/// and `move` lines as every figure. Places are pixels of the picture; `at` is the one that stands at `Player.x`, `y`, else the middle of its lower edge.
+/// A pin with `stiff` swings around the one it is `on`, `keep` and `weight` as for bones.
+pub fn bent(move art: sprite.Art, recipe: str) -> Puppet fails { Bad } {
+    let m = Maker.new("picture")
+    let (w, h) = (art.w.to_f32(), art.h.to_f32())
+    let (size, foot, cells, begun) = (1.0f32, (w * 0.5, h), 12.0f32, false)
+    let (pins, moves): (Vec<Pin>, Vec<Line>) = ([], [])
+    for l in lines_of(recipe)? { match l.part {
+        "picture" => {
+            l.only(["tall", "at", "net"])?
+            if begun || l.words.len() > 1 { return l.bad("comes once, first, with one name: picture flag tall=90")? }
+            if l.words.len() == 1 { m.p.name = short(l.words[0]) }
+            size = l.num("tall", h, 0.01, 100000.0)? / h
+            cells = l.num("net", cells, 1.0, 40.0)?
+            if l.has("at") { let q = pairs(l, l.word("at", ""), 2)?[0]; foot = (q.0, q.1) }
+            m.p.pinned = h * size
+            let _ = m.bone("root", -1, 0.0, 0.0, 0.0, 0.0)
+            begun = true
+        }
+        "pin" => {
+            if !begun { return l.bad("comes before the picture; the first line is: picture flag tall=90")? }
+            l.only(["on", "stiff", "keep", "weight"])?
+            let (px, py) = if l.words.len() == 3 { (number(l.words[1]) ?? std.f32.NAN, number(l.words[2]) ?? std.f32.NAN) } else { (std.f32.NAN, 0.0f32) }
+            if !(px + py).is_finite() { return l.bad("needs a name and its place in pixels of the picture: pin tip 96 30")? }
+            if px < 0.0 || py < 0.0 || px > w || py > h { return l.bad("lies outside of the picture, which has ${art.w} x ${art.h} pixels")? }
+            if m.p.bone(l.words[0]) is .Some(_) { return l.bad("is there twice, or called root as the whole picture is")? }
+            if named(WORDS, l.words[0]) || named(["hold", "rest", "snap", "over", "line", "soft", "say", "show"], l.words[0]) { return l.bad("is a word of the moves, so call the pin something else")? }
+            if pins.len() >= MOST_PINS { return l.bad("is one too many; $MOST_PINS are the most")? }
+            let up = m.p.bone(l.word("on", "root")) ?? { return l.bad("on=${short(l.word("on", ""))}: there is no such pin above this line")? }
+            let (x, y) = ((px - foot.0) * size, (py - foot.1) * size)
+            for q in pins { if std.f32.hypot(q.x - x, q.y - y) < size * 0.5 { return l.bad("lies on the pin ${m.p.bones[q.bone.to_u64()].name}")? } }
+            if l.has("stiff") {
+                if !l.has("on") { return l.bad("swings around another pin, so say which: on=pole")? }
+                // The pin hangs on the end of an arm, and the arm swings.
+                let o = m.start_of(up)
+                up = m.bone("${l.words[0]}_arm", up.to_i32(), o.0, o.1, (y - o.1).atan2(x - o.0) * 57.29578, std.f32.hypot(x - o.0, y - o.1))
+                m.p.swings.push(Swing { name: l.words[0].clone(), bones: [up], stiff: l.num("stiff", 0.12, 0.0, 1.0)?, keep: l.num("keep", 0.86, 0.0, 0.99)?, weight: l.num("weight", 0.0, -1.0, 1.0)? })
+            }
+            let b = m.bone(l.words[0], up.to_i32(), x, y, 0.0, 0.0)
+            let rest = m.p.bones[b].rest
+            pins.push(Pin { bone: b.to_u32(), x, y, reach: 0.0, off: if l.has("on") { (rest.x, rest.y) } else { (0.0, 0.0) } })
+        }
+        "move" => moves.push(l.clone())
+        _ => return l.bad("is not known here; a picture has the lines picture, pin and move")?
+    } }
+    if pins.len() == 0 { fail Bad { why: "the picture has no pins; write one line for each, with its place in pixels: pin tip 96 30" } }
+    for i in 0..pins.len() {
+        let near = m.p.pinned.max(w * size)
+        for k in 0..pins.len() { if k != i { near = near.min(std.f32.hypot(pins[k].x - pins[i].x, pins[k].y - pins[i].y)) } }
+        pins[i].reach = near
+    }
+    let a = Piece { name: "picture", picture: 0, w, h, place: Mat { a: size, d: size, x: -foot.0 * size, y: -foot.1 * size }, pins }
+    a.spread(art, cells)
+    if a.net.len() == 0 { fail Bad { why: "the picture is empty: every pixel is clear" } }
+    a.tie()
+    m.p.pictures.push(Picture { name: m.p.name.clone(), art })
+    let slot = m.slot("picture", 0)
+    let _ = m.wear(slot, "on", move a)
+    let p = m.finish()
+    for l in moves { let c = p.move_from(l, false)?; p.clips.push(move c) }
+    p
+}
+/// A net of squares over what is painted.
+fn Piece.spread(mut a: Piece, art: sprite.Art, cells: f32) {
+    let step = (std.f32.max(a.w, a.h) / cells).max(1.0)
+    let (nx, ny) = ((a.w / step).ceil().to_u64(), (a.h / step).ceil().to_u64())
+    let number: Vec<i32> = Vec.filled((nx + 1) * (ny + 1), -1i32)
+    for j in 0..ny { for i in 0..nx {
+        let (l, r) = (i.to_f32() / nx.to_f32() * a.w, (i + 1).to_f32() / nx.to_f32() * a.w)
+        let (t, b) = (j.to_f32() / ny.to_f32() * a.h, (j + 1).to_f32() / ny.to_f32() * a.h)
+        if clear(art, l, t, r, b) { continue }
+        let q: [u32; 4] = [0; 4]
+        for k in 0..4u64 {
+            let e = (j + (k >> 1)) * (nx + 1) + i + (k & 1)
+            if number[e] < 0 {
+                number[e] = (a.uv.len() / 2).to_i32()
+                a.uv.append_copy([if k & 1 == 0 { l } else { r }, if k < 2 { t } else { b }])
+            }
+            q[k] = number[e].to_u32()
+        }
+        // The square folds along the diagonal with more paint, so that a thin limb does not get pinched, whichever way it runs.
+        let (fall, rise) = (0.0f32, 0.0f32)
+        for k in 1..16 {
+            let (x, y) = ((l + (r - l) * k.to_f32() / 16.0).to_i32(), (t + (b - t) * k.to_f32() / 16.0).to_i32())
+            fall += art.get(x, y).a
+            rise += art.get((l + r).to_i32() - x, y).a
+        }
+        a.net.append_copy(if rise > fall { [q[1], q[3], q[2], q[1], q[2], q[0]] } else { [q[0], q[1], q[3], q[0], q[3], q[2]] })
+    } }
+}
+/// On which side of the line from `a` to `b` a pin lies.
+fn Pin.side(p: Pin, a: (f32, f32), b: (f32, f32)) -> f32 { (b.0 - a.0) * (p.y - a.1) - (b.1 - a.1) * (p.x - a.0) }
+/// How far each corner is from a pin on the way through the picture: an arm beside the body is near it and far from what moves it.
+fn Piece.ways(a: Piece, p: Pin, at: [(f32, f32)]) -> Vec<f32> {
+    let far: f32 = 1.0e9
+    let out: Vec<f32> = Vec.filled(at.len(), far)
+    let (near, hit) = (0u64, false)
+    let to = [std.f32.hypot(c.0 - p.x, c.1 - p.y) for c in at]
+    for i in 0..at.len() { if to[i] < to[near] { near = i } }
+    for t in 0..a.net.len() / 3 {
+        let q = [a.net[t * 3].to_u64(), a.net[t * 3 + 1].to_u64(), a.net[t * 3 + 2].to_u64()]
+        let (u, v, s) = (p.side(at[q[0]], at[q[1]]), p.side(at[q[1]], at[q[2]]), p.side(at[q[2]], at[q[0]]))
+        if u >= 0.0 && v >= 0.0 && s >= 0.0 || u <= 0.0 && v <= 0.0 && s <= 0.0 {
+            // All four corners of its square, so that it does not matter how that one folds.
+            for e in t / 2 * 6..t / 2 * 6 + 6 { let k = a.net[e].to_u64(); out[k] = to[k] }
+            hit = true
+        }
+    }
+    if !hit { out[near] = to[near] }
+    // To and fro until no way gets shorter; the squares of the net are in order, so a few rounds are enough.
+    let n = a.net.len()
+    for round in 0..at.len() {
+        let shorter = false
+        for j in 0..n {
+            let e = if round & 1 == 0 { j } else { n - 1 - j }
+            // Six numbers for a square, which name one diagonal twice: the second time take the other one, or limbs to the left would be longer than those to the right.
+            let (from, to) = if e % 6 == 3 { (e - 2, e + 2) } else if e % 3 == 2 { (e, e - 2) } else { (e, e + 1) }
+            let (u, v) = (a.net[from].to_u64(), a.net[to].to_u64())
+            let d = std.f32.hypot(at[u].0 - at[v].0, at[u].1 - at[v].1)
+            for (i, k) in [(u, v), (v, u)] { if out[i] + d < out[k] * 0.999999 {
+                out[k] = out[i] + d
+                shorter = true
+            } }
+        }
+        if !shorter { break }
+    }
+    out
+}
+/// Ties every corner to its nearest pins: it goes where the one turn, size and shift goes that fits best what these pins do, the nearer the more. A pin counts as two
+/// points, half its reach to either side, so that its own turn counts too.
+fn Piece.tie(mut a: Piece) {
+    let at = [a.place.at(a.uv[i * 2], a.uv[i * 2 + 1]) for i in 0..a.uv.len() / 2]
+    let ways = [a.ways(p, at) for p in a.pins]
+    a.from = [0]
+    for i in 0..at.len() {
+        let near: Vec<(u64, f32)> = []
+        // A piece of the picture without a pin of its own goes with all that are there, by plain distance.
+        let alone = !ways.any { w => w[i] < 1.0e9 }
+        for k in 0..ways.len() {
+            let d = (if alone { std.f32.hypot(at[i].0 - a.pins[k].x, at[i].1 - a.pins[k].y) } else { ways[k][i] }).max(1.0e-4)
+            if d >= 1.0e9 { continue }
+            near.push((k, d))
+            let j = near.len() - 1
+            while j > 0 && near[j - 1].1 > d {
+                near.swap(j, j - 1)
+                j -= 1
+            }
+            near.truncate(NEAREST)
+        }
+        let (sum, x, y) = (0.0f32, 0.0f32, 0.0f32)
+        let first = near[0].1
+        // With the third power, for with the second a far pin holds up the turn of a near one.
+        for q in mut near { q.1 = (first / q.1) * (first / q.1) * (first / q.1) }
+        for q in near {
+            sum += q.1
+            x += q.1 * a.pins[q.0].x
+            y += q.1 * a.pins[q.0].y
+        }
+        x = x / sum
+        y = y / sum
+        let spread: f32 = 0.0
+        for q in near { let p = a.pins[q.0]; spread += q.1 / sum * ((p.x - x) * (p.x - x) + (p.y - y) * (p.y - y) + 0.25 * p.reach * p.reach) }
+        let (cx, cy) = (at[i].0 - x, at[i].1 - y)
+        for q in near {
+            let (p, w) = (a.pins[q.0], q.1 / sum)
+            let (k, px, py) = (w / spread, p.x - x, p.y - y)
+            a.ties.push(Tie { pin: q.0.to_u32(), way: (w + (cx * px + cy * py) * k, (cy * px - cx * py) * k), turn: (cx * p.reach * k * 0.25, cy * p.reach * k * 0.25) })
+        }
+        a.from.push(a.ties.len().to_u32())
+    }
+}
+/// The corners of a picture with pins, as `Player.corners`.
+fn Player.tied(q: Player, a: Piece, home: Mat, mut out: Vec<f32>) {
+    let went: Vec<[f32; 4]> = []
+    for p in a.pins {
+        let (m, l) = (q.bones[p.bone.to_u64()], q.now[p.bone.to_u64()])
+        // A hand that goes up around its shoulder turns with the arm, without being told.
+        let (u, v) = (l.x * p.off.0 + l.y * p.off.1, l.y * p.off.0 - l.x * p.off.1)
+        let long = std.f32.hypot(u, v)
+        let (c, s) = if long > 1.0e-6 { (u / long, v / long) } else { (1.0f32, 0.0f32) }
+        went.push([m.x - p.x, m.y - p.y, (m.a * c - m.b * s - 1.0) * p.reach, (m.a * s + m.b * c) * p.reach])
+    }
+    for i in 0..a.uv.len() / 2 {
+        let (x, y) = a.place.at(a.uv[i * 2], a.uv[i * 2 + 1])
+        for t in a.ties[a.from[i].to_u64()..a.from[i + 1].to_u64()] {
+            let d = went[t.pin.to_u64()]
+            x += t.way.0 * d[0] - t.way.1 * d[1] + t.turn.0 * d[2] - t.turn.1 * d[3]
+            y += t.way.0 * d[1] + t.way.1 * d[0] + t.turn.0 * d[3] + t.turn.1 * d[2]
+        }
+        let c = home.at(x, y)
+        out.push(c.0)
+        out.push(c.1)
+    }
+}
+/// Puts a pin, or any other bone, to a point of the world until the next `tick`: the hand of the player, a ball it follows. `mix` 0 to 1 is how much.
+pub fn Player.put(mut q: Player, p: Puppet, bone: str, x: f32, y: f32, mix: f32) { if p.bone(bone) is .Some(b) { q.goals.push((b, x, y, mix)) } }

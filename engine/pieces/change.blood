@@ -1,0 +1,176 @@
+/// A player who builds: one storey more or less on a column, a piece of way, a garden. The rest makes room round about; what would cut a way off is refused.
+namespace pieces
+
+@derive(Copy, Eq) pub enum Wish {
+    /// A storey more: a house on free land, a storey on a house, a house over a way.
+    Up
+    /// A storey less; the last takes the house away, and then what it stood on. A way goes only when nobody needs it.
+    Down
+    /// A piece of way on free land or a garden, beside a street and level with it.
+    Way
+    Garden
+}
+pub struct Change {
+    /// Columns with other tiles than before.
+    pub columns: Vec<u32> = []
+    /// Districts to make anew with `Shapes.model` and `Batch.remesh`, one a frame if you like.
+    pub parts: Vec<u64> = []
+}
+/// What follows from the neighbours of a column, to see whom a change concerns.
+fn Town.signs(t: Town) -> Vec<(u8, u8, u8)> { [{ let d = t.door(q) ?? (9u64, 9u64); (t.opening(q), d.0.to_u8(), d.1.to_u8()) } for q in 0..t.columns.len()] }
+
+/// Does what a player wishes for a column, or says why not and leaves all as it was. The same town and wish give the same result everywhere.
+pub fn Town.change(mut t: Town, s: Set, q: u64, w: Wish) -> Result<Change, str> {
+    if q >= t.columns.len() { return .Err("there is no such column") }
+    let (columns, cells, signs) = (t.columns.clone(), t.cells.clone(), t.signs())
+    let why = t.wish(s, q, w)
+    if why == "" {
+        let now = t.signs()
+        let near: Vec<bool> = [t.columns[i] != columns[i] || now[i] != signs[i] for i in 0..now.len()]
+        why = "the pieces do not go together there"
+        // First only what the change concerns and its neighbours, then wider.
+        for wide in 0..4u32 {
+            let list: Vec<u32> = []
+            let more = near.clone()
+            for i in 0..near.len() { if near[i] { for k in 0..4u64 { let a = t.grid.next[i][k].0; if a >= 0 { more[a.to_u64()] = true } } } }
+            near = move more
+            for i in 0..near.len() { if near[i] { list.push(i.to_u32()) } }
+            if t.dressed(s, list) is .Ok(x) {
+                t.cells = x
+                why = if t.ok { t.unproved(s) } else { "" }
+                if why == "" && t.ok && !t.whole(s) { why = "that would cut off a way" }
+                break
+            }
+        }
+    }
+    if why != "" {
+        t.columns = columns
+        t.cells = cells
+        return .Err(why)
+    }
+    let (n, out) = (t.columns.len(), Change {})
+    let parts = Vec.filled(t.parts(), false)
+    for i in 0..n {
+        let same = true
+        for l in 0..t.levels { if t.cells[l * n + i] != cells[l * n + i] { same = false } }
+        // Another house or kin has other colours.
+        if same && t.columns[i].lot == columns[i].lot { continue }
+        out.columns.push(i.to_u32())
+        parts[t.part(i)] = true
+        // What a neighbour hides changes too.
+        for k in 0..4u64 { let a = t.grid.next[i][k].0; if a >= 0 { parts[t.part(a.to_u64())] = true } }
+    }
+    for i in 0..parts.len() { if parts[i] { out.parts.push(i) } }
+    .Ok(out)
+}
+/// Whether all ways are within reach of the landing.
+fn Town.whole(t: Town, s: Set) -> bool {
+    let (seen, n) = (t.reached(s), t.columns.len())
+    for q in 0..n { let c = t.columns[q]; if (c.use_ == Use.Way || c.use_ == Use.Stair) && !seen[c.base.to_u64() * n + q] || c.cross > 0 && !seen[c.cross.to_u64() * n + q] { return false } }
+    true
+}
+/// The street beside a column that a door, a garden or a new way would lead to: its side, the lowest first.
+fn Town.beside(t: Town, q: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let low: u8 = 255
+    for k in 0..4u64 {
+        let a = t.grid.next[q][k].0
+        if a >= 0 && t.columns[a.to_u64()].street() && t.columns[a.to_u64()].base < low {
+            low = t.columns[a.to_u64()].base
+            best = .Some(k)
+        }
+    }
+    best
+}
+fn Town.wish(mut t: Town, s: Set, q: u64, w: Wish) -> str {
+    let c = t.columns[q]
+    // Up to here a column may be built, with its roof.
+    let most = if c.cross > 0 { c.cross.to_u64() } else { t.levels }
+    let bare = Column { quarter: c.quarter, cross: c.cross, cross_open: c.cross_open }
+    let free = c.use_ == Use.None || c.use_ == Use.Garden || c.use_ == Use.Wild
+    let level = if t.beside(q) is .Some(k) { t.columns[t.grid.next[q][k].0.to_u64()].base } else { 0u8 }
+    match w {
+        .Up => if free {
+            if !s.has(HOUSE) { return "this set has no houses" }
+            let base = if c.use_ == Use.None { level } else { c.base }
+            if base.to_u64() + 2 > most { return "there is no room for a house and its roof" }
+            let lot: u16 = 0
+            for x in t.columns { if x.lot >= lot { lot = x.lot + 1 } }
+            let kin: u8 = if s.kins.len() > 1 { 1 } else { 0 }
+            for x in t.columns { if x.use_ == Use.House && x.quarter == c.quarter { kin = x.kin } }
+            t.columns[q] = Column { use_: .House, base, tall: 1, lot, kin, ..bare }
+        } else if c.use_ == Use.House || c.use_ == Use.Way && c.tall > 0 {
+            if c.top().to_u64() + 2 > most { return "it cannot be higher here" }
+            t.columns[q].tall += 1
+        } else if c.street() {
+            if !s.has(PASSAGE) { return "this set has nothing to build over a way" }
+            if c.centre || c.cross > 0 || !straight(c.open) || t.garden_at(q) { return "a house reaches only over a way that goes straight on" }
+            if c.base.to_u64() + 3 > most { return "it cannot be higher here" }
+            let lot: u16 = 0
+            for x in t.columns { if x.lot >= lot { lot = x.lot + 1 } }
+            t.columns[q].tall = 1
+            t.columns[q].lot = lot
+            t.columns[q].kin = if s.kins.len() > 1 { 1 } else { 0 }
+        } else { return "nothing can be built on that" }
+        .Down => match c.use_ {
+            .None => return "nothing is there"
+            .House => if c.tall > 1 { t.columns[q].tall -= 1 } else { t.columns[q] = if c.base > 0 && s.has(WILD) { Column { use_: .Wild, base: c.base, ..bare } } else { bare } }
+            .Garden | .Wild => t.columns[q] = bare
+            .Way => if c.tall > 0 { t.columns[q].tall -= 1 } else { return t.unlay(s, q) }
+            .Stair => return "a stair is needed where it is"
+            .Landmark => return "the landmark stays"
+        }
+        .Way => {
+            if !free { return "a way needs free land or a garden" }
+            let .Some(k) = t.beside(q) else { return "there is no way beside it" }
+            if level.to_u64() + 1 > most { return "there is no room for a way" }
+            let _ = k
+            t.columns[q] = Column { use_: .Way, base: level, ..bare }
+            for d in 0..4u64 {
+                let (a, j) = t.grid.next[q][d]
+                if a >= 0 && t.columns[a.to_u64()].street() && t.columns[a.to_u64()].base == level {
+                    t.columns[q].open |= bit(d)
+                    t.columns[a.to_u64()].open |= bit(j.to_u64())
+                }
+            }
+        }
+        .Garden => {
+            if !s.has(GARDEN) { return "this set has no gardens" }
+            if c.use_ == Use.Garden || !free { return "a garden needs free land" }
+            let .Some(k) = t.beside(q) else { return "there is no way beside it" }
+            if level.to_u64() + 1 > most { return "there is no room for a garden" }
+            t.columns[q] = Column { use_: .Garden, base: level, open: bit(k), ..bare }
+        }
+    }
+    ""
+}
+/// Whether a garden or the landmark opens to a way.
+fn Town.garden_at(t: Town, q: u64) -> bool {
+    for k in 0..4u64 {
+        let (a, j) = t.grid.next[q][k]
+        if a < 0 { continue }
+        let o = t.columns[a.to_u64()]
+        if (o.use_ == Use.Garden || o.use_ == Use.Landmark) && o.base == t.columns[q].base && o.open == bit(j.to_u64()) { return true }
+    }
+    false
+}
+/// Takes a piece of way out. Whether all others can still be reached is looked at when it is dressed.
+fn Town.unlay(mut t: Town, s: Set, q: u64) -> str {
+    let c = t.columns[q]
+    if q == t.start.to_u64() || q == t.goal.to_u64() { return "the way begins or ends here" }
+    for k in 0..4u64 {
+        let (a, j) = t.grid.next[q][k]
+        if a < 0 { continue }
+        let (i, o) = (a.to_u64(), t.columns[a.to_u64()])
+        if o.use_ == Use.Garden && o.base == c.base && o.open == bit(j.to_u64()) { t.columns[i] = Column { quarter: o.quarter, use_: if s.has(WILD) { Use.Wild } else { Use.None }, base: if s.has(WILD) { o.base } else { 0 } } }
+        if o.use_ == Use.Landmark && o.open == bit(j.to_u64()) && o.base == c.base { return "the landmark has its door here" }
+        if c.open & bit(k) == 0 { continue }
+        if o.use_ == Use.Stair { return "a stair ends here" }
+        if o.cross == c.base && o.cross > 0 { return "a bridge ends here" }
+        t.columns[i].open = o.open & (15 ^ bit(j.to_u64()))
+        if t.columns[i].open == 0 || o.floats || o.tall > 0 { return "a way would end in the air" }
+        t.columns[i].centre = false
+    }
+    t.columns[q] = Column { quarter: c.quarter, cross: c.cross, cross_open: c.cross_open }
+    ""
+}

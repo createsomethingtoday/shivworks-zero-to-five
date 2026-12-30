@@ -1,0 +1,96 @@
+namespace kit
+
+/// A level for other programs: `stage.write()` is the .glb file. `left` says what a file of models cannot carry, a line for each kind.
+pub struct HandedOver {
+    pub stage: gltf.Stage
+    /// Entities of the scene, each a node.
+    pub things: u64 = 0
+    pub left: Vec<str> = []
+    /// Why there is nothing to hand over, or "".
+    pub problem: str = ""
+}
+/// The blocks that a file of models has no place for, and what people call them.
+const NOT_CARRIED: [(str, str); 9] = [("cover", "grass and flowers"), ("plants", "trees and bushes"), ("water", "water"), ("npc", "people"), ("effect", "particle effects"), ("decal", "decals"), ("sound", "sounds"), ("sky", "sky and fog"), ("script", "what moves things: they stand where the scene puts them")]
+/// The whole level as models, where the scene puts them: ground and paths, every entity as a node with its name, pivot and parent, also those that show nothing, such as a spawn; what moves,
+/// can be taken or opens too, as it stands at the start. Places are those of the scene file, in metres. Lamps and the sun of `sun` go along as lights, in the numbers of `gfx.Light.color`.
+/// Set `baking` and `whole` before `follow`, then take this once when the level is ready.
+pub fn Level.hand_over(mut l: Level, sun: gfx.Environment) -> HandedOver {
+    let out = HandedOver { stage: gltf.Stage {} }
+    let models: Map<u32, geo.Model> = Map.new()
+    for m in move std.mem.take(mut l.originals) { models.insert(m.0, move m.1) }
+    out.problem = l.unfit()
+    let .Some(b) = l.built else { return out }
+    if !out.problem.is_empty() { return out }
+    out.stage.model.name = stem(l.path)
+    out.things = l.things.len()
+    let one = math.Mat4.IDENTITY
+    for id in [l.ground_model, l.trodden] { if models.get_view(id) is .Some(m) { let _ = out.stage.show(id, m, "ground", -1, one) } }
+    for id in l.paved { if models.get_view(id) is .Some(m) { let _ = out.stage.show(id, m, "path", -1, one) } }
+    let up = sun.sun_dir.normalize_or_zero()
+    if sun.sun_color.max(math.Vec3.ZERO).length() > 0.0 && up != math.Vec3.ZERO {
+        out.stage.light(gltf.Light { name: "sun", node: 0, kind: .Sun, pos: math.Vec3.ZERO, dir: up.neg(), color: sun.sun_color, power: 1.0, cone: 0.0 }, -1, looking(math.Vec3.ZERO, up.neg()))
+    }
+    // An item of the scene, its node in the file, and what brings the world back into its own space.
+    let nodes: Vec<i32> = []
+    let missing: u64 = 0
+    // Numbers no model of the level has.
+    let spare: u32 = NONE - 1
+    for n in 0..l.things.len() {
+        let i = b.flat.items[n]
+        let up = if i.parent >= 0 && b.flat.items[i.parent.to_u64()].world.try_inverse().is_some() { i.parent } else { -1 }
+        let own = if up < 0 { i.world } else { (b.flat.items[up.to_u64()].world.try_inverse() ?? one).mul(i.world) }
+        let node = out.stage.node(i.name, if up < 0 { -1 } else { nodes[up.to_u64()] }, own)
+        nodes.push(node)
+        let t = l.things[n]
+        for d in t.draws {
+            let .Some(m) = models.get_view(d.model) else {
+                missing += 1
+                continue
+            }
+            let _ = out.stage.show(d.model, m, called(m, i.name), node, d.at, axis(d.tint))
+        }
+        let .Some(back) = i.world.try_inverse() else { continue }
+        for r in t.ride {
+            // Kept by nobody: made again from what it was made of.
+            let car = out.stage.show(spare, vehicle.car_model(r.car.desc, vehicle.Paint { body: r.paint, ..r.looks }), r.name, node, back.mul(r.body.matrix()))
+            spare -= 1
+            for w in 0..r.car.wheels.len() {
+                let at = (r.body.matrix().try_inverse() ?? one).mul(r.car.wheels[w].matrix(r.car.specs[w], r.body))
+                let _ = out.stage.show(spare, vehicle.wheel_model(r.car.specs[w].radius, r.car.specs[w].width, 5), "wheel ${w + 1}", car, at)
+                spare -= 1
+            }
+        }
+        for d in t.leaves { if models.get_view(d.door.model) is .Some(m) { let _ = out.stage.show(d.door.model, m, "door", node, back.mul(d.place.mul(d.door.at(0.0)))) } }
+        for k in 0..t.lamps.len() {
+            let q = t.lamps[k].light
+            let dir = if q.spot || q.form != .Lamp { q.dir } else { math.Vec3.NEG_Y }
+            out.stage.light(gltf.Light { name: "${i.name} light${if k == 0 { "" } else { " ${k + 1}" }}", node: 0, kind: if q.spot { .Spot } else { .Point }, pos: q.pos, dir, color: q.color, power: 1.0, cone: q.angle, range: q.range }, node, back.mul(looking(q.pos, dir)))
+        }
+    }
+    for w in NOT_CARRIED {
+        let n: u64 = 0
+        for i in b.flat.items { for x in i.blocks { if x.word == w.0 { n += 1 } } }
+        if n > 0 { out.left.push(if w.0 == "sky" || w.0 == "cover" || w.0 == "script" { w.1.clone() } else { "${w.1} ($n)" }) }
+    }
+    if missing > 0 { out.left.push("models that could not be read ($missing)") }
+    let known = schemas()
+    for i in b.flat.items { for x in i.blocks { if known.find(x.word) is .None && !out.left.contains("block ${x.word} of an organ") { out.left.push("block ${x.word} of an organ") } } }
+    out
+}
+/// Why the scene cannot be handed over as it is, or "".
+fn Level.unfit(l: Level) -> str {
+    let .Some(b) = l.built else { return "the scene is not built" }
+    let all = b.flat.problems.clone()
+    if l.editor is .Some(e) { for p in e.doc.problems { all.push(p.clone()) } }
+    for p in all { if p.severity is .Error { return "line ${p.line}: ${p.what}${if p.fix.is_empty() { "" } else { ". ${p.fix}" }}" } }
+    if l.bad_placement { return "something is placed along or on what is not there" }
+    for i in b.flat.items { for x in i.blocks { if x.word == "model" {
+        let key = prop_key(x)
+        if !(l.props.any { p => p.key == key }) { return "${i.name}: ${x.raw("file")} could not be read" }
+    } } }
+    ""
+}
+/// A model's own name, or that of the thing it belongs to.
+fn called(m: geo.Model, thing: str) -> str { if !m.name.is_empty() { m.name.clone() } else if m.meshes.len() == 1 && !m.meshes[0].name.is_empty() { m.meshes[0].name.clone() } else { "$thing model" } }
+/// A place at `pos` whose -Z runs along `dir`.
+fn looking(pos: math.Vec3, dir: math.Vec3) -> math.Mat4 { math.Mat4.from_rotation_translation(math.Quat.from_rotation_arc(math.Vec3.NEG_Z, dir.normalize_or_zero()), pos) }

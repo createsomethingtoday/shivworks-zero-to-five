@@ -1,0 +1,173 @@
+namespace gfx
+
+// A parallel camera, `Camera.wide`: no vanishing point, so a thing is as large far away as near by. For isometric and other board views, side views without perspective, maps and plans.
+//
+// It is the limit of a lens that moves away while it zooms in, and is kept as close to one as that allows, so that everything that has its size or its reach in pixels goes on as it is:
+//  - Clip w is `Camera.reach` everywhere, the distance from which a lens with this `fov` sees as many metres. Whatever divides by w, or reads it as "how large are things here", is right.
+//  - Depth grows evenly from 1 at `near` down to 0 at `Camera.far`, where the sky begins. Metres are (proj[3].z - z * proj[3].w) / proj[2].z.
+//  - `shift` leans the lines of sight: it stands in the same place of the matrix as for a lens. That gives the oblique pictures of old maps and games, and the picture of a mirror.
+// In shaders `bones_to_eye`, `bones_ahead` and their neighbours hide the difference. They have their second half only once a camera asks (`//#parallel`).
+
+/// How many metres a second of zoom or a very wide plan may still reach: beyond `far` there is only sky.
+const FAR_METRES: f32 = 4000.0
+
+/// A camera without perspective that sees `wide` metres from the bottom to the top of its picture with `target` in the middle, from the side that `from` points to: (1, 0.816, 1) is the
+/// isometric view of games, whose tiles are twice as wide as high. It stands as far away as a lens would have to and also sees what is behind it, so nothing before the target is cut.
+pub fn parallel(target: math.Vec3, from: math.Vec3, wide: f32) -> Camera {
+    let c = Camera { target, wide }
+    let back = from.normalize_or_zero()
+    c.eye = target.add(back.scale(c.reach()))
+    c.up = if back.y.abs() > 0.999 { math.Vec3.NEG_Z } else { math.Vec3.Y }
+    c.near = c.far() * -0.125
+    c
+}
+/// From how far away a lens with the `fov` of a parallel camera sees as many metres as it does; 0 for a lens.
+pub fn Camera.reach(c: Camera) -> f32 { if c.wide > 0.0 { c.wide * 0.5 / (c.fov * 0.5).tan() } else { 0.0 } }
+/// Where a parallel camera ends, in metres; what is further is not drawn. It grows in steps, so that depths of two frames can be compared while it zooms.
+pub fn Camera.far(c: Camera) -> f32 {
+    let d = c.reach()
+    if d > 1000.0 { FAR_METRES * (d / 1000.0).log2().ceil().exp2() } else if d < 8.0 { FAR_METRES * (std.f32.max(d, 0.001) / 8.0).log2().ceil().exp2() } else { FAR_METRES }
+}
+/// From the camera's own space to the screen.
+pub fn Camera.lens(c: Camera, aspect: f32) -> math.Mat4 {
+    let m = if c.wide > 0.0 {
+        let (d, far) = (c.reach(), c.far())
+        let (t, k) = (1.0 / (c.fov * 0.5).tan(), d / std.f32.max(far - c.near, 0.001))
+        math.Mat4.from_cols(math.Vec4.new(t / aspect, 0.0, 0.0, 0.0), math.Vec4.new(0.0, t, 0.0, 0.0), math.Vec4.new(0.0, 0.0, k, 0.0), math.Vec4.new(0.0, 0.0, k * far, d))
+    } else { math.Mat4.perspective_infinite_reverse_rh(c.fov, aspect, c.near) }
+    if c.shift != math.Vec2.ZERO {
+        m.z_axis.x = -c.shift.x
+        m.z_axis.y = -c.shift.y
+    }
+    m
+}
+/// From the world to the camera's own space, whose -Z is ahead.
+pub fn Camera.view(c: Camera) -> math.Mat4 { math.Mat4.look_at_rh(c.eye, c.target, c.up) }
+/// The line of sight through a place of the picture, `x` and `y` -1..1 with y up: where it begins and which way it goes. For whoever picks with the mouse. The line of a
+/// parallel camera begins where it begins to see, which may be behind its eye.
+pub fn Camera.ray(c: Camera, x: f32, y: f32, aspect: f32) -> (math.Vec3, math.Vec3) {
+    let ahead = c.target.sub(c.eye).normalize_or_zero()
+    let right = ahead.cross(c.up).normalize_or_zero()
+    let up = right.cross(ahead)
+    let t = (c.fov * 0.5).tan()
+    if c.wide <= 0.0 { return (c.eye, ahead.add(right.scale((x - c.shift.x) * t * aspect)).add(up.scale((y - c.shift.y) * t)).normalize_or_zero()) }
+    let (way, half) = (ahead.sub(right.scale(c.shift.x * t * aspect)).sub(up.scale(c.shift.y * t)), c.wide * 0.5)
+    (c.eye.add(right.scale(x * half * aspect)).add(up.scale(y * half)).add(way.scale(std.f32.min(c.near, 0.0))), way.normalize_or_zero())
+}
+/// The camera moved by less than a pixel, so that a parallel picture `h` pixels high slides over the world by whole ones: what stands still is drawn from the same places inside its
+/// pixels in every frame, and its edges and small details do not swim. Move the target as smoothly as you like and draw with this, or set `Camera.snap` and let the frame do it, which knows how many pixels it draws. A lens comes back as it is, and so
+/// does a camera that turns: there the pixels change anyway, and only holding still again lines them up.
+pub fn Camera.snapped(c: Camera, h: u32) -> Camera {
+    if c.wide <= 0.0 || h == 0 { return c }
+    let ahead = c.target.sub(c.eye).normalize_or_zero()
+    let right = ahead.cross(c.up).normalize_or_zero()
+    let up = right.cross(ahead)
+    // In f64: far from the origin a pixel is a small part of what an f32 can tell apart.
+    let pixel = c.wide.to_f64() / h.to_f64()
+    let by = right.scale(past_grid(c.eye, right, pixel)).add(up.scale(past_grid(c.eye, up, pixel)))
+    Camera { eye: c.eye.sub(by), target: c.target.sub(by), ..c }
+}
+/// How far a place is past the nearest line of a grid of `pixel` metres across `way`.
+fn past_grid(p: math.Vec3, way: math.Vec3, pixel: f64) -> f32 {
+    let at = (p.x.to_f64() * way.x.to_f64() + p.y.to_f64() * way.y.to_f64() + p.z.to_f64() * way.z.to_f64()) / pixel
+    ((at - (at + 0.5).floor()) * pixel).to_f32()
+}
+/// The middle of what a camera is there to see: its target, or as far ahead as a lens would stand off when the target only gives the direction.
+fn Camera.middle(c: Camera, aspect: f32) -> math.Vec3 {
+    let off = c.target.sub(c.eye)
+    let (far, d) = (off.length(), c.reach())
+    let go = if far < d * 0.25 { d } else { far }
+    let (from, way) = c.ray(0.0, 0.0, aspect)
+    let ahead = off.normalize_or_zero()
+    let start = c.eye.sub(from).dot(ahead)
+    from.add(way.scale((go + start) / std.f32.max(way.dot(ahead), 0.01)))
+}
+/// The ball that holds what shadow cascade `i` of a parallel camera covers, before any margin. Nothing is nearer to such a camera than the rest, so all lie around the middle of the
+/// picture: the first as wide as it is, the last as far as shadows go. For whoever chooses what throws shadows.
+pub fn Camera.shadow_ball(c: Camera, aspect: f32, i: u32, reach: f32) -> (math.Vec3, f32) {
+    let wide = c.wide * 0.5 * (1.0 + aspect * aspect).sqrt() * [1.0f32, 1.7f32, 3.2f32, 6.0f32][i]
+    (c.middle(aspect), if i == 3 { std.f32.max(wide, reach) } else { wide })
+}
+/// Slices of the clusters for a parallel camera: even ones, about as deep as two of their tiles are wide, around the middle. The first and the last hold the rest.
+fn Camera.slices(c: Camera, aspect: f32) -> (f32, f32) {
+    let ahead = c.target.sub(c.eye).normalize_or_zero()
+    let (mid, half) = (c.middle(aspect).sub(c.eye).dot(ahead), c.wide * 1.25)
+    let by = 11.0 / std.f32.max(half, 0.001)
+    (by, 1.0 - (mid - half) * by)
+}
+
+test "a parallel camera sees as much as a lens at its reach and as large far away as near" {
+    let c = parallel(math.Vec3.ZERO, math.Vec3.new(1.0, 0.816, 1.0), 20.0)
+    let m = c.lens(1.5).mul(c.view())
+    let lens = Camera { wide: 0.0, near: 0.1, ..c }
+    let same = lens.lens(1.5).mul(lens.view())
+    let up = math.Vec3.new(-0.3536, 0.8660, -0.3536).normalize_or_zero()
+
+    // The middle, and 10 m up from it: the upper edge. Both the same for the lens.
+    for q in [m, same] {
+        let (a, b) = (q.mul_vec4(math.Vec3.ZERO.extend(1.0)), q.mul_vec4(up.scale(10.0).extend(1.0)))
+        assert (a.x / a.w).abs() < 0.001 && (a.y / a.w).abs() < 0.001 && (b.y / b.w - 1.0).abs() < 0.01
+        assert (a.w - c.reach()).abs() < 0.01
+    }
+    // 30 m nearer nothing grows, and depth goes the right way.
+    let back = c.eye.normalize_or_zero()
+    let (a, b) = (m.mul_vec4(up.scale(5.0).extend(1.0)), m.mul_vec4(up.scale(5.0).add(back.scale(30.0)).extend(1.0)))
+    assert (a.y / a.w - b.y / b.w).abs() < 0.0001 && b.z / b.w > a.z / a.w
+    // Metres come back from depth.
+    let deep = c.lens(1.5)
+    let metres = (deep.w_axis.z - b.z / b.w * deep.w_axis.w) / deep.z_axis.z
+    assert (metres - (c.reach() - 30.0)).abs() < 0.01
+}
+test "lines of sight go through what the matrix puts there, leaning ones too" {
+    for shift in [math.Vec2.ZERO, math.Vec2.new(0.4, -0.7)] { for wide in [0.0f32, 12.0f32] {
+        let c = Camera { eye: math.Vec3.new(3.0, 9.0, 14.0), target: math.Vec3.new(1.0, 2.0, -3.0), wide, shift }
+        let m = c.lens(1.6).mul(c.view())
+        for (x, y) in [(0.0f32, 0.0f32), (0.8f32, -0.6f32), (-0.3f32, 0.9f32)] {
+            let (from, way) = c.ray(x, y, 1.6)
+            for far in [2.0f32, 40.0f32] {
+                let q = m.mul_vec4(from.add(way.scale(far)).extend(1.0))
+                assert (q.x / q.w - x).abs() < 0.001 && (q.y / q.w - y).abs() < 0.001
+            }
+        }
+    } }
+}
+fn pixel_of(c: Camera) -> math.Vec2 {
+    let p = c.lens(1.0).mul(c.view()).mul_vec4(math.Vec4.new(101.0, 0.5, -30.0, 1.0))
+    math.Vec2.new(p.x / p.w * 540.0, p.y / p.w * 540.0)
+}
+test "snapping moves a camera by less than a pixel and always to the same grid" {
+    let from = math.Vec3.new(1.0, 0.816, 1.0)
+    let a = parallel(math.Vec3.new(100.03, 0.0, -31.7), from, 18.0).snapped(1080)
+    for i in 1..40u32 {
+        let t = i.to_f32() * 0.0137
+        let c = parallel(math.Vec3.new(100.03 + t, 0.0, -31.7 - t * 0.4), from, 18.0)
+        let s = c.snapped(1080)
+        assert c.eye.distance(s.eye) < 18.0 / 1080.0
+        // A fixed point falls on the same part of a pixel each time.
+        let (p, q) = (pixel_of(a), pixel_of(s))
+        let off = p.sub(q)
+        assert (off.x - off.x.round()).abs() < 0.05 && (off.y - off.y.round()).abs() < 0.05
+    }
+}
+test "a mirror shows a parallel camera what lies along its reflected lines of sight" {
+    // A mirror 2 by 3 m in the wall z = 0, facing +Z.
+    let (mid, right, up) = (math.Vec3.new(1.0, 2.0, 0.0), math.Vec3.X, math.Vec3.new(0.0, 1.5, 0.0))
+    let c = parallel(math.Vec3.new(0.0, 1.0, 2.0), math.Vec3.new(1.0, 0.816, 1.0), 12.0)
+    let .Some(m) = mirrored_in(c, 1.6, mid, right, up) else { assert false; return }
+    let to = c.lens(1.6).mul(c.view())
+    let back = m.lens(2.0 / 3.0).mul(m.view())
+    // Something before the mirror, and the spot of the glass where the camera sees it: on the line to its image behind the wall.
+    for p in [math.Vec3.new(-1.0, 1.0, 2.5), math.Vec3.new(0.4, 0.5, 1.4), math.Vec3.new(-0.2, 1.9, 0.6)] {
+        let image = math.Vec3.new(p.x, p.y, -p.z)
+        let way = c.target.sub(c.eye).normalize_or_zero()
+        let spot = image.sub(way.scale(image.z / way.z))
+        let (a, b) = (to.mul_vec4(image.extend(1.0)), to.mul_vec4(spot.extend(1.0)))
+        assert (a.x / a.w - b.x / b.w).abs() < 0.001 && (a.y / a.w - b.y / b.w).abs() < 0.001
+        let q = back.mul_vec4(p.extend(1.0))
+        // The other way round, as `mirror_face` expects it.
+        assert (q.x / q.w + (spot.x - mid.x)).abs() < 0.01 && (q.y / q.w - (spot.y - mid.y) / 1.5).abs() < 0.01
+        assert q.z / q.w < 1.0 && q.z / q.w > 0.0
+    }
+    assert (m.reach() - c.reach()).abs() < 0.01
+    assert mirrored_in(parallel(math.Vec3.ZERO, math.Vec3.new(1.0, 0.816, -1.0), 12.0), 1.6, mid, right, up).is_none()
+}

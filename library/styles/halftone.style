@@ -1,0 +1,13 @@
+style halftone version=1
+about Loud flat colours printed on paper; the half light is dots, as in cheap print.
+for 3d
+needs shader
+
+ground=#ffd23f paper=#fffaf0 ink=#1d1636 main=#ef3e4a second=#1fa3d8 accent=#ffd23f light=#ffffff dark=#2b1f5c
+normals=smooth pattern=0 steps=2 line=2.4 inner=1
+
+# in a running game
+own shadow=#2b1f5c the ink that shade is printed with
+own loud=1.7 0.5 3 how far colours are pushed
+own slip=1.6 0 6 pixels by which the red plate lies beside the others
+game shader=halftone calm=120 dots=9 line=2.6 inner=1.4 hatch=0.8 sheet=0.5 ink=#1d1636 paper=#fffaf0 reach=180 air=0.6

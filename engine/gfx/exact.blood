@@ -1,0 +1,56 @@
+namespace gfx
+
+// Colours that arrive as they were written, for styles that are drawn and not lit: `Post.flat` for a whole picture, `bones_written` for one surface in an otherwise
+// developed one. Both live in parts of the shaders that join when they are first used, so a game without them runs what it always ran.
+//
+// A written surface leaves a mark in the alpha of the scene, which is 1 everywhere else, or less at the edges of leaves: 1 + 1/8. The mean of a pixel's samples then tells
+// how much of it is finished colour, and the last steps take that share as it is. With `taa` the mark travels in the map of depths, beside what smoke has added.
+
+/// For the passes after the scene, below `POST_IO`.
+const EXACT_WGSL: str = """
+fn bones_encoded(x: vec3f) -> vec3f { let c = clamp(x, vec3f(0), vec3f(1)); return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c < vec3f(0.0031308)); }
+//#flat
+/// The light of the scene as the colours of the screen. Of the lens only what is brighter than white glows, and it is added: what is not stays what it was.
+fn bones_flat(i: O, raw: vec3f) -> vec3f {
+  let c = raw + textureSampleLevel(bloom_map, lin, i.uv, 0.0).rgb * look.bloom.x; let n = noise(i.p.xy + look.out.z) - 0.5; return bones_encoded(c) + n * look.bloom.w * 0.12;
+}
+//#end
+"""
+/// How much of a pixel is finished colour: at the end of `POST_IO`.
+const MARK_WGSL: str = """
+//#written
+fn mark_at(uv: vec2f) -> f32 {
+  if (look.more.y > 0.5) { let d = vec2f(textureDimensions(depth_map)); return floor(textureLoad(depth_map, vec2i(clamp(uv * d, vec2f(0), d - 1.0)), 0).y * 0.5) / 1000.0; }
+  return saturate((textureSampleLevel(src, lin, uv, 0.0).a - 1.0) * 8.0);
+}
+fn kept(uv: vec2f) -> vec4f { return vec4f(src_at(uv), 1.0 + mark_at(uv) * 0.125); }
+//#end
+"""
+
+/// The solid pipeline of `geo.Paint.Written` and its contour, in a shader of their own: with a marked one among them all painted parts would count as such.
+const BATCH_WRITTEN: str = """
+// Its own two colours and not `shade`, of which nothing else would be used: NVIDIA's driver for WebGL2 then draws nothing at all.
+@fragment fn fs_written(i: O) -> @location(0) vec4f {
+  let m = materials[i.k.x]; let map = layers_of(m); let uv = vec2f(i.mid.w, i.lay.w); let dx = dpdx(uv) * bones.ground.w; let dy = dpdy(uv) * bones.ground.w; var c = m.a.rgb * i.c.rgb; var glow = m.e.rgb;
+  if (map.x >= 0) { c *= textureSampleGrad(colours, wrap, i.uv, map.x, dx, dy).rgb; } if (map.w >= 0) { glow *= textureSampleGrad(colours, wrap, i.uv, map.w, dx, dy).rgb; } return bones_written(c + glow);
+}
+@fragment fn fs_written_ink(i: O) -> @location(0) vec4f { return bones_written(materials[i.k.x].a.rgb * i.c.rgb * 0.12); }
+"""
+
+/// The settings of a frame as its passes take them: with `flat` nothing is metered.
+fn Post.plainly(p: Post) -> Post { if p.flat { Post { auto_exposure: 0.0, highlights: 1.0, shadows: 1.0, ..p } } else { p } }
+/// How much the last step sharpens a picture of `w` x `h` for a screen of `ow` x `oh`. With `flat` not at all, for a sharpened edge overshoots the colours beside it: the
+/// little that is left only tells that step to look for edges when it enlarges.
+fn Post.sharpness(p: Post, same: bool) -> f32 { if !p.flat { p.sharpen.clamp(0.0, 1.0) } else if same || p.sharpen <= 0.0 { 0.0 } else { 1.0e-4 } }
+/// Lets the passes have what this frame needs of the parts above.
+fn Frame.be_exact(mut f: Frame) needs { rhi.Host } {
+    if !f.post.flat || f.chain.exact { return }
+    f.chain.exact = true
+    rhi.part("flat")
+}
+
+test "a flat picture is not metered, and only enlarged with an eye for edges" {
+    let p = Post { flat: true }
+    assert p.plainly().auto_exposure == 0.0 && p.plainly().highlights == 1.0 && Post {}.plainly().auto_exposure == 0.65
+    assert p.sharpness(true) == 0.0 && p.sharpness(false) > 0.0 && Post { flat: true, sharpen: 0.0 }.sharpness(false) == 0.0 && Post {}.sharpness(true) == 0.35
+}

@@ -1,0 +1,311 @@
+/// The land in pieces, each made by a job in small steps. A step stays far below a millisecond, so a frame can stop after any of them.
+namespace worlds
+
+/// Metres of the finest tile of ground, its cells on a side, and how many sizes there are, each twice as wide as the last.
+pub const TILE: f32 = 64.0
+const N: i32 = 32
+const SIZES: i32 = 5
+/// Metres of a planting of tall plants, and of one of small ones.
+const GROVE: f32 = 128.0
+const PATCH: f32 = 64.0
+/// Cells of the grids that plants stand in, one at most in each.
+const TALL_GRID: f32 = 5.4
+const SMALL_GRID: f32 = 2.0
+
+@derive(Copy, Eq) enum Kind { Ground, Tall, Small, Goods }
+/// What is made: ground of `size` 0 to 4 with its number of tiles east and south of the origin; plantings, and what stands in the cells of places, likewise.
+@derive(Copy, Eq) struct Want { kind: Kind, size: i32, i: i32, j: i32 }
+fn Want.id(w: Want) -> i64 {
+    let k: i64 = match w.kind { .Ground => w.size.to_i64(), .Tall => 8, .Small => 9, .Goods => 10 }
+    (k << 56) | ((w.i.to_i64() & 0xfffffff) << 28) | (w.j.to_i64() & 0xfffffff)
+}
+fn Want.of(id: i64) -> Want {
+    let k = (id >> 56).to_i32()
+    Want { kind: if k == 8 { .Tall } else if k == 9 { .Small } else if k == 10 { .Goods } else { .Ground }, size: if k < 8 { k } else { 0 }, i: (id << 8 >> 36).to_i32(), j: (id << 36 >> 36).to_i32() }
+}
+fn Want.side(w: Want) -> f32 { match w.kind { .Ground => TILE * (1i32 << w.size).to_f32(), .Tall => GROVE, .Small => PATCH, .Goods => CELL } }
+fn Want.corner(w: Want) -> (f32, f32) { (w.i.to_f32() * w.side(), w.j.to_f32() * w.side()) }
+/// Metres from an eye to it, along the longer side.
+fn Want.off(w: Want, eye: math.Vec3) -> f32 {
+    let ((x, z), s) = (w.corner(), w.side())
+    (x - eye.x).max(eye.x - x - s).max(0.0).max((z - eye.z).max(eye.z - z - s).max(0.0))
+}
+
+struct Job {
+    want: Want
+    stage: u32 = 0
+    row: i32 = 0
+    near: Near = Near {}
+    spots: Vec<Spot> = []
+    mesh: geo.Mesh = geo.Mesh {}
+    /// The finest ground as `phys` and `nav` take it.
+    heights: Option<geo.Heights> = .None
+    /// Colour of the finest ground and how much grass grows there, four numbers a corner.
+    lawn: Vec<f32> = []
+    stands: Vec<Stand> = []
+    /// Made anew after a change: those of one change take their places together.
+    change: u32 = 0
+    /// How much stood in the way of roads in the best turn so far.
+    least: u32 = 0
+}
+/// The next step; true when all is done.
+fn Job.step(mut b: Job, mut l: Land, r: Rules, log: Log) -> bool {
+    let (x0, z0) = b.want.corner()
+    let side = b.want.side()
+    if b.stage == 0 {
+        // From more than a kilometre away nobody sees a road; to know them all would take most of the work.
+        let far = b.want.kind == .Ground && b.want.size == SIZES - 1
+        if !far && l.need(r, x0, z0, x0 + side, z0 + side) { return false }
+        b.near = if far { Near { digs: log.dug_in(x0, z0, x0 + side, z0 + side) } } else { l.near(r, log, x0, z0, x0 + side, z0 + side) }
+        b.stage = 1
+        return false
+    }
+    let s = l.seeds
+    match b.want.kind {
+        .Ground => b.ground(r, s, x0, z0, side / N.to_f32())
+        .Tall => b.plants(r, s, log, x0, z0, side, TALL_GRID, true)
+        .Small => b.plants(r, s, log, x0, z0, side, SMALL_GRID, false)
+        .Goods => {
+            if b.stage == 1 { b.furnish(r, s, l.site(r, b.want.i, b.want.j)) } else {
+                b.decks(r, s, x0, z0, key(b.want.i, b.want.j) * 1024 + 512)
+                true
+            }
+        }
+    }
+}
+fn Job.ground(mut b: Job, r: Rules, s: Seeds, x0: f32, z0: f32, cell: f32) -> bool {
+    let wide = N + 3
+    if b.stage == 1 {
+        for i in 0..wide { b.spots.push(b.near.spot(r, s, x0 + (i - 1).to_f32() * cell, z0 + (b.row - 1).to_f32() * cell)) }
+        b.row += 1
+        if b.row == wide {
+            b.stage = 2
+            b.row = 0
+            if b.want.size == 0 {
+                let g = geo.Heights { n: (N + 1).to_u32(), cell, origin_x: x0, origin_z: z0, h: Vec.with_capacity(1089), ground: Vec.with_capacity(1089) }
+                for j in 1..=N + 1 { for i in 1..=N + 1 {
+                    let p = b.spots[(j * wide + i).to_u64()]
+                    g.h.push(p.y)
+                    g.ground.push(footing(r, p).to_u8())
+                } }
+                b.heights = .Some(g)
+            }
+        }
+        return false
+    }
+    if b.stage == 2 {
+        for i in 0..=N {
+            let c = ((b.row + 1) * wide + i + 1).to_u64()
+            let (e, w, d, u) = (b.spots[c + 1].y, b.spots[c - 1].y, b.spots[c + wide.to_u64()].y, b.spots[c - wide.to_u64()].y)
+            let nrm = v3(w - e, 2.0 * cell, u - d).normalize_or_zero()
+            let (x, z) = (i.to_f32() * cell, b.row.to_f32() * cell)
+            let p = b.spots[c]
+            let _ = b.mesh.add(v3(x, p.y, z), nrm, x * 0.25, z * 0.25)
+            let k = colour(r, s, p, nrm, x0 + x, z0 + z, b.want.size)
+            for v in [k.x, k.y, k.z, 1.0] { b.mesh.color.push(v) }
+            if b.want.size == 0 { for v in [k.x, k.y, k.z, blades(r, s, p, nrm, x0 + x, z0 + z)] { b.lawn.push(v) } }
+        }
+        b.row += 1
+        if b.row > N { b.stage = 3 }
+        return false
+    }
+    // The same two triangles for each cell as in `phys`, so that a foot stands on what one sees.
+    for j in 0..N.to_u32() { for i in 0..N.to_u32() {
+        let a = j * 33 + i
+        for v in [a, a + 33, a + 1, a + 1, a + 33, a + 34] { b.mesh.idx.push(v) }
+    } }
+    // A skirt hides the hair cracks where two sizes meet.
+    let deep = cell * 0.7
+    for side in 0..4u32 {
+        let first = b.mesh.vertex_count().to_u32()
+        for k in 0..33u32 {
+            let v = (if side == 0 { k } else if side == 1 { 32 * 33 + k } else if side == 2 { k * 33 } else { k * 33 + 32 }).to_u64()
+            let (p, q) = (b.mesh.at(v), b.mesh.normal_at(v))
+            let _ = b.mesh.add(p.sub(v3(0.0, deep, 0.0)), q, b.mesh.uv[v * 2], b.mesh.uv[v * 2 + 1])
+            for c in 0..4u64 { b.mesh.color.push(b.mesh.color[v * 4 + c]) }
+            if k > 0 {
+                let u = (if side == 0 { k - 1 } else if side == 1 { 32 * 33 + k - 1 } else if side == 2 { (k - 1) * 33 } else { (k - 1) * 33 + 32 })
+                let (a, c, d, e) = (u, v.to_u32(), first + k - 1, first + k)
+                if side == 0 || side == 3 { for w in [a, c, d, c, e, d] { b.mesh.idx.push(w) } } else { for w in [a, d, c, c, d, e] { b.mesh.idx.push(w) } }
+            }
+        }
+    }
+    b.spots = []
+    true
+}
+/// Kind of ground for friction, sound and `nav`: snow, sand, trodden earth, grass.
+fn footing(r: Rules, p: Spot) -> u32 {
+    if p.y < 0.0 { return geo.WATER }
+    if p.road < 0.3 || p.place < -2.0 { return geo.DIRT }
+    if p.y > r.look.snowline + 10.0 { return geo.SNOW }
+    if p.y < 1.1 { geo.SAND } else { geo.GRASS }
+}
+fn look_of(r: Rules, m: Mixed) -> Look {
+    if r.regions.len() == 0 { return r.look }
+    let one = r.regions[m.who[0].to_u64()].look ?? r.look
+    let sum = m.share[0]
+    for k in 1..m.n {
+        let o = r.regions[m.who[k].to_u64()].look ?? r.look
+        sum += m.share[k]
+        let t = m.share[k] / sum
+        one = Look { grass: one.grass.mix(o.grass, t), dry: one.dry.mix(o.dry, t), floor: one.floor.mix(o.floor, t), crown: one.crown.mix(o.crown, t), rock: one.rock.mix(o.rock, t), shore: one.shore.mix(o.shore, t), snow: one.snow.mix(o.snow, t), earth: one.earth.mix(o.earth, t), snowline: blend(one.snowline, o.snowline, t), blades: blend(one.blades, o.blades, t) }
+    }
+    one
+}
+/// What the ground looks like. Far tiles wear the crowns of the trees that are not drawn there.
+fn colour(r: Rules, s: Seeds, p: Spot, nrm: math.Vec3, x: f32, z: f32, size: i32) -> math.Vec3 {
+    let q = look_of(r, p.mix)
+    let tone = terrain.fbm(x * 0.02, z * 0.02, s.look, 2, 0.5) * 0.5 + 0.5
+    let dry = ease(0.35, 0.8, terrain.noise(x * 0.003, z * 0.003, s.look + 9) * 0.5 + 0.5 + p.y * 0.0015)
+    let c = q.grass.mix(q.dry, dry).scale(0.75 + 0.5 * tone)
+    let trees = wood(r, x, z, s, p.mix) * ease(1.6, 3.0, p.y) * ease(q.snowline - 4.0, q.snowline - 36.0, p.y) * ease(0.76, 0.86, nrm.y) * ease(1.6, 4.0, p.road) * ease(2.0, 8.0, p.place)
+    c = c.mix(q.floor, trees * 0.7)
+    if size >= 4 { c = c.mix(q.crown, trees * 0.8) }
+    let steep = ease(0.87, 0.74, nrm.y)
+    // Rock lies in layers, bent a little, and is worn along cracks.
+    if steep > 0.0 { c = c.mix(q.rock.scale(0.62 + 0.3 * tone + 0.34 * ease(-0.35, 0.45, terrain.fbm(x * 0.006 + z * 0.004, p.y * 0.055 + tone, s.look + 11, 3, 0.55))), steep) }
+    c = c.mix(q.shore, ease(1.7, 0.7, p.y))
+    c = c.mix(q.snow, ease(q.snowline, q.snowline + 22.0, p.y + tone * 16.0) * ease(0.6, 0.8, nrm.y))
+    let trod = (1.0 - ease(-0.5, 1.2, p.road + tone - 0.5)).max((1.0 - ease(-9.0, 1.0, p.place + tone * 6.0)) * 0.55)
+    c.mix(q.earth.scale(0.85 + 0.3 * tone), trod)
+}
+/// How much grass grows at a place: none on roads, rock, sand and snow, and less under trees.
+fn blades(r: Rules, s: Seeds, p: Spot, nrm: math.Vec3, x: f32, z: f32) -> f32 {
+    let q = look_of(r, p.mix)
+    q.blades * ease(0.7, 2.0, p.y) * ease(q.snowline + 6.0, q.snowline - 14.0, p.y) * ease(0.74, 0.88, nrm.y) * ease(0.1, 1.3, p.road) * (0.35 + 0.65 * ease(-9.0, 1.5, p.place)) * (1.0 - 0.45 * wood(r, x, z, s, p.mix))
+}
+/// One row of cells of a planting.
+fn Job.plants(mut b: Job, r: Rules, s: Seeds, log: Log, x0: f32, z0: f32, side: f32, grid: f32, tall: bool) -> bool {
+    let (i0, j) = ((x0 / grid).ceil().to_i32(), (z0 / grid).ceil().to_i32() + b.row)
+    let t = if tall { s.tall } else { s.small }
+    let i = i0
+    while i.to_f32() * grid < x0 + side {
+        let (cell, at) = (key(i, j), i)
+        i += 1
+        // Trees keep a little apart; the small ones may stand close, so that nobody sees the grid.
+        let loose: f32 = if tall { 0.75 } else { 1.0 }
+        let (x, z) = ((at.to_f32() + loose * chance(at, j, t)) * grid, (j.to_f32() + loose * chance(at, j, t + 1)) * grid)
+        let dice = chance(at, j, t + 2)
+        let m = mixed(r, x, z, s)
+        let trees = wood(r, x, z, s, m)
+        let want = if tall { trees * 0.85 + 0.018 } else { 0.35 + 0.6 * (terrain.noise(x * 0.03, z * 0.03, t + 3) * 0.5 + 0.5) }
+        // The dear question, how high and steep it is here, only for those that have a chance.
+        if dice >= want || tall && (log.cut.contains(cell) || log.bald.len() > 0 && log.bald_at(x, z)) { continue }
+        let p = b.near.spot(r, s, x, z)
+        if p.road < (if tall { 1.6f32 } else { 0.6 }) || p.place < (if tall { 2.0f32 } else { 0.8 }) || p.y < 0.03 { continue }
+        let (e, d) = (b.near.spot(r, s, x + 1.5, z), b.near.spot(r, s, x, z + 1.5))
+        let steep = ((e.y - p.y) * (e.y - p.y) + (d.y - p.y) * (d.y - p.y)).sqrt() / 1.5
+        // One region plants a cell, and which one is a matter of chance near a border.
+        let (who, w) = (m.who[0].to_u64(), chance(at, j, t + 4))
+        for k in 0..m.n {
+            if w < m.share[k] {
+                who = m.who[k].to_u64()
+                break
+            }
+            w -= m.share[k]
+        }
+        let own = r.regions.len() > 0 && r.regions[who].plants.len() > 0
+        let count = if own { r.regions[who].plants.len() } else { r.plants.len() }
+        let (sum, best): (f32, Option<u64>) = (0.0, .None)
+        let shares: Vec<f32> = Vec.with_capacity(count)
+        for k in 0..count {
+            let share = if own { r.regions[who].plants[k].fits(tall, p, steep, trees, x, z, t + 20 + k.to_u32()) } else { r.plants[k].fits(tall, p, steep, trees, x, z, t + 20 + k.to_u32()) }
+            shares.push(share)
+            sum += share
+        }
+        // Where hardly anything likes to grow, little does.
+        if sum <= 0.0 || dice >= want * sum.min(1.0) { continue }
+        let v = chance(at, j, t + 5) * sum
+        for k in 0..count {
+            if best.is_none() && shares[k] > 0.0 && v < shares[k] { best = .Some(k) }
+            v -= shares[k]
+        }
+        let .Some(k) = best else { continue }
+        let q = if own { r.regions[who].plants[k].body() } else { r.plants[k].body() }
+        let thing = r.number(if own { r.regions[who].plants[k].thing } else { r.plants[k].thing })
+        b.stands.push(Stand { thing, cell, at: v3(x, p.y - (if tall { 0.12f32 } else { 0.04 }), z), yaw: chance(at, j, t + 6) * 6.2831855, scale: blend(q.0, q.1, chance(at, j, t + 7)) })
+    }
+    b.row += 1
+    (j + 1).to_f32() * grid >= z0 + side
+}
+fn Plant.body(p: Plant) -> (f32, f32) { (p.small, p.large) }
+/// The number of a thing with this name. `Rules.problem` has seen to it that there is one.
+fn Rules.number(r: Rules, name: str) -> u32 {
+    for k in 0..r.things.len() { if r.things[k].name == name { return k.to_u32() } }
+    0
+}
+/// How much a plant likes a spot.
+fn Plant.fits(p: Plant, tall: bool, s: Spot, steep: f32, trees: f32, x: f32, z: f32, own: u32) -> f32 {
+    if p.tall != tall || s.y < p.low || s.y > p.high || steep > p.steep { return 0.0 }
+    let k = p.share * ease(p.high, p.high - (p.high - p.low).min(24.0) * 0.5, s.y)
+    if p.woods > 0.0 { k *= blend(1.0, trees, p.woods) } else if p.woods < 0.0 { k *= blend(1.0, 1.0 - trees, -p.woods) }
+    if p.flock > 0.0 { k *= blend(1.0, ease(-0.15, 0.35, terrain.noise(x * 0.012, z * 0.012, own)) * 2.2, p.flock) }
+    k
+}
+/// Tries one way to turn a place for each step until its roads come in between the houses, and leaves out what stands in the way all the same.
+fn Job.furnish(mut b: Job, r: Rules, s: Seeds, p: Site) -> bool {
+    if p.empty() {
+        b.stage = 2
+        return false
+    }
+    let y = Yard { at: p.at, turn: p.turn + b.row.to_f32() * 0.2617994, dice: seed.Seed.new(s.place.to_u64()).at(p.i.to_i64(), p.j.to_i64()).dice(), cell: key(p.i, p.j) }
+    for q in r.places[p.kind.to_u64()].parts { y.put(r, q) }
+    let free: Vec<Stand> = []
+    let bad: u32 = 0
+    for q in y.out {
+        let room = r.things[q.thing.to_u64()].room
+        // Large things do not stand in each other: the one that came first stays.
+        if room > 3.0 && free.any({ o => r.things[o.thing.to_u64()].room > 3.0 && o.at.distance(q.at) < (r.things[o.thing.to_u64()].room + room) * 0.8 }) { continue }
+        // `road` counts from the edge.
+        if b.near.road_at(q.at.x, q.at.z) >= room { free.push(q) } else { bad += if room > 3.0 { 10u32 } else { 1 } }
+    }
+    if b.row == 0 || bad < b.least {
+        b.stands = free
+        b.least = bad
+    }
+    b.row += 1
+    if bad == 0 || b.row == 24 { b.stage = 2 }
+    false
+}
+/// Metres from a point to the nearest edge of a road, at most 48.
+fn Near.road_at(n: Near, x: f32, z: f32) -> f32 {
+    let best = HEM
+    for l in n.legs {
+        let (ex, ez) = (l.b.x - l.a.x, l.b.z - l.a.z)
+        let t = (((x - l.a.x) * ex + (z - l.a.z) * ez) / (ex * ex + ez * ez).max(0.001)).clamp(0.0, 1.0)
+        best = best.min((x - l.a.x - ex * t).hypot(z - l.a.z - ez * t) - l.half)
+    }
+    best
+}
+/// Planks where a road goes over water. The job of the cell in which their middle lies lays them.
+fn Job.decks(mut b: Job, r: Rules, s: Seeds, x0: f32, z0: f32, first: i64) {
+    if r.deck.is_empty() { return }
+    let (thing, n) = (r.number(r.deck), b.stands.len().to_i64())
+    for k in 0..b.near.legs.len() {
+        let (p, q, half) = (b.near.legs[k].a, b.near.legs[k].b, b.near.legs[k].half)
+        let m = p.mix(q, 0.5)
+        if m.x < x0 || m.x >= x0 + CELL || m.z < z0 || m.z >= z0 + CELL { continue }
+        if wild_at(r, p.x, p.z, s).min(wild_at(r, q.x, q.z, s)).min(wild_at(r, m.x, m.z, s)) > DAM + 0.6 { continue }
+        let d = q.sub(p)
+        b.stands.push(Stand { thing, cell: first + b.stands.len().to_i64() - n, at: m, yaw: std.f32.atan2(-d.z, d.x), scale: half / HALF, long: d.length() / (half / HALF) })
+    }
+}
+/// Everything a job made as one number.
+@overflow(wrap) fn Job.hash(b: Job) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in b.mesh.pos { h = (h ^ x.to_bits().to_u64()) * 0x100000001b3 }
+    for x in b.mesh.nrm { h = (h ^ x.to_bits().to_u64()) * 0x100000001b3 }
+    for x in b.mesh.color { h = (h ^ x.to_bits().to_u64()) * 0x100000001b3 }
+    for s in b.stands { for x in [s.at.x, s.at.y, s.at.z, s.yaw, s.scale, s.long, s.thing.to_f32()] { h = (h ^ x.to_bits().to_u64()) * 0x100000001b3 } }
+    h
+}
+/// A few hundred metres of the land as one number: the same on every machine, for tests.
+@overflow(wrap) pub fn land_hash(s: seed.Seed, r: Rules) -> u64 {
+    let (l, log, h): (Land, Log, u64) = (Land.new(s), Log.new(s.n, 1), 0)
+    for (kind, size) in [(Kind.Ground, 0i32), (Kind.Ground, 2i32), (Kind.Tall, 0i32), (Kind.Small, 0i32), (Kind.Goods, 0i32)] { for k in 0i32..4 {
+        let j = Job { want: Want { kind, size, i: k % 2, j: k / 2 - 1 } }
+        while !j.step(mut l, r, log) {}
+        h = (h ^ j.hash()) * 0x100000001b3
+    } }
+    h
+}

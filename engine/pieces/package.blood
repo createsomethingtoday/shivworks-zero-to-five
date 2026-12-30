@@ -1,0 +1,7 @@
+/// `pieces`: towns, castles and stations put together from pieces that an agent writes as text: which side fits which, a plan of ways first, the pieces to dress it, and changes in play. Plain data, no GPU.
+Package {
+    name: "pieces"
+    src: "."
+    caps: []
+    deps: [Dep { name: "seed" }, Dep { name: "geo" }, Dep { name: "math", source: .Blood }]
+}

@@ -1,0 +1,55 @@
+namespace model
+
+/// What check says about the clips of a recipe.
+fn runs_into(text: str) -> Vec<str> needs { std.tasks.Tasks } { [f.text.clone() for f in found_in(text).1.faults if f.text.starts_with("clip ")] }
+/// A cupboard of walls with a leaf before it that turns about a line at `x`, with a knob.
+fn cupboard(x: str, turn: str, thick: str) -> str { "param t=$thick\nleft: box (t,1,0.4) at=(-0.3+t/2,0.5,0) mat=oak\nright: box (t,1,0.4) at=(0.3-t/2,0.5,0) mat=oak\nback: box (0.6,1,t) at=(0,0.5,0.2-t/2) mat=oak\nfloor: box (0.6,t,0.4) at=(0,t/2,0) mat=oak\nroof: box (0.6,t,0.4) at=(0,1-t/2,0) mat=oak\ngroup door at=($x,0.5,-0.2)\n  leaf: box (0.6,1,t) at=(-($x),0,-t/2) mat=oak\n  knob: ball 0.02 at=(-($x)*1.8,0,-t-0.01) mat=brass\nanim open door ry=[0,$turn] time=1" }
+test "a door on the wrong hinge goes into its cupboard, the right one does not" {
+    provide { std.tasks.PoolTasks } {
+        for thick in ["0.03", "0.008"] {
+            assert runs_into(cupboard("-0.3", "110", thick)).is_empty()
+            // The other way round it swings inwards, through the walls.
+            let into = runs_into(cupboard("-0.3", "-110", thick))
+            assert into.len() == 1 && into[0].contains("clip `open`") && into[0].contains("`leaf` (line 8)") && into[0].contains("signs of its anim line changed, it runs clear")
+            assert into[0].contains("see it: --clip \"open ")
+            // Turned about its middle one half goes in whichever way it turns.
+            let middle = runs_into(cupboard("-0.02", "110", thick))
+            assert middle.len() == 1 && !middle[0].contains("runs clear")
+        }
+    }
+}
+test "wheels on axles, balls in sockets and drawers in their cases are no faults" {
+    provide { std.tasks.PoolTasks } {
+        assert runs_into("bed: box (1,0.1,0.5) at=(0,0.3,0) mat=oak\nmirror z\n  axle: cylinder 0.02 0.2 at=(0.3,0.25,-0.3) rot=(90,0,0) mat=steel\n  group wheel at=(0.3,0.25,-0.3)\n    rim: cylinder 0.2 0.05 rot=(90,0,0) mat=black\n    hub: cylinder 0.04 0.07 rot=(90,0,0) mat=steel\nanim roll wheel_a rz=[0,360] time=1").is_empty()
+        assert runs_into("trunk: box (0.4,0.5,0.3) at=(0,0.25,0) mat=steel\ngroup arm at=(0.24,0.4,0)\n  ball1: ball 0.07 mat=brass\n  rod: cylinder 0.03 0.3 at=(0.02,-0.18,0) mat=steel\nanim wave arm rz=[0,150,0] rx=[0,40,0] time=1").is_empty()
+        assert runs_into("case: box (0.5,0.3,0.4) at=(0,0.15,0) mat=oak\ncut case: box (0.42,0.22,0.4) at=(0,0.15,-0.05)\ngroup drawer at=(0,0.15,0)\n  tray: box (0.4,0.2,0.3) at=(0,0,-0.03) mat=pine\n  face: box (0.46,0.26,0.02) at=(0,0,-0.21) mat=oak\nanim pull drawer z=[0,-0.25] time=1").is_empty()
+    }
+}
+test "what a clip moves through is told, with how deep, when, and what else is in the way" {
+    provide { std.tasks.PoolTasks } {
+        // An arm of 1 m, 0.1 m thick, that sweeps through two posts of 0.1 m.
+        let sweep = "foot: cylinder 0.1 1 at=(0,0.5,0) mat=steel\npost: box (0.1,1.2,0.1) at=(0,0.6,-0.8) mat=oak\nstake: box (0.1,1.2,0.1) at=(0.8,0.6,0) mat=oak\ngroup arm at=(0,1,0)\n  beam: box (1,0.1,0.1) at=(-0.5,0,0) mat=red\nground: box (2.5,0.02,2.5) mat=stone\nanim turn arm ry=[0,360] time=4"
+        let r = runs_into(sweep)
+        assert r.len() == 1 && r[0].contains("`beam` (line 5) goes 0.") && r[0].contains("also into `")
+        assert r[0].contains("`post`") && r[0].contains("`stake`")
+        assert runs_into(sweep.replace("(0,1,0)", "(0,1.4,0)").replace("cylinder 0.1 1 at=(0,0.5,0)", "cylinder 0.1 1.4 at=(0,0.7,0)")).is_empty()
+        // A part on a bone counts as well.
+        let bone = "blob body mat=red skin=yes cell=0.04 blend=0.05\n  torso: limb points=[(0,0.1,0),(0,0.6,0)] r=[0.12,0.12]\n  arm: limb points=[(0,0.6,0),(0.6,0.6,0)] r=[0.08,0.08]\nbone hips from=(0,0.1,0) to=(0,0.6,0)\nbone upper from=(0.1,0.6,0) to=(0.6,0.6,0) in=hips\nglove: ball 0.1 at=(0.65,0.6,0) bone=upper mat=blue\npost: box (0.15,1.2,0.15) at=(0.1,0.6,-0.55) mat=oak\nground: box (2,0.02,2) mat=stone\nanim reach upper ry=[0,90,0] time=1"
+        let hit = runs_into(bone)
+        assert hit.len() == 1 && hit[0].contains("`glove`") && hit[0].contains("into `post`")
+    }
+}
+fn moment_said(m: geo.Model, words: str) -> str {
+    let q = sight_of(m, words) catch { Bad { text } => return text }
+    "${q.clip} ${q.time ?? -1.0}"
+}
+test "a moment of a clip is found by its name, and what is not there is told" {
+    provide { std.tasks.PoolTasks } {
+        let m = (build_text("a: box 1 mat=red\nanim open a y=[0,1] time=2", "") catch { Bad { .. } => Kit {} }).finish(Bake { ao_rays: 0, texture: 0 })
+        assert moment_said(m, " open  0.5 ") == "open 0.5" && moment_said(m, "open") == "open -1.0" && moment_said(m, "") == " -1.0"
+        assert moment_said(m, "opem 1").contains("did you mean `open`") && moment_said(m, "open 3").contains("lasts 2 s")
+        assert (sight_of(m, "open 1")?).scene(m).hi.y > (Sight {}).scene(m).hi.y + 0.4
+        let .Some(strip) = (sight_of(m, "open")?).strip(m, View {}) else { fail Bad { text: "no moments" } }
+        assert strip.scenes.len() == 12 && strip.names[6] == "open 1 s"
+    }
+}

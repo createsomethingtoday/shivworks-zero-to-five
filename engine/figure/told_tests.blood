@@ -1,0 +1,220 @@
+namespace cast
+
+/// Sentences as people write them, some of them odd.
+const WISHES: [str; 52] = [
+    "old blacksmith with a grey beard and a limp"
+    "a tall thin wizard in a long blue robe, white beard"
+    "WOMAN, RED HAIR, green eyes!!! black dress"
+    "a fat happy innkeeper, bald, with a bushy moustache"
+    "knight without a helmet, carrying a red shield"
+    "60 year old man, his eyes are blue and his hair is long and grey"
+    "not old, not fat, just a guy"
+    "a boy of 9 with freckles, 1.32 m tall"
+    "a woman in her sixties who has very long white hair and glasses"
+    "blaksmith wiht a beared"
+    "orc chieftain, huge, green skin, axe"
+    "tiny goblin thief in rags"
+    "elven archer with a blonde braid and a dark green hood"
+    "pirate queen, purple coat, gold earrings"
+    "somebody"
+    ""
+    "???"
+    "a very angry dwarf with a red beard and a hammer"
+    "barefoot monk"
+    "a black woman in a yellow sundress"
+    "police officer, moustache"
+    "nurse with a ponytail"
+    "skinny teenage punk with a mohawk and ripped jeans"
+    "king in armour with a purple cloak"
+    "one-eyed old sailor"
+    "vampire countess, pale, dark hair, red gown"
+    "giant with a club"
+    "a huge black dog with red eyes"
+    "tiny white mouse"
+    "black and white cow with long horns"
+    "a shaggy brown pony"
+    "old grey wolf, scarred, thin"
+    "a winged lion with a golden mane"
+    "striped green dragon with a white belly and no wings"
+    "baby elephant"
+    "a cat whose tail is black and whose eyes are blue"
+    "pink unicorn, purple mane"
+    "very fat orange cat"
+    "zebra"
+    "a red eyed crow"
+    "undertaker in a top hat, bare hands"
+    "four armed stone golem with moss on its shoulders"
+    "hunched frog man in a tattered cloak"
+    "round blue forest spirit with big eyes"
+    "shirtless barbarian in a horned helmet and a fur cloak"
+    "nomad with a turban and a scarf over the face"
+    "barefoot girl in dungarees and a wide-brimmed straw hat"
+    "a chibi queen with a crown, bare arms, a long dress"
+    "old werewolf with bare legs and a knitted cap"
+    "minotaur"
+    "robot"
+    "maid in a hooded cloak, sleeveless"
+]
+
+/// Sentences `from` and every fourth after it, in one look: read, and one in eight built to the end.
+fn buildable(look: str, from: u64) {
+    for i in 0..WISHES.len() { if i % 4 == from {
+        let t = described(WISHES[i], look, i.to_u32())
+        let why = try {
+            if t.animal { if i % 3 == 0 { let _ = creature_from("it", t.recipe, Options {})? } else { let _ = Wild.read(Sheet.read("it", t.recipe, Options {})?)? } } else if i % 8 == from { let _ = build("it", t.recipe, Options {})? } else { let _ = from_text("it", t.recipe, Options {})? }
+            ""
+        } catch { Bad { why } => why }
+        assert why == ""
+    } }
+}
+test "any sentence gives somebody who can be built, 1" { for l in ["facet", "painted", "real"] { buildable(l, 0) } }
+test "any sentence gives somebody who can be built, 2" { for l in ["facet", "painted", "real"] { buildable(l, 1) } }
+test "any sentence gives somebody who can be built, 3" { for l in ["facet", "painted", "real"] { buildable(l, 2) } }
+test "any sentence gives somebody who can be built, 4" { for l in ["facet", "painted", "real"] { buildable(l, 3) } }
+test "the same words and seed are the same person, another seed is another one" {
+    let a = described("old farmer", "facet", 3)
+    assert a.recipe == described("old farmer", "facet", 3).recipe
+    assert a.recipe != described("old farmer", "facet", 4).recipe
+}
+test "words come through to the lines they mean" {
+    let s = described(WISHES[0], "real", 1)
+    assert !s.animal
+    assert std.text.join(s.missed, ",") == ""
+    let l = [x.clone() for x in s.recipe.lines()]
+    assert l.contains("beard full color=#808488")
+    assert !laid(l, "gait", "limp").is_empty()
+    assert (std.num.parse_f64(laid(l, "body", "age")) ?? 0.0) > 60.0
+    // "his eyes are blue": what is said after the noun is the noun's.
+    let m = [x.clone() for x in described(WISHES[5], "real", 1).recipe.lines()]
+    assert laid(m, "colours", "eyes") == "#2f5a9c" && laid(m, "colours", "hair") == "#808488" && laid(m, "body", "age") == "60.0" && laid(m, "body", "sex") == "male"
+    // Adjectives stay with their own noun, and "no" takes away.
+    let k = [x.clone() for x in described("knight without a helmet, with a red cloak and a white beard", "painted", 1).recipe.lines()]
+    assert k.contains("wear cape color=#a82a2a") && k.contains("beard full color=#ece8e0")
+    for x in k { assert !x.contains("plumed_helmet") && !x.contains("kind=helm") }
+    let c = [x.clone() for x in described("1.32 m tall boy of 9", "real", 1).recipe.lines()]
+    assert laid(c, "body", "height") == "1.32" && laid(c, "body", "age") == "9.0"
+}
+/// The recipe of a sentence without its colours, one line.
+fn told_lines(text: str, look: str) -> str {
+    let t = described(text, look, 1)
+    if t.missed.len() > 0 { return "missed ${std.text.join(t.missed, ",")}" }
+    std.text.join([l.clone() for l in t.recipe.lines() if !l.starts_with("colours")], "/")
+}
+test "hats are the hats that were named, in every look" {
+    for q in [("a man in a top hat", "kind=top "), ("a man in a brown knitted cap", "kind=knitted "), ("a man in a wide-brimmed hat", "kind=brimmed "), ("a sailor in a peaked cap", "kind=peaked "), ("a man in a turban", "kind=turban "), ("a queen with a crown", "kind=crown "), ("a woman in a headscarf", "kind=headscarf "), ("a man in a straw hat", "kind=straw "), ("a knight in a helmet", "kind=helm ")] {
+        for look in ["facet", "painted", "real"] {
+            let r = told_lines(q.0, look)
+            assert r.contains("headwear ${q.1}")
+            // One hat at a time.
+            assert r.split("headwear ").len() == 2 && !r.contains("witch_hat")
+        }
+    }
+    assert told_lines("a wizard in a blue robe and a pointed hat", "facet").contains("/hat ")
+}
+test "what is said to be bare is bare" {
+    let b = told_lines("barbarian with a bare chest", "facet")
+    assert b.contains("/torso") && b.contains("/arms") && !b.contains("tanktop") && b.contains("trousers")
+    // Women and children keep a top.
+    for q in ["a woman with a bare chest", "a shirtless boy"] { assert !told_lines(q, "facet").contains("/torso") }
+    let a = told_lines("innkeeper with bare arms", "facet")
+    assert !a.contains("sleeves") && a.contains("bodice") && a.contains("/arms")
+    // The shirt lies under the apron, and no coat of the dice comes between.
+    for q in ["innkeeper with bare arms and a white apron", "a strong woman with bare arms and a white apron"] { for look in ["painted", "real"] {
+        let r = told_lines(q, look)
+        assert r.split("wear tanktop").len() == 2 && r.split("wear tanktop")[1].contains("wear apron") && !r.contains("wear coat") && !r.contains("wear jacket")
+    } }
+    let f = told_lines("a boy in dungarees and bare feet", "facet")
+    assert f.contains("/feet") && f.contains("pinafore") && !f.contains("boots")
+}
+test "beings are what they are called" {
+    let g = told_lines("a stone golem with moss on its shoulders", "facet")
+    assert g.contains("moss=1.0") && g.contains("color=#8a8c86") && !g.contains("/face") && !g.contains("trousers") && !g.contains("hair")
+    let f = described("a frog man in a cloak", "facet", 1)
+    assert !f.animal && f.recipe.contains("animal_head kind=frog") && !f.recipe.contains("\nface") && f.recipe.contains("cloak")
+    assert described("a frog", "facet", 1).animal
+    // A trade with animals is a trade.
+    assert !described("a sheep farmer", "facet", 1).recipe.contains("animal_head") || described("a sheep farmer", "facet", 1).animal
+    assert told_lines("a small forest spirit", "facet").contains("heads=2.9")
+    assert described("four armed golem", "facet", 1).missed.contains("four armed")
+}
+test "without a trade nobody is handed a tool" {
+    for i in 0..12u32 {
+        let r = described("a woman in a long green dress", "facet", i).recipe
+        assert !r.contains("\ntool") && !r.contains("\nbag")
+    }
+    assert described("a farmer", "facet", 1).recipe.contains("\ntool")
+}
+test "every head of an animal and every hat stands in every look" {
+    for look in ["facet", "painted", "real"] {
+        for i in 0..MUZZLES.len() { if (i + look.len()) % 3 == 0 { let _ = make_from("look $look\nanimal_head kind=${MUZZLES[i].0}\nhair crop\nwear tshirt\nwear jeans")? } }
+    }
+}
+test "animals take their colours, parts and sizes from the words" {
+    let d = described("a huge black dog with red eyes", "", 1)
+    let l = [x.clone() for x in d.recipe.lines()]
+    assert d.animal && laid(l, "beast", "form") == "canine" && laid(l, "colours", "eye") == "#a82a2a" && laid(l, "colours", "coat") == "#17161a"
+    assert (std.num.parse_f64(laid(l, "beast", "height")) ?? 0.0) > 1.0
+    let c = [x.clone() for x in described("a cat whose tail is black and whose eyes are blue", "", 1).recipe.lines()]
+    assert laid(c, "colours", "mark") == "#17161a" && laid(c, "colours", "eye") == "#2f5a9c"
+    let w = [x.clone() for x in described("striped green dragon with a white belly and no wings", "", 1).recipe.lines()]
+    assert laid(w, "wings", "kind") == "none" && laid(w, "coat", "pattern") == "stripes" && laid(w, "colours", "under") == "#ece8e0"
+}
+test "mistyped words are guessed and strange ones are told" {
+    let t = described("blaksmith wiht a beared and a flumboz", "facet", 1)
+    assert t.missed.contains("flumboz")
+    assert t.recipe.contains("kind=hammer") && t.recipe.contains("beard full")
+}
+test "the look may stand in the words" {
+    assert described("low poly baker", "", 1).recipe.starts_with("look facet")
+    assert described("a realistic baker", "", 1).recipe.starts_with("look real")
+    assert described("hand-painted fox", "", 1).recipe.contains("look name=painted")
+    assert described("a realistic baker", "facet", 1).recipe.starts_with("look facet")
+}
+test "every trade, people, garment and animal of the tables is a word that is known" {
+    let m = told_table()
+    for c in CALLINGS { assert m.contains(c.0) }
+    for c in PEOPLES { assert m.contains(c.0) }
+    for c in CLOTHES { assert m.contains(c.0) }
+    for c in IN_HAND { assert m.contains(c.0) }
+    for c in KINDRED { assert m.contains(c.0) }
+}
+test "a recipe that forgets the look still has somebody in the clothes" {
+    let c = make_from("hair crop\nwear tshirt\nwear jeans")?
+    assert c.look == .Real && c.parts.contains("face") && c.parts.contains("arms")
+    // A suit of armour may stand there empty.
+    assert make_from("cuirass\nplates")?.look == .Plain
+}
+fn make_from(text: str) -> Cast fails { Bad } {
+    let j = from_text("somebody", text, Options {})?
+    while !j.step()? {}
+    j.finish()?
+}
+test "a painted neck reaches down into a low neckline" {
+    for top in ["1.36", "1.40", "1.44", "1.478"] {
+        let j = from_text("somebody", "look painted\nrobe top=$top sleeves=0.8", Options {})?
+        for l in j.lines { if l.part == "skin" { assert l.num("low", 0.80)? < (std.num.parse_f64(top) ?? 0.0).to_f32() - 0.03 } }
+    }
+}
+test "small and round is a whole way to be drawn, by one word" {
+    for look in ["facet", "painted", "real"] {
+        let l = [x.clone() for x in described("small and round knight", look, 1).recipe.lines()]
+        let wanted: [(str, str, f64, f64); 4] = [("body", "heads", 2.0, 3.2), ("body", "baby", 0.6, 1.0), ("face", "eye", 1.3, 1.8), ("face", "nose", 0.3, 0.7)]
+        for q in wanted {
+            let x = std.num.parse_f64(laid(l, q.0, q.1)) ?? -1.0
+            assert x > q.2 && x < q.3
+        }
+        // In a recipe the word is `proportions=round`; numbers of your own still win.
+        let j = from_text("r", "look ${look}\nbody proportions=round\nface\nhair crop", Options {})?
+        let k = from_text("n", "look ${look}\nbody\nface\nhair crop", Options {})?
+        assert j.body.head > k.body.head * 1.6
+        assert j.body.legs < k.body.legs * 0.85
+        assert j.body.baby > 0.7
+        assert from_text("r", "look ${look}\nbody proportions=round heads=6\nface\nhair crop", Options {})?.body.head < j.body.head * 0.7
+    }
+}
+test "everything new can still be drawn as in 0.7" {
+    for look in ["facet", "painted", "real"] { for text in ["ranger with a green hood and a bow", "stone golem with moss", "frog man in a cloak", "undertaker in a top hat", "small and round queen in a long dress"] {
+        let r = described(text, look, 2).recipe
+        assert build("n", r, Options { extra: "drawn as=0.7" })?.old && !build("n", r, Options {})?.old
+    } }
+}

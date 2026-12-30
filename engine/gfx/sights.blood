@@ -1,0 +1,47 @@
+namespace gfx
+
+// What stands in the picture, for whoever looks for a good view of it: the title of a game, a film.
+
+/// One thing as it was drawn, a ball round it. Those with one key (`Batch.thing`) are one, such as a house with its doors.
+@derive(Copy) pub struct Stands {
+    pub at: math.Vec3
+    pub radius: f32
+    /// How many of its kind there are: a windmill is alone, a tree is not.
+    pub copies: u32 = 1
+    /// It has bones: a person, an animal.
+    pub lives: bool = false
+}
+
+/// The things of this frame that are larger than a hand, in the order in which they were pushed, and what was placed alone or in twos. Ask when everything is pushed, or
+/// before the next `clear`. Of a kind with more than 64 none is told.
+pub fn Batch.sights(mut b: Batch) -> Vec<Stands> {
+    b.finish()
+    let out: Vec<Stands> = []
+    let (next, key, fresh) = (0u64, 0u32, true)
+    for i in 0..b.count {
+        while next < b.keys.len() && b.keys[next].0 <= i {
+            key = b.keys[next].1
+            next += 1
+            fresh = true
+        }
+        let part = b.part_of[i].to_u64()
+        if b.balls[i].radius < 0.15 || b.tally[part] > 64 { continue }
+        let s = Stands { at: b.balls[i].at, radius: b.balls[i].radius, copies: b.tally[part], lives: b.parts[part].kind == SKINNED }
+        if fresh || key == 0 { out.push(s) } else { out[out.len() - 1] = out[out.len() - 1].with(s) }
+        fresh = false
+    }
+    for l in 1..b.lots.len() {
+        if !b.lots[l].live || b.lots[l].copies > 2 { continue }
+        for c in b.lots[l].chunks { out.push(Stands { at: c.at, radius: c.radius, copies: b.lots[l].copies }) }
+    }
+    out
+}
+/// Both as one.
+fn Stands.with(a: Stands, b: Stands) -> Stands {
+    let d = a.at.distance(b.at)
+    let (copies, lives) = (std.num.min(a.copies, b.copies), a.lives || b.lives)
+    if d + b.radius <= a.radius { return Stands { copies, lives, ..a } }
+    if d + a.radius <= b.radius { return Stands { copies, lives, ..b } }
+    let r = (d + a.radius + b.radius) * 0.5
+    Stands { at: a.at.mix(b.at, (r - a.radius) / d), radius: r, copies, lives }
+}

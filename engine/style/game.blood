@@ -1,0 +1,143 @@
+namespace style
+
+// The part of a style for running games: how its light, lines and paper are drawn, by a shader of its own that the file names. Nothing here knows shaders.
+
+/// Each setting of a line `game`: its name, `n`umber or `c`olour, lowest, highest, what it is when no line says it, and what it is.
+const GAME: str = """
+steps|n|0|8|2|tones of light; 0 is even light
+shade|n|0|1|0|how much darker the side away from the light is, beside its colour
+border|n|-1|1|0.05|where light turns into shade: the cosine of the angle to the sun
+soft|n|0|1|0|how soft that border is
+warm|c|||#ffffff|colour of white things in the sun
+cool|c|||#8088b0|colour of white things in the shade
+glint|n|0|1|0|strength of highlights
+rim|n|0|1|0|light along the edge of things
+relief|n|0|1|0|how much of a material's bumps the light sees
+calm|n|0|400|1|times a pixel over which pictures on materials are averaged: 6 takes the grain out of ground, 60 and more leaves one even colour
+nights|n|0|1|0.5|how dark nights become; 0 draws night as day
+line|n|0|12|0|line round things, in pixels of a picture 1080 high
+inner|n|0|12|0|line where a side bends, in the same pixels
+swell|n|0|1|0|how much lines swell where a thing is near and the hand presses
+breath|n|0|8|0|how far the hand strays, in pixels
+beat|n|0|60|0|pictures a second of all that is drawn by hand; 0 moves freely
+thin|n|0|1|0.25|how much is left of the line of things hardly wider than it, such as stalks and petals
+reach|n|1|20000|300|metres up to which things have lines
+strokes|n|0|40|0|pixels from one stroke to the next
+hatch|n|0|1|0|strength of strokes or dots in the shade
+dots|n|0|60|0|pixels from one dot of print to the next
+cell|n|0|32|0|pixels that become one
+sheet|n|0|1|0|how much of the paper shows, which stays on the screen
+grain|n|0|1|0|unevenness of colour on the things
+air|n|0|4|1|times the haze of the game's weather
+glow|n|0|1|0|how far bright things shine beyond their edge
+creases|n|0|1|0|how dark corners become
+grid|n|0|1080|0|rows of the picture on whose points the corners of things jump, as on early consoles; 0 leaves them where they are
+swim|n|0|1|0|how far patterns do without perspective, so that they swim over things near by
+texels|n|0|1024|0|hard points across a picture on a thing; 0 smooths between its own
+"""
+/// A number or colour that a style's own shader has besides: `own NAME=VALUE LOW HIGH what it is`, a colour without the two numbers.
+pub struct Own { pub name: str, pub value: str, pub low: f32 = 0.0, pub high: f32 = 0.0, pub about: str = "" }
+/// One setting as a running game gets it: `x` of a number, `color` of a colour.
+pub struct Setting { pub name: str, pub color: Option<u32> = Option.None, pub x: f32 = 0.0 }
+/// What a style is in a running game.
+pub struct Game { pub id: str, pub shader: str = "", pub settings: Vec<Setting> = [] }
+
+/// One line for each setting of a running game.
+pub fn game_settings() -> str { told(GAME) }
+fn told(table: str) -> str {
+    let out = ""
+    for l in table.lines() {
+        let w = l.split("|")
+        if w.len() == 6 { out.push("  ${w[0]}=${if w[1] == "c" { "#rrggbb" } else { "${w[2]} to ${w[3]}" }}, ${w[4]} if left out: ${w[5]}\n") }
+    }
+    out
+}
+fn game_row(key: str) -> Vec<str> { row_of(GAME, key) }
+fn row_of(table: str, key: str) -> Vec<str> {
+    for l in table.lines() { if !key.is_empty() && l.starts_with("${key}|") { return l.split("|") } }
+    []
+}
+fn keys_of(table: str) -> Vec<str> { [l.split("|")[0].clone() for l in table.lines() if l.len() > 0] }
+fn setting(name: str, kind: str, low: f32, high: f32, text: str) -> Setting fails { Bad } {
+    if kind == "c" {
+        let .Some(c) = hex_of(text) else { fail Bad { text: "${name} is a colour such as #c04020, not `${brief(text)}`" } }
+        return Setting { name: name.clone(), color: .Some(c) }
+    }
+    let x = number(text) ?? high + 1.0
+    if x < low || x > high { fail Bad { text: "${name} is a number from ${low} to ${high}, not `${brief(text)}`" } }
+    Setting { name: name.clone(), x }
+}
+/// One setting of a style in a running game: a role of colour, one of `GAME`, or the style's own.
+fn Style.setting(s: Style, table: str, key: str, text: str) -> Setting fails { Bad } {
+    if ROLES.split(" ").contains(key) { return setting(key, "c", 0.0, 0.0, text)? }
+    let row = row_of(table, key)
+    if row.len() == 6 { return setting(key, row[1], number(row[2]) ?? 0.0, number(row[3]) ?? 0.0, text)? }
+    for o in s.own { if o.name == key { return setting(key, if o.value.starts_with("#") { "c" } else { "n" }, o.low, o.high, text)? } }
+    let all = keys_of(table)
+    for o in s.own { all.push(o.name.clone()) }
+    fail Bad { text: "${if s.id.is_empty() { "a style" } else { "the style ${s.id}" }} has no setting `${brief(key)}` in a game${meant(key, all)}" }
+}
+/// Reads a line `game`, `camera` or `own` of the file.
+fn Style.game_line(mut s: Style, w: [str]) fails { Bad } {
+    if w[0] == "own" {
+        let (name, value) = halves(if w.len() > 1 { w[1].clone() } else { "" })
+        let plain = value.starts_with("#")
+        let from: u64 = if plain { 2 } else { 4 }
+        let fits = !name.is_empty() && name.len() <= 15 && [true for i in 0..name.len() if name.byte(i) < 'a' || name.byte(i) > 'z'].len() == 0
+        if !fits || value.is_empty() || w.len() <= from { fail Bad { text: "write a setting of the style's own as `own NAME=VALUE LOW HIGH what it is`, or `own NAME=#RRGGBB what it is`; the name has small letters" } }
+        if game_row(name).len() > 0 || row_of(CAMERA, name).len() > 0 || ROLES.split(" ").contains(name) || [true for o in s.own if o.name == name].len() > 0 { fail Bad { text: "there is a setting ${name} already" } }
+        let o = Own { name, value, about: std.text.join(w[from..w.len()].to_vec(), " ") }
+        if !plain {
+            o.low = number(w[2]) ?? 1.0
+            o.high = number(w[3]) ?? 0.0
+            if o.low >= o.high { fail Bad { text: "own ${o.name} says its lowest and its highest number after the value" } }
+        }
+        let _ = setting(o.name, if plain { "c" } else { "n" }, o.low, o.high, o.value)?
+        s.own.push(o)
+        return
+    }
+    let films = w[0] == "camera"
+    if films { s.films = true } else { s.plays = true }
+    for k in w[1..w.len()] {
+        let (key, value) = halves(k)
+        if value.is_empty() { fail Bad { text: "`${brief(k)}` is no setting; a line `${w[0]}` holds KEY=VALUE" } }
+        for q in if films { s.camera } else { s.game } { if q.0 == key { fail Bad { text: "${key} is set twice" } } }
+        if key == "shader" { if !name_fits(value) { fail Bad { text: "shader names a file NAME.wgsl beside the style: small letters, digits and -" } } } else { let _ = s.setting(if films { CAMERA } else { GAME }, key, value)? }
+        if films { s.camera.push((key, value)) } else { s.game.push((key, value)) }
+    }
+}
+/// The style as a running game draws it, with what `words` change: `line=3 main=#c04020`. `bare` are words for it alone, as they stand in a scene or in code.
+pub fn Style.play(s: Style, words_: str) -> Game fails { Bad } {
+    if !s.plays { fail Bad { text: "the style ${s.id} has no line `game`, so it is for models and drawings only" } }
+    s.fill(GAME, s.game, words_)?
+}
+fn Style.fill(s: Style, table: str, lines: [(str, str)], words_: str) -> Game fails { Bad } {
+    let g = Game { id: s.id.clone() }
+    for l in table.lines() {
+        let w = l.split("|")
+        if w.len() == 6 { g.put(setting(w[0], w[1], number(w[2]) ?? 0.0, number(w[3]) ?? 0.0, w[4])?) }
+    }
+    for o in s.own { g.put(s.setting(table, o.name, o.value)?) }
+    for q in s.set { if ROLES.split(" ").contains(q.0) { g.put(s.setting(table, q.0, q.1)?) } }
+    for q in lines { if q.0 == "shader" { g.shader = q.1.clone() } else { g.put(s.setting(table, q.0, q.1)?) } }
+    for k in words(words_) {
+        let (key, value) = halves(k)
+        if value.is_empty() { fail Bad { text: "`${brief(k)}` is no setting; behind the name of a style stand settings such as line=3" } }
+        if s.elsewhere(table, key) { continue }
+        g.put(s.setting(table, key, value)?)
+    }
+    s.weaken(mut g, table)
+    g
+}
+fn Game.put(mut g: Game, move s: Setting) {
+    for i in 0..g.settings.len() { if g.settings[i].name == s.name {
+        g.settings[i] = s
+        return
+    } }
+    g.settings.push(s)
+}
+/// A number of the style as it is drawn, such as `beat`; 0 for one that it does not have.
+pub fn Game.number(g: Game, name: str) -> f32 {
+    for s in g.settings { if s.name == name { return s.x } }
+    0.0
+}

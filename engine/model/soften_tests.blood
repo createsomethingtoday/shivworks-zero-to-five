@@ -1,0 +1,64 @@
+namespace model
+
+/// A block with a hole beside its edge and one across, as bevels break on.
+fn drilled(gap: f32) -> Solid {
+    let b = box(v3(1.0, 0.5, 1.0), 0.0, 0)
+    let d = cylinder(0.2, 0.2, 2.0, 24, 0.0, 0)
+    d.translate(v3(0.3 - gap, 0.0, 0.0))
+    let s = boolean(b, d, .Cut)
+    let e = cylinder(0.1, 0.1, 2.0, 16, 0.0, 0)
+    e.transform(math.Transform.from_rotation_translation(math.Quat.from_rotation_z(std.f32.HALF_PI), v3(0.0, 0.05, 0.3)))
+    boolean(s, e, .Cut)
+}
+test "edges after cuts are rounded where there is room, and nothing passes through itself" {
+    for gap in [0.1f32, 0.05, 0.02, 0.005] { for w in [0.01f32, 0.04, 0.15] {
+        let s = drilled(gap)
+        let was = s.volume()
+        s.bevel(w, 2, 28.0)
+        assert sound(s) && s.whole()
+        assert s.volume() < was
+    } }
+}
+test "a tight place narrows an edge there, and leaves it wide elsewhere" {
+    let s = drilled(0.005)
+    s.bevel(0.04, 1, 28.0)
+    // The edge at the back is far from the hole: its middle has the whole width, which is 0.04 / sqrt(2) off the corner.
+    let t = s.clone()
+    t.triangulate()
+    let d = t.tree().nearest(v3(0.0, 0.25, -0.5), 1.0).0
+    assert near(d, 0.0283, 0.002)
+    // Beside the hole, where 5 mm are left, it has next to nothing.
+    assert t.tree().nearest(v3(0.5, 0.25, 0.0), 1.0).0 < 0.004
+}
+test "a word picks the edges that are rounded, and the others stay sharp" {
+    // Four upright edges: each loses a square of the width less a quarter of a circle.
+    let s = box(v3(1.0, 0.1, 0.6), 0.0, 0)
+    s.soften(0.1, 12, 28.0, .Upright)
+    assert sound(s) && s.whole() && near(s.volume(), 0.06 - 0.1 * 0.01 * (4.0 - std.f32.PI), 0.0002)
+    let b = s.bounds()
+    assert near(b.max.y, 0.05, 0.00001) && near(s.top_area(), 0.6 - 0.01 * (4.0 - std.f32.PI), 0.002)
+    // The rim of the top alone: below it the box has its corners.
+    let s = box(v3(1.0, 0.4, 0.6), 0.0, 0)
+    s.soften(0.1, 1, 28.0, .Top)
+    assert sound(s) && s.whole() && near(s.top_area(), 0.8 * 0.4, 0.0001) && [p for p in s.p if p.y < 0.0].len() == 4
+    // After cuts, where the upper side is in pieces.
+    for q in [Pick.Upright, .Top, .Bottom] {
+        let s = drilled(0.02)
+        s.soften(0.04, 3, 28.0, q)
+        assert sound(s) && s.whole()
+    }
+}
+fn Solid.top_area(s: Solid) -> f32 {
+    let a: f32 = 0.0
+    for f in 0..s.faces() { if s.normal(f).y > 0.999 { a += s.area_normal(f).length() * 0.5 } }
+    a
+}
+test "the words for edges can be written on the line of a part and later, and another word is refused" {
+    provide { std.tasks.PoolTasks } {
+        let on = build_text("style soft=0\np: box (1,0.1,0.6) round=(0.1,4,upright)", "") catch { _ => { assert false; return } }
+        let later = build_text("style soft=0\np: box (1,0.1,0.6)\nedit p: round=(0.1,4,upright)", "") catch { _ => { assert false; return } }
+        assert on.parts[0].body.p == later.parts[0].body.p && on.parts[0].body.faces() > 6
+        let said = try { let _ = build_text("p: box 1 bevel=(0.1,1,sides)", "")?; "" } catch { Bad { text } => text }
+        assert said.contains("upright, top or bottom")
+    }
+}

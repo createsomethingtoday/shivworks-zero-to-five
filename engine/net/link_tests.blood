@@ -1,0 +1,137 @@
+namespace net
+
+test "messages survive a bad network, whole and in order" (seed: u64) {
+    let key = RoomKey.new("t", "abc")
+    let a = Link.new(key, 1, 2, 0)
+    let b = Link.new(key, 2, 1, 0)
+    let sea = SimNet.new(Weather { latency: 60, jitter: 40, loss: 15.0, repeat: 5.0 }, seed)
+    let r = Rng { state: seed + 5 }
+    let lens: Vec<u64> = []
+    let got: u64 = 0
+    let big: u64 = 0
+    for t in 0..2500u64 {
+        let now = t * 16
+        if t % 20 == 0 && lens.len() < 40 {
+            let n = if lens.len() == 11 { 90000 } else { r.below(3000) }
+            let m: Vec<u8> = []
+            for i in 0..n { m.push(((i * 7 + lens.len()) & 255).to_u8()) }
+            assert a.send(m, true)
+            lens.push(n)
+        }
+        if t % 7 == 0 { let _ = a.send(Vec.filled(2500, 9u8), false) }
+        let out: Vec<Vec<u8>> = []
+        a.flush(now, 100, mut out)
+        for p in out {
+            assert p.len() <= MTU
+            sea.send(now, 1, 2, p)
+        }
+        out.clear()
+        b.flush(now, 100, mut out)
+        for p in out { sea.send(now, 2, 1, p) }
+        while sea.arrive(now) is .Some(p) {
+            let .Some(e) = open(key, p.data) else { continue }
+            if p.to == 2 { let _ = b.receive(now, e, p.data) } else { let _ = a.receive(now, e, p.data) }
+        }
+        for m in b.inbox {
+            if m.reliable {
+                assert m.data.len() == lens[got]
+                for i in 0..m.data.len() { assert m.data[i] == ((i * 7 + got) & 255).to_u8() }
+                got += 1
+            } else {
+                assert m.data.len() == 2500 && m.data[2499] == 9
+                big += 1
+            }
+        }
+        b.inbox.clear()
+    }
+    assert got == 40 && a.pending() == 0
+    assert big > 120
+    assert a.rtt > 110.0 && a.rtt < 220.0
+    assert a.loss > 0.02 && a.loss < 0.4
+}
+test "forged, repeated and broken packets are refused" (seed: u64) {
+    let key = RoomKey.new("t", "abc")
+    let other = RoomKey.new("t", "abd")
+    let a = Link.new(key, 1, 2, 0)
+    let b = Link.new(key, 2, 1, 0)
+    let _ = a.send([1u8, 2, 3], true)
+    let out: Vec<Vec<u8>> = []
+    a.flush(0, 100, mut out)
+    let p = out[0].clone()
+    assert open(other, p).is_none()
+    let r = Rng { state: seed }
+    for _ in 0..200u64 {
+        let q = p.clone()
+        let k = r.below(q.len())
+        q[k] = q[k] ^ (1 + r.below(255)).to_u8()
+        assert open(key, q).is_none()
+        assert open(key, p[0..r.below(p.len())]).is_none()
+    }
+    let .Some(e) = open(key, p) else { return }
+    assert b.receive(1, e, p) && !b.receive(2, e, p)
+    assert b.inbox.len() == 1 && b.inbox[0].data == [1u8, 2, 3]
+    // Even someone who has the key cannot make a link trap or eat memory.
+    for i in 0..400u32 {
+        let h = header(1, 2, 10 + i)
+        for _ in 0..r.below(900) { h.push_byte((r.next() & 255).to_u8()) }
+        let q = seal(move h, key)
+        let .Some(e2) = open(key, q) else { return }
+        let _ = b.receive(3, e2, q)
+    }
+    assert b.partial.len() <= 4
+}
+test "codes read the same however they are typed" {
+    assert tidy_code(" ab-c de2 ") == "ABCDE2"
+    assert new_code(7).len() == 16 && new_code(7) != new_code(8) && tidy_code(new_code(7)) == new_code(7)
+    assert show_code("ABCDEFGHJ") == "ABCD-EFGH-J" && tidy_code(show_code(new_code(9))) == new_code(9)
+    // Every bit of 80 counts.
+    let b: Vec<u8> = Vec.filled(10, 0u8)
+    let none = spell(b, CODE_LEN)
+    for i in 0..80u64 {
+        b[i / 8] = (1u32 << (i % 8).to_u32()).to_u8()
+        assert spell(b, CODE_LEN) != none
+        b[i / 8] = 0
+    }
+    assert RoomKey.new("g", "ab cdef").tag == RoomKey.new("g", "ABCDEF").tag
+}
+
+test "a message over the limit is dropped whole" {
+    let key = RoomKey.new("t", "abc")
+    let l = Link.new(key, 1, 2, 0)
+    let piece: Vec<u8> = Vec.filled(FRAG, 7u8)
+    let n = (MAX_MESSAGE / FRAG).to_u32() + 3
+    for i in 0..n { l.take_frag(i, i + 1 == n, piece.clone()) }
+    assert l.inbox.is_empty() && l.build.is_empty()
+    l.take_frag(n, true, [5u8])
+    assert l.inbox.len() == 1 && l.inbox[0].data == [5u8]
+}
+
+test "a show can be watched and not faked" (seed: u64) {
+    let room = RoomKey.new("t", "abc")
+    let show = Show.new(room)
+    let code = show.key.code()
+    let k = WatchKey.parse(show_code(code)) ?? WatchKey { place: 0, print: 0 }
+    assert code.len() == 26 && k == show.key && k.place != room.tag
+    assert WatchKey.parse("ABC") is .None && WatchKey.parse("ABCDEFGHJKLMNPQRSTUVWXYZ01") is .None
+    // Typed by hand, or taken from a link.
+    assert WatchKey.parse("éABCDEFGHJKLMNPQRSTUVWXYZ") is .None && show_code("ABCéFG") == "ABCé-FG"
+    let p = show.seal(5, [1u8, 2, 3]) ?? []
+    let .Some(got) = k.open(4, p) else {
+        assert false
+        return
+    }
+    assert got.0 == 5 && got.1 == [1u8, 2, 3]
+    // Old ones, other rooms and changed ones do not count.
+    assert k.open(5, p) is .None && Show.new(RoomKey.new("t", "abd")).key.open(0, p) is .None
+    let r = Rng { state: seed }
+    for _ in 0..40u32 {
+        let q = p.clone()
+        let i = r.below(q.len())
+        q[i] = q[i] ^ (1 + r.below(255)).to_u8()
+        assert k.open(0, q) is .None && k.open(0, p[0..r.below(p.len())]) is .None
+    }
+    // Somebody else's signature, even with our place.
+    let fake = Show { key: k, ..Show.new(RoomKey.new("t", "evil")) }
+    assert k.open(0, fake.seal(9, [1u8]) ?? []) is .None
+    assert show.seal(1, Vec.filled(MAX_SHOW + 1, 0u8)) is .None && (show.seal(1, Vec.filled(MAX_SHOW, 0u8)) ?? []).len() <= MTU
+}

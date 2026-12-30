@@ -1,0 +1,224 @@
+/// What a scene's ground looks like when nobody says more than its colour: a cover that suits it, tones that change over tens of metres, worn ways between
+/// the places of the scene, and a shore where water meets it. `cover none` leaves all of it out.
+namespace kit
+
+/// How ground of one kind differs from place to place: times its colour where it lies low and damp and where it is dry, and how much the ways show.
+@derive(Copy) struct Tones { deep: math.Vec3, pale: math.Vec3, worn: f32 = 0.85, calm: f32 = 0.0 }
+fn tones(kind: view str) -> Tones {
+    match kind {
+        "sand" => Tones { deep: math.Vec3.new(0.80, 0.72, 0.62), pale: math.Vec3.new(1.14, 1.12, 1.06), worn: 0.45 }
+        "snow" => Tones { deep: math.Vec3.new(0.78, 0.86, 0.97), pale: math.Vec3.new(1.04, 1.03, 1.01), worn: 0.55 }
+        "stones" => Tones { deep: math.Vec3.new(0.56, 0.60, 0.58), pale: math.Vec3.new(1.42, 1.36, 1.24), worn: 0.6 }
+        "earth" | "leaves" => Tones { deep: math.Vec3.new(0.66, 0.66, 0.62), pale: math.Vec3.new(1.30, 1.22, 1.06), worn: 0.7 }
+        "dry" => Tones { deep: math.Vec3.new(0.72, 0.82, 0.62), pale: math.Vec3.new(1.24, 1.14, 0.94) }
+        _ => Tones { deep: math.Vec3.new(0.64, 0.74, 0.66), pale: math.Vec3.new(1.40, 1.08, 0.92), calm: 0.38 }
+    }
+}
+/// The word of `cover` that suits ground of this colour and, when it is made of something, these words.
+fn suits(color: math.Vec3, made: str) -> str {
+    if !made.is_empty() {
+        let say = std.text.ascii_lower_str(made).replace("forest floor", "forest")
+        for (word, kind) in [("grass", "meadow"), ("meadow", "meadow"), ("lawn", "lawn"), ("snow", "snow"), ("sand", "sand"), ("beach", "sand"), ("desert", "sand"), ("dune", "sand"), ("moss", "forest"), ("forest", "forest"), ("leaves", "leaves"), ("gravel", "stones"), ("scree", "stones"), ("soil", "earth"), ("dirt", "earth"), ("earth", "earth"), ("mud", "earth")] {
+            if say.contains(word) { return word_of(say, kind) }
+        }
+        // Tiles, boards and asphalt are what somebody laid there.
+        return "none"
+    }
+    let (r, g, b) = (color.x, color.y, color.z)
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b))
+    let pale = most - least < 0.25 * most
+    if pale && most > 0.5 { return "snow" }
+    if g >= r && g > b * 1.15 { return if most < 0.045 { "forest" } else { "meadow" } }
+    if pale || r < g || g < b { return "stones" }
+    if most > 0.30 { "sand" } else if g > r * 0.8 { "dry" } else { "earth" }
+}
+/// "Mossy stone floor" is a floor.
+fn word_of(say: str, kind: str) -> str { if (["floor", "tile", "brick", "cobble", "paved", "wall", "plank", "wood"].any { w => say.contains(w) }) { "none" } else { kind.clone() } }
+/// The kind that covers the ground of this item, with the block that says so if there is one. Land of facets stays bare until somebody asks.
+fn cover_of(i: scene.Item, s: scene.Schemas) -> str {
+    let .Some(t) = i.block("terrain") else { return "none" }
+    if i.block("cover") is .Some(c) { return s.value(c, "kind").clone() }
+    if s.num(t, "facets") > 0.0 { return "none" }
+    suits(s.color(t, "color"), if i.block("material") is .Some(m) { "${m.raw("say")}${m.raw("file")}" } else { "" })
+}
+
+/// A number of the `cover` block that this item has or could have.
+fn cover_num(i: scene.Item, s: scene.Schemas, field: str) -> f32 { if i.block("cover") is .Some(c) { s.num(c, field) } else { 1.0 } }
+
+/// Somewhere people come from or go to, and things they walk round: a middle and a radius.
+@derive(Copy) struct Spot { at: math.Vec3, wide: f32 = 0.0 }
+const MOST_PLACES: u64 = 20
+const WAY: f32 = 1.3
+/// Worn ways between the places a scene has: where the player starts, who lives there, doors of houses, what is entered and the goals. Each place is tied to the nearest that is
+/// tied already. None in a scene with paths of its own.
+fn ways_between(f: scene.Flat, s: scene.Schemas, basins: [Basin]) -> Vec<Trail> {
+    let (places, solid): (Vec<Spot>, Vec<Spot>) = ([], [])
+    let (land, half) = (land_of(f, s), 0.0f32)
+    half = land.size * 0.5 - 2.0
+    for i in f.items {
+        if i.block("path").is_some() { return [] }
+        let p = i.pos()
+        if (p.x - land.at.x).abs() > half || (p.z - land.at.z).abs() > half { continue }
+        let wet = basins.any { b => (p.x - b.at.x).abs() < b.half.x && (p.z - b.at.z).abs() < b.half.y }
+        let place = i.block("spawn").is_some() || i.block("goal").is_some() || i.block("npc").is_some() || i.block("trigger").is_some()
+        if i.block("building").is_some() {
+            solid.push(Spot { at: p, wide: 5.0 })
+            if !wet && places.len() < MOST_PLACES { places.push(Spot { at: p.add(i.forward().scale(6.0)) }) }
+        } else if place && !wet && places.len() < MOST_PLACES { places.push(Spot { at: p }) }
+        for b in i.blocks { if b.word == "mesh" || b.word == "model" {
+            if place { continue }
+            let q = scene.parse_numbers(s.value(b, "size"), "m") ?? [1.0f32, 1.0f32, 1.0f32]
+            let wide = q[0].max(if q.len() > 2 { q[2] } else { q[0] }) * 0.5 * axis(i.world.x_axis).length()
+            // What is as large as this is ground itself, and what is as small is stepped over.
+            if wide > 0.4 && wide < 14.0 && p.y - land.at.y < 2.5 { solid.push(Spot { at: p, wide }) }
+        } }
+    }
+    if places.len() < 2 { return [] }
+    let out: Vec<Trail> = []
+    let tied: Vec<bool> = Vec.filled(places.len(), false)
+    tied[0] = true
+    for _n in 1..places.len() {
+        let (from, to, near) = (0u64, 0u64, 70.0f32)
+        for a in 0..places.len() { if tied[a] { for b in 0..places.len() { if !tied[b] {
+            let d = flat_off(places[a].at, places[b].at)
+            if d < near {
+                near = d
+                from = a
+                to = b
+            }
+        } } } }
+        if near >= 70.0 { break }
+        tied[to] = true
+        if near < 2.5 { continue }
+        walked(places[from].at, places[to].at, solid, out.len().to_u32() + 1, mut out)
+    }
+    // Nobody walks through a pond.
+    [t for t in out if !basins.any { b => ((t.b.x - b.at.x) / (b.half.x + 0.5)).abs() < 1.0 && ((t.b.z - b.at.z) / (b.half.y + 0.5)).abs() < 1.0 }]
+}
+fn flat_off(a: math.Vec3, b: math.Vec3) -> f32 { ((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z)).sqrt() }
+/// A way as feet make it: a little crooked, and round what stands there.
+fn walked(a: math.Vec3, b: math.Vec3, solid: [Spot], n: u32, mut out: Vec<Trail>) {
+    let far = flat_off(a, b)
+    let count = (far / 2.0).ceil().clamp(2.0, 40.0).to_u32()
+    let side = math.Vec3.new(-(b.z - a.z) / far, 0.0, (b.x - a.x) / far)
+    let bend = (scene.chance(n, 1, 61) - 0.5) * (far * 0.16).min(5.0)
+    let last = a
+    for i in 1..=count {
+        let t = i.to_f32() / count.to_f32()
+        let sway = (t * std.f32.PI).sin()
+        let p = a.mix(b, t).add(side.scale(bend * sway + 0.7 * sway * (noise(t * far * 0.16, n.to_f32() * 7.0, 62) - 0.5)))
+        if i < count { for _turn in 0..2 { for s in solid {
+            let d = flat_off(p, s.at)
+            let least = s.wide + 0.9
+            // Whoever starts or ends beside a thing goes straight there.
+            if d < least && d > 0.01 && flat_off(b, s.at) > least && flat_off(a, s.at) > least { p = s.at.add(p.sub(s.at).scale(least / d)) }
+        } } }
+        out.push(Trail { a: last, b: p, width: WAY })
+        last = p
+    }
+}
+
+/// Lays tones, ways and shores over the colours of `m`, the ground as a grid of `g`, and tells `grows` where less grows there: 1 all, about 0.1 only small stones.
+/// `second` is the colour of trodden earth.
+fn enrich(mut m: geo.Mesh, g: geo.Heights, mut grows: Vec<f32>, kind: str, second: math.Vec3, amount: f32, ways: [Trail], basins: [Basin]) {
+    let q = tones(kind)
+    let n = g.n.to_u64()
+    let worn: Vec<f32> = Vec.filled(m.vertex_count(), 0.0f32)
+    for t in ways {
+        let reach = t.width * 0.5 + 0.9
+        for j in row_of(g, t.a.z.min(t.b.z) - reach, g.origin_z)..row_of(g, t.a.z.max(t.b.z) + reach, g.origin_z) + 1 { for i in row_of(g, t.a.x.min(t.b.x) - reach, g.origin_x)..row_of(g, t.a.x.max(t.b.x) + reach, g.origin_x) + 1 {
+            let p = m.at(j * n + i)
+            let edge = t.off(p) + (noise(p.x * 1.1, p.z * 1.1, 79) - 0.5) * 0.9
+            worn[j * n + i] = worn[j * n + i].max(1.0 - std.f32.smoothstep(t.width * 0.2, t.width * 0.5 + 0.55, edge))
+        } }
+    }
+    for i in 0..m.vertex_count() {
+        let p = m.at(i)
+        let c = math.Vec3.new(m.color[i * 4], m.color[i * 4 + 1], m.color[i * 4 + 2])
+        // Fields of tens of metres, with smaller ones in them.
+        let field = noise(p.x * 0.045, p.z * 0.045, 83) * 0.55 + noise(p.x * 0.13 + 9.0, p.z * 0.13, 84) * 0.30 + noise(p.x * 0.41, p.z * 0.41 + 5.0, 85) * 0.15
+        let (low, dry) = (std.f32.smoothstep(0.49, 0.32, field) * amount, std.f32.smoothstep(0.51, 0.66, field) * amount)
+        c = c.mul(math.Vec3.ONE.mix(q.deep, low.min(1.5))).mul(math.Vec3.ONE.mix(q.pale, dry.min(1.5)))
+        let up = 1.0 - 0.35 * dry.min(1.0)
+        for b in basins {
+            let (dx, dz, high) = ((p.x - b.at.x).abs() - b.half.x, (p.z - b.at.z).abs() - b.half.y, p.y - b.at.y)
+            if dx > 5.0 || dz > 5.0 || high > 1.2 { continue }
+            let away = 1.0 - std.f32.smoothstep(1.0, 5.0, dx.max(dz))
+            let h = high + (noise(p.x * 0.8, p.z * 0.8, 86) - 0.5) * 0.3
+            let shore = (1.0 - std.f32.smoothstep(0.15, 0.55, h)) * away
+            // Pale and dry above, dark where the water comes and goes.
+            c = c.mix(second.mix(SHINGLE, 0.6), shore * 0.85).scale(1.0 - 0.45 * (1.0 - std.f32.smoothstep(0.0, 0.16, h)) * away)
+            up = up.min(1.0 - 0.88 * shore)
+        }
+        let w = worn[i] * q.worn
+        if w > 0.0 {
+            c = c.mix(second.scale(0.85 + 0.3 * noise(p.x * 0.9, p.z * 0.9, 87)), w)
+            up = up.min(1.0 - 0.95 * w)
+        }
+        // A green as loud as a painted wall comes from a colour picked by name, not from grass.
+        if q.calm > 0.0 {
+            let (grey, most) = (c.x * 0.25 + c.y * 0.65 + c.z * 0.10, c.x.max(c.y).max(c.z))
+            let loud = std.f32.smoothstep(0.62, 0.92, 1.0 - c.x.max(c.z) / most.max(0.001))
+            c = c.mix(math.Vec3.new(grey * 1.12, grey * 1.02, grey * 0.52), q.calm * loud * amount.min(1.0))
+        }
+        for (k, v) in [(0u64, c.x), (1u64, c.y), (2u64, c.z)] { m.color[i * 4 + k] = v }
+        grows[i] = up
+    }
+}
+const SHINGLE: math.Vec3 = math.Vec3 { x: 0.36, y: 0.30, z: 0.21 }
+/// The row or column of a grid that lies before `at`.
+fn row_of(g: geo.Heights, at: f32, from: f32) -> u64 { ((at - from) / g.cell).clamp(0.0, (g.n - 1).to_f32()).to_u64() }
+/// The second colour of ground that names none: earth under green, and what suits the others.
+fn second_of(kind: str, a: math.Vec3, usual: math.Vec3) -> math.Vec3 {
+    match kind {
+        "sand" => a.mul(math.Vec3.new(0.72, 0.62, 0.50))
+        "snow" => a.mul(math.Vec3.new(0.62, 0.66, 0.74))
+        "stones" => a.mul(math.Vec3.new(0.74, 0.70, 0.62))
+        "earth" | "leaves" => a.mul(math.Vec3.new(1.35, 1.25, 1.05))
+        _ => usual
+    }
+}
+
+fn hex(s: str) -> math.Vec3 {
+    let l = schemas()
+    let f = scene.parse("scene a min=-9,-1,-9 max=9,9,9\nentity ground\n  terrain size=16 color=$s", l).flatten(l)
+    for i in f.items { if i.block("terrain") is .Some(t) { return l.color(t, "color") } }
+    math.Vec3.ZERO
+}
+test "ground that names no cover gets the one that suits its colour or what it is made of" {
+    for (color, kind) in [("#56683a", "meadow"), ("#5a8a3c", "meadow"), ("#3f7350", "meadow"), ("#1c2a16", "forest"), ("#d8b878", "sand"), ("#c8a56c", "sand"), ("#e8eef4", "snow"), ("#7d7a74", "stones"), ("#6b4a30", "earth"), ("#5a4fa0", "stones")] { assert suits(hex(color), "") == kind }
+    for (made, kind) in [("grass", "meadow"), ("wet sand", "sand"), ("Mossy forest floor", "forest"), ("mossy stone floor", "none"), ("old brick", "none"), ("asphalt", "none"), ("fresh snow", "snow")] { assert suits(hex("#ffffff"), made) == kind }
+}
+fn places(more: str) -> Vec<Trail> {
+    let s = schemas()
+    ways_between(scene.parse("scene a min=-40,-1,-40 max=40,9,40\nentity ground\n  terrain size=80\nentity start at=0,0,20\n  spawn who=player\nentity end at=0,0,-20\n  goal\n$more", s).flatten(s), s, [])
+}
+test "ways are worn from place to place, round what stands between, and never beside paths of the scene's own" {
+    let free = places("")
+    assert free.len() > 10 && flat_off(free[0].a, math.Vec3.new(0.0, 0.0, 20.0)) < 0.01 && flat_off(free[free.len() - 1].b, math.Vec3.new(0.0, 0.0, -20.0)) < 0.01
+    for i in 1..free.len() { assert free[i].a == free[i - 1].b }
+    // The same scene has the same ways.
+    let again = places("")
+    assert again.len() == free.len() && again.all { t => free.any { x => x == t } }
+    let round = places("entity rock at=0,0,0\n  mesh box size=6,3,6")
+    for t in round { assert flat_off(t.b, math.Vec3.ZERO) > 3.5 }
+    assert places("entity road\n  path points=0,20;0,-20").is_empty()
+}
+test "the tone of ground changes over tens of metres, it is worn on ways and wet at the shore" {
+    let g = geo.Heights.from_fn(161, 0.5) { x, _z => if x > 60.0 { -0.4 } else { 0.0 } }
+    let (x0, z0) = (g.origin_x, g.origin_z)
+    let brown = math.Vec3.new(0.15, 0.1, 0.05)
+    let m = geo.Mesh { pos: g.mesh().pos.clone(), nrm: g.mesh().nrm.clone(), uv: g.mesh().uv.clone(), idx: g.mesh().idx.clone(), color: Vec.filled(161 * 161 * 4, 0.2f32) }
+    let up: Vec<f32> = Vec.filled(161 * 161, 1.0f32)
+    let way = [Trail { a: math.Vec3.new(x0 + 5.0, 0.0, z0 + 40.0), b: math.Vec3.new(x0 + 50.0, 0.0, z0 + 40.0), width: 1.3 }]
+    enrich(mut m, g, mut up, "meadow", brown, 1.0, way, [Basin { at: math.Vec3.new(x0 + 72.0, -0.1, z0 + 40.0), half: math.Vec2.new(8.0, 40.0), depth: 1.0 }])
+    let tone = Vec.filled(0, 0.0f32)
+    for i in 0..161u64 * 161 { tone.push(m.color[i * 4]) }
+    let (lo, hi) = (9.0f32, 0.0f32)
+    for z in 0..32u64 { for x in 0..20u64 {
+        lo = lo.min(tone[z * 2 * 161 + x * 5])
+        hi = hi.max(tone[z * 2 * 161 + x * 5])
+    } }
+    assert hi > lo * 1.3
+    assert up[80 * 161 + 50] < 0.35 && up[40 * 161 + 50] > 0.6 && up[80 * 161 + 125] < 0.4
+}

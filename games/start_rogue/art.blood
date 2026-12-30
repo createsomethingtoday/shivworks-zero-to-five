@@ -1,0 +1,142 @@
+/// The pictures. Stone, water and figures are painted here once at the start; the furniture is PNG files, painted from models of the library by `pictures.sh`.
+namespace start_rogue
+
+/// Pixels of a cell.
+pub const CELL: f32 = 28.0
+/// The furniture: names as in the level text.
+const FILES: [str; 7] = ["chest", "potion", "key", "barrel", "torch", "crown", "altar"]
+/// A figure: 5 directions (right, down-right, down, up, up-right) of 4 steps; the left ones are the right ones mirrored.
+pub struct Look { floor: Vec<u32>, rubble: Vec<u32>, water: Vec<u32>, face: Vec<u32>, top: Vec<u32>, bars: u32, slab: u32, down: u32, up: u32, arc: u32, bone: u32, hero: Vec<u32>, foes: Vec<Vec<u32>>, files: Vec<art.Png>, things: Vec<u32> }
+
+fn c(hex: u32) -> ui.Color { ui.rgb(hex) }
+fn shade(from: [u32], t: f32) -> ui.Color { c(from[std.num.min((t.max(0.0) * from.len().to_f32()).to_u64(), from.len() - 1)]) }
+/// Flagstones: slabs of different width with joints between them.
+fn stones(n: i32, from: [u32], joint: u32) -> sprite.Art {
+    let a = sprite.Art.new(28, 28)
+    for y in 0..28i32 { for x in 0..28i32 {
+        let row = y / 14
+        let split = 8 + (sprite.noise(n, row, 1) * 12.0).to_i32()
+        let slab = sprite.noise(n * 2 + (if x < split { 0 } else { 1 }), row, 2)
+        a.set(x, y, if y % 14 == 0 || x == split || x == 0 && row == n % 2 { c(joint) } else { shade(from, slab * 0.6 + sprite.noise(x / 2 + n * 31, y / 2, 3) * 0.4).lighter(if y % 14 == 1 { 0.05 } else { 0.0 }) })
+    } }
+    a
+}
+/// The front of a wall: courses of blocks, dark at the foot.
+fn bricks(n: i32) -> sprite.Art {
+    let a = sprite.Art.new(28, 28)
+    for y in 0..28i32 { for x in 0..28i32 {
+        let row = y / 7
+        let u = x + (if row % 2 == 0 { 0 } else { 7 })
+        let slab = sprite.noise(n * 9 + u / 14, row, 11)
+        a.set(x, y, if y < 2 { c(0xc4b8d6) } else if y % 7 == 0 || u % 14 == 0 { c(0x3a3448) } else { shade([0x6f6580, 0x7b708c, 0x897d9a, 0x988ba8], slab * 0.7 + sprite.noise(x / 2, y / 2 + n * 40, 12) * 0.3).darker(if y > 24 { 0.3 } else { 0.0 }) })
+    } }
+    a
+}
+fn plain(n: i32) -> sprite.Art {
+    let a = sprite.Art.new(28, 28)
+    for y in 0..28i32 { for x in 0..28i32 { a.set(x, y, shade([0x1a1824, 0x1d1b28, 0x211e2d], sprite.noise(x / 4 + n * 9, y / 4, 21))) } }
+    a
+}
+fn pool(k: i32) -> sprite.Art {
+    let a = sprite.Art.new(28, 28)
+    a.rect(0, 0, 28, 28, c(0x1f4a5e))
+    for i in 0..5i32 { let x = ((sprite.noise(i, 0, 31) * 28.0).to_i32() + k * 2) % 24; a.rect(x, 2 + i * 5, 3 + (i + k) % 3, 1, c(if i % 2 == 0 { 0x3f7f92 } else { 0x2c6176 })) }
+    a
+}
+fn steps(down: bool) -> sprite.Art {
+    let a = sprite.Art.new(28, 28)
+    a.rect(1, 1, 26, 26, c(0x15121c))
+    for i in 0..5i32 { let k = if down { 4 - i } else { i }; a.rect(3, 3 + i * 5, 22, 4, shade([0x2a2634, 0x3b3547, 0x524a60, 0x6d6480, 0x8b82a0], k.to_f32() / 5.0)); a.rect(3, 3 + i * 5, 22, 1, shade([0x3a3546, 0x524a60, 0x6d6480, 0x8b82a0, 0xb0a7c4], k.to_f32() / 5.0)) }
+    a
+}
+fn bars() -> sprite.Art {
+    let a = sprite.Art.new(28, 32)
+    for i in 0..5i32 { a.rect(2 + i * 5, 2, 3, 29, c(0x3c3d4a)); a.rect(2 + i * 5, 2, 1, 29, c(0x8d90a4)) }
+    for y in [5i32, 20] { a.rect(0, y, 28, 3, c(0x4b4d5c)); a.rect(0, y, 28, 1, c(0x9a9db2)) }
+    a.disc(14.0, 14.0, 4.5, 4.5, c(0xd9a83c))
+    a.rect(13, 12, 2, 5, c(0x3a2a10))
+    a
+}
+/// A blow: a crescent that opens to the right.
+fn crescent() -> sprite.Art {
+    let a = sprite.Art.new(48, 72)
+    for y in 0..72i32 { for x in 0..48i32 {
+        let (u, v) = (x.to_f32() - 4.0, y.to_f32() - 36.0)
+        let (r, t) = (std.f32.hypot(u, v), v.atan2(u).abs() / 1.25)
+        let w = 11.0 * (1.0 - t * t).max(0.0)
+        if t < 1.0 && r < 38.0 && r > 38.0 - w { a.set(x, y, c(0xf4fbff).alpha(((r - 38.0 + w) / w.max(1.0)).clamp(0.0, 1.0))) }
+    } }
+    a
+}
+
+/// A ball at `ahead`, `side` and height `z` of somebody who looks along `turn`; solids are painted for a map of diamonds, which stands an eighth of a turn from ours.
+fn part(turn: f32, ahead: f32, side: f32, z: f32, r: f32, h: f32, color: u32) -> sprite.Lump {
+    let a = turn - std.f32.PI * 0.25
+    sprite.Lump.ball(0.5 + a.cos() * ahead - a.sin() * side, 0.5 + a.sin() * ahead + a.cos() * side, z, r, h, color)
+}
+/// A body and its two feet, `s` radians into a step.
+fn on_feet(t: f32, s: f32, wide: f32, color: u32, body: [sprite.Lump]) -> Vec<sprite.Lump> {
+    let all = [part(t, s * 0.12, -wide, 0.1 + s.max(0.0) * 0.1, 0.1, 0.12, color), part(t, -s * 0.12, wide, 0.1 + (-s).max(0.0) * 0.1, 0.1, 0.12, color)]
+    for l in body { all.push(l) }
+    all
+}
+fn wanderer(t: f32, s: f32) -> Vec<sprite.Lump> {
+    let bob = s.cos().abs() * 0.06
+    on_feet(t, s, 0.12, 0x3d2b26, [sprite.Lump.cone(0.5, 0.5, 0.12 + bob, 0.34, 1.2, 0x2f6f8f), part(t, 0.0, 0.0, 0.42 + bob, 0.26, 0.28, 0x37809f), part(t, -0.02, 0.0, 0.52 + bob, 0.28, 0.07, 0x6b4a2c)
+        part(t, 0.24, 0.28, 0.55 + bob - s * 0.05, 0.09, 0.1, 0xffd9b0), part(t, 0.24, -0.28, 0.55 + bob, 0.1, 0.12, 0xffe08a)
+        part(t, 0.05, 0.0, 1.0 + bob, 0.24, 0.25, 0xffd9b0), part(t, -0.06, 0.0, 1.07 + bob, 0.29, 0.29, 0x3a88a8), part(t, -0.22, 0.0, 1.26 + bob, 0.12, 0.12, 0x2f6f8f)
+        part(t, 0.26, -0.1, 1.0 + bob, 0.045, 0.07, 0x241a2c), part(t, 0.26, 0.1, 1.0 + bob, 0.045, 0.07, 0x241a2c)])
+}
+fn rat(t: f32, s: f32) -> Vec<sprite.Lump> {
+    on_feet(t, s, 0.16, 0x4a3440, [part(t, -0.12, 0.0, 0.24, 0.3, 0.24, 0x6e5560), part(t, 0.2, 0.0, 0.27, 0.2, 0.18, 0x7d626c), part(t, 0.4, 0.0, 0.22, 0.09, 0.08, 0xe0a0a0)
+        part(t, 0.14, -0.17, 0.46, 0.09, 0.1, 0xb98088), part(t, 0.14, 0.17, 0.46, 0.09, 0.1, 0xb98088), part(t, 0.34, -0.1, 0.34, 0.045, 0.05, 0xff5a4a), part(t, 0.34, 0.1, 0.34, 0.045, 0.05, 0xff5a4a)
+        part(t, -0.48, s * 0.06, 0.16, 0.06, 0.05, 0xc08a90), part(t, -0.62, s * 0.12, 0.2, 0.05, 0.05, 0xc08a90)])
+}
+fn archer(t: f32, s: f32) -> Vec<sprite.Lump> {
+    let b = s.cos().abs() * 0.05
+    on_feet(t, s, 0.12, 0xcfc4a8, [part(t, 0.0, 0.0, 0.36 + b, 0.13, 0.08, 0xe8dcc0), part(t, 0.0, 0.0, 0.52 + b, 0.2, 0.06, 0xe8dcc0), part(t, 0.0, 0.0, 0.66 + b, 0.23, 0.06, 0xe8dcc0), part(t, 0.0, 0.0, 0.8 + b, 0.2, 0.06, 0xe8dcc0), part(t, 0.0, 0.0, 0.6 + b, 0.07, 0.3, 0xb9ac8c)
+        part(t, 0.2, 0.3, 0.66 + b, 0.07, 0.14, 0xe8dcc0), part(t, 0.24, -0.28, 0.62 + b, 0.07, 0.14, 0xe8dcc0), part(t, 0.03, 0.0, 1.1 + b, 0.24, 0.24, 0xf4ead2), part(t, 0.14, 0.0, 0.94 + b, 0.13, 0.08, 0xd8ccae)
+        part(t, 0.22, -0.1, 1.1 + b, 0.075, 0.08, 0x2a1c2e), part(t, 0.22, 0.1, 1.1 + b, 0.075, 0.08, 0x2a1c2e)])
+}
+fn knight(t: f32, s: f32, king: bool) -> Vec<sprite.Lump> {
+    let (b, steel, cloth): (f32, u32, u32) = (s.cos().abs() * 0.05, if king { 0x5a4a70 } else { 0x7c8698 }, if king { 0x8a2440 } else { 0x4a5264 })
+    let all: Vec<sprite.Lump> = on_feet(t, s, 0.17, 0x3a3f4c, [sprite.Lump.cone(0.5, 0.5, 0.14 + b, 0.44, 1.3, cloth), part(t, 0.03, 0.0, 0.66 + b, 0.32, 0.27, steel), part(t, 0.0, -0.36, 0.84 + b, 0.15, 0.14, steel), part(t, 0.0, 0.36, 0.84 + b, 0.15, 0.14, steel)
+        part(t, 0.28, 0.36, 0.5 + b, 0.09, 0.1, 0x2c303a), part(t, 0.02, 0.0, 1.18 + b, 0.24, 0.26, steel), part(t, 0.2, 0.0, 1.17 + b, 0.13, 0.05, 0x14101c), part(t, 0.31, -0.07, 1.17 + b, 0.04, 0.045, 0xff5030), part(t, 0.31, 0.07, 1.17 + b, 0.04, 0.045, 0xff5030)])
+    if king { for i in 0..6i32 { let a = i.to_f32() * std.f32.TAU / 6.0; all.push(part(a, 0.2, 0.0, 1.44 + b, 0.06, 0.12, 0xffcf4a)) } } else { for k in 0..4i32 { all.push(part(t, 0.4 + k.to_f32() * 0.1, 0.38, 0.6 + k.to_f32() * 0.14 + b, 0.05, 0.1, 0xc8d2e0)) } }
+    all
+}
+/// All pictures of a figure.
+fn walks(mut s: sprite.Sheet, who: fn(f32, f32) -> Vec<sprite.Lump>, big: bool) -> Vec<u32> {
+    let list: Vec<sprite.Art> = []
+    for d in [0.0f32, 0.25, 0.5, -0.5, -0.25] { for k in 0..4u32 {
+        let a = sprite.Art.solids(who(d * std.f32.PI, k.to_f32() * std.f32.PI * 0.5), 40, 48, 12, false)
+        a.outline(c(0x0e0a16))
+        list.push(a)
+    } }
+    s.add_all(list)
+}
+pub fn Look.new(mut s: sprite.Sheet, of: kit.Kit) -> Look needs { plat.Plat } {
+    let grey: Vec<u32> = [0x4a4a44, 0x53534b, 0x5d5c53, 0x67655a]
+    let rough: Vec<u32> = []
+    for n in 0..3i32 { let a = stones(n + 9, grey, 0x2c2c2a); for i in 0..9i32 { let (x, y) = (sprite.noise(i, n, 41) * 24.0 + 2.0, sprite.noise(i, n, 42) * 22.0 + 4.0); a.disc(x, y + 1.0, 3.0, 2.0, c(0x26222f)); a.disc(x, y, 2.5, 1.8, shade([0x7a7288, 0x8f869c, 0x68607a], sprite.noise(i, n, 43))) }; rough.push(s.add(a)) }
+    Look {
+        floor: [s.add(stones(n, grey, 0x33332f)) for n in 0..8i32], rubble: rough, water: [s.add(pool(k)) for k in 0..6i32], face: [s.add(bricks(n)) for n in 0..5i32], top: [s.add(plain(n)) for n in 0..4i32]
+        bars: s.add(bars()), slab: s.add(stones(3, [0x6d5a44, 0x7a664e], 0x3c3026)), down: s.add(steps(true)), up: s.add(steps(false)), arc: s.add(crescent())
+        bone: s.add(sprite.Art.from_text([".ww......ww.", "wwww....wwww", ".wwwwwwwwww.", ".gwwwwwwwwg.", "wwgg....ggww", ".ww......ww."], [("w", 0xf4ead2), ("g", 0xb9ac8c)]))
+        hero: walks(mut s, { t, k => wanderer(t, k) }, false)
+        foes: [[], walks(mut s, { t, k => rat(t, k) }, false), walks(mut s, { t, k => archer(t, k) }, false), walks(mut s, { t, k => knight(t, k, false) }, false), walks(mut s, { t, k => knight(t, k, true) }, true)]
+        files: [art.Png.ask(of.path("$f.png")) for f in FILES], things: [sprite.DOT for _ in FILES]
+    }
+}
+/// Takes in the furniture as it arrives; false until all is there.
+pub fn Look.follow(mut l: Look, mut s: sprite.Sheet) -> bool needs { plat.Plat } {
+    for i in 0..l.files.len() { if l.files[i].take() is .Some(a) { l.things[i] = s.add(a) } }
+    l.files.all { f => f.done }
+}
+fn Look.thing(l: Look, name: str) -> u32 { for i in 0..FILES.len() { if FILES[i] == name { return l.things[i] } }; l.things[2] }
+/// The picture of a direction and a step, and 1 or -1 for mirrored.
+fn walk_of(all: [u32], turn: f32, walk: f32) -> (u32, f32) {
+    let d = ((turn / (std.f32.PI * 0.25)).round().to_i32() + 16) % 8
+    let (k, flip): (u64, f32) = [(0u64, 1.0f32), (1, 1.0), (2, 1.0), (1, -1.0), (0, -1.0), (4, -1.0), (3, 1.0), (4, 1.0)][d.to_u64()]
+    (all[k * 4 + (walk * 8.0).to_u64() % 4], flip)
+}

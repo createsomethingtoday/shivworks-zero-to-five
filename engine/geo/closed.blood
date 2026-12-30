@@ -1,0 +1,254 @@
+namespace geo
+
+// What a mesh must be so that a card can leave out the far sides of its triangles, half the work of filling, and the picture stays as it is: nobody outside it may see
+// one. That takes two things. Its surface has no edge (`seamless`), which is known as soon as it is loaded. And behind every triangle there is something solid: a recipe may
+// turn a piece inside out, or fold the rim of a roof through its floor, and there far sides are seen. `outward` knows it at once of simple things, `Look` looks for it a
+// little at a time, and `Mesh.settle` (settled.blood) finds it out for good, which takes longer and is meant for what is made before a game starts.
+
+/// For every corner the first of those in its place that move with the same joints. `pos` has 3 numbers a corner, and `skin` 3 words or none: what a corner hangs on. Places are the same
+/// that differ by less than the 65536th part of the mesh: where a ball or a wheel closes, a turn of 360 degrees ends a hair beside the one of 0.
+@overflow(wrap) pub fn places_of(pos: [f32], skin: [u32]) -> Vec<u32> {
+    let n = pos.len() / 3
+    let size: u64 = 16
+    while size < n * 2 { size *= 2 }
+    let table: Vec<u32> = Vec.filled(size, 0u32)
+    let first: Vec<u32> = Vec.with_capacity(n)
+    let most: u32 = 0
+    for i in 0..n { for k in 0..3u64 { most = std.num.max(most, pos[i * 3 + k].to_bits() & 0x7fffffff) } }
+    // A power of two, so that round numbers lie in the middle of what is taken together.
+    let fine = if most == 0 { 1.0 } else { (16.0 - std.f32.from_bits(most).log2().ceil()).exp2() }
+    // The last digits of such a sum are whole numbers.
+    let spot: Vec<u32> = Vec.filled(n * 3, 0u32)
+    for i in 0..n { for k in 0..3u64 { spot[i * 3 + k] = (pos[i * 3 + k] * fine + 12582912.0).to_bits() } }
+    for i in 0..n {
+        let h = ((spot[i * 3] * 73856093) ^ (spot[i * 3 + 1] * 19349663)) + spot[i * 3 + 2] * 83492791
+        let at = ((h ^ (h >> 15)) * 2246822519 >> 7).to_u64() & (size - 1)
+        while true {
+            let j = table[at]
+            if j == 0 {
+                table[at] = i.to_u32() + 1
+                first.push(i.to_u32())
+                break
+            }
+            if one_place(spot, i, (j - 1).to_u64()) && (skin.len() == 0 || one_place(skin, i, (j - 1).to_u64())) {
+                first.push(j - 1)
+                break
+            }
+            at = (at + 1) & (size - 1)
+        }
+    }
+    first
+}
+@inline(always) @overflow(wrap) fn one_place(v: [u32], i: u64, j: u64) -> bool { v[i * 3] == v[j * 3] && v[i * 3 + 1] == v[j * 3 + 1] && v[i * 3 + 2] == v[j * 3 + 2] }
+
+/// Whether every edge of a mesh is walked once in each direction. Each walk adds a number that the way back takes away, and what is left over tells of a hole, without a
+/// table of edges. `first` has for every corner the first in its place, see `places_of`.
+@overflow(wrap) pub fn seamless(idx: [u32], first: [u32]) -> bool {
+    let left: u64 = 0
+    for i in 0..idx.len() / 3 {
+        let (a, b, c) = (first[idx[i * 3].to_u64()], first[idx[i * 3 + 1].to_u64()], first[idx[i * 3 + 2].to_u64()])
+        left += walk(a, b) + walk(b, c) + walk(c, a) - walk(b, a) - walk(c, b) - walk(a, c)
+    }
+    idx.len() > 0 && left == 0
+}
+/// A number for the way from one place to another.
+@inline(always) @overflow(wrap) fn walk(a: u32, b: u32) -> u64 {
+    let h = (a.to_u64() << 32 | b.to_u64()) * 0x9e3779b97f4a7c15
+    let g = (h ^ (h >> 29)) * 0xbf58476d1ce4e5b9
+    g ^ (g >> 32)
+}
+
+/// Whether a seamless mesh is made of pieces that each face away from a middle of their own, as balls, boxes, rods and cones do, and what is put together from them. Then
+/// something solid is behind every triangle: a line from there away from the middle leaves the piece at every triangle of it that it meets, and never enters it. It takes
+/// a look at each triangle, where `Look` needs many.
+pub fn outward(idx: [u32], at: [f32], first: [u32]) -> bool {
+    let n = idx.len() / 3
+    let up: Vec<u32> = [i.to_u32() for i in 0..first.len()]
+    for i in 0..n {
+        let a = root(mut up, first[idx[i * 3].to_u64()])
+        for k in 1..3u64 {
+            let b = root(mut up, first[idx[i * 3 + k].to_u64()])
+            if a < b { up[b.to_u64()] = a } else {
+                up[a.to_u64()] = b
+                a = b
+            }
+        }
+    }
+    // The box of each piece, at its root.
+    let low: Vec<math.Vec3> = Vec.filled(first.len(), math.Vec3.splat(std.f32.INFINITY))
+    let high: Vec<math.Vec3> = Vec.filled(first.len(), math.Vec3.splat(-std.f32.INFINITY))
+    for i in idx {
+        let p = corner_at(at, first[i.to_u64()])
+        let r = root(mut up, first[i.to_u64()]).to_u64()
+        low[r] = low[r].min(p)
+        high[r] = high[r].max(p)
+    }
+    for i in 0..n {
+        let r = root(mut up, first[idx[i * 3].to_u64()]).to_u64()
+        let p = corner_at(at, first[idx[i * 3].to_u64()])
+        let side = corner_at(at, first[idx[i * 3 + 1].to_u64()]).sub(p).cross(corner_at(at, first[idx[i * 3 + 2].to_u64()]).sub(p))
+        let len = side.length()
+        if len < 0.000000000001 { continue }
+        let wide = high[r].sub(low[r])
+        if p.sub(low[r].add(high[r]).scale(0.5)).dot(side) <= len * 0.0001 * (wide.x + wide.y + wide.z) { return false }
+    }
+    n > 0
+}
+@inline(always) fn corner_at(at: [f32], i: u32) -> math.Vec3 {
+    let o = i.to_u64() * 3
+    math.Vec3.new(at[o], at[o + 1], at[o + 2])
+}
+/// The first of those that hang together, and a shorter way to it for the next time.
+@inline(always) fn root(mut up: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while up[at.to_u64()] != at {
+        up[at.to_u64()] = up[up[at.to_u64()].to_u64()]
+        at = up[at.to_u64()]
+    }
+    at
+}
+
+/// A seamless mesh of which it is not known yet whether every triangle has something solid behind it. From points right behind them it looks along one line and counts how
+/// often that leaves the mesh and enters it again. The line is askew, or it would run along the walls of everything that stands straight.
+pub struct Look {
+    /// Places alone, 3 a corner: across the line twice, then along it.
+    at: Vec<f32> = []
+    idx: Vec<u32>
+    /// A net across the line: where the triangles of each mesh of it begin in `held`.
+    side: u64 = 0
+    starts: Vec<u32> = []
+    held: Vec<u32> = []
+    /// For each of `held` where it lies: from and to across, from and to the other way, and up to where along the line.
+    walls: Vec<[f32; 5]> = []
+    low: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    per: math.Vec2 = math.Vec2 { x: 0.0, y: 0.0 }
+    /// How far behind a triangle a point lies.
+    deep: f32 = 0.0
+    next: u64 = 0
+}
+const ASKEW: (f32, f32) = (0.1371, 0.0713)
+/// Corners of a mesh of which each triangle is looked at 36 times: there a fold may be narrower than a tenth of a triangle, as in the coarsest level of a cloth.
+const FEW: u64 = 400
+/// `pos` has 3 numbers a corner.
+pub fn Look.of(idx: [u32], pos: [f32], first: [u32]) -> Look {
+    let at: Vec<f32> = Vec.filled(pos.len(), 0.0f32)
+    for i in 0..pos.len() / 3 {
+        let (x, y, z) = (pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2])
+        at[i * 3] = x + ASKEW.0 * y
+        at[i * 3 + 1] = z + ASKEW.1 * y
+        at[i * 3 + 2] = y
+    }
+    Look { at, idx: [first[i.to_u64()] for i in idx] }
+}
+/// Which meshes of the net a triangle may touch.
+fn Look.reach(s: Look, i: u64) -> (u64, u64, u64, u64) {
+    let (a, b, c) = (s.idx[i * 3].to_u64() * 3, s.idx[i * 3 + 1].to_u64() * 3, s.idx[i * 3 + 2].to_u64() * 3)
+    let (x, z) = (span(s.at[a], s.at[b], s.at[c]), span(s.at[a + 1], s.at[b + 1], s.at[c + 1]))
+    (s.column(x.0), s.column(x.1), s.row(z.0), s.row(z.1))
+}
+@inline(always) fn span(a: f32, b: f32, c: f32) -> (f32, f32) { (std.f32.min(a, std.f32.min(b, c)), std.f32.max(a, std.f32.max(b, c))) }
+@inline(always) fn Look.column(s: Look, x: f32) -> u64 { ((x - s.low.x) * s.per.x * s.side.to_f32()).clamp(0.0, s.side.to_f32() - 1.0).to_u64() }
+@inline(always) fn Look.row(s: Look, z: f32) -> u64 { ((z - s.low.y) * s.per.y * s.side.to_f32()).clamp(0.0, s.side.to_f32() - 1.0).to_u64() }
+fn Look.spread(mut s: Look) {
+    let n = s.idx.len() / 3
+    let (lo, hi) = ([s.at[0], s.at[1], s.at[2]], [s.at[0], s.at[1], s.at[2]])
+    for i in 0..s.at.len() {
+        lo[i % 3] = std.f32.min(lo[i % 3], s.at[i])
+        hi[i % 3] = std.f32.max(hi[i % 3], s.at[i])
+    }
+    s.low = math.Vec2.new(lo[0], lo[1])
+    s.per = math.Vec2.new(1.0 / std.f32.max(hi[0] - lo[0], 0.000001), 1.0 / std.f32.max(hi[1] - lo[1], 0.000001))
+    s.deep = 0.0002 * (hi[0] - lo[0] + hi[1] - lo[1] + hi[2] - lo[2])
+    // Coarser where long triangles would lie in too many meshes of it.
+    s.side = std.num.min(n.to_f32().sqrt().to_u64() + 1, 128)
+    let spans: Vec<(u64, u64, u64, u64)> = Vec.with_capacity(n)
+    while true {
+        let sum: u64 = 0
+        spans.clear()
+        for i in 0..n {
+            let q = s.reach(i)
+            sum += (q.1 - q.0 + 1) * (q.3 - q.2 + 1)
+            spans.push(q)
+        }
+        if s.side == 1 || sum <= n * 12 { break }
+        s.side = s.side / 2
+    }
+    s.starts = Vec.filled(s.side * s.side + 1, 0u32)
+    for q in spans {
+        for z in q.2..q.3 + 1 { for x in q.0..q.1 + 1 { s.starts[z * s.side + x + 1] += 1 } }
+    }
+    for i in 0..s.side * s.side { s.starts[i + 1] += s.starts[i] }
+    let next = s.starts.clone()
+    s.held = Vec.filled(s.starts[s.side * s.side].to_u64(), 0u32)
+    s.walls = Vec.filled(s.held.len(), [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    for i in 0..n {
+        let q = spans[i]
+        let (a, b, c) = (s.idx[i * 3].to_u64() * 3, s.idx[i * 3 + 1].to_u64() * 3, s.idx[i * 3 + 2].to_u64() * 3)
+        let (x, y, z) = (span(s.at[a], s.at[b], s.at[c]), span(s.at[a + 2], s.at[b + 2], s.at[c + 2]), span(s.at[a + 1], s.at[b + 1], s.at[c + 1]))
+        let wall = [x.0, x.1, z.0, z.1, y.1]
+        for z in q.2..q.3 + 1 { for x in q.0..q.1 + 1 {
+            s.held[next[z * s.side + x].to_u64()] = i.to_u32()
+            s.walls[next[z * s.side + x].to_u64()] = wall
+            next[z * s.side + x] += 1
+        } }
+    }
+}
+/// Whether there is something solid at a point, and not nothing or less.
+fn Look.solid(s: Look, x: f32, z: f32, y: f32) -> bool {
+    let sum: i32 = 0
+    let cell = s.row(z) * s.side + s.column(x)
+    for k in s.starts[cell].to_u64()..s.starts[cell + 1].to_u64() {
+        // Most of them are beside the point or before it.
+        let w = s.walls[k]
+        if x < w[0] || x > w[1] || z < w[2] || z > w[3] || y >= w[4] { continue }
+        let i = s.held[k].to_u64() * 3
+        let (a, b, c) = (s.idx[i].to_u64() * 3, s.idx[i + 1].to_u64() * 3, s.idx[i + 2].to_u64() * 3)
+        let turn = s.edge(a, b, x, z) + s.edge(b, c, x, z) + s.edge(c, a, x, z)
+        if turn == 0 { continue }
+        let (ux, uz, vx, vz) = (s.at[b] - s.at[a], s.at[b + 1] - s.at[a + 1], s.at[c] - s.at[a], s.at[c + 1] - s.at[a + 1])
+        let d = ux * vz - uz * vx
+        if d == 0.0 { continue }
+        let (p, q) = (((x - s.at[a]) * vz - (z - s.at[a + 1]) * vx) / d, ((z - s.at[a + 1]) * ux - (x - s.at[a]) * uz) / d)
+        if s.at[a + 2] + (s.at[b + 2] - s.at[a + 2]) * p + (s.at[c + 2] - s.at[a + 2]) * q > y { sum -= turn }
+    }
+    sum > 0
+}
+/// Whether an edge passes a point on its right, and which way. Both triangles of an edge get the same answer, so a line that runs through it counts one of them.
+@inline(always) fn Look.edge(s: Look, a: u64, b: u64, x: f32, z: f32) -> i32 {
+    let (za, zb) = (s.at[a + 1], s.at[b + 1])
+    if (za <= z) == (zb <= z) { return 0 }
+    let (l, h) = if za < zb { (a, b) } else { (b, a) }
+    if s.at[l] + (s.at[h] - s.at[l]) * ((z - s.at[l + 1]) / (s.at[h + 1] - s.at[l + 1])) <= x { return 0 }
+    if zb > za { 1 } else { -1 }
+}
+fn Look.place(s: Look, o: u64) -> math.Vec3 { math.Vec3.new(s.at[o] - ASKEW.0 * s.at[o + 2], s.at[o + 2], s.at[o + 1] - ASKEW.1 * s.at[o + 2]) }
+/// Whether triangle `i` has something solid behind it, wherever it is looked at: once where a mesh is fine, more often where its triangles are large. To look less often
+/// at small ones misses folds in the clothes of figures.
+fn Look.backed(s: Look, i: u64) -> bool {
+    let (a, b, c) = (s.idx[i * 3].to_u64() * 3, s.idx[i * 3 + 1].to_u64() * 3, s.idx[i * 3 + 2].to_u64() * 3)
+    let (p, q, r) = (s.place(a), s.place(b), s.place(c))
+    let n = q.sub(p).cross(r.sub(p))
+    let len = n.length()
+    if len < 0.000000000001 { return true }
+    let back = n.scale(-s.deep / len)
+    let side: u64 = if s.idx.len() <= FEW { 8 } else if s.idx.len() <= 1200 { 4 } else if s.idx.len() <= 6000 { 2 } else { 1 }
+    for u in 0..side { for w in 0..side - u {
+        let (e, f) = ((u.to_f32() + 0.3333) / side.to_f32(), (w.to_f32() + 0.3333) / side.to_f32())
+        let m = p.add(q.sub(p).scale(e)).add(r.sub(p).scale(f)).add(back)
+        if !s.solid(m.x + ASKEW.0 * m.y, m.z + ASKEW.1 * m.y, m.y) { return false }
+    } }
+    true
+}
+/// Looks at so many triangles more, and takes them from `left`, those of small meshes four times. None while it is not known yet.
+pub fn Look.step(mut s: Look, mut left: u64) -> Option<bool> {
+    if s.side == 0 { s.spread() }
+    let n = s.idx.len() / 3
+    let dear: u64 = if s.idx.len() <= FEW { 4 } else { 1 }
+    let to = s.next + std.num.min(std.num.max(left / dear, 1), n - s.next)
+    left -= std.num.min(left, (to - s.next) * dear)
+    for i in s.next..to { if !s.backed(i) { return .Some(false) } }
+    s.next = to
+    if to == n { .Some(true) } else { .None }
+}
+/// How many triangles `step` takes from `left` until it is through at the latest.
+pub fn Look.cost(s: Look) -> u64 { s.idx.len() / 3 * if s.idx.len() <= FEW { 4 } else { 1 } }

@@ -1,0 +1,52 @@
+namespace gltf
+
+const LAMPS: str = "KHR_lights_punctual"
+/// `write` with lights, which other programs know as KHR_lights_punctual. Each hangs on the node it names, one on a node, stands where that stands and shines along its -Z: `pos` and `dir` are not
+/// asked for. `power` is in candela, for a sun in lux. The format knows points, spots and suns; an `Area` is written as a point.
+pub fn write_lit(m: geo.Model, lights: [Light], small: bool = false, lean: bool = false) -> Vec<u8> fails { Error } {
+    let taken: Set<u32> = Set.new()
+    for l in lights {
+        if l.node.to_u64() >= m.nodes.len() { fail Error { message: "light \"${l.name}\" hangs on node ${l.node}, which does not exist" } }
+        if !taken.insert(l.node) { fail Error { message: "light \"${l.name}\" hangs on a node that has one already; give it a node of its own" } }
+        if !l.color.is_finite() || !l.power.is_finite() || !l.range.is_finite() || !l.cone.is_finite() { fail Error { message: "light \"${l.name}\" has a number that is not finite" } }
+    }
+    emit(m, [], small, lean, lights)?
+}
+fn punctual(l: Light) -> str {
+    // The file keeps colours up to white; what is brighter is strength.
+    let c = l.color.max(math.Vec3.ZERO)
+    let peak = c.x.max(c.y).max(c.z)
+    let hue = if peak > 0.0 { c.scale(1.0 / peak) } else { math.Vec3.ONE }
+    let s = "{\"type\":\"${match l.kind { .Sun => "directional", .Spot => "spot", _ => "point" }}\",\"color\":${nums([unit(hue.x), unit(hue.y), unit(hue.z)])},\"intensity\":${(peak * l.power).max(0.0)}"
+    if !l.name.is_empty() { s.push(",\"name\":${quoted(l.name)}") }
+    if l.range > 0.0 && l.kind != .Sun { s.push(",\"range\":${l.range}") }
+    if l.kind == .Spot { s.push(",\"spot\":{\"innerConeAngle\":0,\"outerConeAngle\":${l.cone.clamp(0.001, 1.5707)}}") }
+    s.push("}")
+    s
+}
+/// The lights of the scene. `map` says where each node of the file ended up.
+fn Reader.lights(r: Reader, m: geo.Model, map: [u32]) -> Vec<Light> fails { Error } {
+    let out: Vec<Light> = []
+    let .Some(all) = extension(r.root, LAMPS) else { return out }
+    let world: Vec<math.Mat4> = []
+    for n in m.nodes {
+        let l = n.local.to_mat4()
+        world.push(if n.parent < 0 { l } else { world[n.parent.to_u64()].mul(l) })
+    }
+    for i in 0..count(r.root, "nodes") {
+        let .Some(j) = item(r.root, "nodes", i) else { continue }
+        let .Some(x) = extension(j, LAMPS) else { continue }
+        let .Some(k) = index(x, "light")? else { continue }
+        let .Some(l) = item(all, "lights", k) else { fail Error { message: "node $i has light $k, which does not exist" } }
+        let c = numbers(l, "color", [1.0, 1.0, 1.0])
+        let kind: LightKind = match text(l, "type") { "directional" => .Sun, "spot" => .Spot, _ => .Point }
+        let cone = if l.get_view("spot") is .Some(s) { number(s, "outerConeAngle", 0.7853982) } else { 0.0 }
+        let w = world[map[i].to_u64()]
+        let name = text(l, "name")
+        out.push(Light {
+            name: if name.is_empty() { text(j, "name") } else { name }, node: map[i], kind, pos: w.transform_point3(math.Vec3.ZERO), dir: w.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero()
+            color: math.Vec3.new(c[0], c[1], c[2]), power: number(l, "intensity", 1.0), cone, range: number(l, "range", 0.0)
+        })
+    }
+    out
+}

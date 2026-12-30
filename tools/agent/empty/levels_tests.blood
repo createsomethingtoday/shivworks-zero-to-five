@@ -1,0 +1,21 @@
+/// The rules of NAME, played without a window. Run them with: bones test NAME.
+namespace NAME
+
+test "three levels in time win" {
+    let r = Round { need: 3 }
+    for t in 1..=60 * 40u32 { if r.tick(t % (60 * 10) == 0) == .Won { break } }
+    assert r.done == 3 && r.left > 89.0
+}
+test "a slow player runs out of time" {
+    let r = Round { need: 3 }
+    let end = End.Open
+    for _ in 0..60 * 121u32 { if end == .Open { end = r.tick(false) } }
+    assert end == .Lost && r.left == 0.0
+}
+/// The text that the game ships, read from its file.
+fn text() -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read("games/NAME/assets/world.level") ?? []) }
+test "every level can be made and won, on many seeds" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = gen.parse(text())? }
+    for game in 1..=20u64 { for n in 1..=LEVELS { let l = made(rules, game, n); assert l.ok && l.left_out.is_empty() } }
+}

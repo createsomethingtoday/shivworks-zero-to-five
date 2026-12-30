@@ -1,0 +1,5 @@
+/// `standee`: pictures of pixel art that stand in a 3D world: hard points, turned to the eye, lit, with shadows, all in one draw call.
+Package {
+    name: "standee"
+    deps: [Dep { name: "sprite", allow_ffi: true }, Dep { name: "gfx" }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "ui" }, Dep { name: "math", source: .Blood }]
+}

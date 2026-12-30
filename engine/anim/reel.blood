@@ -1,0 +1,82 @@
+namespace anim
+
+/// Poses that a `Crowd` has worked out once and shows again. People who only play a clip pass through the same poses over and over, so each is kept the first time somebody
+/// needs it, as skinning matrices, and is copied after that. `gfx.Batch.push_skinned` knows a kept pose again by its mark, and leaves it on the card.
+struct Reels {
+    all: Vec<Reel> = []
+    /// Matrices, `per` for each pose.
+    poses: Vec<math.Mat4> = []
+    /// How often in a row there was no room for a pose.
+    short: u32 = 0
+}
+/// One clip in steps of `step` seconds. `place` says which pose of `Reels.poses` each is, or NO_POSE.
+struct Reel { mark: u64, step: f32, looped: bool, place: Vec<u32>, players: u32 = 0 }
+/// Poses in a second of a clip. The nearest is at most 2.1 ms off: 6 mm for a hand at 3 metres a second.
+const REEL_RATE: f32 = 240.0
+/// With fewer players than this a clip is worked out: its poses would be kept for nobody.
+const REEL_PLAYERS: u32 = 4
+/// All kept poses of a crowd together, in matrices of 64 bytes: 8 MB, or 24 seconds of clips with 23 joints.
+const REEL_MOST: u64 = 131072
+/// Slower than this, one kept pose would be seen for several pictures. It is worked out then.
+const REEL_SLOWEST: f32 = 0.5
+/// So many ticks without room, and everything kept is given up: other clips play now.
+const REEL_PATIENCE: u32 = 600
+
+/// No kept pose.
+const NO_POSE: u32 = 0xffffffff
+
+fn stir(h: u64, x: u32) -> u64 { (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+/// Tells a clip on a rig from another, and from what it was before somebody changed it.
+fn mark_of(rig: Rig, a: Anim) -> u64 {
+    let h = stir(stir(stir(stir(0xcbf29ce484222325, a.duration.to_bits()), a.samples.to_u32()), a.rot.len().to_u32()), a.pos.len().to_u32())
+    h = stir(stir(h, a.error.to_bits()), rig.skin.len().to_u32())
+    for i in 0..std.num.min(a.rot.len(), 24) { h = stir(h, a.rot[i * (a.rot.len() - 1) / 24].to_u32()) }
+    for i in 0..std.num.min(a.pos.len(), 6) { h = stir(h, a.pos[i * (a.pos.len() - 1) / 6].to_u32()) }
+    if rig.inv_bind.len() > 0 {
+        let m = rig.inv_bind[rig.inv_bind.len() - 1]
+        for x in [m.w_axis.x, m.w_axis.y, m.w_axis.z] { h = stir(h, x.to_bits()) }
+    }
+    h
+}
+/// Looks at the clips anew and forgets who plays what. True when it has given up all poses.
+fn Reels.begin(mut r: Reels, rig: Rig, clips: [Anim]) -> bool {
+    let anew = r.short > REEL_PATIENCE
+    if anew {
+        r.all.clear()
+        r.poses.clear()
+        r.short = 0
+    }
+    for i in 0..clips.len() {
+        let mark = mark_of(rig, clips[i])
+        if i < r.all.len() && r.all[i].mark == mark {
+            r.all[i].players = 0
+            continue
+        }
+        let long = std.f32.max(clips[i].duration, 0.001)
+        let n = std.f32.clamp((long * REEL_RATE).ceil(), 1.0, 1000000.0)
+        // A loop ends where it begins.
+        let reel = Reel { mark, step: long / n, looped: clips[i].looped, place: Vec.filled(n.to_u64() + if clips[i].looped { 0 } else { 1 }, NO_POSE) }
+        if i < r.all.len() { r.all[i] = move reel } else { r.all.push(move reel) }
+    }
+    anew
+}
+/// Whether its poses are worth keeping: enough people pass through them, and they leave room for other clips.
+fn Reel.serves(r: Reel, per: u64) -> bool { r.players >= REEL_PLAYERS && r.place.len() * per <= REEL_MOST / 2 }
+/// Which pose of the reel is shown `t` seconds into the clip.
+fn Reel.at(r: Reel, t: f32) -> u64 {
+    let i = std.f32.max((t / r.step + 0.5).floor(), 0.0).to_u64()
+    if r.looped { i % r.place.len() } else { std.num.min(i, r.place.len() - 1) }
+}
+/// Marks a kept pose by what it is, where a skinning matrix has nothing to say: the last number of its first three columns, which is 0 in every other. As numbers these are so
+/// small that no sum notices them.
+fn seal(mut pose: [math.Mat4]) {
+    let (a, b): (u64, u64) = (0xcbf29ce484222325, 0x9e3779b97f4a7c15)
+    for m in pose { for v in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { for x in [v.x, v.y, v.z] {
+        a = stir(a, x.to_bits())
+        b = stir(b ^ (b >> 29), x.to_bits())
+    } } }
+    if pose.len() == 0 { return }
+    pose[0].x_axis.w = f32.from_bits(((a & 0x3fffff) | 0x400000).to_u32())
+    pose[0].y_axis.w = f32.from_bits((b & 0x7fffff).to_u32())
+    pose[0].z_axis.w = f32.from_bits(((a >> 32) & 0x7fffff).to_u32())
+}

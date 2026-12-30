@@ -1,0 +1,89 @@
+/// A crypt under the slope of a hill: `dungeon` makes the level and its gate, and here it is turned, sunk and shifted until the land covers it.
+namespace isle_demo
+
+pub struct Crypt {
+    pub d: dungeon.Dungeon
+    /// From the crypt's own space to the world, and by how much that is turned.
+    pub at: math.Mat4
+    pub turn: f32
+    /// The middle of the sill on the ground outside, and which way one looks as one comes out.
+    pub gate: math.Vec3
+    pub out: math.Vec3
+    pub open: dungeon.Opening
+    /// The level ground before a door and round a stair.
+    pub porch: town.Edit
+    /// All of it as one box, the pit that it stands in.
+    pub pit: town.Plot
+    /// The hole that the land leaves open.
+    pub hole: town.Plot
+}
+/// Metres that the lid reaches beyond the pit, so that it covers its slopes.
+const RIM: f32 = 5.5
+/// Metres before the gate at which the road to it begins.
+pub const PATH: f32 = 8.0
+
+fn crypt_of(at: seed.Seed, gate: Option<dungeon.GateDesc>) -> dungeon.Dungeon { dungeon.Recipe { name: "The Crypt", style: "crypt", rooms: 6, locks: 1, danger: 0.4, seed: at.of("crypt", 0).small(), gate }.build() }
+/// All its tiles, in its own space.
+fn extent(d: dungeon.Dungeon) -> (math.Vec3, math.Vec3) {
+    let (lo, hi) = (v3(1.0e6, 0.0, 1.0e6), v3(-1.0e6, 0.0, -1.0e6))
+    for a in d.areas {
+        lo = lo.min(v3(a.x0.to_f32(), 0.0, a.z0.to_f32()))
+        hi = hi.max(v3(a.x1.to_f32(), 0.0, a.z1.to_f32()))
+    }
+    (lo, hi)
+}
+/// Half the way from corner to corner: how much room it wants.
+pub fn crypt_size(at: seed.Seed) -> f32 {
+    let (lo, hi) = extent(crypt_of(at, .Some(dungeon.GateDesc { kind: .Stair, up: 7.0 })))
+    hi.sub(lo).length() * 0.5
+}
+/// Digs it in around `mid`, with its gate on the low side: a door where the slope is steep enough, else a stair, each as shallow as the land allows. Levels the
+/// ground before the gate. Refused with what was wrong with the last try.
+pub fn bury(at: seed.Seed, mid: math.Vec3, mut g: geo.Heights) -> Crypt fails { worlds.Refused } {
+    let down = g.normal(mid.x, mid.z)
+    let way = if down.x.hypot(down.z) > 0.01 { std.f32.atan2(down.x, down.z) } else { 0.0 }
+    let why = ""
+    for kind in [dungeon.Way.Door, dungeon.Way.Stair] { for k in 0..15u32 {
+        let up = (if kind is .Door { 0.0f32 } else { 5.0 }) + (k / 5).to_f32() * (if kind is .Door { 2.0f32 } else { 2.5 })
+        let yaw = way + [0.0f32, 0.35, -0.35, 1.0, -1.0][k.to_u64() % 5]
+        let d = crypt_of(at, .Some(dungeon.GateDesc { kind, up, yaw, hood: 7.0 }))
+        let .Some(m) = d.mouth.clone() else { continue }
+        let (lo, hi) = extent(d)
+        let q = math.Quat.from_rotation_y(m.rest)
+        let gate = mid.add(q.mul_vec3(m.pos.sub(lo.add(hi).scale(0.5))))
+        gate.y = g.height(gate.x, gate.z)
+        let put = m.put(gate)
+        if put.w_axis.y < 1.0 {
+            why = "its floor would lie under the sea"
+            continue
+        }
+        let out = v3(yaw.sin(), 0.0, yaw.cos())
+        let ahead = gate.add(out.scale(PATH))
+        if (g.height(ahead.x, ahead.z) - gate.y).abs() > 1.6 {
+            why = "the ground before its gate is too steep"
+            continue
+        }
+        // Level ground before a door, and all round a stair.
+        let land = geo.Heights { h: g.h.clone(), ground: [], ..g }
+        let long = if kind is .Stair { flat(m.hole[0], m.hole[1]) } else { 0.0 }
+        let spot = gate.add(out.scale(1.2 - long * 0.5))
+        let porch = town.Edit.Pad { x: spot.x, z: spot.z, half_x: m.wide * 0.5 + 1.4, half_z: long * 0.5 + 1.4, yaw, y: gate.y, blend: 5.4 }
+        porch.apply(mut land)
+        let open = d.opening(put) { x, z => land.height(x, z) }
+        if open.problems.len() > 0 {
+            why = open.problems[0].clone()
+            continue
+        }
+        g.h = move land.h
+        let c = q.mul_vec3(lo.add(hi).scale(0.5))
+        let hole = open.hole
+        let h = hole[0].add(hole[2]).scale(0.5)
+        // The corners of the hole lie along the axes of the level.
+        let (a, b) = (q.inverse().mul_vec3(hole[0].sub(hole[2])), 0.5f32)
+        return Crypt { d: move d, at: put, turn: m.rest, gate, out, open: open.clone(), porch, pit: town.Plot { x: put.w_axis.x + c.x, z: put.w_axis.z + c.z, hx: (hi.x - lo.x) * 0.5 + 0.8, hz: (hi.z - lo.z) * 0.5 + 0.8, yaw: m.rest }, hole: town.Plot { x: h.x, z: h.z, hx: a.x.abs() * b, hz: a.z.abs() * b, yaw: m.rest } }
+    } }
+    fail worlds.Refused { why: "no way to dig the crypt in at ${mid.x.round()}, ${mid.z.round()}: $why" }
+}
+pub fn Crypt.wider(c: Crypt, by: f32) -> town.Plot { town.Plot { hx: c.pit.hx + by, hz: c.pit.hz + by, ..c.pit } }
+/// Height of its uppermost floor.
+pub fn Crypt.floor_y(c: Crypt) -> f32 { c.at.w_axis.y }

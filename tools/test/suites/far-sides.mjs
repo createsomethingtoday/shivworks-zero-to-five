@@ -1,0 +1,2 @@
+// Every mesh that comes with Bones, and its levels: is what `gfx` leaves out of it never to be seen? tools/far_sides shoots rays at them.
+export default { run: ['node', 'tools/test/far_sides.mjs'], of: ['tools/far_sides', 'gfx', 'fewer', 'geo', 'figure', 'town', 'dungeon', 'floorplan', 'vehicle', 'cloth', 'model', 'library/models/', 'tools/test/far_sides.mjs'], reads: ['far_sides', '*.txt'], guess: 40 }

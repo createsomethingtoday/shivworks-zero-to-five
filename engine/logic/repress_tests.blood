@@ -1,0 +1,219 @@
+namespace logic
+
+fn key(down: bool, code: u32) -> app.Event { app.Event { kind: if down { app.EV_KEY_DOWN } else { app.EV_KEY_UP }, code } }
+/// One frame without a tick.
+fn look(mut a: Actions, mut i: app.Input, p: Pad, events: [app.Event]) {
+    i.clear_edges()
+    for e in events { i.apply(e) }
+    a.read(i, p, 1000, 500)
+}
+fn jumper(binds: str) -> (Actions, app.Input) {
+    let a = Actions.new()
+    let _ = a.add("jump", binds)
+    (move a, app.Input.new())
+}
+test "let go and pressed again between two ticks is a fresh press, and a release" {
+    let (a, i) = jumper("Space")
+    let (down, up) = (key(true, app.KEY_SPACE), key(false, app.KEY_SPACE))
+    frame(mut a, mut i, Pad.none(), [down])
+    assert a.pressed("jump") && !a.released("jump")
+    a.consume("jump")
+    frame(mut a, mut i, Pad.none(), [up, down])
+    assert a.held("jump") && a.pressed("jump") && a.released("jump") && a.buffered("jump")
+    // Once, and holding on is none.
+    a.step()
+    assert a.held("jump") && !a.pressed("jump") && !a.released("jump") && a.buffered("jump")
+    for _ in 0..20u32 {
+        frame(mut a, mut i, Pad.none(), [])
+        assert a.held("jump") && !a.pressed("jump") && !a.released("jump")
+    }
+    // The two in frames of their own, on a screen faster than the ticks.
+    look(mut a, mut i, Pad.none(), [up])
+    frame(mut a, mut i, Pad.none(), [down])
+    assert a.held("jump") && a.pressed("jump") && a.released("jump")
+}
+test "a tap shorter than a tick counts, also right after a longer press" {
+    let (a, i) = jumper("Space")
+    let (down, up) = (key(true, app.KEY_SPACE), key(false, app.KEY_SPACE))
+    frame(mut a, mut i, Pad.none(), [down, up])
+    assert a.pressed("jump") && a.held("jump")
+    // The next one follows at once.
+    frame(mut a, mut i, Pad.none(), [down, up])
+    assert a.pressed("jump") && a.released("jump")
+    frame(mut a, mut i, Pad.none(), [])
+    assert !a.pressed("jump") && a.released("jump")
+    frame(mut a, mut i, Pad.none(), [down])
+    a.step()
+    frame(mut a, mut i, Pad.none(), [up, down, up])
+    assert a.pressed("jump") && a.released("jump")
+    frame(mut a, mut i, Pad.none(), [])
+    assert !a.pressed("jump") && a.released("jump") && !a.held("jump")
+}
+test "an action that something else still holds is not let go" {
+    let (a, i) = jumper("Space E Mouse1 PadA TouchR")
+    let p = Pad.none()
+    frame(mut a, mut i, p, [key(true, app.KEY_SPACE)])
+    // A second key comes and goes while the first stays down.
+    frame(mut a, mut i, p, [key(true, app.KEY_E), key(false, app.KEY_E), key(true, app.KEY_E)])
+    assert !a.pressed("jump") && !a.released("jump")
+    // From one key to the other without a gap, then with one.
+    frame(mut a, mut i, p, [key(false, app.KEY_SPACE)])
+    assert a.held("jump") && !a.pressed("jump")
+    frame(mut a, mut i, p, [key(false, app.KEY_E), key(true, app.KEY_SPACE)])
+    assert a.pressed("jump") && a.released("jump")
+    p.v[6] = 1.0
+    frame(mut a, mut i, p, [key(false, app.KEY_SPACE), key(true, app.KEY_SPACE)])
+    assert !a.pressed("jump")
+    frame(mut a, mut i, p, [key(false, app.KEY_SPACE)])
+    // The pad's button up and down between two ticks.
+    look(mut a, mut i, Pad.none(), [])
+    frame(mut a, mut i, p, [])
+    assert a.held("jump") && a.pressed("jump")
+    frame(mut a, mut i, Pad.none(), [app.Event { kind: app.EV_BUTTON_DOWN, code: 1 }])
+    assert a.held("jump") && !a.pressed("jump")
+    frame(mut a, mut i, Pad.none(), [app.Event { kind: app.EV_BUTTON_UP, code: 1 }, app.Event { kind: app.EV_BUTTON_DOWN, code: 1 }])
+    assert a.pressed("jump")
+    frame(mut a, mut i, Pad.none(), [app.Event { kind: app.EV_BUTTON_UP, code: 1 }])
+    frame(mut a, mut i, Pad.none(), [finger(app.EV_TOUCH_DOWN, 1, 900.0, 200.0)])
+    assert a.pressed("jump")
+    frame(mut a, mut i, Pad.none(), [finger(app.EV_TOUCH_UP, 1, 900.0, 200.0), finger(app.EV_TOUCH_DOWN, 2, 900.0, 200.0)])
+    assert a.held("jump") && a.pressed("jump")
+}
+test "a key that repeats while it is held, and one held through a menu, are no fresh press" {
+    let (a, i) = jumper("Space")
+    let _ = a.add("walk", "W")
+    frame(mut a, mut i, Pad.none(), [key(true, app.KEY_SPACE), key(true, app.KEY_W)])
+    for _ in 0..3u32 {
+        frame(mut a, mut i, Pad.none(), [key(true, app.KEY_SPACE)])
+        assert a.held("jump") && !a.pressed("jump")
+    }
+    a.after_menu()
+    frame(mut a, mut i, Pad.none(), [])
+    assert a.held("walk") && !a.pressed("walk") && !a.held("jump")
+    // The window went away and came back between two ticks.
+    frame(mut a, mut i, Pad.none(), [app.Event { kind: app.EV_BLUR }, key(true, app.KEY_W)])
+    assert a.held("walk") && a.pressed("walk")
+}
+test "a button on the screen: held it is one press, touched anew another" {
+    let (a, i) = jumper("Space")
+    let hold = [true, true, true, false, true]
+    let seen = 0u32
+    a.read(i, Pad.none(), 1000, 500)
+    a.hold("jump")
+    a.step()
+    for on in hold {
+        a.read(i, Pad.none(), 1000, 500)
+        if on { a.hold("jump") }
+    }
+    a.step()
+    assert a.held("jump") && a.pressed("jump")
+    for _ in 0..5u32 {
+        a.read(i, Pad.none(), 1000, 500)
+        a.hold("jump")
+        a.read(i, Pad.none(), 1000, 500)
+        a.hold("jump")
+        a.step()
+        if a.pressed("jump") { seen += 1 }
+    }
+    assert seen == 0 && a.held("jump")
+}
+/// What a game saw: the ticks with a press, and with a release.
+fn told(mut a: Actions, tick: u32, mut out: Vec<str>) {
+    for n in ["jump", "fire"] { if a.pressed(n) || a.released(n) { out.push("$tick $n ${a.pressed(n)} ${a.released(n)}") } }
+}
+/// 200 ticks. `twice` lets Space go and presses it again within some of them.
+fn hop(twice: bool) -> (Tape, Vec<str>) {
+    let (a, i) = jumper("Space")
+    let _ = a.add("fire", "F")
+    let (r, t, out) = (Recorder.record(), Toy {}, Vec.new<str>())
+    r.begin(mut t, mut a)
+    for n in 0..200u32 {
+        let e: Vec<app.Event> = []
+        if n == 3 { e = [key(true, app.KEY_SPACE)] }
+        if n > 3 && n % 10 == 0 && twice { e = [key(false, app.KEY_SPACE), key(true, app.KEY_SPACE)] }
+        if n % 50 == 7 { e = [key(true, app.KEY_F), key(false, app.KEY_F)] }
+        i.clear_edges()
+        for x in e { i.apply(x) }
+        a.read(i, Pad.none(), 100, 100)
+        r.step(mut a)
+        told(mut a, n, mut out)
+        r.check(t)
+    }
+    (r.tape, move out)
+}
+test "a replay sees every press, and an ordinary recording is no longer than it was" {
+    for twice in [false, true] {
+        let (tape, seen) = hop(twice)
+        assert seen.len() == if twice { 28 } else { 9 }
+        let kept = Tape {}
+        assert unpack(mut kept, pack(tape, 1)).problem == ""
+        // Byte for byte as before 0.8, whose tapes therefore play as they did: three ticks to wait, one change, action 0, 1024 as a packed number.
+        if !twice { assert kept.input.len() == 41 && kept.input.slice(0, 5) == [3u8, 1, 0, 128, 16] }
+        let (a, _) = jumper("PadB")
+        let _ = a.add("new", "Q")
+        let _ = a.add("fire", "E")
+        let (r, t, out) = (Recorder.play(move kept), Toy {}, Vec.new<str>())
+        r.begin(mut t, mut a)
+        let n = 0u32
+        while !r.done {
+            r.step(mut a)
+            told(mut a, n, mut out)
+            r.check(t)
+            n += 1
+        }
+        assert r.diverged == "" && out == seen
+    }
+}
+test "a player with a pad of their own, and one with half the keyboard, are heard apart" {
+    let (one, two, i, none) = (Actions.new(), Actions.new(), app.Input.new(), app.Input.new())
+    let _ = one.add("jump", "Space")
+    let _ = two.add("jump", "PadA")
+    let p = Pad.none()
+    p.v[6] = 1.0
+    i.apply(key(true, app.KEY_SPACE))
+    one.read(i, Pad.none(), 100, 100)
+    two.read(none, p, 100, 100)
+    one.step()
+    two.step()
+    i.clear_edges()
+    for d in [false, true] { i.apply(key(d, app.KEY_SPACE)) }
+    one.read(i, Pad.none(), 100, 100)
+    two.read(none, p, 100, 100)
+    one.step()
+    two.step()
+    assert one.pressed("jump") && two.held("jump") && !two.pressed("jump")
+    two.read(none, Pad.none(), 100, 100)
+    two.read(none, p, 100, 100)
+    one.read(i, Pad.none(), 100, 100)
+    one.step()
+    two.step()
+    assert two.pressed("jump") && two.released("jump")
+}
+test "a tap shorter than a tick goes the way of its key" {
+    let (a, i) = jumper("Space")
+    let _ = a.add("move", "-A +D -PadLeft -TouchL")
+    let _ = a.add("next", "Wheel")
+    let none = Pad.none()
+    for (code, to) in [(app.KEY_A, -1.0f32), (app.KEY_D, 1.0), (app.KEY_A, -1.0)] {
+        frame(mut a, mut i, none, [key(true, code), key(false, code)])
+        assert a.value("move") == to && a.pressed("move")
+        frame(mut a, mut i, none, [])
+        assert a.value("move") == 0.0
+    }
+    // A pad's button and a finger, up again before the tick.
+    let p = Pad.none()
+    p.v[6 + 13] = 1.0
+    look(mut a, mut i, p, [])
+    frame(mut a, mut i, none, [])
+    assert a.value("move") == -1.0
+    frame(mut a, mut i, none, [finger(app.EV_TOUCH_DOWN, 1, 100.0, 200.0), finger(app.EV_TOUCH_UP, 1, 100.0, 200.0)])
+    assert a.value("move") == -1.0
+    // The wheel turned down in a frame without a tick.
+    look(mut a, mut i, none, [app.Event { kind: app.EV_WHEEL, code: 0, y: -1.0 }])
+    frame(mut a, mut i, none, [])
+    assert a.value("next") == -1.0
+    // A button on the screen has no way of its own.
+    a.tap("move")
+    a.step()
+    assert a.value("move") == 1.0
+}

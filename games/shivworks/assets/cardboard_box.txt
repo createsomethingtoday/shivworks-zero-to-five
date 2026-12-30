@@ -1,0 +1,52 @@
+# Rain-soaked corrugated cardboard shipping carton with softened wet corners,
+# sagging water-logged top flaps, damp capillary wicking base & weathered shipping label
+model cardboard_box ground=yes
+style curve=0.003
+material cb_wet = paper old color=#4e3c2c rough=0.62 wear=0.56 uneven=0.44
+material cb_soaked = paper old color=#2f2319 rough=0.42 wear=0.66 uneven=0.48
+material cb_top_wet = paper old color=#423224 rough=0.52 wear=0.58 uneven=0.46
+material cb_inner = paper old color=#2a2017 rough=0.72 wear=0.50 uneven=0.38
+material tape = plastic color=#6b5132 rough=0.28 wear=0.24
+material label_w = paper old color=#9a9486 rough=0.68 wear=0.48
+material label_ink = paint color=#1a1e24 rough=0.78
+material stamp_ink = paint color=#1e1814 rough=0.82
+
+# Rain-darkened main corrugated carton body with softened soggy rounded corners
+body: box (0.44,0.288,0.36) at=(0,0.144,0) round=0.022 mat=cb_wet
+
+# Heavy saturated water-wicking band along lower 42% of carton sitting in active rain
+damp_band: box (0.448,0.122,0.368) at=(0,0.061,0) round=0.016 mat=cb_soaked
+
+# Subtle slumped wet rain blotches cleanly separated from tape, label & stencil
+wet_blotch_f: box (0.14,0.11,0.006) at=(-0.125,0.175,0.179) round=0.002 mat=cb_soaked
+wet_blotch_s: box (0.006,0.12,0.12) at=(-0.219,0.165,0.085) round=0.002 mat=cb_soaked
+
+# Recessed dark soggy interior shadow beneath drooping top flaps
+top_inner: box (0.404,0.016,0.326) at=(0,0.286,0) mat=cb_inner
+under_flap_f: box (0.396,0.008,0.140) at=(0,0.291,0.092) rot=(-2.5,0,0) mat=cb_inner
+under_flap_b: box (0.396,0.008,0.140) at=(0,0.291,-0.092) rot=(2.5,0,0) mat=cb_inner
+
+# Water-logged drooping top flaps sagging slightly askew from rain weight
+flap_l: box (0.216,0.012,0.354) at=(-0.108,0.296,0) rot=(1.5,0,-3.5) round=0.005 mat=cb_top_wet
+flap_r: box (0.216,0.012,0.354) at=(0.108,0.300,0) rot=(-1.0,0,5.5) round=0.005 mat=cb_top_wet
+rain_puddle_top: box (0.14,0.005,0.20) at=(-0.09,0.302,0.02) rot=(1.5,0,-3.5) round=0.002 mat=cb_soaked
+
+# Damp brown packing tape wrinkling across center seam & folding down front/back
+tape_top: box (0.068,0.006,0.362) at=(0.0,0.308,0) rot=(0,0,-1.0) mat=tape
+tape_f: box (0.066,0.092,0.006) at=(0.0,0.262,0.180) mat=tape
+tape_b: box (0.066,0.088,0.006) at=(0.0,0.264,-0.180) mat=tape
+tape_flap_l: box (0.048,0.005,0.16) at=(-0.10,0.303,0.04) rot=(1.5,14,-3.5) mat=tape
+
+# Corner vertical corrugated seam strip on right side
+seam_strip: box (0.006,0.262,0.032) at=(0.220,0.146,0.12) mat=cb_inner
+
+# Rain-darkened shipping label patch + blurred barcode & address bars on front upper-right face
+label_bg: box (0.125,0.084,0.006) at=(0.118,0.202,0.180) rot=(0,0,-2.5) mat=label_w
+label_hdr: box (0.102,0.012,0.004) at=(0.117,0.230,0.183) rot=(0,0,-2.5) mat=label_ink
+label_ln1: box (0.086,0.006,0.004) at=(0.110,0.212,0.183) rot=(0,0,-2.5) mat=label_ink
+label_ln2: box (0.072,0.006,0.004) at=(0.104,0.200,0.183) rot=(0,0,-2.5) mat=label_ink
+label_bc: box (0.094,0.020,0.004) at=(0.118,0.176,0.183) rot=(0,0,-2.5) mat=label_ink
+
+# Subtle dark handling stencil mark on left side face
+stencil_box: box (0.006,0.044,0.068) at=(-0.220,0.210,-0.06) mat=stamp_ink
+stencil_bar: box (0.006,0.012,0.096) at=(-0.220,0.170,-0.06) mat=stamp_ink

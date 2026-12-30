@@ -1,0 +1,278 @@
+/// A land without an end. W A S D walks, the mouse looks, Shift runs, Space jumps, E fells a tree, Q digs, R heaps earth, F calls the one who follows.
+/// For measuring: `WALK=seconds` out and as long back, `PACE=6`. For pictures: `SEED=n`, `LOOK=0..3`, `KIND=place`, `LAND=region`.
+namespace show_endless
+
+pub struct Game {
+    k: kit.Kit
+    w: worlds.Endless
+    foot: worlds.Footing
+    ways: worlds.Ways
+    body: phys.World
+    hero: phys.Character
+    crowd: nav.Crowd
+    foe: u32
+    ranger: kit.Actor
+    walk: anim.Walker = anim.Walker {}
+    chase: bool = true
+    sea: u32
+    eye: math.Vec3
+    yaw: f32 = 0.0
+    pitch: f32 = -0.06
+    look: u32
+    ticks: u32 = 0
+}
+fn count(v: Option<str>, or: u32) -> u32 { match v { .Some(t) => (std.num.parse_u64(t) catch { std.Malformed { .. } => or.to_u64(), std.Overflow { .. } => or.to_u64() }).to_u32(), .None => or } }
+fn now() -> f64 { if std.os.target() is .Wasm { 0.0 } else { std.perf.now_ns().to_f64() / 1.0e6 } }
+
+/// Metres that the ground rises or falls on a metre there, at most.
+fn steep(mut w: worlds.Endless, p: math.Vec3) -> f32 { (w.spot(p.x + 2.0, p.z).y - w.spot(p.x - 2.0, p.z).y).hypot(w.spot(p.x, p.z + 2.0).y - w.spot(p.x, p.z - 2.0).y) * 0.25 }
+
+pub fn init() -> Game needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let k = kit.Kit.open(kit.KitDesc { title: "Without an End", tagline: "Walk", letters: "stencil", sun: 32.0, bearing: 215.0, weather: sky.Weather { haze: 2.4, fog: 0.00042, fog_falloff: 0.003, ..sky.Weather.FAIR }, camera: "orbit distance 9" })
+    k.ready()
+    let stock = things(mut k.batch)
+    let r = rules(move stock)
+    let wrong = r.problem()
+    if !wrong.is_empty() { app.log(wrong) }
+    let (s, look) = (count(app.env("SEED"), 1), count(app.env("LOOK"), 0))
+    let w = worlds.Endless.new(seed.Seed.new(s.to_u64()), r)
+    let sea = k.batch.add_mesh(geo.box(v3(9000.0, 1.0, 9000.0)), geo.Material { albedo: v3(0.03, 0.085, 0.09), rough: 0.08 })
+    let ranger = k.actor("ranger", cast.Options { height: 1.8, colours: [("main", v3(0.55, 0.10, 0.05))] })
+    // The nearest place of a kind, in a region of a kind, if somebody wants to see one.
+    let p = w.nearest(0.0, 0.0, app.env("KIND") ?? "", 12) ?? worlds.Site { kind: 0, i: 0, j: 0, at: v3(0.0, 0.0, 0.0), radius: 10.0, turn: 0.0 }
+    if app.env("LAND") is .Some(land) { for q in 0i32..900 {
+        let o = w.nearest((q % 30 - 15).to_f32() * 360.0, (q / 30 - 15).to_f32() * 360.0, app.env("KIND") ?? "", 0) ?? p
+        if w.country(o.at.x, o.at.z) == land && w.country(o.at.x + 300.0, o.at.z) == land && w.country(o.at.x, o.at.z + 300.0) == land {
+            p = o
+            break
+        }
+    } }
+    let at = p.at.add(v3((p.turn + 0.35).sin() * (p.radius + 22.0), 0.0, (p.turn + 0.35).cos() * (p.radius + 22.0)))
+    // Where it is steep all round, as on a peak, on the side that is least so: one wants to walk from there.
+    if look == 0 {
+        let least = steep(mut w, at)
+        for k in 1u32..24 {
+            let a = p.turn + 0.35 + k.to_f32() * 0.262
+            let q = p.at.add(v3(a.sin() * (p.radius + 22.0), 0.0, a.cos() * (p.radius + 22.0)))
+            let s = steep(mut w, q)
+            if least > 0.5 && s < least - 0.02 {
+                least = s
+                at = q
+            }
+        }
+    }
+    // On a road that leads there, if there is one.
+    if look == 0 { for line in w.roads_from(p) { for q in line { if (q.distance(p.at) - p.radius - 26.0).abs() < 6.0 { at = q } } } }
+    let far: f32 = if look == 1 { 95.0 } else if look == 2 { 520.0 } else { 0.0 }
+    let high: f32 = if look == 1 { 34.0 } else if look == 2 { 170.0 } else { 1.75 }
+    if look > 0 { at = p.at.add(v3((p.turn + 0.6).sin() * far, 0.0, (p.turn + 0.6).cos() * far)) }
+    let eye = v3(at.x, w.height(at.x, at.z).max(at.y * 0.6).max(1.2) + high, at.z)
+    let body = phys.World.new()
+    let hero = body.character(phys.CharacterDesc { pos: v3(eye.x, eye.y - 1.3, eye.z), step: 0.45 })
+    let (ways, crowd) = (worlds.Ways.new(worlds.Ways.bake(), 160.0), nav.Crowd.new())
+    let g = Game { k, w, foot: worlds.Footing.new(), ways, body, hero, crowd, foe: nav.NOWHERE, ranger, sea, eye, look, yaw: std.f32.atan2(eye.x - p.at.x, eye.z - p.at.z), pitch: if look == 0 { 0.03 } else { std.f32.atan2(p.at.y - eye.y + 8.0, far) } }
+    let t = now()
+    let all = par.Share.whole()
+    g.w.follow(mut g.k.batch, g.eye, mut all)
+    if g.w.meadow(g.eye) is .Some(m) { g.k.grows(m.land, m.look, "meadow") }
+    let t2 = now()
+    g.ways.follow(g.w, g.eye, mut all)
+    g.foot.follow(mut g.w, mut g.body, [g.hero.pos])
+    let (tiles, pieces, stands) = g.w.count()
+    app.log("start: $pieces pieces, $tiles tiles seen, $stands plants and things in ${t2 - t} ms, ways in ${now() - t2} ms; ${g.w.name_of(p)} in ${g.w.country(p.at.x, p.at.z)} at ${p.at.x} ${p.at.z}")
+    g
+}
+/// One sixtieth of a second: the hero walks as a body, the other one finds a way to them.
+fn Game.tick(mut g: Game, go: math.Vec3, jump: bool) needs { std.tasks.Tasks } {
+    g.ticks += 1
+    g.foot.follow(mut g.w, mut g.body, [g.hero.pos])
+    g.hero.step(mut g.body, phys.Walk { go, jump })
+    g.body.step()
+    // It begins where there is ground to walk on, near by.
+    if g.foe == nav.NOWHERE { for k in 0u32..8 { if g.foe == nav.NOWHERE { g.foe = g.crowd.add(g.ways.mesh, g.hero.pos.add(v3((k.to_f32() * 0.8).sin() * 7.0, 0.0, (k.to_f32() * 0.8).cos() * 7.0)), nav.Body { speed: 6.5 }) } } } else { heel(mut g.crowd, g.foe, g.hero.pos, !g.chase, g.ticks) }
+    g.crowd.tick(g.ways.mesh)
+    if g.foe != nav.NOWHERE {
+        let at = g.crowd.pos(g.foe)
+        let v = g.crowd.velocity(g.foe)
+        let face = if v.length() > 0.1 { v } else { g.hero.pos.sub(at) }
+        let yaw = std.f32.atan2(-face.x, -face.z)
+        g.walk.follow(g.ranger.rig, at, yaw, anim.Style {}, kit.TICK, mut g.ranger.pose, mut g.ranger.world, { _x, _z => at.y })
+        g.ranger.settle(at, yaw)
+    }
+    g.eye = v3(g.hero.pos.x, if g.ticks == 1 { g.hero.pos.y + 1.7 } else { g.eye.y + (g.hero.pos.y + 1.7 - g.eye.y) * 0.25 }, g.hero.pos.z)
+}
+fn Game.play(mut g: Game) needs { std.tasks.Tasks } {
+    let i = g.k.app.input
+    g.yaw -= i.mouse_dx * 0.0022
+    g.pitch = (g.pitch - i.mouse_dy * 0.0022).clamp(-1.3, 1.3)
+    let m = g.k.move_stick()
+    let v = if i.held(app.KEY_LSHIFT) { 9.0f32 } else { 4.0 }
+    let (s, c) = (g.yaw.sin(), g.yaw.cos())
+    g.tick(v3((m.x * c - m.y * s) * v, 0.0, -(m.x * s + m.y * c) * v), i.hit(app.KEY_SPACE))
+    let ahead = v3(g.eye.x - s * 4.0, 0.0, g.eye.z - c * 4.0)
+    if i.hit(app.KEY_E) { let _ = g.w.fell(g.eye.x, g.eye.z, 5.0) }
+    if i.hit(app.KEY_Q) { g.w.dig(ahead.x, ahead.z, 3.0, -1.0) }
+    if i.hit(app.KEY_R) { g.w.dig(ahead.x, ahead.z, 3.0, 1.0) }
+    if i.hit(app.KEY_F) { g.chase = !g.chase }
+}
+fn Game.work(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    g.w.follow(mut g.k.batch, g.eye, mut g.k.spare)
+    g.ways.follow(g.w, g.hero.pos, mut g.k.spare)
+    if g.w.meadow(g.eye) is .Some(m) { g.k.grows(m.land, m.look, "meadow") }
+}
+fn Game.draw(mut g: Game) needs { rhi.Host, plat.Plat } {
+    g.k.view.eye = g.eye
+    g.k.view.rot = math.Quat.from_rotation_y(g.yaw).mul(math.Quat.from_rotation_x(g.pitch))
+    g.k.view.fov = 1.0
+    if !g.k.drawing() { return }
+    g.k.batch.push(g.sea, math.Mat4.from_translation(v3(g.eye.x, -0.55, g.eye.z)))
+    if g.look == 0 && g.foe != nav.NOWHERE { g.ranger.show(mut g.k, math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(g.walk.yaw), g.walk.at)) }
+    g.k.show()
+}
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    if !g.k.begin() { return }
+    g.k.pads_page()
+    while g.k.tick() { if g.look == 0 { g.play() } }
+    g.work()
+    g.draw()
+}
+fn middle(v: Vec<f64>, share: f64) -> str {
+    let s = v.clone()
+    s.sort()
+    if s.len() == 0 { return "-" }
+    let x = s[std.num.min((s.len().to_f64() * share).to_u64(), s.len() - 1)]
+    "${(x * 100.0).round() / 100.0}"
+}
+fn row(name: str, v: Vec<f64>) needs { plat.Plat } { app.log("$name: middle ${middle(v, 0.5)} ms, one in a hundred ${middle(v, 0.99)}, one in a thousand ${middle(v, 0.999)}, worst ${middle(v, 1.0)}") }
+/// Milliseconds that this thread has stood in line for a processor since it began, as Linux counts them; 0 elsewhere. On a full machine a clock alone measures the neighbours.
+fn queued() -> f64 needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { std.sys.IoError { .. } => return 0.0, std.Malformed { .. } => return 0.0 }
+    let w = t.split(" ")
+    let n: Option<u64> = if w.len() > 1 { try std.num.parse_u64(w[1]) } else { .None }
+    (n ?? 0).to_f64() * 0.000001
+}
+/// `WALK=600`: so many seconds along the roads towards the east, or straight where there is none, with changes on the way, then the same way home.
+fn walk(seconds: u32) needs { rhi.Host, plat.Plat, std.tasks.Tasks, std.sys.Fs } {
+    let g = init()
+    g.w.watch = true
+    let pace = count(app.env("PACE"), 6).to_f32()
+    let (land, ways, foot, whole, digs, lawn): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [], [], [], [])
+    let (land_own, ways_own): (Vec<f64>, Vec<f64>) = ([], [])
+    let trail: Vec<math.Vec3> = [g.hero.pos]
+    let (n, late, cuts, far, stuck, lost, near, fell): (u32, u32, u32, f32, u32, u32, u32, u32) = (seconds * 60, 0, 0, 0.0, 0, 0, 0, 0)
+    let turn: f32 = 0.0
+    // As much of a frame as `kit` leaves for such work at 60 pictures a second.
+    let spare = par.Share.whole()
+    let (settled, size, longest): (f32, u64, f64) = (0.0, 0, 0.0)
+    let back: u64 = 0
+    // How often the hero had to be helped on the way home.
+    let helped: u32 = 0
+    for f in 0..n * 2 {
+        let out = f < n
+        if g.k.app.quit { break }
+        let t0 = now()
+        if !g.k.begin() { continue }
+        spare.begin(16.67 * 0.125)
+        while g.k.tick() {}
+        if f == n {
+            back = trail.len() - 1
+            app.log("turned round after ${trail.len()} marks")
+        }
+        // Out: east, round whatever is in the way. Back: from mark to mark.
+        let go = v3(turn.cos(), 0.0, turn.sin())
+        if !out {
+            while back > 0 && v3(trail[back].x - g.hero.pos.x, 0.0, trail[back].z - g.hero.pos.z).length() < 2.0 { back -= 1 }
+            go = v3(trail[back].x - g.hero.pos.x, 0.0, trail[back].z - g.hero.pos.z).normalize_or_zero()
+        }
+        let was = g.hero.pos
+        let t1 = now()
+        g.tick(go.scale(pace), g.hero.grounded && stuck > 20 && stuck % 40 == 21)
+        let t2 = now()
+        foot.push(t2 - t1)
+        let went = v3(g.hero.pos.x - was.x, 0.0, g.hero.pos.z - was.z).length()
+        stuck = if went < pace / 60.0 * 0.3 { stuck + 1 } else if stuck > 0 { stuck - 1 } else { 0 }
+        // Out it may have slid down where nobody climbs: home it is set at the next mark after two seconds.
+        if !out && stuck > 120 && back > 0 {
+            back -= 1
+            helped += 1
+            stuck = 0
+            g.hero.teleport(mut g.body, trail[back].add(v3(0.0, 0.3, 0.0)))
+        }
+        if out && stuck > 30 { turn = if (f / 600) % 2 == 0 { 1.1 } else { -1.1 } } else if stuck == 0 { turn *= 0.99 }
+        if out && g.hero.pos.distance(trail[trail.len() - 1]) > 3.0 { trail.push(g.hero.pos) }
+        if g.hero.pos.y < g.w.height(g.hero.pos.x, g.hero.pos.z) - 0.6 { fell += 1 }
+        if g.foe == nav.NOWHERE || !g.crowd.spot(g.foe).found() { lost += 1 }
+        if g.foe != nav.NOWHERE && g.crowd.pos(g.foe).distance(g.hero.pos) < 25.0 { near += 1 }
+        // Left too far behind: it begins again near the hero, as a game would do it. A body keeps its feet up to 48.7 degrees and `nav` walks up to 45.8, so on a mountainside
+        // there may be nothing for it right beside the hero.
+        if g.foe != nav.NOWHERE && g.crowd.pos(g.foe).distance(g.hero.pos) > 70.0 {
+            let by = g.ways.mesh.nearest(g.hero.pos, 25.0)
+            if by.found() { let _ = g.crowd.place(g.ways.mesh, g.foe, by.pos) }
+        }
+        far = far.max((g.hero.pos.x - trail[0].x).abs())
+        if out && f % 1800 == 900 {
+            let t = now()
+            if g.w.fell(g.eye.x, g.eye.z, 40.0) is .Some(_) { cuts += 1 }
+            g.w.dig(g.eye.x + 3.0, g.eye.z + 11.0, 4.0, if f % 3600 == 900 { -1.5 } else { 1.8 })
+            digs.push(now() - t)
+        }
+        g.yaw = std.f32.atan2(-go.x, -go.z)
+        let q3 = queued()
+        let t3 = now()
+        g.w.follow(mut g.k.batch, g.eye, mut spare)
+        let t4 = now()
+        let q4 = queued()
+        let t4b = now()
+        g.ways.follow(g.w, g.hero.pos, mut spare)
+        let t5 = now()
+        let q5 = queued()
+        let t5b = now()
+        land.push(t4 - t3)
+        ways.push(t5 - t4b)
+        land_own.push((t4 - t3 - (q4 - q3)).max(0.0))
+        ways_own.push((t5 - t4b - (q5 - q4)).max(0.0))
+        if g.w.meadow(g.eye) is .Some(m) { g.k.grows(m.land, m.look, "meadow") }
+        let t6 = now()
+        lawn.push(t6 - t5b)
+        // Without a window the card lets nobody go before it has drawn: less pictures, or it would be the card that is measured.
+        if f % 4 == 0 { g.draw() }
+        let t7 = now()
+        if f % 4 != 0 { whole.push(t7 - t0) }
+        if f % 4 != 0 && t7 - t0 > 5.0 { app.log("slow $f: begin ${t1 - t0} tick ${t2 - t1} land ${t4 - t3} ways ${t5 - t4b} grass ${t6 - t5b}; made ${g.w.made}, waiting ${g.w.waiting()}") }
+        if f > 120 && g.w.late > 0 { late += 1 }
+        size = std.num.max(size, g.w.waiting())
+        if f % 3600 == 0 {
+            let (shown, have, stands) = g.w.count()
+            let pages = std.sys.Fs.read_text("/proc/self/statm") catch { std.sys.IoError { .. } => "? ?", std.Malformed { .. } => "? ?" }
+            let part = pages.split(" ")
+            app.log("minute ${f / 3600}: at ${g.hero.pos.x} ${g.hero.pos.z} in ${g.w.country(g.hero.pos.x, g.hero.pos.z)}, $shown tiles, $have pieces, $stands plants, pages ${if part.len() > 1 { part[1].clone() } else { "" }}, made ${g.w.made}, again ${g.w.again}, other ${g.w.other}, late frames $late, longest row $size, foot late ${g.foot.late}, ways wait ${g.ways.waiting()}")
+        }
+    }
+    row("land", land)
+    row("ways", ways)
+    row("land without standing in line", land_own)
+    row("ways without standing in line", ways_own)
+    row("grass", lawn)
+    row("body, foe and their ground", foot)
+    row("all of it but drawing", whole)
+    row("felling and digging, the call", digs)
+    app.log("longest step of the land ${g.w.worst} ms; $late frames with coarse land in place of fine, ground made in haste ${g.foot.late} times, $fell ticks below the ground, foe without ground $lost ticks, near the hero ${near * 100 / (n * 2)} %")
+    app.log("$far m out, ${g.hero.pos.distance(trail[0])} m from the start at the end, helped on $helped times; again ${g.w.again}, other than before ${g.w.other}; $cuts trees felled, ${g.w.log.digs.len()} holes and heaps, ${g.w.log.text().len()} bytes to save; ${g.w.made} made in all")
+}
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat, std.sys.SystemFs, std.tasks.PoolTasks } {
+        if app.env("WALK").is_some() { walk(count(app.env("WALK"), 60)) } else {
+            let g = init()
+            while !g.k.app.quit { frame(mut g) }
+        }
+        0
+    }
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat, par.Web } { std.hot.box_new(init()) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat, par.Web } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

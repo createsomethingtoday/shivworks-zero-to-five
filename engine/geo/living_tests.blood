@@ -1,0 +1,56 @@
+namespace geo
+
+fn named(names: [str]) -> Model { Model { materials: [Material {} for _n in names], material_names: names.to_vec() } }
+fn kinds_of(names: [str], how: Living) -> str {
+    let m = named(names)
+    let e = m.enliven(how) catch { NoMaterial { why } => { return why } }
+    "${std.text.join(e.skin, ",")}|${std.text.join(e.hair, ",")}|${std.text.join(e.eyes, ",")}"
+}
+test "the names that programs give to skin, hair and eyes are known, and what lies in front of an eye stays glass" {
+    assert kinds_of(["Std_Skin_Head", "Std_Skin_Body", "Std_Eyelash", "Std_Eye_R", "Std_Cornea_R", "Std_Tearline_R", "Std_Eye_Occlusion_R", "Hair_Scalp"], Living {}) == "Std_Skin_Head,Std_Skin_Body|Std_Eyelash,Hair_Scalp|Std_Eye_R"
+    assert kinds_of(["Wolf3D_Skin", "Wolf3D_Body", "Wolf3D_Eye", "Wolf3D_Hair", "Wolf3D_Outfit_Top", "Wolf3D_Glasses"], Living {}) == "Wolf3D_Skin,Wolf3D_Body|Wolf3D_Hair|Wolf3D_Eye"
+    assert kinds_of(["Human.eyebrow001", "eyeLeft", "hair_tie", "chair", "headlight", "surface"], Living {}) == "|Human.eyebrow001|eyeLeft"
+}
+test "a body alone may be a car or wear its clothes: a note says so, a word decides" {
+    let m = named(["Ch36_Body", "Ch36_hair"])
+    let e = m.enliven(Living {})?
+    assert e.skin == [] && e.hair == ["Ch36_hair"] && e.notes.len() == 1 && m.materials[0].skin == 0.0
+    assert kinds_of(["Ch36_Body", "Ch36_hair"], Living { skin: "ch36_body", hair: "none" }) == "Ch36_Body||"
+    assert kinds_of(["", "b"], Living { eyes: "0, b" }) == "||0,b"
+    assert kinds_of(["wood", "oak"], Living { hair: "elm" }) == "the model has no material called \"elm\"; it has wood, oak"
+}
+test "strands follow the picture of the hair, whichever way it lies on the card" {
+    for (px_x, px_y) in [(1u32, 0u32), (0, 1), (1, 1)] {
+        let g = Mesh {}
+        // A card that hangs down, its u to the right.
+        for q in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { let _ = g.add(math.Vec3.new(q.0, -q.1, 0.0), math.Vec3.new(0.0, 0.0, 1.0), q.0, q.1) }
+        g.tri(0, 2, 1)
+        g.tri(0, 3, 2)
+        let px: Vec<u8> = []
+        for y in 0..32u32 { for x in 0..32u32 {
+            let c: u8 = if (x * px_x + y * px_y) % 4 < 2 { 40 } else { 200 }
+            for v in [c, c, c, 255] { px.push(v) }
+        } }
+        let m = Model { meshes: [g], materials: [Material { alpha: .Blend, albedo_tex: 0 }], material_names: ["hair"], textures: [Image { w: 32, h: 32, pixels: px }] }
+        let _ = m.enliven(Living {})?
+        // Along the strands, which lie square to where the stripes change.
+        let along = math.Vec3.new(px_y.to_f32(), px_x.to_f32(), 0.0).normalize_or_zero()
+        let want = [combed(math.Vec3.new(0.0, 0.0, 1.0), along), combed(math.Vec3.new(0.0, 0.0, 1.0), along.scale(-1.0))]
+        for v in 0..4u64 {
+            let off = [std.f32.cos(m.meshes[0].color[v * 4 + 3] - w) for w in want]
+            assert std.f32.max(off[0], off[1]) > 0.999
+        }
+        for v in 1..4u64 { assert (m.meshes[0].color[v * 4 + 3] - m.meshes[0].color[3]).abs() < 0.1 }
+        assert m.materials[0].alpha is .Mask && m.materials[0].strands > 0.0
+    }
+}
+test "what was done can be said again as a table, whatever the names are" {
+    let m = named(["Skin", "hair, front", "", "lash #2", "none", "7"])
+    let (a, b, c) = (m.clone(), m.clone(), m.clone())
+    let e = a.enliven(Living { hair: "none" })?
+    assert e.table() == "skin = Skin\nhair = none\neyes = none\n"
+    let g = b.enliven(Living { skin: "0", hair: "1, 3", eyes: "2, 4, 7" })?
+    assert g.table() == "skin = Skin\nhair = 1, 3\neyes = 2, 4, 7\n"
+    let again = c.enliven(Living { skin: std.text.join(g.skin, ","), hair: std.text.join(g.hair, ","), eyes: std.text.join(g.eyes, ",") })?
+    assert again.table() == g.table() && m.living().table() == "skin = Skin\nhair = 1, 3\neyes = none\n"
+}

@@ -1,0 +1,477 @@
+namespace sprite
+
+const COMMON: str = """
+struct View { at: vec4f, grid: vec4f, move_: vec4f, field: vec4f, open: vec4f, deep: vec4f, screen: vec4f };
+@group(0) @binding(0) var<uniform> view: View;
+@group(0) @binding(1) var smooth_: sampler;
+fn clip(w: vec2f) -> vec4f { let q = (w - view.at.xy) * view.at.zw; return vec4f(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0); }
+fn linear(c: vec3f) -> vec3f { return select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045)); }
+"""
+const LIGHTS: str = """
+struct Lamp { at: vec4f, reach: vec4f, color: vec4f };
+@group(0) @binding(2) var field: texture_2d<f32>;
+@group(0) @binding(3) var<storage, read> lamps: array<Lamp>;
+struct O { @builtin(position) p: vec4f, @location(0) world: vec2f, @location(1) @interpolate(flat) i: u32 };
+// Texel coordinates of a world point, and the distance there in cells.
+fn texel(w: vec2f) -> vec2f { return vec2f(dot(view.grid.xy, w), dot(view.grid.zw, w)) + view.move_.xy; }
+fn wall(t: vec2f) -> f32 { return (textureSampleLevel(field, smooth_, t * view.field.xy, 0.0).r * 255.0 - 128.0) / 16.0; }
+@vertex fn sky_vs(@builtin(vertex_index) i: u32) -> O { let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return O(vec4f(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0), view.at.xy + q / view.at.zw, 0u); }
+@fragment fn sky_fs(o: O) -> @location(0) vec4f { let k = textureSampleLevel(field, smooth_, texel(o.world) * view.field.xy, 0.0).g; return vec4f(mix(view.deep.rgb, view.open.rgb, k * k), 0.0); }
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O {
+  let corner = vec2f(f32((0x32u >> v) & 1u), f32((0x2cu >> v) & 1u)) * 2.0 - 1.0;
+  let w = lamps[i].at.xy + corner * lamps[i].reach.xy; return O(clip(w), w, i);
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+  let l = lamps[o.i]; let sub = view.field.z;
+  var p = texel(o.world) / sub; let c = texel(l.at.xy) / sub; let whole = distance(p, c) / l.at.z;
+  if (whole >= 1.0) { discard; }
+  var k = 1.0 - whole * whole; k = k * k / (1.0 + 5.0 * whole * whole);
+  if (l.reach.z < 3.14159) { let d = o.world - l.at.xy; let g = atan2(d.y, d.x) - l.reach.w; k *= 1.0 - smoothstep(l.reach.z * 0.75, l.reach.z, abs(g - 6.2831853 * round(g / 6.2831853))); }
+  if (l.color.w > 0.5) {
+    // Inside a wall, look from its nearest surface: faces turned to the lamp are lit a little way in.
+    let e = 0.5; let s = wall(p * sub);
+    if (s < 0.06) {
+      let n = vec2f(wall(p * sub + vec2f(e, 0.0)) - wall(p * sub - vec2f(e, 0.0)), wall(p * sub + vec2f(0.0, e)) - wall(p * sub - vec2f(0.0, e)));
+      p += n / max(length(n), 1e-4) * (0.1 - s); k *= exp(min(s, 0.0) * 1.6);
+    }
+    let far = distance(p, c); let dir = (c - p) / max(far, 1e-4); let size = l.at.w;
+    var t = 0.02; var open = 1.0;
+    for (var i = 0; i < 40 && t < far; i++) {
+      let h = wall((p + dir * t) * sub);
+      // The share of the lamp that clears the nearest wall.
+      let half_ = size * t / far; open = min(open, 0.5 + 0.5 * h / max(half_, 0.03));
+      if (open <= 0.0) { break; }
+      t += clamp(abs(h) * 0.8, 0.06, 2.0);
+    }
+    open = clamp(open, 0.0, 1.0); k *= open * open * (3.0 - 2.0 * open);
+  }
+  return vec4f(l.color.rgb * k, k);
+}
+"""
+const SPRITES: str = """
+// Every sprite is one place of four numbers, and its look two places further on: engine/sprite/batch.blood writes them.
+@group(0) @binding(2) var sheet: texture_2d_array<f32>;
+@group(0) @binding(3) var<storage, read> items: array<vec4u>;
+@group(0) @binding(4) var lit: texture_2d<f32>;
+@group(0) @binding(5) var pick: sampler;
+struct O { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) light: vec2f, @location(2) @interpolate(flat) tint: vec4f, @location(3) @interpolate(flat) more: vec2f, @location(4) @interpolate(flat) soft: u32, @location(5) @interpolate(flat) page: u32 };
+fn halves(x: u32) -> vec2f { return vec2f(f32(x & 0xffffu), f32(x >> 16u)); }
+// Cosine and sine, the same on every card: what the language promises for its own would let the far corners of large pictures tremble.
+fn turned(a: f32) -> vec2f {
+  let k = round(a * 0.63661977); let r = (a - k * 1.5703125) - k * 0.00048382679; let z = r * r; let q = i32(k);
+  let s = r + r * z * (-0.16666655 + z * (0.0083321609 - z * 0.00019515296)); let c = 1.0 - 0.5 * z + z * z * (0.041666646 + z * (-0.0013887316 + z * 0.000024433157));
+  let t = select(vec2f(c, s), vec2f(-s, c), (q & 1) != 0); return select(t, -t, (q & 2) != 0);
+}
+@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O {
+  let t = items[i]; let way = t.w >> 30u; let l = t.w & 0x3fffffffu; let a = items[l]; let b = items[l + 1u];
+  let c = vec2f(f32((0x32u >> v) & 1u), f32((0x2cu >> v) & 1u)); let e = c * 2.0 - 1.0; let place = bitcast<vec2f>(t.xy);
+  var w = place; var uv = mix(halves(b.x), halves(b.y), c); var tint = a.z; var more = a.w; var foot = bitcast<vec2f>(b.zw);
+  if (way == 0u) {
+    var q = e * bitcast<vec2f>(a.xy); if ((more & 0x10000u) == 0u && (t.z & 0x7fffffffu) != 0u) { q += foot; }
+    let turn = turned(bitcast<f32>(t.z)); w += vec2f(q.x * turn.x - q.y * turn.y, q.x * turn.y + q.y * turn.x);
+  } else {
+    // Bent pictures: a middle and two half sides that need not be square to each other; three corners of a triangle; or four corners, three seen from the first in 256ths. Places in the sheet are sixteenths of a texel.
+    foot = (halves(t.z) / 32768.0 - 0.5) / view.at.zw + view.at.xy;
+    if (way == 1u) { w += bitcast<vec2f>(a.xy) * e.x + bitcast<vec2f>(b.zw) * e.y; } else {
+      let head = items[l - b.w]; tint = head.x; more = head.y; let k = u32(c.x + 2.0 * c.y);
+      if (way == 3u) {
+        var far = 0u; var at = b.x; if (k == 0u) { far = a.x; at = b.y; } if (k == 2u) { far = a.y; at = b.z; } if (k == 3u) { far = a.z; at = a.w; }
+        w += (halves(far) - 32768.0 * f32(k != 1u)) / 256.0; uv = halves(at);
+      } else {
+        w = bitcast<vec2f>(a.zw); uv = halves(b.z); if (v == 0u) { w = place; uv = halves(b.x); } if (v == 1u) { w = bitcast<vec2f>(a.xy); uv = halves(b.y); }
+      }
+    }
+    uv = uv / 16.0;
+  }
+  let at = select(w, foot, (more & 0x10000u) != 0u); let k = unpack4x8unorm(tint);
+  return O(clip(w), uv / 2048.0, (at - view.at.xy) * view.at.zw, vec4f(linear(k.rgb), k.a), vec2f(f32(more & 255u) / 63.75, f32((more >> 8u) & 255u) / 255.0), more & 0x20000u, more >> 24u);
+}
+@fragment fn fs(o: O) -> @location(0) vec4f {
+  // A glow that is enlarged while things glide would show its few pixels as steps.
+  var t = textureSampleLevel(sheet, pick, o.uv, o.page, 0.0); if (o.soft != 0u) { t = textureSampleLevel(sheet, smooth_, o.uv, o.page, 0.0); } t *= o.tint; if (t.a < 0.004) { discard; }
+  let light = textureSampleLevel(lit, smooth_, o.light, 0.0).rgb * (1.0 - min(o.more.x, 1.0)) + o.more.x;
+  return vec4f(mix(t.rgb, vec3f(1.0), o.more.y) * light * t.a, t.a);
+}
+"""
+/// The glow: what is brighter than white, made smaller three times and larger again. Every step looks at the picture before it.
+const GLOW: str = """
+fn less(uv: vec2f) -> vec3f { let c = min(s(uv), vec3f(8.0)); let m = max(c.r, max(c.g, c.b)); return c * max(m - 0.9, 0.0) / max(m, 1e-3); }
+fn first_at(uv: vec2f) -> vec4f { let e = 0.75 * view.field.w / vec2f(textureDimensions(src));
+  return vec4f((less(uv + e) + less(uv - e) + less(uv + vec2f(e.x, -e.y)) + less(uv - vec2f(e.x, -e.y))) * 0.25, 1.0); }
+fn down_at(uv: vec2f) -> vec4f { let e = 1.0 / vec2f(textureDimensions(src));
+  return vec4f((s(uv) * 4.0 + s(uv + e) + s(uv - e) + s(uv + vec2f(e.x, -e.y)) + s(uv - vec2f(e.x, -e.y))) / 8.0, 1.0); }
+fn up_at(uv: vec2f) -> vec4f { let e = 0.5 / vec2f(textureDimensions(src));
+  let a = s(uv + vec2f(-2.0 * e.x, 0.0)) + s(uv + vec2f(2.0 * e.x, 0.0)) + s(uv + vec2f(0.0, -2.0 * e.y)) + s(uv + vec2f(0.0, 2.0 * e.y));
+  return vec4f((a + 2.0 * (s(uv + e) + s(uv - e) + s(uv + vec2f(e.x, -e.y)) + s(uv - vec2f(e.x, -e.y)))) / 12.0, 1.0); }
+"""
+// Seven small passes cost more to begin and end than their pixels do, so they are one compute pass where there are any.
+const GLOW_COMPUTED: str = """
+@group(0) @binding(2) var src: texture_2d<f32>;
+@group(0) @binding(3) var into: texture_storage_2d<rgba16float, write>;
+fn s(uv: vec2f) -> vec3f { return textureSampleLevel(src, smooth_, uv, 0.0).rgb; }
+fn place(id: vec3u) -> vec2f { return (vec2f(id.xy) + 0.5) / vec2f(textureDimensions(into)); }
+@compute @workgroup_size(8, 8) fn first(@builtin(global_invocation_id) id: vec3u) { textureStore(into, id.xy, first_at(place(id))); }
+@compute @workgroup_size(8, 8) fn down(@builtin(global_invocation_id) id: vec3u) { textureStore(into, id.xy, down_at(place(id))); }
+@compute @workgroup_size(8, 8) fn up(@builtin(global_invocation_id) id: vec3u) { textureStore(into, id.xy, up_at(place(id))); }
+"""
+const GLOW_DRAWN: str = """
+@fragment fn first(o: O) -> @location(0) vec4f { return first_at(o.uv); }
+@fragment fn down(o: O) -> @location(0) vec4f { return down_at(o.uv); }
+@fragment fn up(o: O) -> @location(0) vec4f { return up_at(o.uv); }
+"""
+const FINISH: str = """
+@group(0) @binding(2) var src: texture_2d<f32>;
+@group(0) @binding(3) var glow: texture_2d<f32>;
+@group(0) @binding(4) var lit: texture_2d<f32>;
+struct O { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O { let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return O(vec4f(q.x * 2.0 - 1.0, 1.0 - q.y * 2.0, 0.0, 1.0), q); }
+fn s(uv: vec2f) -> vec3f { return textureSampleLevel(src, smooth_, uv, 0.0).rgb; }
+// The air shows only the colour of lamps, not the grey of the sky. Colours stay as drawn up to 0.8; what is brighter bends softly towards white.
+fn bend(x: vec3f) -> vec3f { return select(1.0 - 0.2 * exp((0.8 - x) / 0.2), x, x < vec3f(0.8)); }
+@fragment fn show(o: O) -> @location(0) vec4f {
+  let size = vec2f(textureDimensions(src)); let t = o.p.xy / view.screen.z + view.move_.zw; let uv = t / size;
+  let l = textureSampleLevel(lit, smooth_, uv, 0.0);
+  var c = textureLoad(src, vec2i(min(t, size - 1.0)), 0).rgb; if (view.screen.w > 0.5) { c = s(uv); }
+  if (view.open.w < 0.0) { c = clamp(c, vec3f(0.0), vec3f(1.0)); return vec4f(select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308)), 1.0); }
+  c += textureSampleLevel(glow, smooth_, uv, 0.0).rgb * view.open.w + (l.rgb - 0.9 * min(l.r, min(l.g, l.b))) * min(l.a, 1.0) * view.deep.w;
+  c = bend(max(c, vec3f(0.0))); c = select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+  let n = fract(52.9829189 * fract(dot(o.p.xy, vec2f(0.06711056, 0.00583715))));
+  return vec4f(c + (n - 0.5) / 255.0, 1.0);
+}
+"""
+
+/// Every shader text of this package with its entry points, for tools that read shaders.
+pub fn shaders() -> Vec<(str, Vec<str>)> {
+    [("$COMMON$LIGHTS", ["sky_vs", "sky_fs", "vs", "fs"]), ("$COMMON$SPRITES", ["vs", "fs"]), ("$COMMON$FINISH$GLOW$GLOW_DRAWN", ["vs", "first", "down", "up", "show"]), ("$COMMON$GLOW_COMPUTED$GLOW", ["first", "down", "up"])]
+}
+
+/// A still on the graphics card: its mark, and at which place its first sprite is.
+@derive(Copy) struct Kept { mark: u64, from: u64 }
+/// Draws a `Batch` onto the screen: lights, then sprites, then bloom and enlargement.
+pub struct Painter {
+    smooth: rhi.Sampler
+    nearest: rhi.Sampler
+    uni: rhi.Buffer
+    items: rhi.Buffer
+    item_cap: u64 = 4096
+    /// The first `room` places of `items`, four numbers each, are for stills, filled up to `full` with `stay` sprites and their looks.
+    room: u64 = 0
+    full: u64 = 0
+    stay: u64 = 0
+    kept: Vec<Kept> = []
+    lamps: rhi.Buffer
+    sheet: rhi.Texture
+    pages: rhi.View
+    page_count: u32 = 1
+    field: rhi.Texture
+    field_w: u32 = 1
+    field_h: u32 = 1
+    lit: rhi.Texture = rhi.Texture {}
+    scene: rhi.Texture = rhi.Texture {}
+    levels: Vec<rhi.Texture> = []
+    light_layout: rhi.Layout
+    sprite_layout: rhi.Layout
+    finish_layout: rhi.Layout
+    glow_layout: rhi.Layout
+    sky_pipe: rhi.Pipeline
+    lamp_pipe: rhi.Pipeline
+    sprite_pipe: rhi.Pipeline
+    first: rhi.Pipeline
+    down: rhi.Pipeline
+    up: rhi.Pipeline
+    show: rhi.Pipeline
+    light_group: rhi.Group = rhi.Group {}
+    sprite_group: rhi.Group = rhi.Group {}
+    /// Reads the scene, then each level; the last one is for `show`.
+    reads: Vec<rhi.Group> = []
+    /// The steps of the glow in their order, where the graphics card computes: what each reads and writes.
+    steps: Vec<rhi.Group> = []
+    computes: bool
+    w: u32 = 0
+    h: u32 = 0
+    pixel: bool = true
+    /// Pixels of the picture per art pixel: more than 1 only when things glide.
+    fine: u32 = 1
+    grid: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    stale: bool = true
+    lamped: bool = false
+    /// GPU timer slots for lights and for sprites; 0 turns timing off.
+    pub light_timer: u32 = 63
+    pub timer: u32 = 64
+}
+const LAMPS: u64 = 256
+const BLOOMS: u64 = 4
+fn target(w: u32, h: u32, f: rhi.Format) -> rhi.TextureDesc { rhi.TextureDesc { w, h, format: f, usage: rhi.TEX_BIND | rhi.TEX_RENDER } }
+fn paged(n: u32) -> rhi.Texture needs { rhi.Host } { rhi.texture(rhi.TextureDesc { w: SHEET, h: SHEET, layers: n, format: rhi.Format.RGBA8_SRGB, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST }) }
+fn glow_step(computes: bool, s: rhi.Shader, layout: rhi.Layout, entry: str) -> rhi.Pipeline needs { rhi.Host } {
+    if computes { return rhi.compute(s, entry, [layout]) }
+    rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, fs_entry: entry.clone(), cull: .None, layouts: [layout], targets: [rhi.Target { format: rhi.Format.RGBA16F }] })
+}
+pub fn Painter.new() -> Painter needs { rhi.Host } {
+    let f = rhi.FRAGMENT
+    let both = rhi.VERTEX | f
+    let hdr = rhi.Format.RGBA16F
+    let light_layout = rhi.layout([rhi.Slot.uniform(0, both), rhi.Slot.sampler(1, f), rhi.Slot.texture(2, f, .D2), rhi.Slot.read(3, both)])
+    let sprite_layout = rhi.layout([rhi.Slot.uniform(0, both), rhi.Slot.sampler(1, f), rhi.Slot.texture(2, f, .D2Array), rhi.Slot.read(3, rhi.VERTEX), rhi.Slot.texture(4, f, .D2), rhi.Slot.sampler(5, f)])
+    let finish_layout = rhi.layout([rhi.Slot.uniform(0, both), rhi.Slot.sampler(1, f), rhi.Slot.texture(2, f, .D2), rhi.Slot.texture(3, f, .D2), rhi.Slot.texture(4, f, .D2)])
+    let l = rhi.shader("$COMMON$LIGHTS")
+    let s = rhi.shader("$COMMON$SPRITES")
+    let computes = rhi.caps().compute
+    let e = rhi.shader(if computes { "$COMMON$FINISH" } else { "$COMMON$FINISH$GLOW$GLOW_DRAWN" })
+    let g = if computes { rhi.shader("$COMMON$GLOW_COMPUTED$GLOW") } else { e }
+    let glow_layout = if computes { rhi.layout([rhi.Slot.uniform(0, rhi.COMPUTE), rhi.Slot.sampler(1, rhi.COMPUTE), rhi.Slot.texture(2, rhi.COMPUTE, .D2), rhi.Slot.image_write(3, rhi.COMPUTE, .D2, hdr)]) } else { finish_layout }
+    let field = rhi.texture(rhi.TextureDesc { w: 1, h: 1, format: rhi.Format.RG8, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST })
+    rhi.write_texture(field, rhi.Region { w: 1, h: 1 }, 2, [255u8, 255])
+    let sheet = paged(1)
+    Painter {
+        smooth: rhi.sampler(rhi.SamplerDesc {})
+        nearest: rhi.sampler(rhi.SamplerDesc { linear: false })
+        uni: rhi.buffer(112, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST)
+        items: rhi.buffer(4096 * INST * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        lamps: rhi.buffer(LAMPS * 48, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        sheet
+        pages: rhi.view(sheet, rhi.ViewDesc { dim: .D2Array })
+        field
+        light_layout
+        sprite_layout
+        finish_layout
+        glow_layout
+        computes
+        sky_pipe: rhi.pipeline(rhi.PipelineDesc { vs: l, fs: l, vs_entry: "sky_vs", fs_entry: "sky_fs", cull: .None, layouts: [light_layout], targets: [rhi.Target { format: hdr }] })
+        lamp_pipe: rhi.pipeline(rhi.PipelineDesc { vs: l, fs: l, cull: .None, layouts: [light_layout], targets: [rhi.Target { format: hdr, blend: .Additive }] })
+        sprite_pipe: rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, cull: .None, layouts: [sprite_layout], targets: [rhi.Target { format: hdr, blend: .Premul }] })
+        first: glow_step(computes, g, glow_layout, "first")
+        down: glow_step(computes, g, glow_layout, "down")
+        up: glow_step(computes, g, glow_layout, "up")
+        show: rhi.pipeline(rhi.PipelineDesc { vs: e, fs: e, fs_entry: "show", cull: .None, layouts: [finish_layout], targets: [rhi.Target { format: rhi.Format.BGRA8 }] })
+    }
+}
+/// Gives the painter the walls and the sky for lighting. Call it when either changes, not every frame.
+pub fn Painter.set_field(mut p: Painter, f: Field) needs { rhi.Host } {
+    let (w, h) = (f.tw.to_u32(), f.th.to_u32())
+    if w != p.field_w || h != p.field_h {
+        rhi.destroy_texture(p.field)
+        p.field = rhi.texture(rhi.TextureDesc { w, h, format: rhi.Format.RG8, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST })
+        p.field_w = w
+        p.field_h = h
+        p.stale = true
+    }
+    rhi.write_texture(p.field, rhi.Region { w, h }, w * 2, f.data)
+    p.grid = [f.a, f.b, f.c, f.d, f.e, f.f]
+}
+fn Painter.resize(mut p: Painter, w: u32, h: u32, pixel: bool, fine: u32) needs { rhi.Host } {
+    if p.scene.id != 0 {
+        rhi.destroy_texture(p.scene)
+        rhi.destroy_texture(p.lit)
+        for t in p.levels { rhi.destroy_texture(t) }
+    }
+    p.w = w
+    p.h = h
+    p.pixel = pixel
+    p.fine = fine
+    p.scene = rhi.texture(target(w, h, rhi.Format.RGBA16F))
+    // Light changes slowly: a quarter of the size is enough for smooth art.
+    let k: u32 = if pixel { fine } else { 4 }
+    p.lit = rhi.texture(target((w + k - 1) / k, (h + k - 1) / k, rhi.Format.RGBA16F))
+    let more = if p.computes { rhi.TEX_STORAGE } else { 0 }
+    p.levels = [rhi.texture(rhi.TextureDesc { usage: rhi.TEX_BIND | rhi.TEX_RENDER | more, ..target(std.num.max(w / fine >> i.to_u32() + 1, 1), std.num.max(h / fine >> i.to_u32() + 1, 1), rhi.Format.RGBA16F) }) for i in 0..BLOOMS]
+    p.stale = true
+}
+fn Painter.bind(mut p: Painter) needs { rhi.Host } {
+    if p.light_group.id != 0 {
+        rhi.destroy_group(p.light_group)
+        rhi.destroy_group(p.sprite_group)
+        for g in p.reads { rhi.destroy_group(g) }
+        for g in p.steps { rhi.destroy_group(g) }
+    }
+    p.light_group = rhi.group(p.light_layout, [rhi.Bind.buffer(0, p.uni), rhi.Bind.sampler(1, p.smooth), rhi.Bind.texture(2, p.field), rhi.Bind.buffer(3, p.lamps)])
+    p.sprite_group = rhi.group(p.sprite_layout, [rhi.Bind.buffer(0, p.uni), rhi.Bind.sampler(1, p.smooth), rhi.Bind.view(2, p.pages), rhi.Bind.buffer(3, p.items), rhi.Bind.texture(4, p.lit), rhi.Bind.sampler(5, if p.pixel { p.nearest } else { p.smooth })])
+    p.reads = []
+    for i in 0..BLOOMS + 2 {
+        let src = if i == 0 || i == BLOOMS + 1 { p.scene } else { p.levels[i - 1] }
+        // Only `show` reads the glow, and a pass may not read what it writes.
+        let glow = if i == BLOOMS + 1 { p.levels[0] } else { src }
+        p.reads.push(rhi.group(p.finish_layout, [rhi.Bind.buffer(0, p.uni), rhi.Bind.sampler(1, p.smooth), rhi.Bind.texture(2, src), rhi.Bind.texture(3, glow), rhi.Bind.texture(4, p.lit)]))
+    }
+    p.steps = []
+    if p.computes {
+        for i in 0..BLOOMS * 2 - 1 {
+            let (from, to) = p.step(i)
+            p.steps.push(rhi.group(p.glow_layout, [rhi.Bind.buffer(0, p.uni), rhi.Bind.sampler(1, p.smooth), rhi.Bind.texture(2, from), rhi.Bind.texture(3, to)]))
+        }
+    }
+    p.stale = false
+}
+/// What step `i` of the glow reads and what it writes: the scene into the first level, down to the last, and up again.
+fn Painter.step(p: Painter, i: u64) -> (rhi.Texture, rhi.Texture) {
+    if i == 0 { return (p.scene, p.levels[0]) }
+    if i < BLOOMS { (p.levels[i - 1], p.levels[i]) } else { (p.levels[BLOOMS * 2 - 1 - i], p.levels[BLOOMS * 2 - 2 - i]) }
+}
+
+fn decode(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
+fn into_linear(c: ui.Color) -> (f32, f32, f32) { (decode(c.r), decode(c.g), decode(c.b)) }
+/// Where a still lies on the card.
+fn Painter.place(p: Painter, mark: u64) -> Option<u64> {
+    for k in p.kept { if k.mark == mark { return .Some(k.from) } }
+    .None
+}
+/// Sends the sprites which the card has not got. Gives the pieces to draw in order: the place of the first sprite of each and how many.
+fn Painter.store(mut p: Painter, mut b: Batch) -> Vec<(u64, u64)> needs { rhi.Host } {
+    b.rank()
+    let (still, new, kept) = (0u64, 0u64, 0u64)
+    for s in b.stills {
+        if !s.on_card() { continue }
+        kept += s.count()
+        still += s.places()
+        if p.place(s.mark) is .None { new += s.places() }
+    }
+    let n = b.count() - kept
+    let moving = n + b.wardrobe(false)
+    if p.full + new > p.room { p.forget() }
+    if still > p.room || p.room + moving > p.item_cap {
+        // Room for a few places of the camera, so that a new one seldom begins at the front again.
+        if still > p.room { p.room = still * 4 }
+        rhi.destroy_buffer(p.items)
+        p.item_cap = p.room + std.num.max(moving * 2, 4096)
+        p.items = rhi.buffer(p.item_cap * INST * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        p.forget()
+        p.stale = true
+    }
+    for s in b.stills {
+        if !s.on_card() || p.place(s.mark) is .Some(_) { continue }
+        let raw: Vec<u32> = Vec.filled(s.raw.len(), 0u32)
+        moved(s.raw, (p.full + s.count()).to_u32(), mut raw, 0)
+        raw.append_copy(s.looks)
+        rhi.write_u32(p.items, p.full * INST * 4, raw)
+        p.kept.push(Kept { mark: s.mark, from: p.full })
+        p.full += s.places()
+        p.stay += s.count()
+    }
+    if n > 0 {
+        b.sort(n, false, p.room)
+        rhi.write_u32(p.items, p.room * INST * 4, b.out)
+    }
+    let pieces: Vec<(u64, u64)> = []
+    let at = p.room
+    for k in b.keys {
+        let n = b.run(k).len() / INST
+        let from = at
+        if b.on_card(k) {
+            let r = b.runs[k & 0xfffffff]
+            from = p.place(b.stills[r.still.to_u64() - 1].mark).unwrap_or(0) + r.a.to_u64()
+        } else { at += n }
+        if pieces.len() > 0 && pieces[pieces.len() - 1].0 + pieces[pieces.len() - 1].1 == from { pieces[pieces.len() - 1].1 += n } else if n > 0 { pieces.push((from, n)) }
+    }
+    pieces
+}
+fn Painter.forget(mut p: Painter) {
+    p.kept = []
+    p.full = 0
+    p.stay = 0
+}
+/// Records the whole picture for this frame. The screen is overwritten; draw interface after it.
+pub fn Painter.draw(mut p: Painter, mut b: Batch, sky: Sky, mut cmd: rhi.Cmd) needs { rhi.Host } {
+    let v = b.view
+    let grain = v.grain()
+    let (w, h) = ((v.w * grain).round().to_u32(), (v.h * grain).round().to_u32())
+    let fine: u32 = if v.pixel { grain.to_u32() } else { 1 }
+    if w != p.w || h != p.h || v.pixel != p.pixel || fine != p.fine { p.resize(std.num.max(w, 1), std.num.max(h, 1), v.pixel, fine) }
+    let pieces = p.store(mut b)
+    if b.sheet.pages() != p.page_count {
+        // One more page means another texture, and every page goes there again.
+        rhi.destroy_view(p.pages)
+        rhi.destroy_texture(p.sheet)
+        p.page_count = b.sheet.pages()
+        p.sheet = paged(p.page_count)
+        p.pages = rhi.view(p.sheet, rhi.ViewDesc { dim: .D2Array })
+        for d in mut b.sheet.dirty { d = (0, SHEET) }
+        p.stale = true
+    }
+    if p.stale { p.bind() }
+    for z in 0..p.page_count {
+        let (y0, y1) = b.sheet.dirty[z.to_u64()]
+        if y1 == 0 { continue }
+        let at = z.to_u64() * PAGE
+        rhi.write_texture(p.sheet, rhi.Region { y: y0, z, w: SHEET, h: y1 - y0 }, SHEET * 4, b.sheet.pixels[at + (y0 * SHEET * 4).to_u64()..at + (y1 * SHEET * 4).to_u64()])
+        b.sheet.dirty[z.to_u64()] = (0, 0)
+    }
+    let walls = p.grid[0] * p.grid[3] - p.grid[1] * p.grid[2] != 0.0
+    // Without a map a cell is one unit, or every lamp would be a square of even light.
+    let g: Vec<f32> = if walls { p.grid.clone() } else { [SUB.to_f32(), 0.0, 0.0, SUB.to_f32(), 0.0, 0.0] }
+    let (o, d) = (into_linear(sky.open), into_linear(sky.deep))
+    rhi.write_f32(p.uni, 0, [
+        v.left, v.top, 1.0 / v.w, 1.0 / v.h,
+        g[0], g[1], g[2], g[3],
+        g[4], g[5], v.fx * grain, v.fy * grain,
+        1.0 / p.field_w.to_f32(), 1.0 / p.field_h.to_f32(), SUB.to_f32(), fine.to_f32(),
+        o.0, o.1, o.2, if sky.exact { -1.0 } else { sky.bloom },
+        d.0, d.1, d.2, sky.haze,
+        v.sw, v.sh, v.scale / grain, if v.pixel || grain == v.scale { 0.0 } else { 1.0 },
+    ])
+    // The world box around a circle of cells: columns of the inverse of the grid.
+    let det = g[0] * g[3] - g[1] * g[2]
+    let s = SUB.to_f32()
+    let kx = if walls { std.f32.hypot(g[3], g[1]) / det.abs() * s } else { 1.0 }
+    let ky = if walls { std.f32.hypot(g[2], g[0]) / det.abs() * s } else { 1.0 }
+    let raw: Vec<f32> = []
+    let count: u32 = 0
+    for l in b.lights {
+        if count.to_u64() == LAMPS { break }
+        let cells = l.r / kx
+        let r = ui.Rect { x: l.x - l.r, y: l.y - cells * ky, w: l.r * 2.0, h: cells * ky * 2.0 }
+        if !v.sees(r) || l.power <= 0.0 { continue }
+        let c = into_linear(l.color)
+        count += 1
+        for x in [l.x, l.y, cells, std.f32.max(l.size / kx, 0.01), l.r, cells * ky, l.spread, l.aim, c.0 * l.power, c.1 * l.power, c.2 * l.power, if l.shadows && walls { 1.0 } else { 0.0 }] { raw.push(x) }
+    }
+    // The first picture has a lamp without size, which lights nothing. A browser holds the picture when it meets a new pipeline, and
+    // that must not happen later, when the first lamp goes on in the middle of a game.
+    if count == 0 && !p.lamped { raw = Vec.filled(12, 0.0f32); count = 1 }
+    p.lamped = true
+    if count > 0 { rhi.write_f32(p.lamps, 0, raw) }
+    let black: Option<(f32, f32, f32, f32)> = .Some((0.0, 0.0, 0.0, 1.0))
+    cmd.render([rhi.Color { view: p.lit.view(), clear: black }], .None, p.light_timer)
+    cmd.pipeline(p.sky_pipe)
+    cmd.group(0, p.light_group)
+    cmd.draw(3, 1)
+    if count > 0 {
+        cmd.pipeline(p.lamp_pipe)
+        cmd.draw(6, count)
+    }
+    cmd.end()
+    cmd.render([rhi.Color { view: p.scene.view(), clear: black }], .None, p.timer)
+    if pieces.len() > 0 {
+        cmd.pipeline(p.sprite_pipe)
+        cmd.group(0, p.sprite_group)
+        for (from, n) in pieces { cmd.draw_range(6, n.to_u32(), 0, from.to_u32()) }
+    }
+    cmd.end()
+    if sky.bloom > 0.0 && !sky.exact { p.glow(mut cmd) }
+    cmd.render([rhi.Color { view: rhi.SCREEN_VIEW, clear: black }], .None, 0)
+    cmd.pipeline(p.show)
+    cmd.group(0, p.reads[BLOOMS + 1])
+    cmd.draw(3, 1)
+    cmd.end()
+}
+/// Fills the first level with the glow of the scene.
+fn Painter.glow(p: Painter, mut cmd: rhi.Cmd) {
+    if p.computes { cmd.compute(0) }
+    for i in 0..BLOOMS * 2 - 1 {
+        let pipe = if i == 0 { p.first } else if i < BLOOMS { p.down } else { p.up }
+        if p.computes {
+            cmd.pipeline(pipe)
+            cmd.group(0, p.steps[i])
+            let k = if i < BLOOMS { i } else { BLOOMS * 2 - 2 - i }
+            cmd.dispatch((p.w / p.fine >> k.to_u32() + 4) + 1, (p.h / p.fine >> k.to_u32() + 4) + 1, 1)
+        } else {
+            cmd.render([rhi.Color { view: p.step(i).1.view(), clear: .Some((0.0, 0.0, 0.0, 1.0)) }], .None, 0)
+            cmd.pipeline(pipe)
+            cmd.group(0, p.reads[if i < BLOOMS { i } else { BLOOMS * 2 - i }])
+            cmd.draw(3, 1)
+            cmd.end()
+        }
+    }
+    if p.computes { cmd.end() }
+}
+/// How many sprites lie on the card for more than one frame.
+pub fn Painter.stays(p: Painter) -> u64 { p.stay }

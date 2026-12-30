@@ -1,0 +1,6 @@
+/// `sorting`: puts a list in the order of a comparison, with one copy of the work for all lists of a game.
+Package {
+    name: "sorting"
+    src: "."
+    caps: []
+}

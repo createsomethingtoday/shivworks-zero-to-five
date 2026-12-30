@@ -1,0 +1,89 @@
+namespace gfx
+
+/// `PRELUDE` as a shader has it once the part `joined` is in it, after `rhi.part`; "" for none.
+fn with_part(joined: str) -> str {
+    let out = ""
+    let inside = ""
+    for l in PRELUDE.lines() {
+        let t = l.trim()
+        if t == "//#end" { inside = "" } else if t.starts_with("//#") && !t.starts_with("//#if") && !t.starts_with("//#end if") { inside = t[3..t.len()].clone() } else if inside == "" || inside == joined {
+            out.push(l)
+            out.push("\n")
+        }
+    }
+    out
+}
+test "a plain scene's shader has nothing of what no plain scene shows, and each of these joins alone" {
+    let whole = ["shaped", "decals", "contact", "mirror", "hues"]
+    // A line from the middle of each.
+    let marks = ["fn bones_lobe(", "fn bones_decal_print(", "let lift = 0.0015 * from_eye", "let reach = 10.0 + 3.2 * from_eye", "if (bones.fog_near.w > 0.0)"]
+    let bare = with_part("")
+    assert bare.contains("fn bones_light(") && bare.contains("fn bones_lamps(") && !bare.contains("//#more")
+    for m in marks { assert PRELUDE.contains(m) && !bare.contains(m) }
+    for i in 0..5u64 {
+        let one = with_part(whole[i])
+        for k in 0..5u64 { assert one.contains(marks[k]) == (k == i) }
+        // What the others call is there all the same, and does nothing.
+        assert one.contains("fn bones_contact(") && one.contains("fn bones_mirror(")
+    }
+}
+test "lamps, fog, cloud shadow and occlusion are in a shader only once a scene has had them" {
+    let parts = ["lamps", "haze", "clouds", "occlusion"]
+    // What each part calls or does, and what stays without it: the function that others call, which then gives the answer of a scene without the thing.
+    let marks = ["c = bones_lamps_near(s, v, world);", "h = bones_haze_at(world);", "left = mix(t, bones_sky_k.cloud.w,", "open = bones_ao_seen(world);"]
+    let bare = with_part("")
+    for m in marks { assert PRELUDE.contains(m) && !bare.contains(m) }
+    for n in ["fn bones_lamps(", "fn bones_haze(", "fn bones_fog_solid(", "fn bones_cloud_shadow(", "fn bones_ao("] { assert bare.contains(n) }
+    for i in 0..4u64 {
+        let one = with_part(parts[i])
+        for k in 0..4u64 { assert one.contains(marks[k]) == (k == i) }
+        assert one.contains("lit = bones_fog_solid_at(c, world);") == (i == 1)
+        assert one.split("{").len() == one.split("}").len()
+    }
+}
+test "the light of a surface stands without the sun and without the shadows of lamps" {
+    // Each is there from the start natively and in most games; `Frame.begin` leaves it out where the first picture does without.
+    let bare = with_part("")
+    let sun = with_part("sunlit")
+    let lamp = with_part("lampshade")
+    let (shines, shades) = ("let shade = bones_shadow(world, flat_n);", "var shade = bones_lamp_shadow(")
+    assert !bare.contains(shines) && !bare.contains(shades)
+    assert sun.contains(shines) && !sun.contains(shades) && lamp.contains(shades) && !lamp.contains(shines)
+    // What is left out is whole blocks.
+    for t in [bare, sun, lamp] { assert t.split("{").len() == t.split("}").len() }
+}
+test "the light of a surface stands without the lists of lamps and without what surrounds it" {
+    let bare = with_part("")
+    let list = with_part("lamplist")
+    let around = with_part("ambient")
+    let (reads, gathers) = ("textureLoad(bones_clusters, at, 0)", "let around = bones_irradiance(s.normal, world); ahead = ")
+    assert !bare.contains(reads) && !bare.contains(gathers)
+    assert list.contains(reads) && !list.contains(gathers) && around.contains(gathers) && !around.contains(reads)
+    for t in [bare.clone(), list, around] { assert t.split("{").len() == t.split("}").len() }
+    // Every lamp is tried without the lists. What roofs and mirrors change is there without `ambient`, for they join by themselves.
+    assert bare.contains("for (var j = 0u; j < n; j++)") && bare.contains("c += bones_lamp(i, s, m, world) * share;")
+    for n in ["", "roofs", "mirror"] { assert with_part(n).contains("var open = 1.0; var seen = vec3f(0); var ahead = s.normal;") }
+}
+test "bones_world_from_depth is the last function of the prelude" {
+    // Who builds on the prelude writes behind it, and `rhi.names` looks for what is theirs from the last `rhi.PRELUDE_END` on. A function of the prelude behind that
+    // one would count as theirs, and a part of it left out until asked for would end what they add.
+    let at = PRELUDE.rfind(rhi.PRELUDE_END) ?? 0
+    let tail = PRELUDE[at..PRELUDE.len()]
+    let end = tail.find("}") ?? 0
+    assert at > 0 && end > 0 && tail[end + 1..tail.len()].trim() == ""
+}
+test "shadows of lamps that come late fade in" {
+    // As long as some shader has none, there is none at all.
+    assert darker(0.0, false, 0.016) == 0.0
+    let (shade, frames, steepest): (f32, u32, f32) = (0.0, 0, 0.0)
+    while shade < 1.0 {
+        let next = darker(shade, true, 0.016)
+        steepest = std.f32.max(steepest, next - shade)
+        shade = next
+        frames += 1
+    }
+    assert frames >= 20 && frames <= 30 && steepest < 0.05
+    // One long frame is no jump, and a clock that stands still keeps no shadow away.
+    assert darker(0.0, true, 3.0) < 0.3 && darker(0.5, true, 0.0) > 0.5 && darker(0.5, true, -1.0) > 0.5
+    assert darker(1.0, true, 0.016) == 1.0
+}

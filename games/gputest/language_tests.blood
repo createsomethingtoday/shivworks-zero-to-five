@@ -1,0 +1,72 @@
+namespace gputest
+
+const SHOP: str = """
+[en]
+buy = Buy
+name = Health potion
+none = nothing
+[ar]
+buy = شراء
+name = جرعة الشفاء
+none = لا شيء
+[th]
+buy = ซื้อ
+name = ยาฟื้นพลัง
+none = \u{2fe0}
+[he]
+buy = קנה
+name = שיקוי ריפוי שאף אחד לא יוכל לקרוא בכפתור כל כך צר
+none = כלום
+"""
+test "letters asked for before the first speak are no longer called missing after it" {
+    provide { rhi.Host } {
+        let u = ui.Ui.new()
+        let _ = u.canvas.measure("\u{5e7}\u{5e0}\u{5d4}", ui.TextStyle {}, 0.0)
+        assert u.canvas.fonts.missing.len() > 0
+        u.canvas.speak()
+        assert u.canvas.fonts.missing.is_empty()
+    }
+}
+test "a screen is checked in every language with the fonts it will have" {
+    provide { rhi.Host } {
+        let u = ui.Ui.new()
+        let .Ok(s) = ui.Strings.parse(SHOP) else { assert false; return }
+        u.strings = s
+        let found = ui.check_languages(mut u, [(1280, 720)]) { v =>
+            v.panel("shop", ui.Area { anchor: .Center, w: .Px(260.0) })
+            v.label("@name")
+            let _ = v.button("@buy")
+            v.label("@none")
+            v.close()
+        }
+        // Only what is wrong: a sign that no font has, and one text that is far too long.
+        let all = std.text.join([p.text.clone() for p in found], "\n")
+        assert found.any { p => p.kind == "missing glyph" && p.text.starts_with("th ") }
+        assert found.any { p => p.kind == "clipped" && p.text.starts_with("he ") }
+        if found.any({ p => p.text.starts_with("ar ") || p.text.starts_with("en ") || p.text.starts_with("pseudo") }) { assert all == "" }
+    }
+}
+/// The marks of one script behind the names and numbers of another, in a game whose own language is neither.
+const NAMES: str = """
+[en]
+one = Anna।
+two = 7॥ Bob؟
+three = Level 7، Anna؛
+[hi]
+one = अन्ना।
+two = Anna।
+three = 7॥
+"""
+test "a mark of another script behind a Latin name has its font" {
+    provide { rhi.Host } {
+        let u = ui.Ui.new()
+        let .Ok(s) = ui.Strings.parse(NAMES) else { assert false; return }
+        u.strings = s
+        let found = ui.check_languages(mut u, [(1280, 720)]) { v =>
+            v.panel("names", ui.Area { anchor: .Center, w: .Px(400.0) })
+            for k in ["@one", "@two", "@three"] { v.label(k) }
+            v.close()
+        }
+        assert std.text.join([p.text.clone() for p in found], "\n") == ""
+    }
+}

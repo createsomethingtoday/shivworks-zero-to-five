@@ -1,0 +1,416 @@
+/// Land without an end round those who look at it: what is wanted, the row of jobs, and what is there.
+namespace worlds
+
+/// A tile is cut in four when an eye is nearer than half of its side times this.
+const CUT: f32 = 2.3
+/// It is made when the eye is this much farther off, so that it lies ready in time.
+const LEAD: f32 = 1.33
+/// Metres round everybody where bodies need ground, when nothing is drawn.
+const FOOT: f32 = 110.0
+
+struct Have {
+    want: Want
+    /// On the card: the model of a tile, and what was placed: thing and lot.
+    model: u32 = 0
+    lots: Vec<(u32, u32)> = []
+    stands: Vec<Stand> = []
+    heights: Option<geo.Heights> = .None
+    lawn: Vec<f32> = []
+    /// Goes up when it is made anew: who built something on it looks here.
+    age: u32 = 0
+}
+/// See `Endless.new`. The things in it are read with its calls; `log` holds what players changed.
+pub struct Endless {
+    pub rules: Rules
+    pub log: Log
+    seed: seed.Seed
+    land: Land
+    have: Map<i64, Have>
+    row: Vec<Job> = []
+    /// Finished parts of the change that is being made; they are shown together.
+    held: Vec<Job> = []
+    change: u32 = 0
+    /// Changes that came while another one was being made: x and z from and to.
+    later: Vec<[f32; 4]> = []
+    /// What waits to be put on the card: tiles; a planting and one of its things.
+    fresh: Vec<(i64, geo.Mesh)> = []
+    placing: Vec<(i64, u32)> = []
+    /// Tiles that went out of use: the next one takes their place on the card.
+    free: Vec<u32> = []
+    shown: Map<i64, u32>
+    stale: bool = true
+    eyes: Vec<math.Vec3> = []
+    blind: bool = false
+    grain: geo.Image = geo.Image { w: 0, h: 0, pixels: [] }
+    age: u32 = 0
+    /// Milliseconds that a step took lately at worst, and at worst of all.
+    dear: f64 = 0.0
+    /// The same for `arrange`, which comes after the steps.
+    tidy: f64 = 0.0
+    pub worst: f64 = 0.0
+    /// Most milliseconds of one frame, however much the `Share` still has.
+    pub slice: f64 = 1.8
+    /// How many tiles or plantings were made, and how many tiles stand in now for finer ones that are not ready.
+    pub made: u32 = 0
+    pub late: u32 = 0
+    /// For tests: remembers what each thing was when it was first made, and counts those that came back, and came back different.
+    pub watch: bool = false
+    pub again: u32 = 0
+    pub other: u32 = 0
+    seen: Map<i64, u64>
+    /// The ages of the tiles that the last `meadow` was made from.
+    lawns: Vec<u32> = []
+}
+/// A land for a seed. Nothing is made yet: the first `follow` with a `par.Share.whole()` makes all that is in sight. Look at `rules.problem()` first; with
+/// rules that cannot work the land is bare.
+pub fn Endless.new(s: seed.Seed, rules: Rules) -> Endless {
+    let r = if rules.problem().is_empty() { rules.clone() } else { Rules {} }
+    Endless { log: Log.new(s.n, r.mark()), seed: s, land: Land.new(s), have: Map.new(), shown: Map.new(), seen: Map.new(), rules: r }
+}
+fn nearest_off(t: Want, eyes: [math.Vec3]) -> f32 {
+    let best: f32 = 1.0e9
+    for e in eyes { best = best.min(t.off(e)) }
+    best
+}
+/// The largest tiles in sight, the same twice never.
+fn tops(eyes: [math.Vec3], far: f32) -> Vec<Want> {
+    let (top, out): (i32, Vec<Want>) = (SIZES - 1, [])
+    let s = TILE * (1i32 << top).to_f32()
+    let n = (far / s).ceil().to_i32()
+    for e in 0..eyes.len() {
+        let (ci, cj) = ((eyes[e].x / s).floor().to_i32(), (eyes[e].z / s).floor().to_i32())
+        for j in cj - n..=cj + n { for i in ci - n..=ci + n {
+            let t = Want { kind: .Ground, size: top, i, j }
+            if t.off(eyes[e]) <= far && (e == 0 || nearest_off(t, eyes[0..e]) > far) { out.push(t) }
+        } }
+    }
+    out
+}
+fn quarters(t: Want) -> [Want; 4] {
+    let q = Want { kind: .Ground, size: t.size - 1, i: t.i * 2, j: t.j * 2 }
+    [q, Want { i: q.i + 1, ..q }, Want { j: q.j + 1, ..q }, Want { i: q.i + 1, j: q.j + 1, ..q }]
+}
+/// All that lies within `far` of an eye, of a kind whose pieces are all of one size.
+fn around(mut out: Vec<Want>, kind: Kind, eyes: [math.Vec3], far: f32) {
+    if far <= 0.0 { return }
+    let side = Want { kind, size: 0, i: 0, j: 0 }.side()
+    let n = (far / side).ceil().to_i32()
+    for e in 0..eyes.len() {
+        let (ci, cj) = ((eyes[e].x / side).floor().to_i32(), (eyes[e].z / side).floor().to_i32())
+        for j in cj - n..=cj + n { for i in ci - n..=ci + n {
+            let t = Want { kind, size: 0, i, j }
+            if t.off(eyes[e]) < far && (e == 0 || nearest_off(t, eyes[0..e]) >= far) { out.push(t) }
+        } }
+    }
+}
+fn Endless.wants(w: Endless) -> Vec<Want> {
+    let out: Vec<Want> = []
+    if w.blind {
+        around(mut out, .Ground, w.eyes, FOOT)
+        around(mut out, .Tall, w.eyes, FOOT)
+        around(mut out, .Goods, w.eyes, FOOT)
+        return out
+    }
+    let open = tops(w.eyes, w.rules.sight * 1.1)
+    let at: u64 = 0
+    while at < open.len() {
+        let t = open[at]
+        at += 1
+        out.push(t)
+        if t.size > 0 && nearest_off(t, w.eyes) < t.side() * 0.5 * CUT * LEAD { for q in quarters(t) { open.push(q) } }
+    }
+    around(mut out, .Tall, w.eyes, w.reach(.Tall))
+    around(mut out, .Small, w.eyes, w.reach(.Small))
+    around(mut out, .Goods, w.eyes, w.reach(.Goods))
+    out
+}
+fn Endless.reach(w: Endless, k: Kind) -> f32 { if w.blind { FOOT } else { match k { .Ground => 0.0, .Tall => w.rules.tall_sight, .Small => w.rules.small_sight, .Goods => w.rules.tall_sight * 1.2 } } }
+/// How soon it is needed: near first, and coarse land before everything. What was changed goes before all others.
+fn Endless.urgent(w: Endless, j: Job) -> f32 {
+    let off = nearest_off(j.want, w.eyes)
+    let k = if j.want.kind == .Ground && !w.blind { off / j.want.side() - j.want.size.to_f32() * 2.0 } else { off / 60.0 }
+    if j.change > 0 { k - 1000.0 } else { k }
+}
+fn Endless.sort_row(mut w: Endless) {
+    let order: Vec<(f32, i64, u64)> = [(w.urgent(w.row[k]), w.row[k].want.id(), k) for k in 0..w.row.len()]
+    // The most urgent last: it is taken from the end.
+    order.sort_by { a, c => if a.0 > c.0 { .Less } else if a.0 < c.0 { .Greater } else { a.1.cmp(c.1) } }
+    let (old, new): (Vec<Option<Job>>, Vec<Job>) = ([], [])
+    for j in move std.mem.take(mut w.row) { old.push(.Some(j)) }
+    for o in order { if std.mem.replace(mut old[o.2], .None) is .Some(j) { new.push(j) } }
+    w.row = new
+}
+/// Sees what is wanted from where everybody is and puts it into the row. Gives what is no longer wanted.
+fn Endless.look(mut w: Endless, eyes: [math.Vec3]) -> Vec<i64> {
+    w.eyes = eyes.to_vec()
+    w.stale = true
+    let wants = w.wants()
+    let ids: Set<i64> = Set.new()
+    for t in wants { let _ = ids.insert(t.id()) }
+    let (rest, waits): (Vec<Job>, Set<i64>) = ([], Set.new())
+    for j in move std.mem.take(mut w.row) { if j.change > 0 || ids.contains(j.want.id()) {
+        let _ = waits.insert(j.want.id())
+        rest.push(j)
+    } }
+    for t in wants { if !w.have.contains(t.id()) && !waits.contains(t.id()) { rest.push(Job { want: t }) } }
+    w.row = rest
+    w.sort_row()
+    let gone: Vec<i64> = []
+    for id in w.have.keys_view() {
+        if ids.contains(id) { continue }
+        // A piece stays while it is just beyond, else walking to and fro would make it again and again.
+        if w.have.get_view(id) is .Some(h) {
+            let far = nearest_off(h.want, w.eyes)
+            let keep = if h.want.kind != .Ground { w.reach(h.want.kind) + h.want.side() * 0.5 } else if w.blind { FOOT + 32.0 } else if h.want.size == SIZES - 1 { w.rules.sight * 1.1 + 256.0 } else { h.want.side() * (CUT * LEAD + 0.5) }
+            if far > keep { gone.push(id) }
+        }
+    }
+    // One region more than any layer reads from what is in sight.
+    w.land.forget(w.eyes, (if w.blind { FOOT } else { w.rules.sight * 1.1 }) + 6500.0)
+    gone
+}
+fn Endless.moved(w: Endless, eyes: [math.Vec3]) -> bool {
+    if eyes.len() != w.eyes.len() { return true }
+    for k in 0..eyes.len() { if (eyes[k].x - w.eyes[k].x).abs() + (eyes[k].z - w.eyes[k].z).abs() > 10.0 { return true } }
+    false
+}
+/// One step of the first job in the row; gives it when it is done.
+fn Endless.step(mut w: Endless) -> Option<Job> {
+    let last = w.row.len() - 1
+    if !w.row[last].step(mut w.land, w.rules, w.log) { return .None }
+    w.row.try_remove(last)
+}
+/// Notes a finished job, and what is to be placed for it. The model and the lots stay as they were until the new ones lie there.
+fn Endless.keep(mut w: Endless, mut j: Job) {
+    w.made += 1
+    w.age += 1
+    let id = j.want.id()
+    if w.watch {
+        let h = j.hash()
+        if w.seen.lookup(id) is .Some(o) && j.change == 0 {
+            w.again += 1
+            if o != h { w.other += 1 }
+        } else { w.seen.insert(id, h) }
+    }
+    let h = w.have.remove(id) ?? Have { want: j.want }
+    h.age = w.age
+    h.stands = std.mem.take(mut j.stands)
+    h.heights = std.mem.replace(mut j.heights, .None)
+    h.lawn = std.mem.take(mut j.lawn)
+    if !w.blind && h.want.kind == .Ground { w.fresh.push((id, std.mem.replace(mut j.mesh, geo.Mesh {}))) } else if !w.blind {
+        let (seen, most): (Vec<bool>, u64) = (Vec.filled(w.rules.things.len(), false), w.rules.things.len())
+        for s in h.stands { seen[s.thing.to_u64()] = true }
+        for l in h.lots { seen[l.0.to_u64()] = true }
+        for k in 0..most { if seen[k] { w.placing.push((id, k.to_u32())) } }
+    }
+    w.have.insert(id, h)
+}
+/// Whether the parts of a change are all done.
+fn Endless.whole(w: Endless) -> bool { !(w.row.any { j => j.change > 0 }) }
+
+/// Makes ground, plants and places where bodies are, without a card: for a server, or a test. `now` counts milliseconds.
+/// Call it in every frame with everybody who walks, however far apart they are: each has land of their own round them.
+pub fn Endless.attend(mut w: Endless, eyes: [math.Vec3], mut s: par.Share, now: () -> f64) {
+    w.blind = true
+    if w.moved(eyes) { for id in w.look(eyes) { let _ = w.have.remove(id) } }
+    let began = now()
+    let all = s.endless()
+    while w.row.len() > 0 && s.open() && (all || now() - began < w.slice) {
+        let _ = s.run(now) { =>
+            if w.step() is .Some(j) { let _ = w.done(j) }
+            false
+        }
+    }
+}
+/// Takes a finished job. Those of a change wait for each other.
+fn Endless.done(mut w: Endless, move j: Job) -> bool {
+    if j.change == 0 {
+        w.keep(mut j)
+        return true
+    }
+    w.held.push(j)
+    if !w.whole() { return false }
+    for q in move std.mem.take(mut w.held) { w.keep(mut q) }
+    if w.later.len() > 0 {
+        let more = std.mem.take(mut w.later)
+        w.redo(more)
+    }
+    true
+}
+
+/// Makes everything anew that these squares touch. What is there stays until all of the new is.
+fn Endless.redo(mut w: Endless, areas: [[f32; 4]]) {
+    if !w.whole() || w.held.len() > 0 {
+        for a in areas { w.later.push(a) }
+        return
+    }
+    w.change += 1
+    let changed = [k for k in w.seen.keys_view() if touches(Want.of(k), areas, TILE)]
+    for k in changed { let _ = w.seen.remove(k) }
+    let ids: Vec<Want> = []
+    for id in w.have.keys_view() { if w.have.get_view(id) is .Some(h) {
+        if h.want.kind == .Goods { continue }
+        // Slopes read one point beyond the edge.
+        let hem = if h.want.kind == .Ground { h.want.side() / N.to_f32() } else { 2.0 }
+        if touches(h.want, areas, hem) { ids.push(h.want) }
+    } }
+    // What is only on its way begins again, or it would come without the change.
+    for k in 0..w.row.len() {
+        let t = w.row[k].want
+        if t.kind != .Goods && touches(t, areas, TILE * 0.5) { w.row[k] = Job { want: t } }
+    }
+    for t in ids {
+        // Coarse land lies under the fine land and can wait.
+        let first = t.kind != .Ground || t.size == 0
+        let j = Job { want: t, change: if first { w.change } else { 0 } }
+        if first {
+            // All parts must know of the same changes, also of none that come while they are made.
+            let ((x, z), s) = (t.corner(), t.side())
+            j.near = w.land.near(w.rules, w.log, x, z, x + s, z + s)
+            j.stage = 1
+        }
+        w.row.push(j)
+    }
+    w.sort_row()
+}
+fn touches(t: Want, areas: [[f32; 4]], hem: f32) -> bool {
+    let ((x, z), s) = (t.corner(), t.side())
+    for a in areas { if x - hem < a[2] && x + s + hem > a[0] && z - hem < a[3] && z + s + hem > a[1] { return true } }
+    false
+}
+/// Digs a hole (`up` below 0) or heaps earth, `radius` 0.5 to 24 m, `up` in metres, at most 20 at once. One sees it a few frames later, everywhere at the same moment;
+/// it is in the log at once.
+pub fn Endless.dig(mut w: Endless, x: f32, z: f32, radius: f32, up: f32) {
+    if !(x.abs() < 1.0e8 && z.abs() < 1.0e8 && up.abs() < 1.0e8) { return }
+    let d = Dig { x: (x * 2.0).round().to_i32(), z: (z * 2.0).round().to_i32(), r: (radius * 2.0).round().clamp(1.0, 48.0).to_i32(), up: (up.clamp(-20.0, 20.0) * 100.0).round().to_i32() }
+    if d.up == 0 { return }
+    w.log.dig(d)
+    let (a, b, r) = (d.x.to_f32() * 0.5, d.z.to_f32() * 0.5, d.r.to_f32() * 0.5)
+    w.redo([[a - r, b - r, a + r, b + r]])
+}
+/// Fells the nearest tall plant within `reach` metres and gives it, for a log that falls or wood to carry. It never grows again.
+pub fn Endless.fell(mut w: Endless, x: f32, z: f32, reach: f32) -> Option<Stand> {
+    let (best, id, at): (f32, i64, u64) = (reach, 0, 0)
+    for k in w.have.keys_view() { if w.have.get_view(k) is .Some(h) {
+        if h.want.kind != .Tall || h.want.off(v3(x, 0.0, z)) > reach { continue }
+        for q in 0..h.stands.len() {
+            let d = (h.stands[q].at.x - x).hypot(h.stands[q].at.z - z)
+            if d < best {
+                best = d
+                id = k
+                at = q
+            }
+        }
+    } }
+    if best >= reach { return .None }
+    let .Some(h) = w.have.remove(id) else { return .None }
+    let s = h.stands[at]
+    let _ = h.stands.try_remove(at)
+    w.age += 1
+    h.age = w.age
+    w.log.cut.insert(s.cell, ((s.at.x * 10.0).round().to_i32(), (s.at.z * 10.0).round().to_i32()))
+    w.have.insert(id, h)
+    let _ = w.seen.remove(id)
+    if !w.blind { w.placing.push((id, s.thing)) }
+    // One that is just being made would bring it back.
+    for j in mut w.row { if j.want.id() == id { j.stands.retain { q => q.cell != s.cell } } }
+    for j in mut w.held { if j.want.id() == id { j.stands.retain { q => q.cell != s.cell } } }
+    .Some(s)
+}
+/// Takes up a saved log (`log.text()`). What is in sight is made anew.
+pub fn Endless.load(mut w: Endless, text: str) fails { Refused } {
+    w.log = Log.read(text, w.seed.n, w.log.rules)?
+    w.held.clear()
+    w.later.clear()
+    w.row.clear()
+    w.seen.clear()
+    for id in w.have.keys_view() { if w.have.get_view(id) is .Some(h) { w.row.push(Job { want: h.want }) } }
+    // The next `follow` looks round again for what else is wanted.
+    w.eyes.clear()
+}
+
+/// How many pieces still wait to be made: 0 when all in sight is there.
+pub fn Endless.waiting(w: Endless) -> u64 { w.row.len() + w.held.len() + w.fresh.len() + w.placing.len() }
+/// Drawn tiles; pieces that are there; plants, stones and furniture on them.
+pub fn Endless.count(w: Endless) -> (u64, u64, u64) {
+    let n: u64 = 0
+    for id in w.have.keys_view() { if w.have.get_view(id) is .Some(h) { n += h.stands.len() } }
+    (w.shown.len(), w.have.len(), n)
+}
+/// The ground at a point as the rules want it, wherever it is.
+pub fn Endless.spot(mut w: Endless, x: f32, z: f32) -> Spot { w.land.near(w.rules, w.log, x - 0.5, z - 0.5, x + 0.5, z + 0.5).spot(w.rules, w.land.seeds, x, z) }
+/// Metres above the water of the ground that one sees and stands on: that of the finest tile if it is there, else what it will be. Bridges are not ground.
+pub fn Endless.height(mut w: Endless, x: f32, z: f32) -> f32 {
+    let t = Want { kind: .Ground, size: 0, i: (x / TILE).floor().to_i32(), j: (z / TILE).floor().to_i32() }
+    if w.have.get_view(t.id()) is .Some(h) { if h.heights is .Some(g) { return g.height(x, z) } }
+    w.spot(x, z).y
+}
+/// The ground round the eye for grass: `land` with four numbers for each of its corners, colour and how much grows there, 0..1. `kit` takes it as it is:
+/// `if w.meadow(eye) is .Some(m) { k.grows(m.land, m.look, "meadow") }`. None while nothing is new.
+pub fn Endless.meadow(mut w: Endless, eye: math.Vec3) -> Option<Meadow> {
+    // 192 m, moved by half a tile at a time: at least 80 m on every side.
+    let half: i32 = 16
+    let (ci, cj) = ((eye.x / 32.0 + 0.5).floor().to_i32() * half - 48, (eye.z / 32.0 + 0.5).floor().to_i32() * half - 48)
+    let (i0, j0, i1, j1) = (ci >> 5, cj >> 5, ci + 96 >> 5, cj + 96 >> 5)
+    let ages: Vec<u32> = [ci.to_u32(), cj.to_u32()]
+    for j in j0..=j1 { for i in i0..=i1 { ages.push(if w.have.get_view(Want { kind: .Ground, size: 0, i, j }.id()) is .Some(h) { h.age } else { 0 }) } }
+    if ages == w.lawns { return .None }
+    w.lawns = ages
+    let m = Meadow { land: geo.Heights { n: 97, cell: 2.0, origin_x: ci.to_f32() * 2.0, origin_z: cj.to_f32() * 2.0, h: Vec.filled(9409, -10.0f32) }, look: Vec.filled(37636, 0.0f32) }
+    for j in j0..=j1 { for i in i0..=i1 { if w.have.get_view(Want { kind: .Ground, size: 0, i, j }.id()) is .Some(h) { if h.lawn.len() > 0 { m.take(h.heights ?? geo.Heights.flat(2, 1.0), h.lawn, i * N - ci, j * N - cj) } } } }
+    .Some(m)
+}
+/// See `Endless.meadow`.
+pub struct Meadow { pub land: geo.Heights, pub look: Vec<f32> }
+/// Copies one tile whose first corner lies at (x, z) of the window.
+fn Meadow.take(mut m: Meadow, g: geo.Heights, lawn: [f32], x: i32, z: i32) {
+    for b in std.num.max(0, -z)..=std.num.min(N, 96 - z) { for a in std.num.max(0, -x)..=std.num.min(N, 96 - x) {
+        let (from, to) = ((b * (N + 1) + a).to_u64(), ((z + b) * 97 + x + a).to_u64())
+        m.land.h[to] = g.h[from]
+        for q in 0..4u64 { m.look[to * 4 + q] = lawn[from * 4 + q] }
+    } }
+}
+/// The name of the region that has most to say at a point; "" where there are none.
+pub fn Endless.country(w: Endless, x: f32, z: f32) -> str {
+    if w.rules.regions.len() == 0 { return "" }
+    let m = mixed(w.rules, x, z, w.land.seeds)
+    let best: u64 = 0
+    for k in 0..m.n { if m.share[k] > m.share[best] { best = k } }
+    w.rules.regions[m.who[best].to_u64()].name.clone()
+}
+/// The nearest place of a kind, "" for any, looking at most `cells` cells of 360 m far.
+pub fn Endless.nearest(mut w: Endless, x: f32, z: f32, name: str, cells: i32) -> Option<Site> {
+    let (ci, cj) = ((x / CELL).floor().to_i32(), (z / CELL).floor().to_i32())
+    let (best, far): (Option<Site>, f32) = (.None, 1.0e9)
+    for r in 0..=cells {
+        // A place in the next ring may still be nearer, one in the ring after that not.
+        if far < (r - 1).to_f32() * CELL { break }
+        for j in -r..=r { for i in -r..=r {
+            if i.abs() != r && j.abs() != r { continue }
+            let p = w.land.site(w.rules, ci + i, cj + j)
+            if p.empty() || !name.is_empty() && w.rules.places[p.kind.to_u64()].name != name { continue }
+            let d = (p.at.x - x).hypot(p.at.z - z)
+            if d < far {
+                far = d
+                best = .Some(p)
+            }
+        } }
+    }
+    best
+}
+pub fn Endless.name_of(w: Endless, p: Site) -> str { if p.empty() { "" } else { w.rules.places[p.kind.to_u64()].name.clone() } }
+/// The roads that leave a place: each a line from it to a neighbour, with heights. Points over water lie on bridges.
+pub fn Endless.roads_from(mut w: Endless, p: Site) -> Vec<Vec<math.Vec3>> {
+    let out: Vec<Vec<math.Vec3>> = []
+    for (i, j, way) in [(p.i, p.j, 0i32), (p.i, p.j, 1i32), (p.i - 1, p.j, 0i32), (p.i, p.j - 1, 1i32)] {
+        while w.land.survey(w.rules, i, j, way) {}
+        if w.land.tracks.get_view(key(i * 2 + way, j)) is .Some(t) {
+            if t.line.len() == 0 { continue }
+            let line = t.line.clone()
+            // A trail begins at its goal, the eastern or southern end.
+            if i == p.i && j == p.j { line.reverse() }
+            out.push(line)
+        }
+    }
+    out
+}

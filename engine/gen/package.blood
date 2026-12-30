@@ -1,0 +1,7 @@
+/// `gen`: levels for 2D games from a short text, a seed and the hero that will play them: a plan, drawings and a few rules in, a proved level out. Plain data, no graphics.
+Package {
+    name: "gen"
+    src: "."
+    caps: []
+    deps: [Dep { name: "seed" }]
+}

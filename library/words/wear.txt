@@ -1,0 +1,165 @@
+# What people call what somebody wears, carries or has for hair, and the line of a recipe that makes it in each look: words | LOOK: line | any: line
+# `~` before a line: the nearest there is, not the thing itself. `*` stands for the word that was asked for: a model of your own at that socket. tools/agent/wear.mjs reads this.
+
+# on the head
+hood | facet: hood up=1 | any: headwear kind=hood
+cap baseball_cap peaked_cap | any: headwear kind=peaked
+beret flat_cap newsboy_cap | any: headwear kind=flatcap
+bonnet headscarf | any: headwear kind=headscarf
+beanie skullcap | any: headwear kind=beanie
+woolly_hat bobble_hat winter_hat | any: headwear kind=knitted
+top_hat | any: headwear kind=top
+straw_hat sun_hat | any: headwear kind=straw
+fedora bowler bowler_hat trilby | any: headwear kind=felt
+cowboy_hat brimmed_hat | any: headwear kind=brimmed
+wizard_hat pointed_hat | any: headwear kind=pointed
+chef_hat cook_hat | any: headwear kind=cook
+crown tiara diadem circlet | any: headwear kind=crown
+wreath garland flower_crown laurel | any: headwear kind=wreath
+bandana kerchief | any: headwear kind=kerchief
+headband sweatband | any: ~headwear kind=kerchief
+turban | any: headwear kind=turban
+veil | any: headwear kind=veiled
+helm knight_helmet | any: headwear kind=helm
+kettle_hat | any: headwear kind=kettle
+hard_hat bike_helmet | any: ~headwear kind=kettle
+mask eyepatch monocle | any: mesh * at=on_face
+spectacles eyeglasses | any: glasses
+sunglasses shades | any: glasses glass=#101418
+goggles | any: ~glasses size=1.3
+
+# on the body
+shawl | facet: shawl | any: ~scarf size=1.6
+poncho | facet: ~shawl | any: ~cloak
+mantle cloak_with_hood | any: wear hooded_cloak
+overcoat trenchcoat trench_coat raincoat parka greatcoat | any: wear coat
+blazer suit_jacket cardigan | any: wear jacket
+lab_coat | any: wear doctors_coat
+waistcoat gilet | facet: waistcoat | any: vest
+blouse sleeves long_sleeves | any: wear longsleeve
+t_shirt tee top | any: wear tshirt
+sweater jumper pullover jersey | any: wear sweatshirt
+uniform | any: wear uniform_shirt
+toga kimono nightgown | any: ~wear gown
+pyjamas pajamas | any: ~wear tracksuit
+swimsuit bikini | any: ~wear tanktop
+bodice corset | facet: bodice | painted: bodice | any: ~vest
+skirt | any: wear skirt
+kilt | any: ~wear skirt
+pants slacks breeches chinos | any: wear trousers
+tights stockings | any: wear leggings
+overalls dungarees jumpsuit boilersuit | any: wear overall
+apron | facet: apron | any: wear apron
+pinafore | facet: pinafore | any: wear apron
+tabard surcoat | facet: tabard | any: ~wear apron
+sash cummerbund | facet: sash | painted: sash | any: ~belt
+suspenders braces harness | facet: harness | any: ~strap
+bandoleer baldric | any: strap
+mittens mitts | any: ~gloves
+gauntlets | facet: gauntlets | any: gloves
+bracers vambraces arm_guards | facet: bracers | painted: wraps | any: ~plates
+wraps bandages | painted: wraps | facet: ~bracers | any: ~gloves
+jerkin | facet: jerkin | any: wear jerkin
+panels | facet: panels | any: ~wear skirt
+shoulders shoulder_plates shoulder_pads spaulders | facet: shoulders | any: pauldrons
+breastplate chestplate | any: cuirass
+armor armour plate_armor plate_armour | any: wear full_armour
+chainmail chain_mail mail | any: ~wear half_armour
+greaves | any: plates
+sneakers running_shoes | any: wear trainers
+wellies rubber_boots gumboots hiking_boots | any: wear work_boots
+sandals slippers flip_flops heels high_heels loafers clogs | any: ~wear shoes
+socks | any: ~boots top=0.3 of=wool
+tie necktie bow_tie bowtie | any: mesh * at=on_neck
+neckcloth | any: wear neckerchief
+scar | facet: scar | any: mesh * at=on_face
+hem | any: robe hem=0.05 trim=trim
+skin | painted: skin | any: arms
+
+# jewellery
+necklace | painted: necklace | any: mesh * at=on_neck
+pendant amulet locket medallion choker collar | painted: ~necklace | any: mesh * at=on_neck
+bracelet bangle armband armlet | painted: ring at=0.5 | any: mesh * at=on_fore_r
+ring | painted: ring | any: mesh * at=grip_l
+earrings earring | any: mesh * at=on_head
+brooch badge medal | any: mesh * at=on_chest_l
+watch wristwatch | any: mesh * at=on_fore_l
+
+# carried
+backpack knapsack rucksack | any: pack
+bag satchel shoulder_bag messenger_bag | facet: bag kind=satchel | any: ~pouch size=1.6
+sack | facet: bag kind=sack | any: ~pack
+purse handbag | facet: ~bag kind=satchel | any: ~pouch
+basket | any: tool kind=basket
+bucket pail | any: tool kind=bucket
+torch | any: pole at=grip_r long=0.6 tip=knob
+lamp | any: lantern
+candle candlestick | any: mesh * at=grip_l
+broom broomstick | any: tool kind=broom
+hammer mallet | facet: hammer | any: tool kind=hammer
+mace club | any: ~tool kind=hammer
+axe hatchet | facet: axe | any: tool kind=axe
+pickaxe pick | any: ~tool kind=axe
+hoe | any: tool kind=hoe
+shovel spade scythe | any: ~tool kind=hoe
+pitchfork rake | any: tool kind=fork
+sickle saw wrench spanner key scroll quill pen umbrella parasol wand trumpet phone | any: mesh * at=grip_r
+gun pistol rifle | any: mesh * at=grip_r
+book spellbook | any: tool kind=book
+cane walking_stick crutch | any: tool kind=cane
+crook shepherds_crook | any: tool kind=crook
+fishing_rod fishing_pole rod | any: tool kind=rod
+fish | any: tool kind=fish
+tray plate | any: tool kind=tray
+crate box chest | any: tool kind=crate
+ball football | any: tool kind=ball
+plank board | any: tool kind=plank
+mug cup tankard beer | any: tool kind=mug
+bottle vial flask | any: flask
+pipe cigar cigarette flute whistle | any: mesh * at=on_mouth
+lute guitar violin accordion | any: mesh * at=on_chest
+drum | any: mesh * at=on_belt
+rope coil whip | any: mesh * at=on_belt_l
+flower bouquet flowers | any: mesh * at=grip_r
+dagger | painted: dagger | any: gear knife at=on_belt_l
+targe | painted: targe | any: buckler
+shield | facet: shield | any: gear round_shield
+back_shield | facet: gear back_shield | any: gear round_shield at=on_back
+bow | facet: bow | any: mesh * at=on_back
+crossbow | any: mesh * at=on_back
+quiver | facet: quiver | any: mesh * at=on_back_r
+staff | facet: staff | any: gear staff at=grip_r
+light_staff | facet: gear light_staff | any: gear staff at=grip_r
+lance javelin halberd trident | any: ~gear spear at=grip_r
+wings | any: mesh * at=on_back
+antlers | any: ~horns
+
+# hair, after the word hair
+hair bald | any: ~hair shaved
+hair short pixie spiky | any: hair crop
+hair crew_cut crewcut | any: hair buzz
+hair medium shoulder_length mullet shag | any: hair layers
+hair curly ringlets | any: hair curls
+hair afro | any: hair coils
+hair dreadlocks dreads locs | any: ~hair coils
+hair straight | any: hair plain
+hair wavy | any: hair waves
+hair pigtails plaits bunches | any: hair braids
+hair plait | any: hair braid
+hair topknot updo chignon top_knot | any: hair bun
+hair fringe bangs | any: hair bowl
+hair parted | facet: hair parted | any: hair side
+hair messy shaggy scruffy bedhead | any: hair tousled
+hair pompadour undercut | any: hair quiff
+hair mohawk | any: ~hair quiff
+hair slicked slicked_back slick | any: hair back
+hair tied tail | any: hair ponytail
+braid plait | facet: braid | any: hair braid
+
+# beards, after the word beard
+beard mustache handlebar tash | any: beard moustache
+beard sideburns five_o_clock_shadow shadow | any: ~beard stubble
+beard braided forked wizard | any: ~beard long
+beard bushy whiskers big thick | any: beard full
+beard soul_patch van_dyke chin_beard | any: beard goatee
+beard trimmed neat | any: beard short

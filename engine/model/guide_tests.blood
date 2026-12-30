@@ -1,0 +1,22 @@
+namespace model
+
+test "the example in the guide builds clean" {
+    provide { std.tasks.PoolTasks } {
+        let (k, e) = try_build(guide("example"), "size=2 planks=4")
+        assert e.is_empty() && !check(k).contains("!")
+    }
+    assert guide("").contains("model stool") && guide("shape").contains("Topics") && guide("shape").contains("did you mean `shapes`") && guide("materials").contains("steel") && guide("export").contains("--list")
+}
+
+test "the page to begin with is enough for a model, and several topics come at once" {
+    provide { std.tasks.PoolTasks } {
+        // Its example, which ends the first block.
+        let page = guide("")
+        let begin = page[page.find("  model stool") ?? 0..page.find("\n\n") ?? 0].clone()
+        let (k, e) = try_build(std.text.join([l[std.num.min(l.len(), 2)..l.len()].clone() for l in begin.lines()], "\n"), "")
+        assert e.is_empty() && k.parts.len() == 5 && report(k).sound()
+    }
+    for t in TOPICS.split(" ") { assert !guide(t).contains("no topic") }
+    let two = guide("shapes, changes")
+    assert two.contains(guide("shapes")) && two.contains(guide("changes")) && guide("shapes,chnges").contains("did you mean `changes`")
+}

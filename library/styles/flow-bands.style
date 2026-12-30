@@ -1,0 +1,17 @@
+style flow-bands version=1
+about Bands of full colour that flow through everything, side by side with dark lines between them.
+for 3d
+needs shader
+
+ground=#f45d9b paper=#fff4d9 ink=#1a1033 main=#ff5a36 second=#23b5b0 accent=#ffd02e light=#fff4d9 dark=#1a1033
+normals=smooth pattern=0 steps=2 line=3 inner=0
+
+# in a running game
+own one=#ff4f2e the first band
+own two=#ffcf2b the second
+own three=#17b3ad the third
+own four=#7a2bbf the fourth
+own size=0.8 0.05 10 bands to a metre, about
+own flow=0.25 0 3 how fast they flow
+own keep=0.34 0 1 how much of a thing's own colour stays
+game shader=flow-bands calm=200 line=3 inner=1.4 swell=0.6 ink=#1a1033 reach=250 air=0

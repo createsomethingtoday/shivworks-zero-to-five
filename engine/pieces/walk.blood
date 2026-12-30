@@ -1,0 +1,141 @@
+/// The check of the shapes: whether one can really walk where a piece says it is open, on its own triangles, and whether it keeps to its cell.
+namespace pieces
+
+/// Who walks: metres. Wider than most bodies, for cells are narrower than the piece is drawn where the plan bends them.
+pub struct Body { pub radius: f32 = 0.4, pub high: f32 = 1.8, pub step: f32 = 0.36 }
+const FINE: f32 = 0.125
+
+/// What is wrong with the shapes; `Set.check` comes before it.
+pub fn Shapes.check(k: Shapes, s: Set, b: Body = Body {}) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let half = s.cell * 0.5
+    for i in 0..s.pieces.len() {
+        let p = s.pieces[i]
+        if k.shapes[i].parts.len() == 0 { continue }
+        let (lo, hi) = (v3(1.0e9, 1.0e9, 1.0e9), v3(-1.0e9, -1.0e9, -1.0e9))
+        for r in k.shapes[i].parts { let x = r.mesh.bounds(); lo = lo.min(x.min); hi = hi.max(x.max) }
+        for (side, reach) in [(0u64, -lo.z), (1u64, hi.x), (2u64, hi.z), (3u64, -lo.x)] { if reach > half + 0.45 { out.push(Finding { line: p.line, hard: false, text: "${p.name} reaches ${two(reach)} m to the ${WAYS[side]}, and its cell ends at ${two(half)}: it goes into what stands there" }) } }
+        if hi.y > p.sides.len().to_f32() * s.high + (if p.top == AIR { s.high } else { 0.3f32 }) { out.push(Finding { line: p.line, hard: false, text: "${p.name} is ${two(hi.y)} m high, and its ${p.sides.len()} storey${if p.sides.len() > 1 { "s" } else { "" }} end at ${two(p.sides.len().to_f32() * s.high)}: say tall=${(hi.y / s.high).ceil().to_u64()}, or draw it lower" }) }
+        if p.role == HOUSE || p.role == LANDMARK || p.role == CAP || p.role == BASE || p.role == WILD { continue }
+        // Where the piece is open: storey and side.
+        let gates: Vec<(u64, u64)> = []
+        for q in 0..p.sides.len() { for d in 0..4u64 { if s.open(p.sides[q][d]) { gates.push((q, d)) } } }
+        let f = Floors.new(k.shapes[i], half, b)
+        let first: Option<Vec<bool>> = .None
+        for (q, d) in gates {
+            let where_ = "${if q > 0 { "up." } else { "" }}${WAYS[d]}"
+            let y = q.to_f32() * s.high
+            let snag = k.shapes[i].beyond(d, half, y + 0.1, y + b.high)
+            if snag > 0.02 { out.push(Finding { line: p.line, text: "something of ${p.name} sticks out ${two(snag)} m to the $where_, where one walks, and people catch on it: end it at ${two(half)}" }) }
+            let from = f.gate(d, y, b)
+            if from.len() == 0 {
+                out.push(Finding { line: p.line, text: "${p.name} is open at $where_, but one cannot walk in there: ${f.why(d, y, b)}" })
+                continue
+            }
+            if first is .Some(seen) { if !from.any({ x => seen[x] }) { out.push(Finding { line: p.line, text: "one cannot walk through ${p.name} from ${WAYS[gates[0].1]} to $where_: a way of ${two(b.radius * 2.0)} m, ${two(b.high)} m high and without steps over ${two(b.step)} m is not there" }) } } else { first = .Some(f.flood(from, b)) }
+        }
+    }
+    out
+}
+/// How far something between two heights reaches out of the cell at a side.
+fn Shape.beyond(p: Shape, side: u64, half: f32, lo: f32, hi: f32) -> f32 {
+    let far: f32 = 0.0
+    for r in p.parts { for i in 0..r.mesh.vertex_count() {
+        let v = r.mesh.at(i)
+        if v.y > lo && v.y < hi { far = far.max((if side == 0 { -v.z } else if side == 1 { v.x } else if side == 2 { v.z } else { -v.x }) - half) }
+    } }
+    far
+}
+fn two(x: f32) -> str { let c = (x.abs() * 100.0).round().to_u64(); "${if x < 0.0 && c > 0 { "-" } else { "" }}${c / 100}.${c / 10 % 10}${c % 10}" }
+
+/// The floors of a piece in a grid of places: `n` by `n`, each with up to `DEEP` heights one could stand at.
+struct Floors { n: u64, half: f32, high: Vec<f32>, sound: Vec<bool>, all: Vec<Vec<(f32, bool)>> }
+const DEEP: u64 = 4
+const NO: f32 = -1.0e6
+fn Floors.new(p: Shape, half: f32, b: Body) -> Floors {
+    let n = (half * 2.0 / FINE).round().to_u64()
+    let f = Floors { n, half, high: Vec.filled(n * n * DEEP, NO), sound: Vec.filled(n * n * DEEP, false), all: Vec.filled(n * n, []) }
+    // Every height at which a line straight down meets a triangle, and whether one could stand on it.
+    for r in p.parts { for t in 0..r.tags.len() {
+        let (a, c, d) = (r.mesh.at(r.mesh.idx[t * 3].to_u64()), r.mesh.at(r.mesh.idx[t * 3 + 1].to_u64()), r.mesh.at(r.mesh.idx[t * 3 + 2].to_u64()))
+        let w = (c.x - a.x) * (d.z - a.z) - (c.z - a.z) * (d.x - a.x)
+        if w.abs() < 1.0e-7 { continue }
+        let (lo, hi) = (a.min(c).min(d), a.max(c).max(d))
+        let nrm = c.sub(a).cross(d.sub(a)).normalize_or_zero()
+        for z in f.line(lo.z)..=f.line(hi.z) { for x in f.line(lo.x)..=f.line(hi.x) {
+            let (px, pz) = (f.metres(x), f.metres(z))
+            let u = ((px - a.x) * (d.z - a.z) - (pz - a.z) * (d.x - a.x)) / w
+            let v = ((c.x - a.x) * (pz - a.z) - (c.z - a.z) * (px - a.x)) / w
+            if u < -0.0001 || v < -0.0001 || u + v > 1.0001 { continue }
+            f.all[z * n + x].push((a.y + (c.y - a.y) * u + (d.y - a.y) * v, nrm.y > 0.7))
+        } }
+    } }
+    for i in 0..n * n {
+        let k: u64 = 0
+        for (y, flat) in f.all[i] {
+            // Room to stand: nothing between knee and crown.
+            if !flat || k == DEEP || f.all[i].any({ o => o.0 > y + b.step && o.0 < y + b.high }) || f.all[i].any({ o => o.1 && o.0 > y + 0.001 && o.0 <= y + b.step }) { continue }
+            f.high[i * DEEP + k] = y
+            k += 1
+        }
+    }
+    // Sound: the whole body has floor under it, as far as the piece goes.
+    let r = (b.radius / FINE).ceil().to_i64()
+    for i in 0..n * n { for k in 0..DEEP {
+        let y = f.high[i * DEEP + k]
+        if y == NO { continue }
+        let good = true
+        for dz in -r..=r { for dx in -r..=r {
+            let (x, z) = ((i % n).to_i64() + dx, (i / n).to_i64() + dz)
+            if !good || x < 0 || z < 0 || x >= n.to_i64() || z >= n.to_i64() || (dx * dx + dz * dz).to_f32().sqrt() * FINE > b.radius { continue }
+            // A stair rises on the way: allow for a step at each step's length.
+            if !f.near(z.to_u64() * n + x.to_u64(), y, b.step + (dx * dx + dz * dz).to_f32().sqrt() * FINE * 0.9) { good = false }
+        } }
+        f.sound[i * DEEP + k] = good
+    } }
+    f
+}
+fn Floors.metres(f: Floors, i: u64) -> f32 { ((i.to_f32() + 0.5) / f.n.to_f32() * 2.0 - 1.0) * f.half }
+fn Floors.line(f: Floors, x: f32) -> u64 { ((x / f.half * 0.5 + 0.5) * f.n.to_f32()).clamp(0.0, f.n.to_f32() - 1.0).to_u64() }
+fn Floors.near(f: Floors, i: u64, y: f32, by: f32) -> bool {
+    for k in 0..DEEP { if (f.high[i * DEEP + k] - y).abs() <= by { return true } }
+    false
+}
+/// The places along a side, near its middle, where a body stands at about height `y`.
+fn Floors.gate(f: Floors, side: u64, y: f32, b: Body) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 0..f.n {
+        if ((j.to_f32() + 0.5) * FINE - f.half).abs() > 0.6 { continue }
+        let i = f.edge(side, j)
+        for k in 0..DEEP { if f.sound[i * DEEP + k] && (f.high[i * DEEP + k] - y).abs() <= b.step { out.push(i * DEEP + k) } }
+    }
+    out
+}
+fn Floors.edge(f: Floors, side: u64, j: u64) -> u64 { if side == 0 { j } else if side == 1 { j * f.n + f.n - 1 } else if side == 2 { (f.n - 1) * f.n + j } else { j * f.n } }
+fn Floors.flood(f: Floors, from: [u64], b: Body) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(f.high.len(), false)
+    let work: Vec<u64> = []
+    for x in from { seen[x] = true; work.push(x) }
+    while work.len() > 0 {
+        let x = work.pop() ?? 0
+        let (i, y) = (x / DEEP, f.high[x])
+        let to: Vec<u64> = []
+        if i % f.n > 0 { to.push(i - 1) }
+        if i % f.n + 1 < f.n { to.push(i + 1) }
+        if i >= f.n { to.push(i - f.n) }
+        if i + f.n < f.n * f.n { to.push(i + f.n) }
+        for o in to { for k in 0..DEEP { let z = o * DEEP + k; if f.sound[z] && !seen[z] && (f.high[z] - y).abs() <= b.step { seen[z] = true; work.push(z) } } }
+    }
+    seen
+}
+/// Why nobody can stand at a side.
+fn Floors.why(f: Floors, side: u64, y: f32, b: Body) -> str {
+    let i = f.edge(side, f.n / 2)
+    let (best, roof) = (NO, NO)
+    for (h, flat) in f.all[i] { if flat && (h - y).abs() < (best - y).abs() { best = h } }
+    if best == NO { return "there is no floor in the middle of its edge" }
+    if (best - y).abs() > b.step { return "the floor in the middle of its edge is at ${two(best)} m, and should be at ${two(y)}" }
+    for (h, _) in f.all[i] { if h > best + b.step && h < best + b.high { roof = h } }
+    if roof != NO { return "something hangs or stands ${two(roof - best)} m above its floor" }
+    "less than ${two(b.radius * 2.0)} m are free there"
+}

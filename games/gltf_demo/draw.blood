@@ -1,0 +1,43 @@
+namespace gltf_demo
+
+/// The sky of a photo studio: the plain gradient with two soft lamps for shiny things to show, a wide one ahead and above,
+/// a tall narrow one to the side.
+const STUDIO: str = """
+fn softbox(r: vec3f, to: vec3f, half: vec2f) -> f32 {
+  let z = normalize(to); let x = normalize(cross(vec3f(0, 1, 0), z)); let t = dot(r, z); if (t < 0.05) { return 0.0; }
+  let p = half - abs(vec2f(dot(r, x), dot(r, cross(z, x))) / t); return smoothstep(-0.05, 0.05, p.x) * smoothstep(-0.05, 0.05, p.y) * smoothstep(0.05, 0.3, t);
+}
+fn sky(d: vec3f) -> vec3f {
+  let base = mix(mix(bones.sky_horizon.rgb, bones.sky_zenith.rgb, 1.0 - exp(-max(d.y, 0.0) * 3.2)), bones.ground.rgb, 1.0 - exp(min(d.y, 0.0) * 14.0));
+  return base + vec3f(2.6, 2.5, 2.35) * softbox(d, vec3f(-0.45, 0.75, 0.6), vec2f(0.75, 0.40)) + vec3f(1.1, 1.45, 1.9) * softbox(d, vec3f(1.0, 0.25, 0.1), vec2f(0.16, 0.75));
+}
+"""
+const FLOOR: str = """
+@group(1) @binding(0) var<uniform> look: vec4f;  // line step, half width of the model, lines on
+struct O { @builtin(position) p: vec4f, @location(0) w: vec3f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O { let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)) * 400.0 - 200.0; let w = vec3f(q.x, 0.0, -q.y); return O(bones.vp * vec4f(w, 1), w); }
+fn rule(p: vec2f, step: f32, wide: f32) -> f32 { let q = p / step; let d = fwidth(q); let g = abs(fract(q - 0.5) - 0.5); let l = saturate(wide + 0.5 - g / max(d, vec2f(1e-5))); return max(l.x, l.y) * saturate(1.0 - 3.0 * max(d.x, d.y)); }
+@fragment fn fs(i: O) -> @location(0) vec4f {
+  let r = length(i.w.xz); let small = rule(i.w.xz, look.x, 0.5); let large = rule(i.w.xz, look.x * 10.0, 1.0);
+  var s = bones_surface(vec3f(0.10, 0.115, 0.14) * (1.0 + look.z * (0.25 * small + 0.5 * large)), vec3f(0, 1, 0), 0.75, 0.0); s.ao = 1.0 - 0.45 * exp(-r * r / (look.y * look.y * 0.55));
+  let c = bones_light(s, i.w, i.p.xy); return vec4f(mix(c, bones_sky(normalize(i.w - bones.eye.xyz)), smoothstep(3.0, 18.0, r)), 1.0);
+}
+"""
+
+/// The studio floor: soft contact shade under the model and lines to judge its size by.
+struct Floor { pipe: rhi.Pipeline, look: rhi.Buffer, group: rhi.Group }
+fn Floor.new(f: gfx.Frame) -> Floor needs { rhi.Host } {
+    let layout = rhi.layout([rhi.Slot.uniform(0, rhi.FRAGMENT)])
+    let g = rhi.shader("${gfx.PRELUDE}${FLOOR}")
+    let look = rhi.buffer(16, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST)
+    Floor {
+        look
+        group: rhi.group(layout, [rhi.Bind.buffer(0, look)])
+        pipe: rhi.pipeline(rhi.PipelineDesc { vs: g, fs: g, layouts: [f.layout, layout], cull: .None, depth_format: gfx.DEPTH, samples: gfx.SAMPLES, targets: [rhi.Target { format: gfx.HDR }] })
+    }
+}
+fn Floor.draw(d: Floor, mut c: rhi.Cmd) {
+    c.pipeline(d.pipe)
+    c.group(1, d.group)
+    c.draw(3, 1)
+}

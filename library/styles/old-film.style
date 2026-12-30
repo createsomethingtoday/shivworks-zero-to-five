@@ -1,0 +1,20 @@
+style old-film version=1
+about A film that ran often: dust, hairs and scratches, light that wavers, a gate that does not hold still.
+for 3d
+needs shader
+
+ground=#8f958f paper=#ece8df ink=#1c1d1f main=#b5482f second=#3f6f8f accent=#e0b040 light=#ffffff dark=#1c1d1f
+
+# a camera over the picture of a running game; own numbers are 0 where they do nothing
+own dust=0.45 0 1 specks and hairs, new in every picture
+own scratch=0.4 0 1 upright scratches that stay a while
+own flicker=0.3 0 1 light that wavers, never more than two and a half times a second
+own weave=0.35 0 1 how far the picture wanders in the gate
+own noise=0.5 0 1 grain of the film
+own pale=0.9 0 1 how much colour is missing
+own brown=0.55 0 1 how brown the grey is
+own dim=0.5 0 1 how much darker the corners are
+own gate=0.6 0 1 the dark, round edge of the gate
+own strength=1 0 1 all of it at once; 0 is the plain picture
+camera shader=old-film rate=18
+still weave flicker

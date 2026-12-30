@@ -1,0 +1,64 @@
+/// Rays at a mesh, in 64 bits and with every triangle tried for every ray: slow, plain, and nothing taken over from `engine/gfx/closed.blood`, which it is there to judge.
+namespace far_sides
+
+/// A corner, the two edges from it and the normal, as long as the edges make it.
+struct Tri { at: [f64; 3], g: [f64; 3], h: [f64; 3], n: [f64; 3] }
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[0] - b[0], a[1] - b[1], a[2] - b[2]] }
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 { a[0] * b[0] + a[1] * b[1] + a[2] * b[2] }
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+fn along(o: [f64; 3], d: [f64; 3], t: f64) -> [f64; 3] { [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t] }
+fn wide(p: math.Vec3) -> [f64; 3] { [p.x.to_f64(), p.y.to_f64(), p.z.to_f64()] }
+@overflow(wrap) fn next(x: u64) -> u64 {
+    let a = x ^ (x << 13)
+    let b = a ^ (a >> 7)
+    b ^ (b << 17)
+}
+/// Where a ray meets a triangle.
+fn meets(t: Tri, o: [f64; 3], d: [f64; 3]) -> Option<f64> {
+    let c = cross(d, t.h)
+    let det = dot(t.g, c)
+    if det == 0.0 { return .None }
+    let y = sub(o, t.at)
+    let l = dot(y, c) / det
+    if l < 0.0 || l > 1.0 { return .None }
+    let q = cross(y, t.g)
+    let b = dot(d, q) / det
+    if b < 0.0 || l + b > 1.0 { return .None }
+    .Some(dot(t.h, q) / det)
+}
+/// Of `rays` from outside a mesh, how many meet the far side of a triangle before anything else. Each goes to a triangle from behind, to each in turn, so none is left out
+/// where there are as many rays as triangles. One that passes within a 20000th of the size of the mesh of a near side does not count: there a card may round either way.
+pub fn seen(m: geo.Mesh, rays: u64) -> u64 {
+    if m.idx.len() == 0 { return 0 }
+    let box = m.bounds()
+    let size = box.max.sub(box.min).length().to_f64()
+    let all: Vec<Tri> = []
+    for i in 0..m.idx.len() / 3 {
+        let at = wide(m.at(m.idx[i * 3].to_u64()))
+        let (g, h) = (sub(wide(m.at(m.idx[i * 3 + 1].to_u64())), at), sub(wide(m.at(m.idx[i * 3 + 2].to_u64())), at))
+        let n = cross(g, h)
+        // What has no surface is not drawn.
+        if dot(n, n).sqrt() > size * size * 0.0000000001 { all.push(Tri { at, g, h, n }) }
+    }
+    if all.len() == 0 { return 0 }
+    let (seed, bad): (u64, u64) = (88172645463325252, 0)
+    for k in 0..rays {
+        let r: [f64; 4] = [0.0f64, 0.0f64, 0.0f64, 0.0f64]
+        for j in 0..4u64 {
+            seed = next(seed)
+            r[j] = (seed >> 12).to_f64() / 4503599627370496.0
+        }
+        let t = all[if rays < all.len() { k * all.len() / rays } else { k % all.len() }]
+        let (e, f) = if r[0] + r[1] > 1.0 { (1.0 - r[0], 1.0 - r[1]) } else { (r[0], r[1]) }
+        let (y, w) = (r[2] * 2.0 - 1.0, r[3] * 6.283185307179586)
+        let s = (1.0 - y * y).max(0.0).sqrt()
+        let d = [s * w.cos(), y, s * w.sin()]
+        if dot(d, t.n) < 0.0 { d = [-d[0], -d[1], -d[2]] }
+        let o = along(along(along(t.at, t.g, e), t.h, f), d, -2.0 * size)
+        let (back, front): (f64, f64) = (1000000000.0, 1000000000.0)
+        for x in all { if meets(x, o, d) is .Some(far) { if dot(x.n, d) > 0.0 { back = std.f64.min(back, far) } else { front = std.f64.min(front, far) } } }
+        if front - back > size * 0.00005 { bad += 1 }
+    }
+    bad
+}

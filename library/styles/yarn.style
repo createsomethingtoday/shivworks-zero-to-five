@@ -1,0 +1,13 @@
+style yarn version=1
+about Knitted wool: stitches that follow every thing, seams where its sides meet, fibres that stand off.
+for 3d
+needs shader
+
+ground=#7d9a5c paper=#efe7d8 ink=#3a2f33 main=#c5473c second=#4a7c9b accent=#e6b04a light=#fff7ea dark=#4b4460
+normals=smooth pattern=0
+
+# in a running game
+own stitch=0.075 0.02 0.5 how wide a stitch is, in metres, where one stands close; far ones grow with the distance
+own fuzz=1 0 3 how far fibres stand off, and how much down catches the light
+own seams=1 0 1 how clearly two sides are sewn together
+game shader=yarn calm=80 warm=#fff6e4 cool=#8a8db0 relief=0.4 nights=0.45 air=0.6 creases=0.5

@@ -1,0 +1,75 @@
+namespace start_platform
+
+const FILE: str = "games/start_platform/assets/ridge.level"
+/// The text that the game ships.
+fn text() -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(FILE) ?? []) }
+fn stage(rules: gen.Rules, ridge: u64, n: u32) -> gen.Level { climbing(rules, ridge, n).finish() }
+/// Plays the presses that proved the stage, with nobody in the way.
+fn climb(move level: gen.Level, n: u32) -> Run {
+    let r = Run { calm: true, ..Run.enter(level, Kept { stage: n }) }
+    let presses = r.level.proof.presses.clone()
+    for p in presses { if r.end == .None { r.step(sprite.Wish.of_press(p)) } }
+    r
+}
+/// A stage drawn by hand: ground with a pit of thorns and a bell.
+fn bench(foe: u64) -> Run {
+    let l = gen.Level.drawn([gen.Kind { letter: '.', name: "air" }, gen.Kind { letter: '#', name: "ground", flags: gen.SOLID }, gen.Kind { letter: '^', name: "thorns", flags: gen.HURTS }], ["....................", "....................", "....................", "....................", "............^^^^....", "####################"])
+    l.start = (1, 4)
+    l.goal = (18, 4)
+    let r = Run.enter(l, Kept {})
+    r.things.push(Thing { id: "bell 0", name: "bell", x: 6.5 * CELL, y: 4.5 * CELL })
+    if foe < 2 { let (x, y) = foot(4, 4); r.foes.push(Foe { id: "foe 0", kind: foe, x, y, home: (x, y) }) }
+    r
+}
+
+test "every stage can be made with every wish, and has what the rules know" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = gen.parse(text())? }
+    for ridge in 1..=5u64 { for n in 1..=STAGES {
+        let l = stage(rules, ridge, n)
+        assert l.ok && l.left_out.is_empty() && l.picked("land") == LANDS[(n - 1).to_u64()]
+        for s in l.spots { if s.role == "foe" { assert BREEDS.any { b => b == s.name } } }
+        assert l.spots.any { s => s.name == "clover" }
+    } }
+}
+test "whoever presses what the proof pressed reaches the goal of every stage, without a fall" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = gen.parse(text())? }
+    for ridge in 1..=6u64 { for n in 1..=STAGES {
+        let r = climb(stage(rules, ridge, n), n)
+        let how = if r.end != .None && r.me.falls == 0 && r.me.clover > 0 { "well" } else { "ridge $ridge stage $n: falls ${r.me.falls}, stands at ${r.goat.x / CELL}, ${r.goat.y / CELL}, the goal at ${r.level.goal.0}, ${r.level.goal.1}, tick ${r.tick} of ${r.level.proof.presses.len()}" }
+        assert how == "well"
+    } }
+}
+test "the text says the same hero to the level tool as the rules have" {
+    let t = ""
+    provide { std.sys.SystemFs } { t = text() }
+    assert t.contains("// hero: speed=${FEEL.speed.to_i32()} start=${FEEL.start} stop=${FEEL.stop} air=${FEEL.air} jump=${FEEL.jump.to_i32()} rise=${FEEL.rise} w=${BODY.w.to_i32()} h=${BODY.h.to_i32()} cell=${CELL.to_i32()}\n")
+}
+test "a bell is where a fall brings back to" {
+    let r = bench(9)
+    for _ in 0..400u32 { r.step(sprite.Wish { move_x: if r.me.falls == 0 { 1.0 } else { 0.0 } }) }
+    assert r.me.falls == 1 && r.fell == 0 && r.goat.x == 6.5 * CELL && r.me.gone == ["bell 0"]
+}
+test "a jump on its back beats a beetle, walking into one hurts, and a calm run has neither" {
+    let r = bench(0)
+    for _ in 0..60u32 { r.step(sprite.Wish { move_x: 1.0 }) }
+    assert r.me.falls == 1 && r.foes.len() == 1
+    let b = bench(0)
+    b.goat = sprite.Walker { x: b.foes[0].x, y: b.foes[0].y - 60.0, ..BODY }
+    for _ in 0..60u32 { b.step(sprite.Wish {}) }
+    assert b.me.falls == 0 && b.foes.is_empty()
+    let c = Run { calm: true, ..bench(0) }
+    for _ in 0..60u32 { c.step(sprite.Wish { move_x: 1.0 }) }
+    assert c.me.falls == 0 && c.foes.len() == 1
+}
+test "a stage that was saved goes on at its bell: what is taken stays taken" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = gen.parse(text())? }
+    let r = climb(stage(rules, 1, 1), 1)
+    let me = Kept {}
+    assert logic.unpack(mut me, logic.pack(r.me, 1)).problem == ""
+    let again = Run.enter(stage(rules, 1, 1), me)
+    assert again.level.hash() == r.level.hash() && again.goat.x == r.me.x && again.me.of_clover == r.me.of_clover
+    assert again.things.filter({ t => t.taken }).len() == r.things.filter({ t => t.taken }).len()
+}

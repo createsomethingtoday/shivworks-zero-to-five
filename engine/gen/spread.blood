@@ -1,0 +1,66 @@
+/// How different the levels of one text are. Thousands of seeds are worth nothing when all of them play the same.
+namespace gen
+
+/// Numbers over many levels: `add` each one, then read `text` or the fields.
+pub struct Spread {
+    pub made: u32 = 0, pub good: u32 = 0
+    /// Good at the first try, and good with every wish.
+    pub first: u32 = 0, pub whole: u32 = 0
+    /// One number a level: steps from the start to the goal, or ticks from the side; cells one can be in, of a thousand; rooms; things.
+    pub ways: Vec<i32> = [], pub opens: Vec<i32> = [], pub rooms: Vec<i32> = [], pub things: Vec<i32> = []
+    /// Of the cells that are open (from the side: that one can stand on) in this level or in the one before it, how many of a thousand are so in one of them only.
+    pub other: Vec<i32> = []
+    /// How many levels have a pick's word, a piece, a wish left out, a reason why there is no level.
+    pub picks: Vec<(str, u32)> = [], pub pieces: Vec<(str, u32)> = [], pub left_out: Vec<(str, u32)> = [], pub whys: Vec<(str, u32)> = []
+    last: Vec<bool> = []
+}
+fn count(mut list: Vec<(str, u32)>, what: str) {
+    for x in mut list { if x.0 == what { x.1 += 1; return } }
+    if list.len() < 200 { list.push((what.clone(), 1)) }
+}
+pub fn Spread.add(mut s: Spread, l: Level) {
+    s.made += 1
+    if !l.ok { count(mut s.whys, l.why); return }
+    s.good += 1
+    if l.tries == 1 { s.first += 1 }
+    if l.left_out.is_empty() { s.whole += 1 }
+    let open = [l.open(k.to_i32() % l.w, k.to_i32() / l.w) for k in 0..l.cells.len()]
+    // From the side most of it is sky: what counts there is where one can stand.
+    let floor = if l.side { [open[k] && k + l.w.to_u64() < open.len() && l.means(l.cells[k + l.w.to_u64()]) & (SOLID | TOP) != 0 for k in 0..open.len()] } else { open.clone() }
+    let n = 0i32
+    for o in open { if o { n += 1 } }
+    s.opens.push(n * 1000 / std.num.max(l.cells.len().to_i32(), 1))
+    s.ways.push(if l.side { l.proof.presses.len().to_i32() } else { l.steps([l.start])[(l.goal.1 * l.w + l.goal.0).to_u64()] })
+    s.rooms.push(l.rooms.len().to_i32())
+    s.things.push(l.spots.len().to_i32())
+    if s.last.len() == floor.len() {
+        let (one, any) = (0i32, 0i32)
+        for k in 0..floor.len() { if floor[k] || s.last[k] { any += 1; if floor[k] != s.last[k] { one += 1 } } }
+        s.other.push(one * 1000 / std.num.max(any, 1))
+    }
+    s.last = floor
+    for p in l.picks { count(mut s.picks, "${p.0} ${p.1}") }
+    let seen: Vec<str> = []
+    for q in l.rooms { if !q.name.is_empty() && !seen.contains(q.name) { seen.push(q.name.clone()); count(mut s.pieces, q.name) } }
+    // The same wish counts once, however many of how many there were.
+    seen.clear()
+    for t in l.left_out { let w = t[0..t.find(":") ?? t.len()].clone(); if !seen.contains(w) { seen.push(w.clone()); count(mut s.left_out, w) } }
+}
+/// The least, the middle and the most of some numbers.
+pub fn middle_of(list: [i32]) -> (i32, i32, i32) {
+    if list.is_empty() { return (0, 0, 0) }
+    let v = [x for x in list]
+    v.sort()
+    (v[0], v[v.len() / 2], v[v.len() - 1])
+}
+/// What a person or an agent should read before it is content with a text.
+pub fn Spread.text(s: Spread) -> str {
+    let all = std.num.max(s.good, 1)
+    let out = "${s.good} of ${s.made} levels can be played, ${s.first} at the first try, ${s.whole} with every wish\n"
+    for (name, list) in [("way", s.ways[..]), ("open cells, of 1000", s.opens[..]), ("rooms", s.rooms[..]), ("things", s.things[..]), ("other than the one before, of 1000", s.other[..])] { let m = middle_of(list); out.push("$name: ${m.0} to ${m.2}, mostly about ${m.1}\n") }
+    for (name, list) in [("picks", s.picks[..]), ("pieces", s.pieces[..])] { if !list.is_empty() { out.push("$name: ${std.text.join(["${x.0} ${(x.1 * 100 + all / 2) / all} %" for x in list], ", ")}\n") } }
+    for x in s.left_out { out.push("left out in ${x.1}: ${x.0}\n") }
+    for x in s.whys { out.push("no level in ${x.1}: ${x.0}\n") }
+    if s.other.len() > 4 && middle_of(s.other).1 < 250 { out.push("these levels are much alike: ask for more kinds of rooms, a pick, or wider spans of numbers\n") }
+    out
+}

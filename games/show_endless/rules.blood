@@ -1,0 +1,143 @@
+/// What stands about in this land and where: this file is all that the game says about it.
+namespace show_endless
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+const STUFF: str = "style mat=stone soft=0 detail=0.6 seed=3
+material ashlar = stone color=#8d8678
+material field = stone color=#6b665b
+material plaster = plaster color=#e6d8b8
+material beam = oak color=#5a3b24
+material tiles = brick color=#8a3f2a
+material straw = plaster color=#9c8148
+material pane = darkglass
+material sail = plaster color=#c9b48a
+"
+fn recipe(name: str) -> str {
+    let own = match name {
+        "stone" => "a: hull [(-0.5,0,-0.3),(0.45,0,-0.4),(0.5,0,0.35),(-0.35,0,0.45),(-0.25,0.42,-0.1),(0.2,0.5,0.05),(0.1,0.35,0.3)] field\n"
+        // One metre long: the bridge stretches it.
+        "plank" => "a: box (1.02,0.16,3.2) at=(0,0,0) beam bevel=0\nb: box (1.02,0.12,0.1) at=(0,0.95,1.5) beam bevel=0\nc: box (1.02,0.12,0.1) at=(0,0.95,-1.5) beam bevel=0\nd: box (0.1,3.4,0.16) at=(0,-0.75,1.5) beam bevel=0\ne: box (0.1,3.4,0.16) at=(0,-0.75,-1.5) beam bevel=0\n"
+        "house" => "a: box (7,0.6,5.4) at=(0,0.1,0) ashlar bevel=0\nb: box (6.8,2.7,5.2) at=(0,1.7,0) plaster bevel=0\ng: hull [(-3.35,3.05,-2.6),(3.35,3.05,-2.6),(3.35,3.05,2.6),(-3.35,3.05,2.6),(-3.35,5.5,0),(3.35,5.5,0)] plaster\nr: box (7.8,0.18,4.1) at=(0,4.25,1.62) rot=(43,0,0) straw bevel=0\ns: box (7.8,0.18,4.1) at=(0,4.25,-1.62) rot=(-43,0,0) straw bevel=0\nd: box (1.1,2.1,0.12) at=(-1,1.4,2.62) beam bevel=0\nw: box (0.9,0.9,0.1) at=(1.6,1.9,2.62) pane bevel=0\nv: box (0.9,0.9,0.1) at=(1.6,1.9,-2.62) pane bevel=0\np: box (0.24,2.8,0.24) at=(3.35,1.7,2.55) beam bevel=0\nq: box (0.24,2.8,0.24) at=(-3.35,1.7,2.55) beam bevel=0\nt: box (0.24,2.8,0.24) at=(3.35,1.7,-2.55) beam bevel=0\nu: box (0.24,2.8,0.24) at=(-3.35,1.7,-2.55) beam bevel=0\nc: box (0.8,3.2,0.8) at=(2.2,4.9,-0.6) ashlar bevel=0\n"
+        "barn" => "b: box (10,3.6,6.4) at=(0,1.8,0) beam bevel=0\ng: hull [(-4.95,3.6,-3.2),(4.95,3.6,-3.2),(4.95,3.6,3.2),(-4.95,3.6,3.2),(-4.95,6.4,0),(4.95,6.4,0)] beam\nr: box (10.8,0.2,4.9) at=(0,5.0,1.9) rot=(41,0,0) straw bevel=0\ns: box (10.8,0.2,4.9) at=(0,5.0,-1.9) rot=(-41,0,0) straw bevel=0\nd: box (2.8,2.9,0.12) at=(0,1.45,3.22) plaster bevel=0\n"
+        "well" => "w: tube 0.8 0.58 0.9 at=(0,0.4,0) ashlar\np: box (0.14,2.4,0.14) at=(0.68,1.2,0) beam bevel=0\nq: box (0.14,2.4,0.14) at=(-0.68,1.2,0) beam bevel=0\nk: hull [(-1,2.35,-0.8),(1,2.35,-0.8),(1,2.35,0.8),(-1,2.35,0.8),(-1,3.0,0),(1,3.0,0)] tiles\n"
+        "keep" => "t: tube 3.4 2.6 11 at=(0,5.3,0) ashlar\nc: tube 3.9 2.6 0.7 at=(0,10.9,0) ashlar\nring i 9\n  m: box (0.7,1.0,1.3) at=(3.5,11.6,0) ashlar bevel=0\nd: box (1.5,2.4,0.9) at=(0,1.2,3.2) beam bevel=0\nw: box (0.4,1.3,0.5) at=(0,6.4,3.3) pane bevel=0\nv: box (0.5,1.3,0.4) at=(3.3,8.2,0) pane bevel=0\nh: box (2.2,1.4,2) at=(4.6,0.5,2.4) rot=(12,30,8) ashlar\n"
+        "menhir" => "a: hull [(-0.75,-0.3,-0.4),(0.7,-0.3,-0.45),(0.75,-0.3,0.4),(-0.7,-0.3,0.45),(-0.55,2.6,-0.3),(0.4,3.3,-0.25),(0.5,3.1,0.3),(-0.4,2.7,0.3)] ashlar\n"
+        "nave" => "a: box (0.9,5.2,8) at=(-4,2.4,0) ashlar bevel=0\nb: box (0.9,3.0,5) at=(4,1.3,-1.5) ashlar bevel=0\nc: box (8.9,7,0.9) at=(0,3.3,-4.2) ashlar bevel=0\nd: hull [(-4.4,6.8,-4.6),(4.4,6.8,-4.6),(4.4,6.8,-3.8),(-4.4,6.8,-3.8),(0,9.6,-4.6),(0,9.6,-3.8)] ashlar\ne: box (1.8,3.6,0.96) at=(0,4.6,-4.2) pane bevel=0\nf: box (2.6,3.4,0.9) at=(-3.0,1.5,4.2) ashlar bevel=0\ng: box (1.6,1.6,0.9) at=(3.5,0.6,4.2) ashlar bevel=0\nh: box (1.8,1,1) at=(1.4,0.3,1.8) rot=(8,24,14) ashlar\ni: box (2.2,1.0,1.2) at=(0,0.5,-2.6) ashlar\n"
+        "grave" => "a: box (0.62,1.0,0.16) at=(0,0.4,0) rot=(-5,0,3) ashlar\n"
+        "fence" => "a: box (0.12,1.2,0.12) at=(-1.5,0.5,0) beam bevel=0\nb: box (0.12,1.2,0.12) at=(1.5,0.5,0) beam bevel=0\nc: box (3.1,0.12,0.07) at=(0,0.9,0) beam bevel=0\nd: box (3.1,0.12,0.07) at=(0,0.5,0) beam bevel=0\n"
+        "tent" => "a: hull [(-1.7,0,-1.5),(1.7,0,-1.5),(1.7,0,1.5),(-1.7,0,1.5),(-1.5,2.1,0),(1.5,2.1,0)] sail\np: box (3.6,0.1,0.1) at=(0,2.12,0) beam bevel=0\n"
+        "fire" => "ring i 7\n  s: box (0.34,0.3,0.4) at=(0.75,0.1,0) ashlar\na: box (1.2,0.16,0.16) at=(0,0.2,0) rot=(0,20,12) beam\nb: box (1.2,0.16,0.16) at=(0,0.24,0) rot=(0,85,-10) beam\n"
+        "bench" => "a: box (2.2,0.12,0.5) at=(0,0.46,0) beam bevel=0\nb: box (0.2,0.5,0.44) at=(-0.8,0.2,0) ashlar\nc: box (0.2,0.5,0.44) at=(0.8,0.2,0) ashlar\n"
+        "lamp" => "a: box (0.14,2.7,0.14) at=(0,1.3,0) beam bevel=0\nb: box (0.34,0.4,0.34) at=(0,2.75,0) pane bevel=0\n"
+        _ => ""
+    }
+    "$STUFF$own"
+}
+const PI: f32 = 3.1415927
+fn wall(x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32) -> worlds.Block { worlds.Block { at: v3(x, y, z), half: v3(hx, hy, hz) } }
+/// Puts all models into the batch and says what a body bumps into.
+fn things(mut b: gfx.Batch) -> Vec<worlds.Thing> needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let out: Vec<worlds.Thing> = []
+    let kinds: Vec<(str, foliage.Recipe, f32)> = [
+        ("oak", foliage.oak(), 0.32), ("birch", foliage.birch(), 0.16), ("pine", foliage.pine(), 0.24), ("spruce", foliage.spruce(), 0.24), ("willow", foliage.willow(), 0.36), ("dead", foliage.dead_tree(), 0.2)
+        ("fern", foliage.fern(), 0.0), ("bush", foliage.bush(), 0.0), ("tuft", foliage.tussock(), 0.0), ("flowers", foliage.flowers(), 0.0), ("reeds", foliage.reeds(), 0.0), ("heather", foliage.heather(), 0.0)
+    ]
+    let plants = foliage.grow_all([k.1.clone() for k in kinds])
+    for k in 0..kinds.len() {
+        let p = plants[k]
+        let tall = kinds[k].2 > 0.0
+        let model = b.add_levels([gfx.Level { model: p.model(0) }, gfx.Level { model: p.model(1) }, gfx.Level { model: p.model(2) }], if tall { gfx.Far {} } else { gfx.Far.NONE })
+        out.push(worlds.Thing { name: kinds[k].0.clone(), model, solids: if tall { [worlds.trunk(kinds[k].2, 5.0)] } else { [] } })
+        if k == 0 { out.push(worlds.Thing { name: "giant", model, room: 0.0, solids: [worlds.trunk(0.32, 5.0)] }) }
+    }
+    let ruin = [wall(-4.0, 2.4, 0.0, 0.45, 2.6, 4.0), wall(4.0, 1.3, -1.5, 0.45, 1.5, 2.5), wall(0.0, 3.3, -4.2, 4.45, 3.5, 0.45), wall(-3.0, 1.5, 4.2, 1.3, 1.7, 0.45), wall(3.5, 0.6, 4.2, 0.8, 0.8, 0.45)]
+    let made: Vec<(str, f32, Vec<worlds.Block>)> = [
+        ("stone", 2.2, []), ("plank", 0.0, [wall(0.0, 0.0, 0.0, 0.51, 0.08, 1.6)]), ("house", 5.0, [wall(0.0, 1.7, 0.0, 3.5, 1.8, 2.7)]), ("barn", 6.0, [wall(0.0, 1.8, 0.0, 5.0, 1.8, 3.2)]), ("well", 2.2, [worlds.trunk(0.8, 0.9)])
+        ("keep", 4.0, [worlds.trunk(3.4, 11.0)]), ("menhir", 2.2, [wall(0.0, 1.5, 0.0, 0.65, 1.6, 0.4)]), ("nave", 5.8, ruin.to_vec()), ("grave", 1.0, []), ("fence", 1.0, [wall(0.0, 0.6, 0.0, 1.55, 0.6, 0.08)]), ("tent", 2.6, [wall(0.0, 0.8, 0.0, 1.4, 0.8, 1.0)]), ("fire", 1.0, []), ("bench", 1.0, []), ("lamp", 1.0, [])
+    ]
+    for (name, room, solids) in move made {
+        let m = try { model.build_text("model thing\n${recipe(name)}", "")?.finish(model.Bake {}) } catch { model.Bad { text } => {
+            app.log("$name: $text")
+            geo.Model { meshes: [geo.box(v3(1.0, 1.0, 1.0))] }
+        } }
+        out.push(worlds.Thing { name, model: b.add(m), room, solids })
+    }
+    out
+}
+
+fn one(thing: str, way: f32, near: f32, yaw: f32, size: f32) -> worlds.Part { worlds.Part { thing: thing.clone(), way, near, yaw, small: size, large: size } }
+/// Some rocks round about, so that a place does not end where its level ground does.
+fn stones(r: f32) -> worlds.Part { worlds.Part { thing: "stone", least: 3, most: 5, near: r, far: r + 3.0, loose: 1.0, sway: 6.0, small: 0.9, large: 2.0 } }
+fn hamlet() -> Vec<worlds.Part> {
+    [worlds.Part { thing: "well", near: 5.0 }, worlds.Part { thing: "house", least: 5, most: 8, near: 17.0, far: 22.0, loose: 0.3, yaw: PI, sway: 0.5, small: 0.92, large: 1.12 }, worlds.Part { thing: "lamp", least: 4, most: 5, near: 13.0, chance: 0.8, way: 0.3 }, one("bench", 1.2, 6.5, 0.0, 1.0), stones(29.0)]
+}
+/// A village round a green: two rings of houses, barns between them.
+fn village() -> Vec<worlds.Part> {
+    [
+        one("well", 0.3, 6.0, 0.0, 1.2), one("giant", 2.0, 9.0, 0.0, 1.5), worlds.Part { thing: "house", least: 7, most: 8, near: 19.0, far: 21.0, loose: 0.3, yaw: PI, small: 0.95, large: 1.15 }
+        worlds.Part { thing: "house", least: 8, most: 9, near: 34.0, far: 37.0, chance: 0.85, way: 0.35, yaw: PI, sway: 0.6, small: 0.95, large: 1.15 }, worlds.Part { thing: "barn", least: 2, most: 3, near: 35.0, far: 38.0, way: 0.9, yaw: PI, sway: 0.4 }
+        worlds.Part { thing: "lamp", least: 6, most: 6, near: 13.0, way: 0.2 }, worlds.Part { thing: "bench", least: 3, most: 3, way: 1.5, arc: 1.0, near: 6.5 }
+    ]
+}
+fn farm() -> Vec<worlds.Part> { [one("house", 0.0, 12.0, PI, 1.0), one("barn", 1.5, 14.0, PI, 1.0), worlds.Part { thing: "fence", least: 7, most: 9, way: 2.3, arc: 1.3, near: 19.0 }, one("oak", 2.6, 13.0, 0.0, 1.0), stones(25.0)] }
+fn tower() -> Vec<worlds.Part> { [one("keep", 0.0, 8.0, PI, 1.0), one("fire", 3.0, 4.0, 0.0, 1.0), one("bench", 3.5, 5.5, 0.0, 1.0), stones(14.0)] }
+fn ring() -> Vec<worlds.Part> { [worlds.Part { thing: "menhir", least: 9, most: 13, near: 9.0, chance: 0.86, sway: 0.5, small: 0.75, large: 1.25 }, stones(12.0)] }
+fn chapel() -> Vec<worlds.Part> {
+    let g = worlds.Part { thing: "grave", least: 4, most: 4, chance: 0.75, way: 0.9, arc: 0.7, sway: 0.3, small: 0.8, large: 1.2 }
+    [one("nave", 0.0, 10.5, PI, 1.0), worlds.Part { near: 9.5, ..g.clone() }, worlds.Part { near: 11.7, ..g.clone() }, worlds.Part { near: 13.9, ..g }, one("willow", 3.9, 11.0, 0.0, 1.0), stones(18.0)]
+}
+fn tree() -> Vec<worlds.Part> { [one("giant", 0.0, 0.0, 0.0, 2.3), worlds.Part { thing: "bench", least: 3, most: 3, near: 6.0 }] }
+fn camp() -> Vec<worlds.Part> { [one("fire", 0.0, 0.0, 0.0, 1.0), worlds.Part { thing: "tent", least: 2, most: 3, near: 6.0, yaw: 1.57, arc: 4.0 }] }
+
+fn plants(wet: bool) -> Vec<worlds.Plant> {
+    let p = worlds.Plant { thing: "", tall: true }
+    let q = worlds.Plant { thing: "" }
+    [
+        worlds.Plant { thing: "oak", high: 60.0, ..p }, worlds.Plant { thing: "birch", high: 80.0, share: 0.7, ..p }, worlds.Plant { thing: "pine", low: 12.0, share: 0.35, ..p }, worlds.Plant { thing: "spruce", low: 45.0, share: 2.0, flock: 0.2, ..p }
+        worlds.Plant { thing: "willow", high: 4.5, low: 1.0, share: 2.0, woods: 0.0, ..p }
+        worlds.Plant { thing: "fern", woods: 1.0, share: 1.4, ..q }, worlds.Plant { thing: "bush", share: 0.16, ..q }, worlds.Plant { thing: "tuft", woods: -0.7, share: 1.2, flock: 0.2, ..q }, worlds.Plant { thing: "flowers", woods: -1.0, share: 0.35, flock: 0.9, high: 90.0, ..q }
+        worlds.Plant { thing: "reeds", low: 0.05, high: if wet { 1.9 } else { 1.2 }, share: 3.0, ..q }, worlds.Plant { thing: "stone", low: 0.4, high: 900.0, steep: 2.5, share: 0.05, flock: 0.0, ..q }
+    ]
+}
+fn heath() -> Vec<worlds.Plant> {
+    let q = worlds.Plant { thing: "" }
+    [
+        worlds.Plant { thing: "pine", tall: true, share: 0.5 }, worlds.Plant { thing: "birch", tall: true, share: 0.3 }, worlds.Plant { thing: "heather", share: 1.5, flock: 0.4, low: 3.0, ..q }, worlds.Plant { thing: "tuft", share: 0.7, ..q }
+        worlds.Plant { thing: "stone", high: 900.0, steep: 2.5, share: 0.12, flock: 0.3, ..q }, worlds.Plant { thing: "reeds", low: 0.05, high: 1.2, share: 3.0, ..q }
+    ]
+}
+fn mire() -> Vec<worlds.Plant> {
+    let q = plants(true)
+    q.push(worlds.Plant { thing: "dead", tall: true, share: 0.7, high: 8.0, low: 0.6 })
+    q
+}
+fn rock() -> Vec<worlds.Plant> {
+    let q = worlds.Plant { thing: "" }
+    [worlds.Plant { thing: "spruce", tall: true, high: 150.0, steep: 0.8 }, worlds.Plant { thing: "pine", tall: true, share: 0.4, steep: 0.9, high: 130.0 }, worlds.Plant { thing: "tuft", share: 0.6, high: 135.0, ..q }, worlds.Plant { thing: "stone", high: 900.0, steep: 3.0, share: 0.25, flock: 0.4, ..q }, worlds.Plant { thing: "fern", woods: 1.0, ..q }]
+}
+fn desert() -> Vec<worlds.Plant> {
+    let q = worlds.Plant { thing: "" }
+    [worlds.Plant { thing: "dead", tall: true, share: 0.5 }, worlds.Plant { thing: "tuft", share: 0.35, flock: 0.8, ..q }, worlds.Plant { thing: "bush", share: 0.05, flock: 0.7, ..q }, worlds.Plant { thing: "stone", high: 900.0, steep: 3.0, share: 0.2, flock: 0.5, ..q }]
+}
+/// The whole land in one screen.
+pub fn rules(move stock: Vec<worlds.Thing>) -> worlds.Rules {
+    worlds.Rules {
+        things: stock
+        height: worlds.hills()
+        deck: "plank"
+        places: [
+            worlds.PlaceRule { name: "a village", parts: village(), radius: 40.0, rough: 9.0, high: 90.0, share: 0.0, seat: true }, worlds.PlaceRule { name: "a hamlet", parts: hamlet(), radius: 30.0, rough: 5.0, high: 80.0, share: 1.0 }
+            worlds.PlaceRule { name: "a farm", parts: farm(), radius: 26.0, rough: 5.0, high: 70.0, share: 0.7 }, worlds.PlaceRule { name: "a watchtower", parts: tower(), radius: 14.0, low: 14.0, share: 0.5, rough: 22.0, seat: true }
+            worlds.PlaceRule { name: "a ring of stones", parts: ring(), radius: 12.0, share: 0.5 }, worlds.PlaceRule { name: "a ruined chapel", parts: chapel(), radius: 19.0, share: 0.5, high: 90.0 }
+            worlds.PlaceRule { name: "the old tree", parts: tree(), radius: 12.0, share: 0.3, high: 110.0 }, worlds.PlaceRule { name: "a camp", parts: camp(), radius: 12.0, share: 0.4 }
+        ]
+        plants: plants(false)
+        regions: [
+            worlds.Region { name: "the hills", share: 1.2 }
+            worlds.Region { name: "the mountains", height: worlds.peaks(), woods: 1.3, plants: rock(), places: ["a watchtower", "a ring of stones", "a camp", "a ruined chapel"], look: .Some(worlds.Look { grass: v3(0.1, 0.15, 0.05), dry: v3(0.2, 0.2, 0.1), snowline: 118.0 }) }
+            worlds.Region { name: "the fens", height: worlds.fens(), woods: 0.6, plants: mire(), look: .Some(worlds.Look { grass: v3(0.13, 0.16, 0.05), dry: v3(0.23, 0.2, 0.08), shore: v3(0.13, 0.1, 0.06), floor: v3(0.07, 0.075, 0.035) }) }
+            worlds.Region { name: "the moors", height: worlds.moors(), woods: 0.25, plants: heath(), places: ["a watchtower", "a ring of stones", "a camp", "the old tree", "a hamlet"], look: .Some(worlds.Look { grass: v3(0.17, 0.14, 0.07), dry: v3(0.24, 0.15, 0.12), rock: v3(0.2, 0.19, 0.19) }) }
+            worlds.Region { name: "the red land", share: 0.8, height: worlds.mesas(), woods: 0.1, plants: desert(), places: ["a camp", "a ring of stones", "a watchtower", "a farm"], look: .Some(worlds.Look { grass: v3(0.36, 0.19, 0.09), dry: v3(0.42, 0.24, 0.12), rock: v3(0.4, 0.14, 0.07), shore: v3(0.44, 0.27, 0.15), earth: v3(0.42, 0.24, 0.14), snowline: 400.0, blades: 0.12 }) }
+        ]
+    }
+}

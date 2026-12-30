@@ -1,0 +1,329 @@
+/// The plan of a level seen from above: rooms with a purpose and the links between them, laid on a coarse grid before any cell is dug.
+namespace gen
+
+/// A room of the plan. `fields` are its places on the coarse grid; `piece`, `hall`, `keep` say what is laid there, -1 for none.
+struct Node {
+    role: str, name: str = "", line: u32 = 0, piece: i32 = -1, hall: i32 = -1, keep: i32 = -1, turn: u32 = 0
+    fx: i32 = 0, fy: i32 = 0, fw: i32 = 1, fh: i32 = 1, doors: u32 = 99, links: u32 = 0, order: i32 = -1, side: u8 = 0
+    x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, at: (i32, i32), depth: u32 = 0
+}
+/// A way between two rooms, with its door at the side of `b`. `out`: one gets through from `b` to `a` only.
+struct Link { a: u64, b: u64, line: u32 = 0, key: str = "", spent: bool = false, out: bool = false, near: bool = true, main: bool = false }
+struct Plan { nodes: Vec<Node> = [], links: Vec<Link> = [], gx: i32 = 1, gy: i32 = 1, xs: Vec<i32> = [], ys: Vec<i32> = [], own: Vec<i32> = [], used: Vec<u64> = [], missing: Vec<(u32, str)> = [] }
+
+/// What to do about a wish that found no room.
+fn Rules.larger(r: Rules) -> str { "make it larger, such as size=${std.num.min(r.w * 5 / 4, SIDE_MOST)}x${std.num.min(r.h * 5 / 4, SIDE_MOST)}, or ask for fewer or smaller rooms" }
+/// Whether a line counts, after the picks have been made.
+fn Level.when(l: Level, word: str) -> bool { word.is_empty() || l.picks.any { p => p.1 == word } }
+
+/// What may stand for a role: a piece by its weight, or a room that the program draws, which weighs as much as two pieces.
+fn Plan.dress(mut p: Plan, r: Rules, l: Level, mut n: Node, a: str, b: str, c: str, mut d: seed.Dice) {
+    for k in 0..3u32 {
+        let name = if k == 0 { a } else if k == 1 { b } else { c }
+        if name.is_empty() { continue }
+        let (which, weights): (Vec<i32>, Vec<u32>) = ([], [])
+        for i in 0..r.pieces.len() { let q: view Piece = r.pieces[i]; if q.roles.contains(name) && l.when(q.when) && !(q.once && p.used.contains(i)) { which.push(i.to_i32()); weights.push(q.weight) } }
+        for i in 0..r.rooms.len() { if r.rooms[i].role == name && l.when(r.rooms[i].when) { which.push(-1 - i.to_i32()); weights.push(2) } }
+        if which.is_empty() { continue }
+        let k = which[d.pick(weights)]
+        if k < 0 { n.hall = -1 - k } else {
+            n.piece = k
+            n.name = r.pieces[k.to_u64()].name.clone()
+            n.turn = if r.pieces[k.to_u64()].turns { d.below(8) } else { 0 }
+            p.used.push(k.to_u64())
+            let doors: u32 = 0
+            for v in r.pieces[k.to_u64()].rows { for x in v { if l.means(x) & DOOR != 0 { doors += 1 } } }
+            if doors > 0 { n.doors = doors }
+        }
+        return
+    }
+}
+/// The room that a node may take, at most and at least.
+fn Node.sizes(n: Node, r: Rules) -> (Size, Size) {
+    if n.piece >= 0 {
+        let v: view Piece = r.pieces[n.piece.to_u64()]
+        let s = Size { w: v.rows[0].len().to_i32() + v.stretched(), h: v.rows.len().to_i32() }
+        if n.turn & 1 != 0 { let t = Size { w: s.h, h: s.w }; return (t, t) }
+        return (s, s)
+    }
+    if n.hall >= 0 { return (r.rooms[n.hall.to_u64()].small, r.rooms[n.hall.to_u64()].large) }
+    if r.kinds[0].flags & SOLID != 0 { (Size { w: 4, h: 4 }, Size { w: 7, h: 6 }) } else { (Size { w: 3, h: 3 }, Size { w: 3, h: 3 }) }
+}
+fn Piece.stretched(p: Piece) -> i32 { let n = 0i32; for s in p.stretch { n += std.num.max(s.most - (s.to - s.from), 0) }; n }
+fn Plan.at(p: Plan, x: i32, y: i32) -> i32 { if x < 0 || y < 0 || x >= p.gx || y >= p.gy { -2 } else { p.own[(y * p.gx + x).to_u64()] } }
+/// Whether a node may lie there: on free fields, and at the side of the map where it belongs.
+fn Plan.free(p: Plan, n: Node, x: i32, y: i32, side: u8) -> bool {
+    if side == 1 && y > 0 || side == 2 && x + n.fw < p.gx || side == 3 && y + n.fh < p.gy || side == 4 && x > 0 { return false }
+    for j in y..y + n.fh { for i in x..x + n.fw { if p.at(i, j) != -1 { return false } } }
+    true
+}
+/// Whether two boxes of fields lie side by side, not only corner to corner.
+fn beside(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, bh: i32) -> bool {
+    let (over_x, over_y) = (std.num.min(ax + aw, bx + bw) - std.num.max(ax, bx), std.num.min(ay + ah, by + bh) - std.num.max(ay, by))
+    over_x == 0 && over_y > 0 || over_y == 0 && over_x > 0
+}
+fn Plan.put(mut p: Plan, move n: Node) -> u64 {
+    let id = p.nodes.len()
+    for y in n.fy..n.fy + n.fh { for x in n.fx..n.fx + n.fw { p.own[(y * p.gx + x).to_u64()] = id.to_i32() } }
+    p.nodes.push(n)
+    id
+}
+fn Plan.join(mut p: Plan, move k: Link) {
+    p.nodes[k.a].links += 1
+    p.nodes[k.b].links += 1
+    p.links.push(k)
+}
+/// How many fields a node needs each way.
+fn Plan.span(p: Plan, r: Rules, mut n: Node) {
+    let s = n.sizes(r).0
+    n.fw = std.num.max((s.w + 3 + r.w / p.gx - 1) / (r.w / p.gx), 1)
+    n.fh = std.num.max((s.h + 3 + r.h / p.gy - 1) / (r.h / p.gy), 1)
+}
+/// Puts a node beside another on free fields; `to` is a node that has to stay in reach within `left` more rooms, or -1; `away` is one that it should lie far from, or -1. False when there is no room.
+fn Plan.grow(mut p: Plan, r: Rules, from: u64, mut n: Node, to: i32, left: i32, side: u8, away: i32, mut d: seed.Dice) -> bool {
+    p.span(r, mut n)
+    let f: view Node = p.nodes[from]
+    if f.links >= f.doors { return false }
+    let spots: Vec<(i32, i32)> = []
+    for y in std.num.max(f.fy - n.fh, 0)..=std.num.min(f.fy + f.fh, p.gy - n.fh) { for x in std.num.max(f.fx - n.fw, 0)..=std.num.min(f.fx + f.fw, p.gx - n.fw) {
+        if !beside(f.fx, f.fy, f.fw, f.fh, x, y, n.fw, n.fh) || !p.free(n, x, y, side) { continue }
+        if to >= 0 {
+            let t: view Node = p.nodes[to.to_u64()]
+            let gap = std.num.max(std.num.max(t.fx - x - n.fw + 1, x - t.fx - t.fw + 1), 0) + std.num.max(std.num.max(t.fy - y - n.fh + 1, y - t.fy - t.fh + 1), 0)
+            if gap > left + 1 || left == 0 && !beside(t.fx, t.fy, t.fw, t.fh, x, y, n.fw, n.fh) { continue }
+        }
+        spots.push((x, y))
+    } }
+    if spots.is_empty() { return false }
+    let s = spots[d.index(spots.len())]
+    // The way leads away from where it began, most of the time: of three places the farthest one.
+    if away >= 0 {
+        let o: view Node = p.nodes[away.to_u64()]
+        for _ in 0..2u32 { let c = spots[d.index(spots.len())]; if (c.0 - o.fx).abs() + (c.1 - o.fy).abs() > (s.0 - o.fx).abs() + (s.1 - o.fy).abs() { s = c } }
+    }
+    n.fx = s.0
+    n.fy = s.1
+    true
+}
+/// Puts a node on any free fields, near a point of the grid, at a side of the map or by chance.
+fn Plan.drop(p: Plan, r: Rules, mut n: Node, side: u8, near: Option<(i32, i32)>, mut d: seed.Dice) -> bool {
+    p.span(r, mut n)
+    let (best, spots): (i32, Vec<(i32, i32)>) = (std.i32.MAX, [])
+    for y in 0..=p.gy - n.fh { for x in 0..=p.gx - n.fw {
+        if !p.free(n, x, y, side) { continue }
+        let far = match near { .Some(q) => (q.0 - x).abs() + (q.1 - y).abs(), .None => 0 }
+        if far < best { best = far; spots.clear() }
+        if far == best { spots.push((x, y)) }
+    } }
+    if spots.is_empty() { return false }
+    let s = spots[d.index(spots.len())]
+    n.fx = s.0
+    n.fy = s.1
+    true
+}
+/// Draws the whole plan once. Whatever finds no room is noted in `missing` with the number of its line; false when not even the way from start to goal can be laid.
+fn Plan.draw(mut p: Plan, r: Rules, l: Level, blocked: (i32, i32, i32, i32) -> bool, mut d: seed.Dice) -> bool {
+    // How many rooms are wanted, and how large: that decides about the grid.
+    let wants: Vec<(u64, i32)> = []
+    let total = 2i32
+    for i in 0..r.plan.len() {
+        let q: view Want = r.plan[i]
+        if !l.when(q.when) || (q.what is .Lock) || (q.what is .Start) || (q.what is .Goal) || !d.chance(q.chance.to_f32() / 65536.0) { continue }
+        for _ in 0..(if q.what is .Branch { q.count.draw(mut d) } else { 1 }) { let n = q.rooms.draw(mut d); wants.push((i, n)); total += n }
+    }
+    let (small, large) = (Size { w: 4, h: 4 }, Size { w: 5, h: 5 })
+    for h in r.rooms { if l.when(h.when) { small.w = std.num.max(small.w, h.small.w); small.h = std.num.max(small.h, h.small.h); large.w = std.num.max(large.w, h.large.w); large.h = std.num.max(large.h, h.large.h) } }
+    p.gx = std.num.max(r.w / (large.w + 3), 1)
+    p.gy = std.num.max(r.h / (large.h + 3), 1)
+    while p.gx * p.gy * 3 / 5 < total {
+        let (wide, tall) = (r.w / (p.gx + 1) - small.w - 3, r.h / (p.gy + 1) - small.h - 3)
+        if wide < 0 && tall < 0 { break }
+        if tall < 0 || wide * small.h >= tall * small.w && wide >= 0 { p.gx += 1 } else { p.gy += 1 }
+    }
+    p.xs = [if i == 0 || i == p.gx { r.w * i / p.gx } else { r.w * i / p.gx + d.between(-1, 1) } for i in 0..=p.gx]
+    p.ys = [if i == 0 || i == p.gy { r.h * i / p.gy } else { r.h * i / p.gy + d.between(-1, 1) } for i in 0..=p.gy]
+    p.own = Vec.filled((p.gx * p.gy).to_u64(), -1i32)
+    for y in 0..p.gy { for x in 0..p.gx { if blocked(p.xs[x.to_u64()], p.ys[y.to_u64()], p.xs[x.to_u64() + 1], p.ys[y.to_u64() + 1]) { p.own[(y * p.gx + x).to_u64()] = -2 } } }
+
+    // Start and goal: drawn by hand and kept, at a side, or free. A way that begins freely ends where it comes to.
+    let ends: Vec<Option<u64>> = [.None, .None]
+    let bound = false
+    for q in r.plan {
+        if !(q.what is .Start) && !(q.what is .Goal) { continue }
+        let role = if q.what is .Start { "start" } else { "goal" }
+        let n = Node { role: role.clone(), name: q.of.clone(), line: q.line, side: q.side, at: (0, 0) }
+        for k in 0..r.keeps.len() { if r.keeps[k].name == q.of && !r.keeps[k].rows.is_empty() { n.keep = k.to_i32() } }
+        if n.keep >= 0 {
+            let k: view Keep = r.keeps[n.keep.to_u64()]
+            n.fx = p.field(p.xs, k.x)
+            n.fy = p.field(p.ys, k.y)
+            n.fw = p.field(p.xs, k.x + k.w - 1) - n.fx + 1
+            n.fh = p.field(p.ys, k.y + k.h - 1) - n.fy + 1
+        } else {
+            p.dress(r, l, mut n, role, q.of, "way", mut d)
+            n.name = q.of.clone()
+            if q.what is .Goal { if q.side == 0 { continue } }
+            if !p.drop(r, mut n, q.side, .None, mut d) { return false }
+        }
+        if q.what is .Goal { bound = true }
+        let k: u64 = if q.what is .Start { 0 } else { 1 }
+        ends[k] = .Some(p.put(n))
+    }
+    let .Some(start) = ends[0] else { return false }
+
+    let first = true
+    for w in wants {
+        let q: view Want = r.plan[w.0]
+        match q.what {
+            .Way if first => {
+                first = false
+                let (at, order) = (start, 0i32)
+                let goal = r.end_node()
+                p.nodes[start].order = 0
+                if bound {
+                    // Both ends are given: the rooms between lie about where the straight way would pass.
+                    let g = ends[1] ?? 0
+                    let (a, b) = ((p.nodes[start].fx, p.nodes[start].fy), (p.nodes[g].fx, p.nodes[g].fy))
+                    for i in 1..=w.1 {
+                        let n = Node { role: "way", line: q.line, order: i, at: (0, 0) }
+                        p.dress(r, l, mut n, "way", "", "", mut d)
+                        if !p.drop(r, mut n, 0, .Some((a.0 + (b.0 - a.0) * i / (w.1 + 1) + d.between(-1, 1), a.1 + (b.1 - a.1) * i / (w.1 + 1) + d.between(-1, 1))), mut d) { p.missing.push((q.line, "way of ${w.1} rooms: only ${i - 1} found room; ${r.larger()}")); break }
+                        let id = p.put(n)
+                        p.join(Link { a: at, b: id, line: q.line, near: false, main: true })
+                        at = id
+                        order = i
+                    }
+                    p.nodes[g].order = order + 1
+                    p.join(Link { a: at, b: g, line: q.line, near: false, main: true })
+                } else {
+                    for i in 1..=w.1 + 1 {
+                        let last = i == w.1 + 1
+                        let n = if last { goal.clone() } else { Node { role: "way", line: q.line, at: (0, 0) } }
+                        n.order = i
+                        if last { p.dress(r, l, mut n, "goal", goal.name, "way", mut d); n.name = goal.name.clone() } else { p.dress(r, l, mut n, "way", "", "", mut d) }
+                        if !p.grow(r, at, mut n, -1, 0, 0, start.to_i32(), mut d) { return false }
+                        let id = p.put(n)
+                        p.join(Link { a: at, b: id, line: q.line, main: true })
+                        at = id
+                    }
+                    ends[1] = .Some(at)
+                }
+            }
+            .Way | .Loop => {
+                let (a, b) = (p.find(q.of), p.find(q.to))
+                if a < 0 || b < 0 || !p.ring(r, l, q, a.to_u64(), b.to_u64(), w.1, mut d) { p.missing.push((q.line, "${if q.what is .Loop { "loop" } else { "way" }} ${q.of} -> ${q.to} with ${w.1} rooms: it found no room; ${r.larger()}")) }
+            }
+            _ => {
+                if !p.branch(r, l, q, w.1, mut d) { p.missing.push((q.line, "branch${if q.ends.is_empty() { "" } else { " ends=${q.ends}" }}: one of them found no room; ${r.larger()}")) }
+            }
+        }
+    }
+    if ends[1] is .None {
+        // No way is asked for: the goal lies somewhere, and is joined all the same.
+        let n = r.end_node()
+        let name = n.name.clone()
+        p.dress(r, l, mut n, "goal", name, "way", mut d)
+        n.name = name
+        if !p.drop(r, mut n, 0, .None, mut d) { return false }
+        let id = p.put(n)
+        p.join(Link { a: start, b: id, near: false, main: true })
+    }
+    p.lock(r, l)
+    p.deepen(start)
+    true
+}
+/// The last room, not laid yet.
+fn Rules.end_node(r: Rules) -> Node {
+    let n = Node { role: "goal", at: (0, 0) }
+    for g in r.plan { if g.what is .Goal { n.name = g.of.clone(); n.line = g.line } }
+    n
+}
+fn Plan.field(p: Plan, cuts: [i32], x: i32) -> i32 { for i in 1..cuts.len() { if x < cuts[i] { return i.to_i32() - 1 } }; cuts.len().to_i32() - 2 }
+/// The first room with this role or name, -1 for none.
+fn Plan.find(p: Plan, name: str) -> i32 { for i in 0..p.nodes.len() { if p.nodes[i].role == name || p.nodes[i].name == name { return i.to_i32() } }; -1 }
+/// A second way between two rooms that are there, over free fields. Forgets what it laid when it does not arrive.
+fn Plan.ring(mut p: Plan, r: Rules, l: Level, q: Want, a: u64, b: u64, rooms: i32, mut d: seed.Dice) -> bool {
+    for turn in 0..24i32 {
+        // Later tries take any length that the line allows.
+        let n = if turn < 8 { rooms } else { q.rooms.draw(mut d) }
+        let before = p.clone()
+        let (at, good) = (a, true)
+        for i in 1..=n {
+            let k = Node { role: if q.what is .Loop { "loop" } else { "way" }, line: q.line, at: (0, 0) }
+            p.dress(r, l, mut k, if q.what is .Loop { "loop" } else { "way" }, "way", "", mut d)
+            if !p.grow(r, at, mut k, b.to_i32(), n - i, 0, -1, mut d) { good = false; break }
+            let id = p.put(k)
+            p.join(Link { a: at, b: id, line: q.line })
+            at = id
+        }
+        if good && p.nodes[b].links < p.nodes[b].doors && (n > 0 || beside(p.nodes[a].fx, p.nodes[a].fy, p.nodes[a].fw, p.nodes[a].fh, p.nodes[b].fx, p.nodes[b].fy, p.nodes[b].fw, p.nodes[b].fh) && !p.links.any({ k => k.a == a && k.b == b || k.a == b && k.b == a })) {
+            p.join(Link { a: at, b, line: q.line, out: q.oneway != 0 })
+            return true
+        }
+        p = before
+    }
+    false
+}
+/// A side way that ends somewhere worth the walk.
+fn Plan.branch(mut p: Plan, r: Rules, l: Level, q: Want, rooms: i32, mut d: seed.Dice) -> bool {
+    // The key of a lock on the way has to lie before that lock.
+    let before = std.i32.MAX
+    for k in r.plan { if (k.what is .Lock) && k.of == "way" && k.behind == q.ends && !q.ends.is_empty() { before = std.num.min(before, p.locks_at(r, l, k.line)) } }
+    for turn in 0..12u32 {
+        let old = p.clone()
+        let from = [i for i in 0..p.nodes.len() if p.nodes[i].role != "goal" && p.nodes[i].links < p.nodes[i].doors && (p.nodes[i].order < before) && (turn > 8 || p.nodes[i].role != "branch") && (before == std.i32.MAX || p.nodes[i].order >= 0)]
+        if from.is_empty() { return false }
+        let (at, good) = (from[d.index(from.len())], true)
+        for i in 1..=rooms {
+            let last = i == rooms
+            let n = Node { role: if last && !q.ends.is_empty() { q.ends.clone() } else { "branch" }, line: q.line, side: if last { q.side } else { 0 }, at: (0, 0) }
+            p.dress(r, l, mut n, if last { q.ends.clone() } else { "" }, "branch", "way", mut d)
+            let near = p.grow(r, at, mut n, -1, 0, if last { q.side } else { 0 }, -1, mut d)
+            // At a side of the map it may lie farther away than next door.
+            if !near && !(last && q.side != 0 && p.drop(r, mut n, q.side, .None, mut d)) { good = false; break }
+            if !near {
+                let (best, low) = (at, std.i32.MAX)
+                for j in 0..p.nodes.len() { let o: view Node = p.nodes[j]; let far = (o.fx - n.fx).abs() + (o.fy - n.fy).abs(); if o.role != "goal" && o.links < o.doors && far < low { low = far; best = j } }
+                at = best
+            }
+            let id = p.put(n)
+            p.join(Link { a: at, b: id, line: q.line, near })
+            at = id
+        }
+        if good { return true }
+        p = old
+    }
+    false
+}
+/// Before which room of the way a lock of the way stands: they stand at even distances, never at the first link.
+fn Plan.locks_at(p: Plan, r: Rules, l: Level, line: u32) -> i32 {
+    let (all, mine, rooms) = (0i32, 0i32, 0i32)
+    for k in r.plan { if (k.what is .Lock) && k.of == "way" && l.when(k.when) { all += 1; if k.line <= line { mine += 1 } } }
+    for n in p.nodes { rooms = std.num.max(rooms, n.order) }
+    std.num.max(1 + rooms * mine / (all + 1), std.num.min(2, rooms))
+}
+fn Plan.lock(mut p: Plan, r: Rules, l: Level) {
+    for q in r.plan {
+        if !(q.what is .Lock) || q.key.is_empty() || !l.when(q.when) || q.of.len() == 1 && l.means(q.of.byte(0)) & DOOR != 0 { continue }
+        let at = if q.of == "way" { p.locks_at(r, l, q.line) } else { -1 }
+        let hit = false
+        for i in 0..p.links.len() {
+            let (a, b): (view Node, view Node) = (p.nodes[p.links[i].a], p.nodes[p.links[i].b])
+            let mine = if at >= 0 { p.links[i].main && b.order == at } else { (b.role == q.of || b.name == q.of) && !(a.role == q.of || a.name == q.of) }
+            let back = at < 0 && (a.role == q.of || a.name == q.of) && !(b.role == q.of || b.name == q.of)
+            if !mine && !back || !p.links[i].key.is_empty() { continue }
+            hit = true
+            // The door stands at the room that is shut.
+            if back { let k = p.links[i].a; p.links[i].a = p.links[i].b; p.links[i].b = k }
+            if !p.links[i].out { p.links[i].key = q.key.clone(); p.links[i].spent = q.spent }
+        }
+        if !hit { p.missing.push((q.line, "lock ${q.of}: there is no such room this time, or it has a lock already")) }
+    }
+}
+/// How many rooms lie between each one and the start.
+fn Plan.deepen(mut p: Plan, start: u64) {
+    let far: Vec<u32> = Vec.filled(p.nodes.len(), 9999u32)
+    far[start] = 0
+    for _ in 0..p.nodes.len() { for k in p.links { far[k.a] = std.num.min(far[k.a], far[k.b] + 1); far[k.b] = std.num.min(far[k.b], far[k.a] + 1) } }
+    for i in 0..p.nodes.len() { p.nodes[i].depth = far[i] }
+}

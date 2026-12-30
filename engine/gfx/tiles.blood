@@ -1,0 +1,194 @@
+namespace gfx
+
+// Apple's GPUs, and those of phones, draw a pass tile by tile in memory of their own. What a pass keeps is written to the memory it shares with the CPU,
+// and what the next one goes on with is read back: at four samples a pixel that is most of what such a pass costs. The last scene pass is therefore told
+// at the end of the frame, when it is known to be the last, what nobody will read.
+
+/// Where the last pass in `c` that draws into the scene begins.
+fn scene_pass(c: rhi.Cmd, scene: u32) -> Option<u64> {
+    let last: Option<u64> = .None
+    let at: u64 = 0
+    while at < c.words.len() {
+        if c.words[at] == 1 && c.words[at + 1] == 1 && c.words[at + 2] == scene { last = .Some(at) }
+        at = command_end(c.words, at)
+    }
+    last
+}
+/// The last pass that draws into the scene keeps its samples, but no mean of them.
+fn drop_mean(mut c: rhi.Cmd, scene: u32) { if scene_pass(c, scene) is .Some(at) { c.words[at + 3] = 0 } }
+/// Changes the last pass in `c` that draws into the scene. It no longer keeps its depth, and with `quick` neither its samples: their mean goes to `to`
+/// while they are still in the tile. True when it did the latter.
+fn end_on_tile(mut c: rhi.Cmd, scene: u32, to: rhi.View, quick: bool, spare: bool) -> bool {
+    // A pass that begins with a clear is the opaque one: its depth has been copied from since, unless `drop_deep` took the copy back (`spare`).
+    let last = scene_pass(c, scene) ?? c.words.len()
+    if last == c.words.len() { return false }
+    if spare || c.words[last + 4] == 0 { c.words[last + 12] = 0 }
+    if quick {
+        c.words[last + 3] = to.id
+        c.words[last + 5] = 0
+    }
+    quick
+}
+/// The last pass in `c` that draws into the scene ends with the mean of its samples in `to`, and does not keep them. Its depth stays, unless nobody `asks` for it.
+fn samples_to(mut c: rhi.Cmd, scene: u32, to: rhi.View, asks: bool) {
+    let last = scene_pass(c, scene) ?? c.words.len()
+    if last == c.words.len() { return }
+    c.words[last + 3] = to.id
+    c.words[last + 5] = 0
+    if !asks { c.words[last + 12] = 0 }
+}
+/// The last pass in `c` that draws into the scene does not keep its depth.
+fn drop_deep_at_last(mut c: rhi.Cmd, scene: u32) { if scene_pass(c, scene) is .Some(at) { c.words[at + 12] = 0 } }
+/// Whether something set after the opaque pass leaves its depth in the scene: water does, glass and smoke do not.
+fn late_deepens(c: rhi.Cmd, scene: u32) -> bool {
+    let at: u64 = 0
+    while at < c.words.len() && !(c.words[at] == 1 && c.words[at + 1] == 1 && c.words[at + 2] == scene) { at = command_end(c.words, at) }
+    while at < c.words.len() && c.words[at] != 12 { at = command_end(c.words, at) }
+    c.deep_until > at + 1
+}
+/// Takes everything after the opaque pass out of `c`, but for a copy of its depth, when nothing was drawn there and nobody else reads the finished scene. True when the
+/// opaque pass is then the only one.
+fn Frame.drop_late(f: Frame, mut c: rhi.Cmd) -> bool needs { rhi.Host } {
+    if rhi.caps().reads_scene { return false }
+    let made: Vec<u32> = [v.id for v in f.chain.haze]
+    made.push(f.scene_depth.view().id)
+    let end = lone_end(c, f.ms_color.view().id, made, f.chain.uni.id, f.level.id)
+    if end == 0 { return false }
+    c.back_to(end)
+    // With one sample a pixel no card has averaged the scene for whoever reads it plain.
+    if f.chain.one && f.weight <= 0.0 { f.plain_scene(mut c) }
+    f.chain.copy_deep(mut c, f.scene_depth.view(), TIMER_COPY)
+    true
+}
+/// The word after the pass that clears the scene, when all that follows is passes that draw one of `made`, copies into the buffer `look`, and passes that go on with the scene
+/// and draw nothing but with the pipeline `level`. Else 0.
+fn lone_end(c: rhi.Cmd, scene: u32, made: [u32], look: u32, level: u32) -> u64 {
+    let (n, at, end): (u64, u64, u64) = (c.words.len(), 0, 0)
+    while at < n && !(c.words[at] == 1 && c.words[at + 1] == 1 && c.words[at + 2] == scene) { at = command_end(c.words, at) }
+    if at >= n || c.words[at + 4] == 0 { return 0 }
+    let (late, pipe) = (false, 0u32)
+    while at < n {
+        let op = c.words[at]
+        if end == 0 { if op == 12 { end = at + 1 } } else if op == 1 {
+            late = c.words[at + 1] == 1 && c.words[at + 2] == scene && c.words[at + 4] == 0
+            if !late && (c.words[at + 1] != 1 || !(made.any { v => v == c.words[at + 2] })) { return 0 }
+            pipe = 0
+        } else if op == 2 { pipe = c.words[at + 1] } else if op >= 8 && op <= 11 || op > 20 { if late && (pipe == 0 || pipe != level) { return 0 } } else if op == 16 { if c.words[at + 3] != look { return 0 } } else if op == 13 || op == 14 || op == 15 || op > 16 { return 0 }
+        at = command_end(c.words, at)
+    }
+    end
+}
+/// Takes the pass out of `c` that copies the depth of the scene to `deep`, when it follows the last scene pass at once and no other command binds the group `late`, which
+/// holds that copy, or copies the picture on. At four samples a pixel the depth is then never written to memory on Apple's GPUs, nor read back.
+fn drop_deep(mut c: rhi.Cmd, scene: u32, deep: rhi.Texture, late: u32) -> bool {
+    let n = c.words.len()
+    let from = scene_pass(c, scene) ?? n
+    while from < n && c.words[from] != 12 { from = command_end(c.words, from) }
+    if from < n { from += 1 }
+    if from + 2 >= n || c.words[from] != 1 || c.words[from + 1] != 1 || c.words[from + 2] != deep.view().id { return false }
+    let to = from
+    while to < n && c.words[to] != 12 { to = command_end(c.words, to) }
+    to = std.num.min(to + 1, n)
+    let at: u64 = 0
+    while at < n {
+        let op = c.words[at]
+        // 3 binds a group, 18 and 19 copy from a texture. Before the scene they mean the last picture, and will do so again.
+        if op == 3 && c.words[at + 2] == late || (op == 18 || op == 19) && c.words[at + 1] == deep.id { return false }
+        at = command_end(c.words, at)
+    }
+    c.cut(from, to)
+    true
+}
+
+test "the copy of the depth goes when no command after it can read it" {
+    let (scene, deep, other) = (rhi.View { id: 7 }, rhi.Texture { id: 9 }, rhi.View { id: 11 })
+    let black = Option.Some((0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    for reader in [false, true] {
+        let (c, bare) = (rhi.Cmd.new(), rhi.Cmd.new())
+        for copies in [true, false] {
+            let one = rhi.Cmd.new()
+            one.render([rhi.Color { view: scene, clear: black }], .Some(rhi.Depth { view: other, clear: .Some(0.0f32) }), 1)
+            one.group(0, rhi.Group { id: 6 })
+            one.draw(3, 1)
+            one.end()
+            if copies { draw_to(mut one, deep.view(), false, rhi.Pipeline { id: 2 }, rhi.Group { id: 3 }, 0) }
+            draw_to(mut one, other, false, rhi.Pipeline { id: 2 }, rhi.Group { id: if reader { 5 } else { 4 } }, 0)
+            if copies { c.words = one.words.clone() } else { bare.words = one.words.clone() }
+        }
+        let was = c.words.clone()
+        assert !drop_deep(mut c, 8, deep, 5) && !drop_deep(mut c, 7, rhi.Texture { id: 10 }, 5) && c.words == was
+        assert drop_deep(mut c, 7, deep, 5) != reader
+        assert c.words == if reader { was } else { bare.words }
+        assert !drop_deep(mut c, 7, deep, 5)
+    }
+}
+test "the last scene pass alone gives up its samples and depth" {
+    let (scene, other) = (rhi.View { id: 7 }, rhi.View { id: 9 })
+    let c = rhi.Cmd.new()
+    c.render([rhi.Color { view: scene, resolve: other, clear: .Some((0.0f32, 0.0f32, 0.0f32, 1.0f32)) }], .Some(rhi.Depth { view: other, clear: .Some(0.0f32) }), 1)
+    c.draw(3, 1)
+    c.end()
+    c.render([rhi.Color { view: scene }], .Some(rhi.Depth { view: other }), 2)
+    c.end()
+    c.render([rhi.Color { view: other }], .None, 3)
+    c.end()
+    let was = c.words.clone()
+    assert !end_on_tile(mut c, 7, other, false, false)
+    // One word: whether depth is kept.
+    let changed = [i for i in 0..was.len() if was[i] != c.words[i]]
+    assert changed.len() == 1 && was[changed[0]] == 1
+    assert end_on_tile(mut c, 7, other, true, false)
+    assert [i for i in 0..was.len() if was[i] != c.words[i]].len() == 3
+    assert !end_on_tile(mut c, 8, other, true, false)
+    // Without a late pass nobody reads the mean of the first.
+    let one = rhi.Cmd.new()
+    one.render([rhi.Color { view: scene, resolve: other, clear: .Some((0.0f32, 0.0f32, 0.0f32, 1.0f32)) }], .None, 1)
+    one.end()
+    drop_mean(mut one, 7)
+    assert one.words[3] == 0 && one.words[5] == 1
+}
+test "a late pass goes when nothing was drawn in it" {
+    let (scene, deep, haze, other) = (rhi.View { id: 7 }, rhi.View { id: 9 }, rhi.View { id: 11 }, rhi.View { id: 13 })
+    let black = Option.Some((0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    // Nothing; only the cover made even; a draw; a pass of the game's own between the two; a compute pass after them.
+    for kind in 0..5u32 {
+        let c = rhi.Cmd.new()
+        c.render([rhi.Color { view: scene, resolve: haze, clear: black }], .Some(rhi.Depth { view: other, clear: .Some(0.0f32) }), 1)
+        c.draw(3, 1)
+        c.end()
+        let end = c.words.len()
+        c.copy_buffer(rhi.Buffer { id: 4 }, 0, rhi.Buffer { id: 5 }, 0, 16)
+        for v in [deep, haze, if kind == 3 { other } else { haze }] { draw_to(mut c, v, false, rhi.Pipeline { id: 2 }, rhi.Group { id: 3 }, 0) }
+        c.render([rhi.Color { view: scene }], .Some(rhi.Depth { view: other }), 2)
+        c.group(0, rhi.Group { id: 6 })
+        if kind == 1 || kind == 2 {
+            c.pipeline(rhi.Pipeline { id: if kind == 1 { 21 } else { 22 } })
+            c.draw(3, 1)
+        }
+        c.end()
+        if kind == 4 {
+            c.compute(0)
+            c.end()
+        }
+        assert lone_end(c, 7, [11, 9], 5, 21) == if kind < 2 { end } else { 0 }
+        assert lone_end(c, 8, [11, 9], 5, 21) == 0
+    }
+}
+test "it is known whether what was drawn late left its depth in the scene" {
+    let (scene, other) = (rhi.View { id: 7 }, rhi.View { id: 13 })
+    let (glass, water) = (rhi.Pipeline { id: 2 }, rhi.Pipeline { id: 3, deepens: true })
+    for (late, deep) in [(glass, false), (water, true)] { for back in [false, true] {
+        let c = rhi.Cmd.new()
+        c.render([rhi.Color { view: scene, clear: .Some((0.0f32, 0.0f32, 0.0f32, 1.0f32)) }], .Some(rhi.Depth { view: other, clear: .Some(0.0f32) }), 1)
+        c.pipeline(water)
+        c.draw(3, 1)
+        c.end()
+        let end = c.words.len()
+        c.render([rhi.Color { view: scene }], .Some(rhi.Depth { view: other }), 2)
+        c.pipeline(late)
+        c.draw(3, 1)
+        c.end()
+        if back { c.back_to(end) }
+        assert late_deepens(c, 7) == (deep && !back)
+    } }
+}

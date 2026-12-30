@@ -1,0 +1,137 @@
+/// The makers on the chart: a village from `town`, and the ground of all roads on a land from `terrain`.
+namespace worlds
+
+/// Steeper than this nobody builds.
+const STEEP: f32 = 0.45
+/// The chart as `town` reads it: what `name` cannot have.
+pub fn Chart.ground_for(c: Chart, name: str) -> town.Ground {
+    let g = town.Ground { n: c.n.to_u32(), cell: c.cell, origin_x: c.origin_x, origin_z: c.origin_z, has: Vec.filled(c.h.len(), town.FREE) }
+    for q in 0..c.h.len() {
+        g.has[q] = if c.sea[q] < 9.0 || c.lake[q] < 6.0 { town.WATER } else if c.shut[q] || c.who[q] > 0 && c.claims[c.who[q].to_u64() - 1].name != name { town.TAKEN } else if c.slope[q] > STEEP { town.STEEP } else { town.FREE }
+    }
+    for r in c.roads {
+        let near = r.width * 0.5 + c.cell * 0.5 + 1.0
+        for p in r.points {
+            let ((i0, j0), (i1, j1)) = (c.cell_of(p.x - near, p.z - near), c.cell_of(p.x + near, p.z + near))
+            for j in j0..=j1 { for i in i0..=i1 {
+                let q = (j * c.n + i).to_u64()
+                if g.has[q] == town.FREE && flat(c.place(q), p) < near { g.has[q] = town.TAKEN }
+            } }
+        }
+    }
+    for r in c.rivers {
+        let wide: f32 = 0.0
+        for w in r.widths() { wide = wide.max(w) }
+        g.rivers.push(town.Water { points: r.line(), width: wide })
+    }
+    g
+}
+/// Builds a settlement at the recipe's `x`, `z` that keeps off water, steep ground and what others have, and claims its houses and streets under its own name. A claim round
+/// it made before keeps the others out of its fields and gardens too. `g` is the land; change it by `Town.terrace` and let the chart `look` again.
+/// Refused when no house at all finds room; what else is missing stands in `left_out`.
+pub fn Chart.town(mut c: Chart, r: town.Recipe, g: geo.Heights) -> town.Town fails { Refused } {
+    if r.problem() != "" { fail Refused { why: r.problem() } }
+    let t = r.build_on(g, c.ground_for(r.name))
+    if t.plots.len() == 0 && r.houses + r.buildings.len().to_u32() > 0 { fail Refused { why: "'${r.name}' finds no room for a single house at ${spot(r.x, r.z)}${if t.left_out.len() > 0 { ": ${t.left_out[0].why}" } else { "" }}" } }
+    for p in t.plots {
+        // `town` has asked for all of it; only a cell at its edge may be a neighbour's.
+        c.enter(r.name, p, false)
+        c.close(p)
+    }
+    for p in t.gardens {
+        // A fence is as good as a wall.
+        c.enter(r.name, p, false)
+        c.close(p)
+    }
+    for q in t.roads { c.roads.push(Road { name: r.name.clone(), width: q.width, points: q.points.clone(), over: Vec.filled(q.points.len(), q.kind == .Bridge), made: true }) }
+    t
+}
+/// Shapes the land for all roads (`bed`), covers it anew by its own rules, and lays `ground` where feet and wheels go, such as `geo.DIRT`.
+pub fn Chart.pave(mut c: Chart, mut m: terrain.Map, ground: u32) needs { std.tasks.Tasks } {
+    c.bed(mut m.heights, 6.0)
+    let all = terrain.Rect { x0: 0, z0: 0, x1: m.heights.n, z1: m.heights.n }
+    m.cover(all)
+    let (n, cell, x0, z0) = (m.heights.n.to_i32(), m.heights.cell, m.heights.origin_x, m.heights.origin_z)
+    if m.calm.len() == 0 { m.calm = Vec.filled(m.heights.h.len(), 0u8) }
+    for r in c.roads {
+        let half = r.width * 0.5
+        let reach = ((half + 1.6) / cell).ceil().to_i32()
+        for k in 1..r.points.len() {
+            if r.over.len() > 0 && r.over[k - 1] && r.over[k] { continue }
+            let (a, b) = (r.points[k - 1], r.points[k])
+            let (lo, hi) = (a.min(b), a.max(b))
+            for j in std.num.max(((lo.z - z0) / cell).floor().to_i32() - reach, 0)..std.num.min(((hi.z - z0) / cell).ceil().to_i32() + reach + 1, n) {
+                for i in std.num.max(((lo.x - x0) / cell).floor().to_i32() - reach, 0)..std.num.min(((hi.x - x0) / cell).ceil().to_i32() + reach + 1, n) {
+                    let d = beside(a, b, x0 + i.to_f32() * cell, z0 + j.to_f32() * cell).0
+                    let s = 1.0 - std.f32.smoothstep(half * 0.7, half + 1.4, d)
+                    let q = (j * n + i).to_u64()
+                    if s > m.share(q, ground) { m.lay(q, ground, s) }
+                    m.calm[q] = std.num.max(m.calm[q], (s * 255.0).to_u8())
+                }
+            }
+        }
+    }
+    m.touch(all)
+    c.look(m.heights)
+}
+
+/// A lid of earth over a pit: the land as it was, `g`, as a mesh of its own over the box `b`, `thick` metres strong and open where `holes` are. `terrain` can have no
+/// holes, so whoever puts rooms under the ground digs a pit for them and lays this over it. Its rim dips into the land round it.
+pub fn lid(g: geo.Heights, b: town.Plot, holes: [town.Plot], thick: f32) -> geo.Mesh {
+    let m = geo.Mesh { name: "lid" }
+    let (c, s) = (b.yaw.cos(), b.yaw.sin())
+    // Lines a metre and a half apart in the space of the box, and one along each side of a hole.
+    let (xs, zs): (Vec<f32>, Vec<f32>) = ([], [])
+    let own: Vec<town.Plot> = []
+    for h in holes {
+        let (dx, dz) = (h.x - b.x, h.z - b.z)
+        let turned = ((h.yaw - b.yaw) / std.f32.HALF_PI).round().to_i32() % 2 != 0
+        own.push(town.Plot { x: dx * c - dz * s, z: dx * s + dz * c, hx: if turned { h.hz } else { h.hx }, hz: if turned { h.hx } else { h.hz } })
+    }
+    lines(mut xs, b.hx, [(h.x - h.hx, h.x + h.hx) for h in own])
+    lines(mut zs, b.hz, [(h.z - h.hz, h.z + h.hz) for h in own])
+    let (w, d) = (xs.len(), zs.len())
+    for down in [0.0f32, 1.0] { for z in zs { for x in xs {
+        let (px, pz) = (b.x + x * c + z * s, b.z - x * s + z * c)
+        let edge = (b.hx - x.abs()).min(b.hz - z.abs())
+        let y = g.height(px, pz) + 0.02 - 0.35 * (1.0 - std.f32.smoothstep(0.0, 1.2, edge)) - down * thick
+        let _ = m.add(v3(px, y, pz), if down > 0.0 { math.Vec3.Y.neg() } else { g.normal(px, pz) }, px, pz)
+    } } }
+    let open: Vec<bool> = Vec.filled(w * d, true)
+    for j in 0..d - 1 { for i in 0..w - 1 {
+        let (x, z) = ((xs[i] + xs[i + 1]) * 0.5, (zs[j] + zs[j + 1]) * 0.5)
+        open[j * w + i] = own.any { h => h.holds(x, z) }
+    } }
+    let under = (w * d).to_u32()
+    for j in 0..d - 1 { for i in 0..w - 1 {
+        if open[j * w + i] { continue }
+        let (p, q, r, t) = ((j * w + i).to_u32(), (j * w + i + 1).to_u32(), ((j + 1) * w + i).to_u32(), ((j + 1) * w + i + 1).to_u32())
+        m.tri(p, r, q)
+        m.tri(q, r, t)
+        m.tri(under + p, under + q, under + r)
+        m.tri(under + q, under + t, under + r)
+        // The cut earth round a hole and at the rim.
+        for e in [(i == 0 || open[j * w + i - 1], p, r), (i + 2 == w || open[j * w + i + 1], t, q), (j == 0 || open[(j - 1) * w + i], q, p), (j + 2 == d || open[(j + 1) * w + i], r, t)] { if e.0 {
+            let v = m.vertex_count().to_u32()
+            let (k, l) = (m.at(e.1.to_u64()), m.at(e.2.to_u64()))
+            let n = v3(k.z - l.z, 0.0, l.x - k.x).normalize_or_zero()
+            for o in [k, l, l.sub(v3(0.0, thick, 0.0)), k.sub(v3(0.0, thick, 0.0))] { let _ = m.add(o, n, o.x + o.z, o.y) }
+            m.tri(v, v + 2, v + 1)
+            m.tri(v, v + 3, v + 2)
+        } }
+    } }
+    m
+}
+fn lines(mut out: Vec<f32>, half: f32, cuts: [(f32, f32)]) {
+    let n = (half * 2.0 / 1.5).ceil().max(1.0).to_u32()
+    for k in 0..=n { out.push(-half + half * 2.0 * k.to_f32() / n.to_f32()) }
+    for e in cuts { for x in [e.0, e.1] { if x > -half && x < half { out.push(x) } } }
+    out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let last: f32 = -1.0e9
+    let kept: Vec<f32> = []
+    for x in out {
+        if x - last > 0.02 { kept.push(x) }
+        last = x
+    }
+    out = kept
+}

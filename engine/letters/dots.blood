@@ -1,0 +1,63 @@
+namespace letters
+
+/// The faces of points, `PIXEL5` and `PIXEL8`, as points: for letters in a sheet of sprites, on a map of cells or on a board of lamps.
+/// To write on the screen with them take `ui`, `u.canvas.face("pixel5")`.
+pub struct Dots {
+    /// Points from one letter to the next.
+    pub wide: i32 = 6
+    /// Code point, where its rows begin in `rows`, how many, and the first of them.
+    signs: Vec<(u32, u32, u32, i32)> = []
+    rows: Vec<u8> = []
+}
+fn hex_of(b: u8) -> u32 { if b <= '9' { (b - '0').to_u32() } else { (b - 'a').to_u32() + 10 } }
+/// Unpacks a face of points: `letters.dots(letters.PIXEL5)`. Once, not every frame.
+pub fn dots(packed: str) -> Dots {
+    let d = Dots { wide: if packed == PIXEL8 { 8 } else { 6 } }
+    let at: u32 = 0
+    for word in packed.split(" ") {
+        if word.byte(0) == '@' {
+            at = 0
+            for i in 1..word.len() { at = at * 16 + hex_of(word.byte(i)) }
+            continue
+        }
+        let n = (word.len() / 2).to_u32()
+        d.signs.push((at, d.rows.len().to_u32(), n, if n > 0 { hex_of(word.byte(0)).to_i32() - 3 } else { 0 }))
+        for k in 0..n.to_u64() { d.rows.push((hex_of(word.byte(k * 2 + 1)) * 16 + hex_of(word.byte(k * 2 + 2))).to_u8()) }
+        at += 1
+    }
+    d
+}
+fn Dots.find(d: Dots, c: u32) -> Option<u64> {
+    let (lo, hi) = (0u64, d.signs.len())
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if d.signs[m].0 < c { lo = m + 1 } else { hi = m }
+    }
+    if lo < d.signs.len() && d.signs[lo].0 == c { .Some(lo) } else { .None }
+}
+/// Whether the face has the letter `c`. What it lacks is written as an empty box.
+pub fn Dots.has(d: Dots, c: u32) -> bool { d.find(c).is_some() }
+/// Row `y` of the letter `c`, the left point in the highest of eight bits. Row 0 is the top of a capital and 6 its foot; accents lie above,
+/// from -3, tails below, to 9.
+pub fn Dots.row(d: Dots, c: u32, y: i32) -> u32 {
+    let i = d.find(c) ?? d.find(0xfffd) ?? 0
+    let (_, first, n, top) = d.signs[i]
+    if y < top || y >= top + n.to_i32() { 0 } else { d.rows[(first.to_i32() + y - top).to_u64()].to_u32() }
+}
+/// Calls `f` for every point of `t`, x to the right and y down from the top left of its first capital. `pitch`: rows from one line to the
+/// next, 8 where frames must join, 10 or more for lines with accents.
+pub fn Dots.write(d: Dots, t: str, pitch: i32, f: |i32, i32| -> ()) {
+    let (x0, y0) = (0i32, 0i32)
+    for c in t.chars() {
+        if c == '\n' {
+            x0 = 0
+            y0 += pitch
+            continue
+        }
+        for y in -3..10i32 {
+            let r = d.row(c, y)
+            for x in 0..8i32 { if r >> (7 - x).to_u32() & 1 == 1 { f(x0 + x, y0 + y) } }
+        }
+        x0 += d.wide
+    }
+}

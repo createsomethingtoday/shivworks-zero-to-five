@@ -1,0 +1,7 @@
+/// `cast`: finished characters from text recipes, on the graphics card, one by one or as a crowd. What they are made of is in `figure`.
+Package {
+    name: "cast"
+    src: "."
+    caps: [.Scheduler]
+    deps: [Dep { name: "figure", caps: [.Scheduler] }, Dep { name: "anim", caps: [.Scheduler] }, Dep { name: "app" }, Dep { name: "gfx" }, Dep { name: "kept" }, Dep { name: "plat", allow_ffi: true }, Dep { name: "rhi", allow_ffi: true }, Dep { name: "math", source: .Blood }]
+}

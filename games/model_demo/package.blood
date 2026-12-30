@@ -1,0 +1,8 @@
+/// `model_demo`: the command line of `engine/model`, which `tools/bones model` runs: looks at recipes, checks, compares and exports them. It needs no graphics card, nor the libraries that `tools/fetch-native.sh` fetches.
+Package {
+    name: "model_demo"
+    entry: "model_demo.main"
+    caps: [.Scheduler, .Fs, .Env, .Stdio]
+    deps: [Dep { name: "geo" }, Dep { name: "gltf" }, Dep { name: "style" }, Dep { name: "model", caps: [.Scheduler] }, Dep { name: "math", source: .Blood }, Dep { name: "image", source: .Blood }]
+    ffi: Ffi { symbols: [] }
+}

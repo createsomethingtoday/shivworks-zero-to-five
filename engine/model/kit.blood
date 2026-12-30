@@ -1,0 +1,611 @@
+namespace model
+
+/// How a part gets texture coordinates, in metres so that patterns keep their size everywhere.
+@derive(Copy, Eq) pub enum Unwrap { Box, Cylinder, Planar }
+
+/// Where in a recipe a part was written, for messages about it.
+pub struct Origin {
+    /// The part's name without the endings that copies get.
+    pub name: str = ""
+    /// 0 for parts that no recipe made.
+    pub line: u32 = 0
+    /// The file of that line when it is not in the recipe itself but in one that it uses.
+    pub file: str = ""
+    /// The frame that the line's `at=` counts in, seen from the finished model.
+    pub frame: math.Transform = math.Transform.IDENTITY
+    /// Index of the part that it was scattered over, or -1.
+    pub on: i32 = -1
+}
+/// One named piece of a model. Its frame's origin is its pivot: parts that move turn around it.
+pub struct Part {
+    pub name: str
+    /// Index of the part this one rides on; -1 stands on its own.
+    pub parent: i32 = -1
+    /// Frame relative to the parent's frame: rotation and translation only.
+    pub place: math.Transform = math.Transform.IDENTITY
+    pub body: Solid = Solid {}
+    /// Edges bending more than this many degrees look hard.
+    pub smooth: f32 = 45.0
+    pub unwrap: Unwrap = Unwrap.Box
+    /// Axis the pattern runs along: 0 x, 1 y, 2 z, -1 the longest side.
+    pub grain: i32 = -1
+    /// Moves on its own: becomes a node that clips can turn.
+    pub moves: bool = false
+    /// Follows the skeleton instead of its node.
+    pub skinned: bool = false
+    /// Index of the bone that carries this skinned part whole; -1 spreads it over the nearest bones.
+    pub hold: i32 = -1
+    /// For a layer of a `stack`: the way, in the model at rest, down to the layer it lies on. Zero for all else, which has to touch something.
+    pub lift: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// How much of its shape `lods` must leave: 0 what the level allows, 1 all of it, between them that share of its triangles.
+    pub keep: f32 = 0.0
+    /// The recipe says where it turns, with `pivot=`, or for a group with its place: nobody moves the pivot.
+    pub fixed: bool = false
+    /// Where the shape itself has a joint, such as the end that a pipe begins at, in the part's frame. Only `Bake.apart` asks for it.
+    pub joint: Option<math.Vec3> = .None
+    pub origin: Origin = Origin {}
+    /// For a group: the index behind the last part that its lines made. 0 for all else.
+    pub until: u32 = 0
+}
+/// A joint of a skeleton: from `head` to `tail` in model space.
+pub struct Bone { pub name: str, pub parent: i32 = -1, pub head: math.Vec3, pub tail: math.Vec3, pub reach: f32 = 0.0 }
+/// Keys that turn (degrees around x, y, z), shift (metres) or scale a part or bone against its rest pose.
+pub struct Motion {
+    pub clip: str
+    /// Index of the part, or of the bone when `bone` is set.
+    pub target: u32
+    pub bone: bool = false
+    pub path: geo.Path = geo.Path.Rotation
+    pub times: Vec<f32>
+    pub values: Vec<math.Vec3>
+}
+/// What a line of a recipe asked for and did not get, or left out. It is only noted while the model is built; `report` says it in words.
+@derive(Copy, Eq) pub enum Slip {
+    /// A `bevel=` or `round=` wider than half of the thinnest side: `asked`, and at most `got` fits.
+    Wide
+    /// No height: `got` metres.
+    Short
+    /// A cut. `got` is how many of its copies took something away.
+    Cut
+    /// `bevel=0` or `round=0` on an `edit` line, which comes too late to leave an edge sharp.
+    Late
+}
+/// The same slip of all copies of a line.
+pub struct Slipped {
+    pub what: Slip
+    /// The line, and its file when that is not the recipe itself.
+    pub line: u32
+    pub file: str = ""
+    /// Index of the part that is cut or torn; for the others the lines tell which.
+    pub part: u32 = 0
+    pub asked: f32 = 0.0
+    pub got: f32 = 0.0
+}
+/// A `must` line of a recipe, with what its own words were worth when it ran. Building only keeps it; `report` says whether it holds.
+pub struct Promise {
+    pub line: Line
+    /// Its file when that is not the recipe itself.
+    pub file: str = ""
+    /// The endings that copies get where it stands, and the group that it is in, or -1.
+    suffix: str
+    within: i32
+    vars: Vec<(str, Value)>
+}
+/// A modelled object before baking: parts, looks, bones and motions.
+pub struct Kit {
+    pub name: str = ""
+    pub parts: Vec<Part> = []
+    pub finishes: Vec<Finish> = []
+    pub bones: Vec<Bone> = []
+    pub motions: Vec<Motion> = []
+    /// The art style it was built in, with all that was changed of it.
+    pub art: Option<style.Art> = .None
+    /// Pictures on sides of parts: a finish whose `print` names one shows it. Every one belongs to one part.
+    pub prints: Vec<Print> = []
+    pub pictures: Vec<geo.Image> = []
+    /// What went another way than its line says, for `report`.
+    pub slips: Vec<Slipped> = []
+    /// What the recipe says must be so.
+    pub promises: Vec<Promise> = []
+}
+/// What `finish` adds to the bare shapes.
+@derive(Copy) pub struct Bake {
+    /// Rays per vertex for baked shade in corners and gaps; 0 turns it off.
+    pub ao_rays: u32 = 40
+    /// How dark full shade gets: 0 none, 1 black.
+    pub ao: f32 = 0.7
+    /// Adds vertices where baked shade changes within a face.
+    pub refine: bool = true
+    /// The most triangles that `refine` may bring the whole model to: where shade needs more, only the edges where one sees it most are cut. 0 sets no
+    /// limit. It takes nothing away from a shape that has more by itself.
+    pub most: u32 = 0
+    /// The model stands on ground at its lowest point, which shades its underside.
+    pub ground: bool = true
+    /// Pixels a side of pattern textures; 0 makes none. Prints keep their own size.
+    pub texture: u32 = 256
+    /// Every colour just as the recipe has it, for `Ink` and other flat looks: no baked shade, no wear, nothing uneven.
+    /// `ao_rays`, `ao` and `refine` then do nothing; patterns are up to `texture`.
+    pub flat: bool = false
+    /// Every part and group is a node with its own name and pivot, and every look a material with its name: for other programs.
+    /// That is more to draw, so games leave it off. The shapes and colours are the same. See `Kit.pivots`.
+    pub apart: bool = false
+}
+/// How a level bakes its models: quick, and good enough beside others. `export --light` writes files the same way.
+pub const LEVEL_BAKE: Bake = Bake { ao_rays: 12, refine: false, texture: 128 }
+
+pub fn Kit.world(k: Kit) -> Vec<math.Transform> {
+    let w: Vec<math.Transform> = []
+    for p in k.parts { w.push(if p.parent < 0 { p.place } else { w[p.parent.to_u64()].mul(p.place) }) }
+    w
+}
+/// All parts as one solid in model space, at rest.
+pub fn Kit.solid(k: Kit) -> Solid {
+    let w = k.world()
+    let s = Solid {}
+    for i in 0..k.parts.len() {
+        let b = k.parts[i].body.clone()
+        b.transform(w[i])
+        s.append(b)
+    }
+    s
+}
+pub fn Kit.bounds(k: Kit) -> math.Aabb { k.solid().bounds() }
+
+/// Triangles with split vertices on the way to a `geo.Mesh`.
+@derive(std.Default) struct Hide {
+    pos: Vec<math.Vec3> = []
+    nrm: Vec<math.Vec3> = []
+    uv: Vec<math.Vec2> = []
+    col: Vec<math.Vec3> = []
+    /// How much of what lies under the surface shows, 0 to 0.9. Its colour depends on that of the surface, which is not known here: models of other colours share this.
+    bared: Vec<f32> = []
+    ao: Vec<f32> = []
+    /// Vertices at the same place share a point number.
+    point: Vec<u32> = []
+    tri: Vec<u32> = []
+    mat: Vec<u32> = []
+    points: u32 = 0
+}
+/// The axis the pattern runs along, the middle it is wound around, and how far from there it lies when it is wound.
+fn Part.grain_of(p: Part) -> (u32, math.Vec3, f32) {
+    let b = p.body.bounds()
+    let d = b.max.sub(b.min)
+    let long: u32 = if p.grain >= 0 { p.grain.to_u32() } else if d.x >= d.y && d.x >= d.z { 0 } else if d.y >= d.z { 1 } else { 2 }
+    if p.unwrap is .Cylinder && p.grain < 0 {
+        // A thin ring is round about its shortest side: the two others are alike.
+        let odd = [(axis_of(d, (k + 1) % 3) - axis_of(d, (k + 2) % 3)).abs() for k in 0..3u32]
+        for k in 0..3u32 { if odd[k.to_u64()] < odd[long.to_u64()] - fmax(d.x, fmax(d.y, d.z)) * 0.05 { long = k } }
+    }
+    (long, b.min.add(b.max).scale(0.5), (axis_of(d, (long + 1) % 3) + axis_of(d, (long + 2) % 3)) * 0.25)
+}
+fn Hide.of(p: Part, finishes: [Finish], prints: [Print], tone: f32, at: math.Transform) -> Hide {
+    let q = Hiding.of(p, tone, at)
+    while q.step(p, finishes, prints, true) {}
+    q.h
+}
+/// Triangles of the kit as its materials want it, boards and patches being cut, before any are cut for shade.
+pub fn Kit.laid_triangles(k: Kit) -> u64 {
+    let (n, w): (u64, Vec<math.Transform>) = (0, k.world())
+    for i in 0..k.parts.len() { if k.parts[i].body.faces() > 0 { n += Hide.of(k.parts[i], k.finishes, k.prints, 0.0, w[i]).tri.len() / 3 } }
+    n
+}
+/// A `Hide` on its way: normals of all corners and worn edges first, then face by face. `made`: the vertex of each kind of corner.
+struct Hiding { h: Hide, normals: Vec<math.Vec3>, edge: Vec<f32> = [], made: Keys, grain: u32, middle: math.Vec3, far: f32, size: f32, tone: f32, face: u64 = 0, place: math.Transform
+    /// For looks with patches: the side of one on this part, where the part stands, along its own axes, and the points that cuts have made.
+    side: f32, stands: math.Vec3, points: u32, cuts: Keys = Keys.new(1)
+    laid: Laid = Laid {} }
+/// Faces that one step takes.
+const HIDDEN: u64 = 512
+/// `at` is where the part stands in the model.
+fn Hiding.of(p: Part, tone: f32, at: math.Transform) -> Hiding {
+    let b = p.body.bounds()
+    let (grain, middle, far) = p.grain_of()
+    Hiding { h: Hide { points: p.body.p.len().to_u32() }, normals: p.body.corner_normals(p.smooth), made: Keys.new(p.body.idx.len()), grain, middle, far, size: fmax(b.max.sub(b.min).length(), 0.01), tone, place: at, side: patch_side(b.max.sub(b.min)), stands: at.inverse().transform_vector3(at.translation), points: p.body.p.len().to_u32() }
+}
+/// False when all faces are in.
+fn Hiding.step(mut q: Hiding, p: Part, finishes: [Finish], prints: [Print], whole: bool) -> bool {
+    let s = p.body
+    if q.edge.is_empty() {
+        q.edge = s.edge_faces()
+        // How it is laid is asked for by used looks only.
+        if s.faces() > 0 && finishes.any({ f => f.age > 0.0 }) {
+            q.laid = Laid.of(s, (q.tone * 1000000.0).to_i32(), q.place)
+            q.side = patch_side(q.laid.size, finishes[s.mat[0].to_u64()].age)
+        }
+        let n = s.idx.len()
+        q.h.tri.reserve(n)
+        q.h.mat.reserve(n / 3)
+        q.h.pos.reserve(n / 2)
+        q.h.nrm.reserve(n / 2)
+        q.h.col.reserve(n / 2)
+        q.h.uv.reserve(n / 2)
+        q.h.point.reserve(n / 2)
+        q.h.bared.reserve(n / 2)
+        return s.faces() > 0
+    }
+    let h = std.mem.take(mut q.h)
+    let to = if whole { s.faces() } else { std.num.min(q.face + HIDDEN, s.faces()) }
+    for f in q.face..to {
+        let n = s.normal(f)
+        let look = finishes[s.mat[f].to_u64()]
+        let v = s.face(f)
+        let worn = q.edge[f]
+        let across = look.span(q.side)
+        let far = whole_turns(q.far, across)
+        let near = if p.unwrap is .Cylinder { s.centre(f) } else { n }
+        if look.pattern.patched() && look.print < 0 {
+            // Counted from the middle of the model, so that parts side by side share one grid.
+            let from = if p.unwrap is .Cylinder { math.Vec3.ZERO } else { q.stands }
+            let corners = [Corner { p: s.p[v[i].to_u64()], n: q.normals[s.at[f].to_u64() + i], t: texture_at(p.unwrap, q.grain, s.p[v[i].to_u64()].add(from), n, q.middle.add(from), far, near).scale(1.0 / across), tint: if s.tint.len() > 0 { s.tint[v[i].to_u64()] } else { math.Vec3.ONE }, point: v[i] } for i in 0..v.len()]
+            let a = n.abs()
+            let plane = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 }
+            let t = s.cut_face(f)
+            if look.age > 0.0 && in_strip(mut corners, hash3(q.laid.own, f.to_i32(), 7, 504) * 0.5 + 0.5) {
+                let id = [q.vertex(mut h, c, worn, s.mat[f], look, across) for c in corners]
+                for k in t { h.tri.push(id[k.to_u64()]) }
+                for _k in 0..t.len() / 3 { h.mat.push(s.mat[f]) }
+                continue
+            }
+            for part in in_faces(corners, t, n, look.age > 0.0) { for piece in in_patches(part, plane, look.cracks, look.seed) { q.add(mut h, piece, worn, s.mat[f], look, across) } }
+            continue
+        }
+        if look.laid_by_itself(p.unwrap) && look.print < 0 {
+            let face = [Corner { p: s.p[v[i].to_u64()], n: q.normals[s.at[f].to_u64() + i], t: math.Vec2.ZERO, tint: if s.tint.len() > 0 { s.tint[v[i].to_u64()] } else { math.Vec3.ONE }, point: v[i] } for i in 0..v.len()]
+            let t = s.cut_face(f)
+            if look.pattern is .Timber {
+                for part in in_faces(face, t, n, true) { for piece in q.laid.boards(s, f, q.grain, look, part, worn > 0.0) { q.add(mut h, piece, worn, s.mat[f], look, across) } }
+                continue
+            }
+            let id = [q.vertex(mut h, c, worn, s.mat[f], look, across) for c in q.laid.wrapped(s, f, q.grain, look, face)]
+            for k in t { h.tri.push(id[k.to_u64()]) }
+            for _k in 0..t.len() / 3 { h.mat.push(s.mat[f]) }
+            continue
+        }
+        let id: Vec<u32> = []
+        for i in 0..v.len() {
+            let c = s.at[f].to_u64() + i
+            let o = s.p[v[i].to_u64()]
+            let t = if look.print >= 0 { prints[look.print.to_u64()].spot(o) } else { texture_at(p.unwrap, q.grain, o, n, q.middle, far, near).scale(1.0 / across) }
+            id.push(q.vertex(mut h, Corner { p: o, n: q.normals[c], t, tint: if s.tint.len() > 0 { s.tint[v[i].to_u64()] } else { math.Vec3.ONE }, point: v[i] }, worn, s.mat[f], look, across))
+        }
+        let t = s.cut_face(f)
+        for k in t { h.tri.push(id[k.to_u64()]) }
+        for _k in 0..t.len() / 3 { h.mat.push(s.mat[f]) }
+    }
+    q.h = move h
+    q.face = to
+    to < s.faces()
+}
+/// The vertex for a corner of a face: the one that is there already, or a new one.
+fn Hiding.vertex(mut q: Hiding, mut h: Hide, c: Corner, worn: f32, mat: u32, look: Finish, across: f32) -> u32 {
+    let point = c.point
+    if point == NONE {
+        q.cuts.make_room((h.points - q.points).to_u64() + 1)
+        let was = h.points
+        point = q.cuts.entry((hash64(pair(c.p.x.to_bits(), c.p.y.to_bits())) ^ hash64(c.p.z.to_bits().to_u64() ^ 0x55)) & 0x7fffffffffffffff, was)
+        if point == was {
+            h.points += 1
+        }
+    }
+    let (o, m, t) = (c.p, c.n, c.t)
+    let key = hash64(pair(point, m.x.to_bits())) ^ hash64(pair(m.y.to_bits(), m.z.to_bits()) ^ 0x55) ^ hash64(pair(t.x.to_bits(), t.y.to_bits()) ^ 0x1234) ^ hash64(pair(worn.to_bits(), mat))
+    q.made.make_room(h.pos.len() + 1)
+    let e = q.made.entry(key & 0x7fffffffffffffff, h.pos.len().to_u32())
+    if e.to_u64() == h.pos.len() {
+        h.pos.push(o)
+        h.nrm.push(m)
+        h.uv.push(t)
+        h.point.push(point)
+        let spots = if look.wear * worn == 0.0 { 0.0 } else { 0.55 + 0.45 * noise3(o.scale(9.0 / q.size), 5) }
+        let much = if look.uneven == 0.0 { 0.0 } else { look.uneven * (q.tone * 0.9 + noise3(o.scale(3.0 / fmax(if look.age > 0.0 { q.size } else { across }, 0.05)), 9) * 0.5) }
+        h.col.push(if look.age > 0.0 { look.toned(c.tint.scale(1.0 + much), q.tone) } else { c.tint.scale(1.0 + look.wear * worn * spots * 1.1 + much) })
+        h.bared.push(if look.age > 0.0 { fmin(worn * spots * look.wear * 1.6, 0.9) } else { 0.0 })
+    }
+    e
+}
+/// Takes in a flat, convex piece of a face.
+fn Hiding.add(mut q: Hiding, mut h: Hide, piece: [Corner], worn: f32, mat: u32, look: Finish, across: f32) {
+    let first = q.vertex(mut h, piece[0], worn, mat, look, across)
+    let last = q.vertex(mut h, piece[1], worn, mat, look, across)
+    for k in 2..piece.len() {
+        let next = q.vertex(mut h, piece[k], worn, mat, look, across)
+        for e in [first, last, next] { h.tri.push(e) }
+        h.mat.push(mat)
+        last = next
+    }
+}
+/// A face as pieces that can be cut along lines: itself when it bulges everywhere and `whole` allows it, else its triangles `t`.
+fn in_faces(face: Vec<Corner>, t: [u32], n: math.Vec3, whole: bool) -> Vec<Vec<Corner>> {
+    let k = face.len()
+    let bulges = whole
+    if whole { for i in 0..k {
+        let (a, b, c) = (face[i].p, face[(i + 1) % k].p, face[(i + 2) % k].p)
+        if b.sub(a).cross(c.sub(b)).dot(n) <= 0.0 { bulges = false }
+    } }
+    if bulges { return [face.clone()] }
+    [[face[t[i * 3].to_u64()], face[t[i * 3 + 1].to_u64()], face[t[i * 3 + 2].to_u64()]] for i in 0..t.len() / 3]
+}
+/// 1 for the narrow faces of bevels, which catch wear, 0 for the rest.
+fn Solid.edge_faces(s: Solid) -> Vec<f32> {
+    let l = s.links()
+    let area = [s.area_normal(f).length() for f in 0..s.faces()]
+    let norm = [s.normal(f) for f in 0..s.faces()]
+    let out: Vec<f32> = []
+    for f in 0..s.faces() {
+        let bent: u32 = 0
+        let biggest: f32 = 0.0
+        for c in s.at[f]..s.at[f + 1] {
+            let t = l.twin[c.to_u64()]
+            if t == NONE { continue }
+            let g = l.face[t.to_u64()].to_u64()
+            // Convex: the neighbour's middle lies below this face.
+            if norm[f].dot(norm[g]) < 0.94 && norm[f].dot(s.centre(g).sub(s.centre(f))) < 0.0 {
+                bent += 1
+                biggest = fmax(biggest, area[g])
+            }
+        }
+        out.push(if bent >= 2 && area[f] < biggest * 0.4 { 1.0 } else { 0.0 })
+    }
+    out
+}
+/// Texture position in metres; the pattern's long direction (u) follows `grain`. A pattern that is wound round lies `far` from the middle everywhere: with the
+/// true distance it would lie askew wherever that changes. `near`: a point of the same face, so that none has one corner before the seam and one behind it.
+fn texture_at(k: Unwrap, grain: u32, q: math.Vec3, n: math.Vec3, middle: math.Vec3, far: f32, near: math.Vec3) -> math.Vec2 {
+    let (a, b) = ((grain + 1) % 3, (grain + 2) % 3)
+    if k is .Cylinder && axis_of(n, grain).abs() < 0.8 {
+        let from = angle_at(near, middle, a, b)
+        let on = angle_at(q, middle, a, b) - from
+        return v2(axis_of(q, grain), (from + on - (on / std.f32.TAU).round() * std.f32.TAU) * far)
+    }
+    if k is .Planar { return v2(axis_of(q, grain), axis_of(q, a)) }
+    let (na, nb, ng) = (axis_of(n, a).abs(), axis_of(n, b).abs(), axis_of(n, grain).abs())
+    if ng > na && ng > nb { v2(axis_of(q, a), axis_of(q, b)) } else if na >= nb { v2(axis_of(q, grain), axis_of(q, b)) } else { v2(axis_of(q, grain), axis_of(q, a)) }
+}
+
+fn angle_at(q: math.Vec3, middle: math.Vec3, a: u32, b: u32) -> f32 { std.f32.atan2(axis_of(q, b) - axis_of(middle, b), axis_of(q, a) - axis_of(middle, a)) }
+/// The distance next to `far` at which the pattern meets itself all round, where that changes it by a quarter at most.
+fn whole_turns(far: f32, across: f32) -> f32 {
+    let n = far * std.f32.TAU / across
+    if n < 1.5 { far } else { n.round() * across / std.f32.TAU }
+}
+
+/// Finishes that differ only in colour become one material, one draw call, with the colour in the vertices.
+struct Shared {
+    /// Material and vertex colour of each finish.
+    of: Vec<u32> = []
+    tone: Vec<math.Vec3> = []
+    /// The materials, and the first finish that uses each.
+    mats: Vec<geo.Material> = []
+    first: Vec<u32> = []
+    /// The names of all finishes with a face that share it; that of the first where none has one.
+    names: Vec<Vec<str>> = []
+}
+fn Kit.sharing(k: Kit, apart: bool = false) -> Shared {
+    let s = Shared {}
+    let ground = k.grounds()
+    // A line `material wall = plaster` leaves a finish `plaster` that no face has: it gives no name.
+    let worn = Vec.filled(k.finishes.len(), false)
+    for p in k.parts { for m in p.body.mat { worn[m.to_u64()] = true } }
+    for i in 0..k.finishes.len() {
+        let f = k.finishes[i]
+        let at: u64 = 0
+        while at < s.first.len() && (apart || !(f.alike(k.finishes[s.first[at].to_u64()]) && k.same_print(ground, i, s.first[at].to_u64()))) { at += 1 }
+        if at == s.first.len() {
+            s.first.push(i.to_u32())
+            s.mats.push(f.mat)
+            s.names.push(if worn[i] { [f.name.clone()] } else { [] })
+        } else {
+            if worn[i] && !s.names[at].contains(f.name) { s.names[at].push(f.name.clone()) }
+            s.mats[at].albedo = math.Vec3.ONE
+        }
+        s.of.push(at.to_u32())
+    }
+    for i in 0..s.names.len() { if s.names[i].is_empty() { s.names[i].push(k.finishes[s.first[i].to_u64()].name.clone()) } }
+    // The colour of what is printed on is in the texture already.
+    s.tone = [if k.finishes[i].print < 0 && s.mats[s.of[i].to_u64()].albedo == math.Vec3.ONE { k.finishes[i].mat.albedo } else { math.Vec3.ONE } for i in 0..s.of.len()]
+    s
+}
+/// True when two kits of one recipe differ in nothing but colours, so that one shade serves both.
+pub fn Kit.same_shapes(a: Kit, b: Kit) -> bool {
+    if a.parts.len() != b.parts.len() || a.finishes.len() != b.finishes.len() || !a.same_prints(b) { return false }
+    for i in 0..a.finishes.len() {
+        let (f, g) = (a.finishes[i].clone(), b.finishes[i].clone())
+        if !f.alike(g) || f.print != g.print || f.wear != g.wear || f.uneven != g.uneven || f.cracks != g.cracks || f.seed != g.seed || f.age != g.age || (f.mat.alpha is .Blend) != (g.mat.alpha is .Blend) { return false }
+    }
+    let (w, v) = (a.world(), b.world())
+    for i in 0..a.parts.len() {
+        if w[i] != v[i] { return false }
+        if a.parts[i].body.p != b.parts[i].body.p || a.parts[i].body.idx != b.parts[i].body.idx || a.parts[i].body.mat != b.parts[i].body.mat || a.parts[i].body.tint != b.parts[i].body.tint { return false }
+    }
+    true
+}
+fn Kit.animate(k: Kit, mut m: geo.Model, node: [u32], bone0: u32) {
+    for q in k.motions {
+        let n = if q.bone { bone0 + q.target } else { node[q.target.to_u64()] }
+        let rest = m.nodes[n.to_u64()].local
+        let turn = quat_of(rest)
+        let t = geo.Track { node: n, path: q.path, times: q.times.clone(), values: [] }
+        for v in q.values {
+            if q.path is .Rotation {
+                let r = turn.mul(math.Quat.from_rotation_y(deg(v.y)).mul(math.Quat.from_rotation_x(deg(v.x))).mul(math.Quat.from_rotation_z(deg(v.z))))
+                for x in [r.x, r.y, r.z, r.w] { t.values.push(x) }
+            } else {
+                let p = if q.path is .Translation { rest.translation.add(rest.transform_vector3(v)) } else { v }
+                for x in [p.x, p.y, p.z] { t.values.push(x) }
+            }
+        }
+        let end = q.times[q.times.len() - 1]
+        let at = m.clips.len()
+        for i in 0..m.clips.len() { if m.clips[i].name == q.clip { at = i } }
+        if at == m.clips.len() { m.clips.push(geo.Clip { name: q.clip.clone(), duration: end, tracks: [] }) }
+        m.clips[at].duration = fmax(m.clips[at].duration, end)
+        m.clips[at].tracks.push(move t)
+    }
+}
+/// The rotation of a rigid transform.
+pub fn quat_of(t: math.Transform) -> math.Quat {
+    let (x, y, z) = (t.x_axis, t.y_axis, t.z_axis)
+    let w = 1.0 + x.x + y.y + z.z
+    let q = if w > 0.01 { math.Quat.from_xyzw(y.z - z.y, z.x - x.z, x.y - y.x, w) } else if x.x > y.y && x.x > z.z { math.Quat.from_xyzw(1.0 + x.x - y.y - z.z, x.y + y.x, z.x + x.z, y.z - z.y) } else if y.y > z.z { math.Quat.from_xyzw(x.y + y.x, 1.0 + y.y - x.x - z.z, y.z + z.y, z.x - x.z) } else { math.Quat.from_xyzw(z.x + x.z, y.z + z.y, 1.0 + z.z - x.x - y.y, x.y - y.x) }
+    q.normalize_or_identity()
+}
+
+struct Weights { joint: Vec<u32> = [], weight: Vec<f32> = [] }
+/// Skin weights from the distance to each bone, evened out over the surface so joints bend softly.
+fn Kit.weights(k: Kit, h: Hide, w: math.Transform, size: f32, hold: i32) -> Weights {
+    let nb = k.bones.len()
+    let np = h.points.to_u64()
+    let at: Vec<math.Vec3> = Vec.filled(np, math.Vec3.ZERO)
+    for i in 0..h.pos.len() { at[h.point[i].to_u64()] = w.transform_point3(h.pos[i]) }
+    let v: Vec<f32> = Vec.filled(np * nb, 0.0f32)
+    let d: Vec<f32> = Vec.filled(nb, 0.0f32)
+    for i in 0..np {
+        let best = std.f32.MAX
+        for j in 0..nb {
+            let q = k.bones[j]
+            let a = q.tail.sub(q.head)
+            let t = unit(at[i].sub(q.head).dot(a) / fmax(a.length_sq(), 0.0000001))
+            d[j] = fmax(at[i].distance(q.head.add(a.scale(t))) - q.reach, size * 0.002)
+            best = fmin(best, d[j])
+        }
+        let sum: f32 = 0.0
+        for j in 0..nb {
+            let x = best / d[j]
+            v[i * nb + j] = x * x * x * x
+            sum += v[i * nb + j]
+        }
+        for j in 0..nb { v[i * nb + j] = v[i * nb + j] / sum }
+    }
+    for _round in 0..6 {
+        let next = v.clone()
+        let n: Vec<f32> = Vec.filled(np, 1.0f32)
+        for c in 0..h.tri.len() {
+            let (a, b) = (h.point[h.tri[c].to_u64()].to_u64(), h.point[h.tri[c - c % 3 + (c + 1) % 3].to_u64()].to_u64())
+            for j in 0..nb {
+                next[a * nb + j] += v[b * nb + j]
+                next[b * nb + j] += v[a * nb + j]
+            }
+            n[a] += 1.0
+            n[b] += 1.0
+        }
+        for i in 0..np { for j in 0..nb { v[i * nb + j] = next[i * nb + j] / n[i] } }
+    }
+    let o = Weights {}
+    for i in 0..h.pos.len() {
+        let p = h.point[i].to_u64()
+        let pick: [u32; 4] = [0u32; 4]
+        let best: [f32; 4] = [0.0f32; 4]
+        for j in 0..nb {
+            let x = v[p * nb + j]
+            let s: u64 = 4
+            while s > 0 && x > best[s - 1] {
+                if s < 4 {
+                    best[s] = best[s - 1]
+                    pick[s] = pick[s - 1]
+                }
+                s -= 1
+            }
+            if s < 4 {
+                best[s] = x
+                pick[s] = j.to_u32()
+            }
+        }
+        if hold >= 0 {
+            pick[0] = hold.to_u32()
+            best = [1.0f32, 0.0f32, 0.0f32, 0.0f32]
+        }
+        let sum = fmax(best[0] + best[1] + best[2] + best[3], 0.0000001)
+        for s in 0..4u64 {
+            o.joint.push(pick[s])
+            o.weight.push(best[s] / sum)
+        }
+    }
+    o
+}
+
+/// One convex solid per part, in model space: enough for a compound collision body. `corners` limits each hull.
+pub fn Kit.hulls(k: Kit, corners: u32) -> Vec<geo.Mesh> {
+    let t = Tape {}
+    k.hulls_on(corners, mut t)
+}
+/// One part after the other: handed out to all threads of a browser, together with the corners in `Shading.step`, a first visit took 160 to 600 ms longer with eight of them.
+fn Kit.hulls_on(k: Kit, corners: u32, mut tape: Tape) -> Vec<geo.Mesh> {
+    let w = k.world()
+    let out: Vec<geo.Mesh> = []
+    for i in 0..k.parts.len() {
+        let p = k.parts[i]
+        if p.body.faces() == 0 { continue }
+        let s = tape.shape() ?? {
+            let h = hull([w[i].transform_point3(v) for v in p.body.p], corners)
+            tape.note(h, hull_work(p.body.p.len(), h.p.len()))
+            h
+        }
+        out.push(s.unworn_mesh(p.name, 1.0))
+    }
+    out
+}
+/// The whole model's convex solid with at most `corners` corners.
+pub fn Kit.single_hull(k: Kit, corners: u32) -> geo.Mesh {
+    let s = k.solid()
+    hull(s.p, corners).unworn_mesh("hull", 1.0)
+}
+/// A plain mesh without baking: normals split at `smooth` degrees, box UVs in metres.
+pub fn Solid.to_mesh(s: Solid, name: str, smooth: f32) -> geo.Mesh { s.mesh_with(name, smooth, true) }
+/// The same for what only bodies bump into: where its edges would be rubbed is not looked for, which is half of the work.
+fn Solid.unworn_mesh(s: Solid, name: str, smooth: f32) -> geo.Mesh { s.mesh_with(name, smooth, false) }
+fn Solid.mesh_with(s: Solid, name: str, smooth: f32, worn: bool) -> geo.Mesh {
+    let plain = s.clone()
+    plain.paint(0)
+    let look = [Finish { name: "plain", mat: geo.Material {}, metres: 1.0, wear: 0.0, uneven: 0.0 }]
+    let p = Part { name: name.clone(), body: move plain, smooth }
+    let q = Hiding.of(p, 0.0, math.Transform.IDENTITY)
+    if !worn { q.edge = Vec.filled(p.body.faces(), 0.0f32) }
+    while q.step(p, look, [], true) {}
+    let h = q.h
+    let m = geo.Mesh { name: name.clone() }
+    for i in 0..h.pos.len() {
+        let _ = m.add(h.pos[i], h.nrm[i], h.uv[i].x, h.uv[i].y)
+        for x in [h.col[i].x, h.col[i].y, h.col[i].z, 1.0f32] { m.color.push(x) }
+    }
+    m.idx = move h.tri
+    m
+}
+
+/// World matrices of all nodes at `t` seconds into a clip (it loops); the rest pose when the name is unknown.
+pub fn pose(m: geo.Model, clip: str, t: f32) -> Vec<math.Mat4> {
+    let local = [n.local for n in m.nodes]
+    for c in m.clips {
+        if c.name != clip { continue }
+        let x = if c.duration > 0.0 { std.f32.rem_euclid(t, c.duration) } else { 0.0 }
+        for k in c.tracks {
+            let i: u64 = 0
+            while i + 2 < k.times.len() && k.times[i + 1] <= x { i += 1 }
+            let j = std.num.min(i + 1, k.times.len() - 1)
+            let f = if j == i { 0.0 } else { unit((x - k.times[i]) / fmax(k.times[j] - k.times[i], 0.00001)) }
+            let n = k.node.to_u64()
+            if k.path is .Rotation {
+                let a = math.Quat.from_xyzw(k.values[i * 4], k.values[i * 4 + 1], k.values[i * 4 + 2], k.values[i * 4 + 3])
+                let b = math.Quat.from_xyzw(k.values[j * 4], k.values[j * 4 + 1], k.values[j * 4 + 2], k.values[j * 4 + 3])
+                local[n] = math.Transform.from_rotation_translation(a.slerp(b, f), local[n].translation)
+            } else {
+                let a = v3(k.values[i * 3], k.values[i * 3 + 1], k.values[i * 3 + 2]).mix(v3(k.values[j * 3], k.values[j * 3 + 1], k.values[j * 3 + 2]), f)
+                if k.path is .Translation { local[n].translation = a } else {
+                    let q = math.Mat3.from_quat(quat_of(local[n]))
+                    local[n] = math.Transform.from_cols(q.x_axis.scale(a.x), q.y_axis.scale(a.y), q.z_axis.scale(a.z), local[n].translation)
+                }
+            }
+        }
+    }
+    let world: Vec<math.Mat4> = []
+    for i in 0..m.nodes.len() {
+        let l = local[i].to_mat4()
+        world.push(if m.nodes[i].parent < 0 { l } else { world[m.nodes[i].parent.to_u64()].mul(l) })
+    }
+    world
+}
+/// Skinning matrices for `gfx.Batch.push_skinned` from the node matrices of `pose`.
+pub fn skin_matrices(m: geo.Model, world: [math.Mat4]) -> Vec<math.Mat4> {
+    if m.skeletons.len() == 0 { return [] }
+    let s = m.skeletons[0]
+    [world[s.joints[i].to_u64()].mul(s.inverse_bind[i]) for i in 0..s.joints.len()]
+}

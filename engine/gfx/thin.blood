@@ -1,0 +1,139 @@
+namespace gfx
+
+/// The triangles of a part once more, but fewer. levels.blood makes them where many are drawn. Where the processor draws (`rhi.Caps.software`) `add` does, in a
+/// rougher way: the corners of one small cell are one corner. For there each triangle costs a whole block of four pixels, however small it is.
+@derive(Copy) struct Thin {
+    /// Where it begins in the indices of the part, in `Part.ib` and in `Part.outline` alike, and its corners among those of the part. All meshes of a part lie in the same
+    /// buffers: to turn from one to the next binds nothing.
+    first: u32
+    base: u32 = 0
+    count: u32
+    /// It is shown where a pixel covers at least so many metres of the mesh, and a texel of the shadow map there so many. What casts a shadow asks only for the texel.
+    pixel: f32
+    texel: f32
+    /// Whether it can do without its far sides, as `Part.shut`.
+    shut: bool = false
+}
+/// A mesh that casts a shadow may be off by this share of a texel, and the one that is shown by a whole one: shadows let as much pass before a surface shades itself.
+const CASTING: f32 = 0.5
+/// Meshes with fewer triangles stay as they are.
+const THIN_LEAST: u64 = 64
+const THIN_STEPS: u64 = 5
+/// How many pixels a cell may cover. The picture is a coarse one there, stretched to the window.
+const THIN_PIXELS: f32 = 2.5
+
+/// The mesh with its corners gathered in cells of edge `cell`, as indices into the same corners. What looks another way, has another colour or another place in its
+/// picture stays apart. The corner farthest from `middle` stands for its cell, so that both sides of an edge choose the same place.
+@overflow(wrap) fn gathered(m: geo.Mesh, idx: [u32], middle: math.Vec3, cell: f32, pictured: bool) -> Vec<u32> {
+    let n = m.vertex_count()
+    let size: u64 = 16
+    while size < n * 2 { size *= 2 }
+    let table: Vec<u32> = Vec.filled(size, 0u32)
+    let keys: Vec<(i32, i32, i32, u32)> = []
+    let best: Vec<(f32, u32)> = []
+    let mine: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = m.at(i)
+        let d = m.normal_at(i)
+        let (x, y, z) = (d.x.abs(), d.y.abs(), d.z.abs())
+        let look: u32 = if x >= y && x >= z { if d.x < 0.0 { 1 } else { 0 } } else if y >= z { if d.y < 0.0 { 3 } else { 2 } } else if d.z < 0.0 { 5 } else { 4 }
+        if m.color.len() > 0 { for k in 0..3u64 { look = look * 8 + (m.color[i * 4 + k].clamp(0.0, 1.0) * 7.0).round().to_u32() } }
+        if pictured && m.uv.len() > 0 { for k in 0..2u64 { look = look * 64 + ((m.uv[i * 2 + k] * 4.0).floor().to_i32() & 63).to_u32() } }
+        let key = ((p.x / cell).floor().to_i32(), (p.y / cell).floor().to_i32(), (p.z / cell).floor().to_i32(), look)
+        let far = p.distance_sq(middle)
+        let h = (key.0.to_u32() * 73856093 ^ key.1.to_u32() * 19349663) + key.2.to_u32() * 83492791 + key.3 * 2654435761
+        let at = ((h ^ (h >> 15)) * 2246822519 >> 7).to_u64() & (size - 1)
+        while table[at] != 0 && keys[(table[at] - 1).to_u64()] != key { at = (at + 1) & (size - 1) }
+        if table[at] == 0 {
+            keys.push(key)
+            best.push((far, i.to_u32()))
+            table[at] = keys.len().to_u32()
+        }
+        let q = (table[at] - 1).to_u64()
+        if far > best[q].0 { best[q] = (far, i.to_u32()) }
+        mine.push(q.to_u32())
+    }
+    let out: Vec<u32> = []
+    for t in 0..idx.len() / 3 {
+        let (a, b, c) = (mine[idx[t * 3].to_u64()], mine[idx[t * 3 + 1].to_u64()], mine[idx[t * 3 + 2].to_u64()])
+        if a != b && b != c && c != a { for q in [a, b, c] { out.push(best[q.to_u64()].1) } }
+    }
+    out
+}
+/// How long the edge of a triangle of the mesh is, if all were alike.
+fn grain(m: geo.Mesh) -> f32 {
+    let area: f32 = 0.0
+    for t in 0..m.triangle_count() {
+        let a = m.at(m.idx[t * 3].to_u64())
+        area += m.at(m.idx[t * 3 + 1].to_u64()).sub(a).cross(m.at(m.idx[t * 3 + 2].to_u64()).sub(a)).length()
+    }
+    (area / std.num.max(m.triangle_count(), 1).to_f32()).sqrt()
+}
+/// The coarser and coarser triangles of a mesh, each at most two thirds of those before.
+fn thinned(m: geo.Mesh, middle: math.Vec3, pictured: bool) -> Vec<(Vec<u32>, f32)> {
+    let out: Vec<(Vec<u32>, f32)> = []
+    let (count, cell) = (m.idx.len(), grain(m))
+    if m.triangle_count() < THIN_LEAST || cell <= 0.0 { return out }
+    for _ in 0..THIN_STEPS {
+        cell *= 1.6
+        let idx = gathered(m, m.idx, middle, cell, pictured)
+        if idx.len() < THIN_LEAST { return out }
+        if idx.len() * 3 > count * 2 { continue }
+        count = idx.len()
+        out.push((idx, cell))
+    }
+    out
+}
+/// The coarser meshes that a mesh gets where the processor draws, places and triangles alone. For tools that judge them.
+pub fn rough_levels_of(m: geo.Mesh) -> Vec<geo.Mesh> {
+    if m.vertex_count() == 0 { return [] }
+    let box = m.bounds()
+    [geo.Mesh { name: "a rough level of ${m.name}", pos: m.pos.clone(), idx: q.0.clone() } for q in thinned(m, box.min.add(box.max).scale(0.5), false)]
+}
+/// Which of a part's meshes a view shows of a copy of this radius, with its near side `near` before its middle: 0 for the whole one, otherwise one more than its place in `thin`.
+fn Part.step(p: Part, v: View, at: math.Vec3, near: f32, radius: f32, detail: f32) -> u64 {
+    let grow = detail * p.radius / std.f32.max(radius, 0.000001)
+    let (pixel, texel): (f32, f32) = if v.ortho || v.lamp { (1.0e9, v.shade(at, near) * grow * CASTING) } else { (v.pixel(at, near) * grow, v.shade(at, near) * grow) }
+    let k: u64 = 0
+    while k < p.thin.len() && p.thin[k].pixel <= pixel && p.thin[k].texel <= texel { k += 1 }
+    k
+}
+/// Whether nobody outside that mesh sees the far side of one of its triangles, if the whole one is `shut`.
+fn Part.closed(p: Part, step: u64) -> bool { p.front || step == 0 || p.thin[step - 1].shut }
+/// Where that mesh begins in the indices, and in the corners.
+fn Part.place(p: Part, step: u64) -> (u32, i32) { if step == 0 { (p.from, 0) } else { (p.thin[step - 1].first, p.thin[step - 1].base.to_i32()) } }
+/// Corners in that mesh.
+fn Part.corners(p: Part, step: u64) -> u32 { if step == 0 { p.count } else { p.thin[step - 1].count } }
+
+test "a fine ball gets coarser and keeps its size, and a box stays a box" {
+    let ball = geo.sphere(1.0, 48)
+    let steps = thinned(ball, math.Vec3.ZERO, false)
+    assert steps.len() >= 3
+    let before = ball.idx.len()
+    for s in steps {
+        assert s.0.len() * 3 <= before * 2 && s.0.len() % 3 == 0
+        before = s.0.len()
+        let top: f32 = 0.0
+        for i in s.0 { top = std.f32.max(top, ball.at(i.to_u64()).y) }
+        assert top > 1.0 - s.1
+    }
+    assert thinned(geo.box(math.Vec3.splat(1.0)), math.Vec3.ZERO, false).len() == 0
+    // Cells far smaller than a triangle change nothing.
+    assert gathered(ball, ball.idx, math.Vec3.ZERO, 0.0001, false).len() + 48 * 6 * 2 >= ball.idx.len()
+}
+test "a copy far away shows fewer triangles than a near one" {
+    let m = math.Mat4.perspective_infinite_reverse_rh(1.0, 1.5, 0.1).mul(math.Mat4.look_at_rh(math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.Y))
+    let v = View.from(m, math.Vec3.ZERO, 0.0012, OF_CAMERA)
+    let p = Part { vb: rhi.Buffer {}, words: 0, ib: rhi.Buffer {}, count: 6000, short: true, look: 0, casts: true, material: 0, shelf: 0, local: math.Mat4.IDENTITY, centre: math.Vec3.ZERO, radius: 1.0, glass: 0, vertices: 3000, stamp: 1
+        thin: [Thin { first: 0, count: 3000, pixel: 0.012, texel: 0.004 }, Thin { first: 0, count: 900, pixel: 0.048, texel: 0.016 }] }
+    assert p.step(v, math.Vec3.new(0.0, 0.0, -0.5), 1.0, 1.0, 1.0) == 0 && p.step(v, math.Vec3.new(0.0, 0.0, -3.0), 1.0, 1.0, 1.0) == 0
+    assert p.step(v, math.Vec3.new(0.0, 0.0, -8.0), 1.0, 1.0, 1.0) == 1 && p.step(v, math.Vec3.new(0.0, 0.0, -30.0), 1.0, 1.0, 1.0) == 2
+    // A shadow map asks only for the shape. Where one has fine texels, the camera must not show what lies deeper than these.
+    let sun = View.from(math.Mat4.IDENTITY, math.Vec3.ZERO, 0.018, OF_SUN)
+    assert p.step(sun, math.Vec3.ZERO, 1.0, 1.0, 1.0) == 1
+    v.suns[1] = math.Vec4.new(0.0, 0.0, -30.0, 5.0)
+    v.grain = 0.002
+    assert p.step(v, math.Vec3.new(0.0, 0.0, -30.0), 1.0, 1.0, 1.0) == 1
+    // Drawn four times as large, it must be four times as fine.
+    assert p.step(v, math.Vec3.new(0.0, 0.0, -11.0), 4.0, 4.0, 1.0) == 0
+}

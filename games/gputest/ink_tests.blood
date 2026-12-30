@@ -1,0 +1,89 @@
+namespace gputest
+
+/// No menu before it, and nothing that settles over many pictures.
+fn still(mut k: kit.Kit) needs { rhi.Host, plat.Plat } {
+    k.start()
+    k.quality.hold(2)
+    k.frame.post.auto_exposure = 0.0
+}
+/// One picture of a slab, in the look that the kit wears.
+fn inked(mut k: kit.Kit) -> Vec<u8> needs { rhi.Host, plat.Plat } {
+    for _i in 0..4u32 {
+        assert k.begin()
+        while k.tick() {}
+        k.batch.push(0, math.Mat4.from_translation(math.Vec3.new(0.0, -0.2, 0.0)))
+        k.show()
+    }
+    assert rhi.take_error() == ""
+    rhi.read_pixels(rhi.SCREEN, k.app.w, k.app.h, true)
+}
+/// A look that paints what a thing says it is: skin red, ground green, all else blue, and no line.
+const TELLS: str = "//@light\nfn look_light(q: Ink) -> vec3f { bones_line = 0.0; if (q.what == BONES_SKIN) { return vec3f(1, 0, 0); } if (q.what == BONES_GROUND) { return vec3f(0, 1, 0); } return vec3f(0, 0, 1); }\n"
+/// How many pixels are red, green and blue.
+fn told(px: [u8]) -> (u32, u32, u32) {
+    let (r, g, b) = (0u32, 0u32, 0u32)
+    for i in 0..px.len() / 4 {
+        let (x, y, z) = (px[i * 4], px[i * 4 + 1], px[i * 4 + 2])
+        if x > 200 && y < 60 && z < 60 { r += 1 }
+        if y > 200 && x < 60 && z < 60 { g += 1 }
+        if z > 200 && x < 60 && y < 60 { b += 1 }
+    }
+    (r, g, b)
+}
+fn capitals(t: str) -> str { std.text.from_utf8_slice([if c >= 'a' && c <= 'z' { c - 32 } else { c } for c in std.bytes.of_str(t)]) ?? "" }
+fn numbers(g: style.Game) -> str {
+    let set = ""
+    for s in g.settings { set.push("const LOOK_${capitals(s.name)}${if s.color.is_some() { " = vec3f(1.0)" } else { ": f32 = f32(${s.x})" }};\n") }
+    set
+}
+test "a look that was worn leaves nothing behind, and things say what they are" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let k = kit.Kit.open(kit.KitDesc { title: "t", assets: "games/gputest/assets", sky: false, mouse_look: false, pause_away: false })
+        still(mut k)
+        k.view.eye = math.Vec3.new(0.0, 1.2, 4.0)
+        let slab = k.batch.add_mesh(geo.box(math.Vec3.new(6.0, 0.2, 6.0)), geo.Material { rough: 0.9 })
+        assert slab == 0
+        let bare = inked(mut k)
+        assert differ(bare, inked(mut k)) == 0
+        k.draw_as("cel line=3")
+        let drawn = inked(mut k)
+        assert k.worn().id == "cel" && differ(bare, drawn) > 1000
+        // The numbers of that look stand in for those of the one below.
+        let set = numbers(k.worn())
+        k.draw_as("")
+        assert differ(bare, inked(mut k)) == 0
+        // The same through the frame alone: a slab is a thing until it says that it is the ground.
+        k.frame.wear(.Some(gfx.Ink { name: "tells", code: TELLS, set: set.clone() }))
+        let (_, g, b) = told(inked(mut k))
+        assert g == 0 && b > 1000
+        k.batch.is_ground(slab)
+        let (_, g, b) = told(inked(mut k))
+        assert g > 1000 && b == 0
+        k.frame.wear(.None)
+        // Ground looks as it did.
+        assert differ(bare, inked(mut k)) == 0
+    }
+}
+test "people of planes say what is skin" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        let k = kit.Kit.open(kit.KitDesc { title: "t", assets: "games/gputest/assets", sky: false, mouse_look: false, pause_away: false, style: "cel" })
+        still(mut k)
+        k.view.eye = math.Vec3.new(0.0, 1.0, 3.0)
+        let a = k.actor("rambler", cast.Options {})
+        let set = ""
+        for i in 0..5u32 {
+            if i == 2 {
+                set = numbers(k.worn())
+                k.draw_as("")
+            } else if i == 4 { k.frame.wear(.Some(gfx.Ink { name: "tells", code: TELLS, set: set.clone() })) }
+            assert k.begin()
+            while k.tick() {}
+            a.show(mut k, math.Mat4.from_rotation_y(std.f32.PI))
+            k.show()
+        }
+        assert rhi.take_error() == ""
+        let (skin, ground, cloth) = told(rhi.read_pixels(rhi.SCREEN, k.app.w, k.app.h, true))
+        // Face and hands, and much less of them than of a coat.
+        assert skin > 100 && cloth > skin * 2 && ground == 0
+    }
+}

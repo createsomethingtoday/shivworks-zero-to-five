@@ -1,0 +1,380 @@
+namespace model
+
+// Promises: what a recipe says must be so, as in `must seat.top < 0.5`. The builder keeps them unread; here they are judged on the finished model, each with the
+// value that was found beside the one that was wanted.
+
+/// What can be asked of a part, `PART.word`, and of the whole, `model.word`.
+const MEASURES: str = "width height depth length top bottom left right front back triangles parts materials"
+/// Those of them that are numbers of things.
+const COUNTED: str = "triangles parts materials"
+/// Copies of the names in one line are tried in all pairs, up to so many.
+const MOST_ROUNDS: u64 = 4096
+const FORMS: str = "write `must seat.top < 0.5`, `must gap(lid,body) > 0.002`, `must leg on ground`, `must lamp on table` or `must open clear`; the first three also with `in CLIP` behind"
+
+/// One promise before the judge: which copy of each name counts now, and how all parts stand.
+struct Judge {
+    /// The recipe's own arithmetic, with the values that its names had on that line.
+    b: Builder
+    no: u32
+    names: Vec<str> = []
+    /// For each of the names the parts that bear it, and for each of those what it is made of.
+    who: Vec<Vec<u64>> = []
+    now: Vec<u64> = []
+    /// Per part the way from its place at rest to where it is now; empty at rest.
+    at: Vec<math.Transform> = []
+    /// Whether the last value counts things, and is not in metres.
+    counts: bool = false
+    /// Whether it is a length: made of nothing but lengths, added and taken away.
+    metres: bool = true
+}
+/// One way in which a promise is broken: how badly, the sentence, and where.
+struct Breach { much: f32, text: str, place: str }
+
+/// The bodies that a part is made of: its own, or for a group those that its lines made.
+fn Kit.made_of(k: Kit, s: Held, i: u64) -> Vec<u64> {
+    if s.solid(i) { return [i] }
+    [j for j in i + 1..std.num.max(k.parts[i].until.to_u64(), i + 1) if s.solid(j)]
+}
+/// The parts that a name means on this line: in its own group and its own round of a loop first, then further out. `door.leaf` is the leaf in the door.
+fn Kit.meant_by(k: Kit, p: Promise, name: str) -> Vec<u64> {
+    let words = name.split(".")
+    let out: Vec<u64> = []
+    let within = p.within
+    while out.is_empty() {
+        let (from, to) = if within < 0 { (0u64, k.parts.len()) } else { (within.to_u64() + 1, k.parts[within.to_u64()].until.to_u64()) }
+        let end = p.suffix.clone()
+        while true {
+            out = [i for i in from..to if k.parts[i].name == "${words[0]}$end"]
+            if out.is_empty() { out = [i for i in from..to if k.parts[i].origin.name == words[0] && k.parts[i].name.ends_with(end)] }
+            if !out.is_empty() || end.is_empty() { break }
+            // Without the innermost loop.
+            end = end[end.find_from("_", 1) ?? end.len()..end.len()].clone()
+        }
+        if within < 0 { break }
+        within = k.parts[within.to_u64()].parent
+    }
+    for w in words[1..words.len()] {
+        let inner: Vec<u64> = []
+        for i in out { for j in i + 1..std.num.max(k.parts[i].until.to_u64(), i + 1) { if k.parts[j].origin.name == w { inner.push(j) } } }
+        out = move inner
+    }
+    out
+}
+/// `seat.top` in two: what is measured and the measure; none for other words.
+fn measure_of(w: str) -> Option<(str, str)> {
+    let at = w.len()
+    while at > 0 && w.byte(at - 1) != '.' { at -= 1 }
+    if at < 2 || !among(MEASURES, w[at..w.len()]) { return .None }
+    .Some((w[0..at - 1].clone(), w[at..w.len()].clone()))
+}
+fn compares(op: str) -> bool { level(op) == 1 }
+/// The names of parts in an expression.
+fn parts_in(e: Expr, mut o: Vec<str>) {
+    match e {
+        Expr.Name { v } => { if measure_of(v) is .Some(m) { if m.0 != "model" && !o.contains(m.0) { o.push(m.0.clone()) } } }
+        Expr.List { items } => { for i in items { parts_in(i, mut o) } }
+        Expr.Neg { of } => parts_in(of[0], mut o)
+        Expr.Bin { sides, .. } => { for i in sides { parts_in(i, mut o) } }
+        Expr.Call { name, args } => { for i in args { if name == "gap" { if i is .Name { v } { if !o.contains(v) { o.push(v.clone()) } } } else { parts_in(i, mut o) } } }
+        _ => {}
+    }
+}
+fn Judge.part(j: Judge, name: str) -> u64 {
+    for i in 0..j.names.len() { if j.names[i] == name { return j.who[i][j.now[i]] } }
+    0
+}
+fn Judge.way(j: Judge, i: u64) -> math.Transform { if j.at.is_empty() { math.Transform.IDENTITY } else { j.at[i] } }
+fn Judge.measure(mut j: Judge, k: Kit, s: Held, name: str, what: str) -> f32 {
+    let list = if name == "model" { [i for i in 0..k.parts.len() if s.solid(i)] } else { k.made_of(s, j.part(name)) }
+    if among(COUNTED, what) {
+        j.counts = true
+        if what == "parts" { return list.len().to_f32() }
+        if what == "triangles" { return list.map({ i => s.body[i].faces() }).fold(0u64, { a, n => a + n }).to_f32() }
+        let of = k.sharing().of
+        let seen: Vec<u32> = []
+        for i in list { for m in s.body[i].mat { if !seen.contains(of[m.to_u64()]) { seen.push(of[m.to_u64()]) } } }
+        return seen.len().to_f32()
+    }
+    let box = no_box()
+    for i in list {
+        if j.at.is_empty() { box = both(box, s.box[i]) } else {
+            let m = j.at[i]
+            for p in s.body[i].p {
+                let q = m.transform_point3(p)
+                box = both(box, math.Aabb.new(q, q))
+            }
+        }
+    }
+    let d = box.max.sub(box.min)
+    if what == "width" { d.x } else if what == "height" { d.y } else if what == "depth" { d.z } else if what == "length" { d.x.max(d.y).max(d.z) } else if what == "top" { box.max.y } else if what == "bottom" { box.min.y } else if what == "right" { box.max.x } else if what == "left" { box.min.x } else if what == "back" { box.max.z } else { box.min.z }
+}
+/// How far two bodies are apart, or how deep the one is in the other, as a number below 0.
+fn Held.apart(s: Held, i: u64, j: u64, way: math.Transform) -> f32 {
+    let two = Held {}
+    for (n, m) in [(i, way), (j, math.Transform.IDENTITY)] {
+        let q = s.body[n].clone()
+        let still = m == math.Transform.IDENTITY
+        if !still { q.transform(m) }
+        two.box.push(if still { s.box[n] } else { q.bounds() })
+        two.tree.push(if still { s.tree[n].clone() } else { q.tree() })
+        two.body.push(move q)
+    }
+    let deep: f32 = 0.0
+    if two.box[0].intersects(two.box[1]) {
+        let cuts: Vec<f32> = []
+        for (a, b) in [(0u64, 1u64), (1u64, 0u64)] {
+            let f = Feel.of(two.body[a])
+            for p in f.spots { deep = fmax(deep, two.sunk(b, p)) }
+            for e in f.edges {
+                two.pieces(b, e.0, e.1, mut cuts)
+                for c in cuts { deep = fmax(deep, two.sunk(b, e.0.mix(e.1, c))) }
+            }
+        }
+    }
+    if deep > 0.0 { return -deep }
+    nearest_points(two.body[0], two.tree[0], two.body[1], two.tree[1], std.f32.MAX.sqrt()).0
+}
+fn Judge.gap(j: Judge, k: Kit, s: Held, one: str, other: str) -> f32 {
+    let best = std.f32.MAX
+    for a in k.made_of(s, j.part(one)) { for b in k.made_of(s, j.part(other)) {
+        if a == b { return 0.0 }
+        let way = if j.at.is_empty() { math.Transform.IDENTITY } else { j.way(b).inverse().mul(j.way(a)) }
+        if box_gap(carried(s.box[a], way), s.box[b]) < best { best = fmin(best, s.apart(a, b, way)) }
+    } }
+    best
+}
+/// What an expression is worth on the model.
+fn Judge.value(mut j: Judge, k: Kit, s: Held, e: Expr) -> Value fails { Bad } {
+    match e {
+        Expr.Name { v } => {
+            if measure_of(v) is .Some(m) { return .Num { v: j.measure(k, s, m.0, m.1) } }
+            if j.b.known(v, 0) is .None {
+                let w = v.split(".")
+                if v.contains(".") { fail fault(j.no, "`${brief(v)}` is no measure${meant(w[w.len() - 1], MEASURES.split(" "))}") }
+                if v == "model" || k.parts.any({ p => p.origin.name == v }) { fail fault(j.no, "`${brief(v)}` alone is no number; write what to measure, such as $v.height or $v.top") }
+            }
+            j.b.eval(e, j.no)?
+        }
+        Expr.Neg { of } => math2(.Num { v: 0.0 }, j.value(k, s, of[0])?, "-", j.no)?
+        Expr.Bin { op, sides } => {
+            if op != "+" && op != "-" { j.metres = false }
+            let (x, y) = (j.value(k, s, sides[0])?, j.value(k, s, sides[1])?)
+            math2(x, y, op, j.no)?
+        }
+        Expr.Call { name, args } => {
+            if name == "gap" {
+                if args.len() == 2 { if args[0] is .Name { v: a } { if args[1] is .Name { v: b } { return .Num { v: j.gap(k, s, a, b) } } } }
+                fail fault(j.no, "gap() takes two parts, as in gap(lid,body)")
+            }
+            let v: Vec<Value> = []
+            for i in args { v.push(j.value(k, s, i)?) }
+            j.b.call(name, v, j.no)?
+        }
+        Expr.List { items } => {
+            let v: Vec<Value> = []
+            for i in items { v.push(j.value(k, s, i)?) }
+            .List { items: move v }
+        }
+        _ => j.b.eval(e, j.no)?
+    }
+}
+fn told_expr(e: Expr) -> str {
+    let t = ""
+    show_expr(e, 0, mut t)
+    t
+}
+/// A number with as many digits as it takes to see a difference of `off`.
+fn exact(x: f32, off: f32) -> str {
+    let k: f32 = 1000.0
+    while k < 1000000.0 && off * k < 9.5 && off > 0.0 { k *= 10.0 }
+    digits((x * k).round() / k + 0.0)
+}
+/// One comparison: nothing when it holds, else by how much it does not, and that in words.
+fn Judge.holds(mut j: Judge, k: Kit, s: Held, op: str, one: Expr, other: Expr) -> Option<(f32, str)> fails { Bad } {
+    // What was measured is told first: `0.4 < seat.top` is a seat that is too low.
+    if one is .Num { .. } { if !(other is .Num { .. }) { return j.holds(k, s, if op.starts_with("<") { op.replace("<", ">") } else { op.replace(">", "<") }, other, one)? } }
+    j.counts = false
+    j.metres = true
+    let (x, y) = (j.value(k, s, one)?, j.value(k, s, other)?)
+    if x is .Num { v: a } { if y is .Num { v: b } {
+        let size = s.long()
+        // Nobody sees the thousandth part of the model, and no sum of lengths is exact.
+        let near = if j.counts { 0.01 } else { fmax(fmin(0.001, size * 0.001), b.abs() * 0.001) }
+        let hair = fmax(fmax(a.abs(), b.abs()), if j.counts { 0.0 } else { size }) * 0.000003
+        let good = if op == "<" { a < b } else if op == ">" { a > b } else if op == "<=" { a <= b + hair } else if op == ">=" { a >= b - hair } else if op == "==" { (a - b).abs() <= near } else { (a - b).abs() > near }
+        if good { return .None }
+        let off = (a - b).abs()
+        let unit_ = if j.counts || !j.metres { "" } else { " m" }
+        let bare = other is .Num { .. }
+        let want = "${if op == "==" { "" } else if op == "!=" { "anything but " } else if op == "<" { "less than " } else if op == ">" { "more than " } else if op == "<=" { "at most " } else { "at least " }}${if bare { "" } else { "${told_expr(other)} = " }}${exact(b, off)}$unit_"
+        let by = if off <= hair { "" } else if op == "==" || op == "!=" { if op == "==" { ", so it is ${exact(off, off)}$unit_ too ${if a > b { "much" } else { "little" }}" } else { "" } } else { ", so it is ${exact(off, off)}$unit_ too ${if a > b { "much" } else { "little" }}" }
+        return .Some((fmax(off, 0.0000001), "${told_expr(one)} is ${exact(a, off)}$unit_, wanted $want$by"))
+    } }
+    if op != "==" && op != "!=" { fail fault(j.no, "${told_expr(one)} and ${told_expr(other)} are not both numbers, so neither is the larger") }
+    let same = math2(x, y, op, j.no)?
+    if same is .Num { v } { if v != 0.0 { return .None } }
+    .Some((1.0, "${told_expr(one)} is ${describe(x)}, wanted ${if op == "!=" { "anything else" } else { describe(y) }}"))
+}
+/// The comparisons of `a < b < c`, one by one.
+fn links_of(e: Expr, mut o: Vec<(str, Expr, Expr)>) {
+    let .Bin { op, sides } = e else { return }
+    if sides[0] is .Bin { op: q, sides: inner } { if compares(q) {
+        links_of(sides[0], mut o)
+        o.push((op.clone(), inner[1].clone(), sides[1].clone()))
+        return
+    } }
+    o.push((op.clone(), sides[0].clone(), sides[1].clone()))
+}
+/// An expression with room around its signs of comparison.
+fn as_written(e: Expr) -> str {
+    let t: Vec<(str, Expr, Expr)> = []
+    if e is .Bin { op, .. } { if compares(op) { links_of(e, mut t) } }
+    if t.is_empty() { return told_expr(e) }
+    "${told_expr(t[0].1)}${std.text.join([" ${q.0} ${told_expr(q.2)}" for q in t], "")}"
+}
+/// What rests on what: how far the first is from the second, 0 when they touch. The ground is y = 0.
+fn Judge.rests(j: Judge, k: Kit, s: Held, one: str, on: [u64], reach: f32) -> (f32, str) {
+    let mine = k.made_of(s, j.part(one))
+    let who = k.wrote(mine[0])
+    if on.is_empty() {
+        let low = std.f32.MAX
+        for i in mine { low = if j.at.is_empty() { fmin(low, s.box[i].min.y) } else { s.body[i].p.fold(low, { l, p => fmin(l, j.at[i].transform_point3(p).y) }) } }
+        return if low.abs() <= reach { (0.0, "") } else { (low.abs(), "$who ends ${fine(low.abs())} m ${if low > 0.0 { "above" } else { "below" }} the ground") }
+    }
+    let (best, near) = (std.f32.MAX, on[0])
+    for b in on { for o in k.made_of(s, b) { for a in mine {
+        if a == o { continue }
+        if j.at.is_empty() && s.touch(a, o, reach) { return (0.0, "") }
+        let way = if j.at.is_empty() { math.Transform.IDENTITY } else { j.way(o).inverse().mul(j.way(a)) }
+        if box_gap(carried(s.box[a], way), s.box[o]) >= best { continue }
+        let d = s.apart(a, o, way)
+        if d < best {
+            best = d
+            near = o
+        }
+    } } }
+    if best <= reach { (0.0, "") } else { (best, "$who is ${fine(best)} m away from ${k.wrote(near)}") }
+}
+/// How all parts stand at every moment of a clip.
+fn Kit.poses(k: Kit, stage: Stage, c: geo.Clip) -> Vec<(f32, Vec<math.Transform>)> {
+    let mover = stage.movers(k, c)
+    [(t, ({
+        let at = stage.moved(c.name, t)
+        [way_of(at, mover[i]) for i in 0..k.parts.len()]
+    })) for t in moments(c, 1.0, 0.0)]
+}
+/// Every way in which a promise is broken; none when it holds.
+fn Kit.breaches(k: Kit, s: Held, stage: Stage, p: Promise, mut poses: Vec<(str, Vec<(f32, Vec<math.Transform>)>)>) -> Vec<Breach> fails { Bad } {
+    let no = line_of(p.line.no)
+    let j = Judge { b: Builder { vars: [(v.0.clone(), v.1.clone(), 0u32) for v in p.vars] }, no }
+    let a = [x.value.clone() for x in p.line.args]
+    let word = [if x is .Name { v } { v.clone() } else { "" } for x in a]
+    let n = a.len()
+    let reach = touch_reach(s.bounds())
+    if n == 2 && word[1] == "clear" || n == 3 && word[1] == "clear" && word[2].is_empty() {
+        let c = k.clip_named(stage, word[0], no)?
+        if n == 3 { fail fault(no, "`clear` takes no number; for a distance to keep name the parts: `must gap(A,B) > ${told_expr(a[2])} in ${word[0]}`") }
+        return [Breach { much: x.deep, text: "clip `${c.name}` does not run clear: ${k.wrote(x.who)} goes ${fine(x.deep)} m into ${k.wrote(x.into)}, worst at ${fine(x.at)} s; see it: --clip \"${c.name} ${fine(x.at)}\"", place: "${k.parts[x.who].name} into ${k.parts[x.into].name}: ${fine(x.deep)} m at ${fine(x.at)} s" } for x in s.crashes(k, stage, c, reach, true)]
+    }
+    let clip = ""
+    if n > 2 && word[n - 2] == "in" {
+        if word[n - 1].is_empty() { fail fault(no, "`in` takes the name of a clip") }
+        clip = k.clip_named(stage, word[n - 1], no)?.name.clone()
+        n -= 2
+    }
+    let tests: Vec<(str, Expr, Expr)> = []
+    let on: Option<Vec<u64>> = .None
+    if n == 3 && word[1] == "on" && !word[0].is_empty() && !word[2].is_empty() {
+        j.names.push(word[0].clone())
+        let under = k.meant_by(p, word[2])
+        if under.is_empty() && word[2] != "ground" { fail k.no_part(word[2], no) }
+        on = .Some(under)
+    } else {
+        for x in a[0..n] {
+            let is = if x is .Bin { op, .. } { compares(op) } else { false }
+            if !is { fail fault(no, "`${told_expr(x)}` is nothing that can be true or false; $FORMS") }
+            links_of(x, mut tests)
+            parts_in(x, mut j.names)
+        }
+    }
+    let rounds: u64 = 1
+    for q in j.names {
+        let who = k.meant_by(p, q)
+        if who.is_empty() { fail k.no_part(q, no) }
+        for i in who {
+            let all = k.made_of(s, i)
+            if all.is_empty() { fail fault(no, "`$q` has no body of its own: it is an empty group, or a block that is one with its neighbours") }
+            if !clip.is_empty() && all.any({ x => k.parts[x].skinned && k.parts[x].hold < 0 }) { fail fault(no, "`$q` is skin that bones bend, and that is measured only at rest; leave `in $clip` away") }
+        }
+        rounds *= who.len()
+        j.who.push(move who)
+        j.now.push(0)
+    }
+    if rounds > MOST_ROUNDS { fail fault(no, "$rounds pairs of copies are too many to try; put the line into the loop that makes them, where a name means the copy of that round") }
+    if !clip.is_empty() && !poses.any({ q => q.0 == clip }) { for c in stage.play.clips { if c.name == clip { poses.push((clip.clone(), k.poses(stage, c))) } } }
+    let out: Vec<Breach> = []
+    let of = NONE.to_u64()
+    for i in 0..poses.len() { if poses[i].0 == clip { of = i } }
+    for round in 0..rounds {
+        let left = round
+        for i in 0..j.now.len() {
+            j.now[i] = left % j.who[i].len()
+            left = left / j.who[i].len()
+        }
+        // The worst moment of this round.
+        let worst = Breach { much: 0.0, text: "", place: "" }
+        for m in 0..if clip.is_empty() { 1u64 } else { poses[of].1.len() } {
+            if !clip.is_empty() { j.at = poses[of].1[m].1.clone() }
+            let when = if clip.is_empty() { "" } else { " at ${fine(poses[of].1[m].0)} s of `$clip`" }
+            if on is .Some(under) {
+                let (off, text) = j.rests(k, s, word[0], under, reach)
+                if off > worst.much { worst = Breach { much: off, text: "$text$when", place: "" } }
+                continue
+            }
+            for t in tests { if j.holds(k, s, t.0, t.1, t.2)? is .Some(b) { if b.0 > worst.much { worst = Breach { much: b.0, text: "${b.1}$when", place: "" } } } }
+        }
+        if worst.much <= 0.0 { continue }
+        let who = std.text.join([k.parts[j.who[i][j.now[i]]].name.clone() for i in 0..j.now.len()], ", ")
+        worst.place = if who.is_empty() { worst.text.clone() } else { "$who: ${worst.text}" }
+        out.push(move worst)
+    }
+    out
+}
+fn Kit.no_part(k: Kit, name: str, no: u32) -> Bad {
+    let known: Vec<str> = []
+    for p in k.parts { if !p.origin.name.is_empty() && !known.contains(p.origin.name) { known.push(p.origin.name.clone()) } }
+    fault(no, "there is no part `${brief(name)}`${meant(name, known)}")
+}
+fn Kit.clip_named(k: Kit, stage: Stage, name: str, no: u32) -> geo.Clip fails { Bad } {
+    for c in stage.play.clips { if c.name == name { return c.clone() } }
+    fail fault(no, if stage.play.clips.is_empty() { "there is no clip `${brief(name)}`; a line such as `anim ${brief(name)} PART rx=90` makes one" } else { "there is no clip `${brief(name)}`${meant(name, [c.name.clone() for c in stage.play.clips])}" })
+}
+/// Holds the model to what its recipe promises. Rounds of a loop and copies are one finding.
+fn Kit.judge(k: Kit, s: Held, mut r: Report) {
+    if k.promises.is_empty() { return }
+    let stage = Stage.of(k, k.motions)
+    let poses: Vec<(str, Vec<(f32, Vec<math.Transform>)>)> = []
+    // For each line the worst of its breaches, all places, and how many rounds it has.
+    let rows: Vec<(u32, Breach, Vec<str>)> = []
+    let lines: Vec<u32> = []
+    for p in k.promises {
+        if !lines.contains(p.line.no) { lines.push(p.line.no) }
+        let found = k.breaches(s, stage, p, mut poses) catch { Bad { text } => {
+            let one: Vec<Breach> = [Breach { much: std.f32.MAX, text: text.replace("line ${line_of(p.line.no)}: ", "cannot be judged: "), place: "" }]
+            one
+        } }
+        for b in found {
+            let at = [i for i in 0..rows.len() if rows[i].0 == p.line.no]
+            if at.is_empty() { rows.push((p.line.no, b.clone(), if b.place.is_empty() { [] } else { [b.place.clone()] })) } else {
+                if b.much > rows[at[0]].1.much { rows[at[0]].1 = b.clone() }
+                if !b.place.is_empty() { rows[at[0]].2.push(b.place.clone()) }
+            }
+        }
+    }
+    for q in rows {
+        let p = k.promises[[i for i in 0..k.promises.len() if k.promises[i].line.no == q.0][0]]
+        let t = std.text.join([as_written(a.value) for a in p.line.args], " ")
+        r.faults.push(Finding { text: "broken promise, ${Origin { line: line_of(q.0), file: p.file.clone() }.at()}, `must $t`: ${q.1.text}${if q.2.len() > 1 { "; and ${q.2.len() - 1} more like it" } else { "" }}", places: q.2.clone() })
+    }
+    r.kept = lines.len() - rows.len()
+}

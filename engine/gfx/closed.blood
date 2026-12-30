@@ -1,0 +1,230 @@
+namespace gfx
+
+// Which meshes are drawn without the far sides of their triangles, and where their copies stand. What a mesh must be for that, and how it is found out, is in `geo`
+// (closed.blood). Here is when: a mesh that brings its verdict along (`geo.Mesh.verdict`) or that `geo.outward` knows is drawn so from its first picture. The others wait
+// in a row and are looked through in `upload`, some in every picture, first those that fill most of it.
+
+/// A mesh that waits to be looked through. `step` says which mesh of the part, as `Part.step` counts them. `worth`: how much there is to gain for each triangle looked at.
+struct Wait { part: u32, stamp: u32, step: u64 = 0, judge: geo.Judge, cost: u64, room: u64 = 0, worth: f32 = 0.0, shut: Option<bool> = Option.None }
+/// How much is done in a picture, in steps of `geo.Judge`, each about ten nanoseconds. Counted and not timed: the same game does the same in every run. This much at least,
+/// a fifth of a millisecond on one thread: what waits in the middle of a game must not be felt.
+const LOOKS: u64 = 20000
+/// Many meshes at once, as when a game starts, are through after about so many pictures; but none gets more than `LOOKS_MOST`, two milliseconds on one thread and less
+/// where a browser has several. The first picture always has room for that much, about 20 small meshes, and not for more: somebody waits for it. 4,000 meshes came 0.05 s later
+/// when it looked through 400 of them, and nobody sees which are known: far sides that are drawn show nowhere, they only cost the card a little until then.
+const LOOKS_OVER: u64 = 30
+const LOOKS_MOST: u64 = 200000
+/// What is known counts so many pictures later at the latest: to ask thousands of things in every picture would cost more than it brings.
+const LOOKS_TELL: u32 = 8
+
+/// Tells the batch what is known of meshes that come later: `geo.Mesh.verdict` of each, from a file made beforehand. `kit.Level` does this with what `kit.bake` found out.
+pub fn Batch.know(mut b: Batch, verdicts: [u64]) { for v in verdicts { b.known.insert(v & geo.ANSWERED, v & 1 == 1) } }
+fn Batch.told(b: Batch, m: geo.Mesh) -> Option<bool> {
+    if m.settled() is .Some(shut) { return .Some(shut) }
+    if b.known.len() == 0 { return .None }
+    b.known.get_cloned(geo.sum_of(m.pos, m.idx))
+}
+/// Whether a mesh of a part can do without its far sides, as far as that shows at once. When it takes longer it waits for its turn.
+fn Batch.learn(mut b: Batch, part: u32, step: u64, idx: [u32], pos: [f32], first: [u32]) -> bool {
+    if !geo.seamless(idx, first) { return false }
+    if geo.outward(idx, pos, first) { return true }
+    b.wait(part, step, idx, pos, first)
+    false
+}
+/// Notes a mesh whose edges are all closed and of which nothing is known.
+fn Batch.wait(mut b: Batch, part: u32, step: u64, idx: [u32], pos: [f32], first: [u32]) {
+    let judge = geo.Judge.of(idx, pos, first, true)
+    b.waits.push(Wait { part, stamp: b.parts[part.to_u64()].stamp, step, cost: judge.cost(), judge })
+    b.waits_sorted = false
+}
+/// Those that are worth most come last. A part counts by its size and by how many copies of it stand somewhere.
+fn Batch.sort_waits(mut b: Batch) {
+    let copies: Vec<u64> = Vec.filled(b.parts.len(), 0u64)
+    for l in b.lots { if l.live { for r in l.runs { copies[r.part.to_u64()] += r.count.to_u64() } } }
+    for w in mut b.waits {
+        let p = b.parts[w.part.to_u64()]
+        w.worth = p.radius * p.radius * copies[w.part.to_u64()].to_f32() / std.num.max(w.cost, 1).to_f32()
+    }
+    sorting.by(mut b.waits) { p, q => if p.worth < q.worth { .Less } else if p.worth > q.worth { .Greater } else { .Equal } }
+    b.waits_sorted = true
+}
+/// Goes on with the meshes that wait. In a browser several threads share the work.
+fn Batch.look_on(mut b: Batch) {
+    if b.waits.len() == 0 { return }
+    if !b.waits_sorted { b.sort_waits() }
+    let owed: u64 = 0
+    for w in b.waits { owed += w.cost }
+    // As much in every picture as in the first, or the last ones would take for ever.
+    b.looks = std.num.max(b.looks, std.num.clamp(owed / LOOKS_OVER, LOOKS, LOOKS_MOST))
+    let (left, now): (u64, Vec<Wait>) = (if b.looked == 0 { LOOKS_MOST } else { b.looks }, [])
+    while left > 0 && b.waits.len() > 0 {
+        let w = b.waits.pop() ?? { break }
+        // Its place may have gone to another by now.
+        if b.parts[w.part.to_u64()].stamp != w.stamp { continue }
+        w.room = std.num.min(left, w.cost)
+        left -= w.room
+        now.push(w)
+    }
+    par.spread(mut now, 2) { _, mut some => for w in mut some {
+        let left = w.room
+        w.shut = w.judge.step(mut left)
+    } }
+    now.reverse()
+    for w in move now {
+        let p = w.part.to_u64()
+        match w.shut {
+            .Some(shut) => if w.step == 0 { b.parts[p].shut = shut } else { b.parts[p].thin[w.step - 1].shut = shut }
+            .None => {
+                let rest = move w
+                // Never nothing: how much it takes was a guess.
+                rest.cost = std.num.max(rest.cost - std.num.min(rest.cost, rest.room), LOOKS / 4)
+                b.waits.push(rest)
+            }
+        }
+    }
+    b.looked += 1
+    if b.waits.len() == 0 { b.looks = 0 }
+    if b.waits.len() == 0 || b.looked == 1 || b.looked % LOOKS_TELL == 0 { for s in 0..b.sheets.len() { b.shut_rows(s) } }
+}
+
+/// The corners of a part get new words. If all lie where they were, what is known stays and what waits goes on waiting; else nothing is known of it any more.
+fn Batch.moved(mut b: Batch, p: u64, v: [u32], stamp: u32) {
+    if b.parts[p].places == 0 { return }
+    let places = geo.sum_of(places_in(v), [])
+    if places == b.parts[p].places {
+        for w in mut b.waits { if w.part.to_u64() == p && w.stamp == b.parts[p].stamp { w.stamp = stamp } }
+        return
+    }
+    b.parts[p].places = places
+    b.parts[p].seamless = false
+    b.parts[p].shut = false
+    for s in 0..b.sheets.len() { b.shut_rows(s) }
+}
+/// Asks again of what `moved` knows nothing of any more, for these are its triangles. `all` as `painted` gives them.
+fn Batch.look_again(mut b: Batch, all: [(u32, u32, Vec<u32>)], m: geo.Model) {
+    let order: Vec<u64> = if m.nodes.len() == 0 { [i for i in 0..m.meshes.len()] } else { [n.mesh.to_u64() for n in m.nodes if n.mesh >= 0] }
+    for i in 0..all.len() {
+        let p = b.parts[all[i].1.to_u64()]
+        let g = m.meshes[order[i]]
+        // Not of what did not take the new corners, or has other triangles.
+        if p.places == 0 || p.seamless || p.stamp != b.changed || geo.sum_of([], g.idx) != p.order { continue }
+        // Whether the eye is outside is asked of the box that it had when it came.
+        let box = g.bounds()
+        let (lo, hi) = (box.min.sub(p.centre), box.max.sub(p.centre))
+        if lo.x < -p.half.x || lo.y < -p.half.y || lo.z < -p.half.z || hi.x > p.half.x || hi.y > p.half.y || hi.z > p.half.z { continue }
+        let first = geo.places_of(g.pos, [])
+        if !geo.seamless(g.idx, first) { continue }
+        b.parts[all[i].1.to_u64()].seamless = true
+        b.parts[all[i].1.to_u64()].shut = b.told(g) ?? b.learn(all[i].1, 0, g.idx, g.pos, first)
+    }
+    for s in 0..b.sheets.len() { b.shut_rows(s) }
+}
+
+/// The box around a copy in the world, along its axes.
+@derive(Copy) struct Stand { at: math.Vec3, half: math.Vec3 }
+/// Where the copy with the item at `o` stands, None when it is a mirror image: then its near sides are what a card takes for the far ones.
+fn stand_of(w: [u32], o: u64, centre: math.Vec3, half: math.Vec3) -> Option<Stand> {
+    let m = [std.f32.from_bits(w[o + k]) for k in 0..12u64]
+    if m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8]) <= 0.0 { return .None }
+    .Some(Stand {
+        at: math.Vec3.new(m[0] * centre.x + m[1] * centre.y + m[2] * centre.z + m[3], m[4] * centre.x + m[5] * centre.y + m[6] * centre.z + m[7], m[8] * centre.x + m[9] * centre.y + m[10] * centre.z + m[11])
+        half: math.Vec3.new(m[0].abs() * half.x + m[1].abs() * half.y + m[2].abs() * half.z, m[4].abs() * half.x + m[5].abs() * half.y + m[6].abs() * half.z, m[8].abs() * half.x + m[9].abs() * half.y + m[10].abs() * half.z)
+    })
+}
+/// Whether a matrix makes a mirror image of what it places.
+@inline(always) fn mirrors(m: math.Mat4) -> bool {
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis)
+    x.x * (y.y * z.z - z.y * y.z) - y.x * (x.y * z.z - z.y * x.z) + z.x * (x.y * y.z - y.y * x.z) <= 0.0
+}
+/// The same as `stand` for what was pushed: `put` has noted which meshes have a mirror image, and where the copies stand is asked only for those around the eye. It would
+/// have to be found anew in every frame.
+fn Batch.stand_pushed(b: Batch, mut l: Lot) {
+    for r in mut l.runs {
+        let p = b.parts[r.part.to_u64()]
+        r.stand = if (p.seamless || p.front) && !p.mirrored { .Some(0) } else { .None }
+    }
+    for h in mut l.herds { h.upright = h.first.len() > 0 && !b.parts[b.ladders[h.ladder.to_u64()].steps[0].parts[0].to_u64()].mirrored }
+}
+/// Notes for every run of a seamless mesh where its copies stand, if none is a mirror image. `w` has the items of the lot.
+fn Batch.stand(b: Batch, mut l: Lot, w: [u32]) {
+    l.stands.clear()
+    for r in mut l.runs {
+        let p = b.parts[r.part.to_u64()]
+        r.stand = .None
+        if !p.seamless && !p.front { continue }
+        let from = l.stands.len()
+        let all = for i in r.first..r.first + r.count { if stand_of(w, i.to_u64() * 16, p.centre, p.half) is .Some(s) { l.stands.push(s) } else { break false } } else { true }
+        if all { r.stand = .Some(from) } else { l.stands.truncate(from) }
+    }
+    for h in mut l.herds {
+        // All parts of a copy are mirrored or none is.
+        h.upright = if h.first.len() == 0 { false } else { for i in 0..h.count { if stand_of(w, (h.first[0] + i).to_u64() * 16, math.Vec3.ZERO, math.Vec3.ZERO) is .None { break false } } else { true } }
+    }
+}
+/// The same for balls.
+fn View.outside(v: View, balls: [Ball]) -> bool {
+    if v.even > 0.0 { return !(balls.any { x => v.ahead(x.at) <= x.radius }) }
+    for x in balls { if x.at.distance(v.eye) <= x.radius + v.near { return false } }
+    true
+}
+/// Whether the eye is outside these copies, and so far that the near side of the view cuts none open.
+fn Lot.outside(l: Lot, v: View, whole: Ball, from: u64, to: u64) -> bool {
+    if v.outside([whole]) { return true }
+    for i in from..to { if !v.beside(l.stands[i]) { return false } }
+    true
+}
+/// The same for copies `from` to `to` of a run that were pushed, by what is on the card. Only a copy whose ball holds the eye is looked at closer.
+fn Batch.outside_pushed(b: Batch, v: View, r: Run, whole: Ball, from: u64, to: u64) -> bool {
+    if v.outside([whole]) { return true }
+    let p = b.parts[r.part.to_u64()]
+    for i in from..to {
+        if r.ball is .Some(ball) && v.outside(b.lots[0].balls[ball + i..ball + i + 1]) { continue }
+        let .Some(s) = stand_of(b.sent().view_of(), (r.first.to_u64() + i) * 16, p.centre, p.half) else { return false }
+        if !v.beside(s) { return false }
+    }
+    true
+}
+fn View.beside(v: View, s: Stand) -> bool {
+    if v.even > 0.0 { return v.ahead(s.at) > s.half.x * v.planes[4].x.abs() + s.half.y * v.planes[4].y.abs() + s.half.z * v.planes[4].z.abs() }
+    let d = s.at.sub(v.eye)
+    d.x.abs() > s.half.x + v.near || d.y.abs() > s.half.y + v.near || d.z.abs() > s.half.z + v.near
+}
+
+/// For each part of a model whether its far sides are left out, first of the whole mesh and then of each coarser one, as far as that is known by now.
+pub fn Batch.far_sides_left_out(b: Batch, model: u32) -> Vec<Vec<bool>> {
+    let out: Vec<Vec<bool>> = []
+    for p in b.models[model.to_u64()] {
+        let q = b.parts[p.to_u64()]
+        let one: Vec<bool> = [q.front || q.shut]
+        for t in q.thin { one.push(q.front || t.shut) }
+        out.push(one)
+    }
+    out
+}
+/// Whether the card is told to leave out the far sides of a mesh, once it is looked through: what the engine really does with it, so a verdict that it brings along counts.
+/// For tools that judge that: `tools/far_sides`.
+pub fn leaves_out(m: geo.Mesh) -> bool {
+    if m.idx.len() == 0 || m.vertex_count() == 0 { return false }
+    let first = geo.places_of(m.pos, [])
+    if !geo.seamless(m.idx, first) { return false }
+    if m.settled() is .Some(shut) { return shut }
+    geo.outward(m.idx, m.pos, first) || geo.judged(m.idx, m.pos, first, true)
+}
+test "a copy stands in its box, unless it is a mirror image" {
+    let w: Vec<u32> = Vec.filled(16, 0u32)
+    let half = math.Vec3.new(1.0, 2.0, 3.0)
+    pack_item(mut w, 0, math.Mat4.from_translation(math.Vec3.new(5.0, 0.0, 0.0)).mul(math.Mat4.from_rotation_y(1.5707964)), 0, 0, (0, 0))
+    let .Some(s) = stand_of(w, 0, math.Vec3.ZERO, half) else {
+        assert false
+        return
+    }
+    assert (s.half.x - 3.0).abs() < 0.001 && (s.half.z - 1.0).abs() < 0.001 && s.at.x == 5.0
+    pack_item(mut w, 0, math.Mat4.from_scale(math.Vec3.new(-1.0, 1.0, 1.0)), 0, 0, (0, 0))
+    assert stand_of(w, 0, math.Vec3.ZERO, half) is .None
+    // The eye beside a long wall is inside its ball and outside its box.
+    let v = View.from(math.Mat4.perspective_infinite_reverse_rh(1.0, 1.5, 0.1).mul(math.Mat4.look_at_rh(math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.Y)), math.Vec3.ZERO, 0.0005, OF_CAMERA)
+    assert v.near > 0.13 && v.near < 0.15
+    let l = Lot { stands: [Stand { at: math.Vec3.new(0.0, 0.0, -2.0), half: math.Vec3.new(20.0, 3.0, 0.5) }, Stand { at: math.Vec3.new(0.0, 0.0, -0.55), half: math.Vec3.new(20.0, 3.0, 0.5) }] }
+    let ball = Ball { at: math.Vec3.ZERO, radius: 22.0 }
+    assert l.outside(v, ball, 0, 1) && !l.outside(v, ball, 0, 2) && l.outside(v, Ball { at: math.Vec3.new(0.0, 0.0, -30.0), radius: 22.0 }, 0, 2)
+}

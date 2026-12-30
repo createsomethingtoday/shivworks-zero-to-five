@@ -1,0 +1,74 @@
+namespace phys
+
+/// A block of `heavy` tonnes on a light one of 10 kg, and how far it sinks in four seconds, in metres.
+fn sinks(heavy: f32, steady: bool) -> f32 needs { std.tasks.Tasks } {
+    let w = floor_world()
+    let s = w.box(v3(1.0, 1.0, 1.0))
+    let _ = w.add(BodyDesc { shape: s, pos: v3(0.0, 0.5, 0.0), mass: 10.0, can_sleep: false })
+    let top = w.add(BodyDesc { shape: s, pos: v3(0.0, 1.5, 0.0), mass: heavy * 1000.0, can_sleep: false, steady })
+    run(mut w, 240)
+    1.5 - w.position(top).y
+}
+test "a heavy load on a light box sinks in less than half as much when it is steady" {
+    provide { std.tasks.PoolTasks } {
+        let (plain, steady) = (sinks(1.0, false), sinks(1.0, true))
+        assert steady > 0.0 && steady < 0.45 * plain && steady < 0.015
+    }
+}
+test "steadiness reaches what is joined and stacked, and changes not a bit of anything else" {
+    let ends: Vec<math.Vec3> = []
+    for steady in [false, true] {
+        let w = floor_world()
+        let (s, link) = (w.box(v3(1.0, 1.0, 1.0)), w.capsule(0.05, 0.3))
+        // A chain with a weight at its end; only the weight is steady.
+        let last: u32 = NONE
+        let hook = w.add(BodyDesc { shape: s, kind: .Kinematic, pos: v3(20.0, 12.0, 0.0) })
+        last = hook
+        for i in 0..10u32 {
+            let y = 11.25 - i.to_f32() * 0.5
+            let b = w.add(BodyDesc { shape: link, pos: v3(20.0, y, 0.0), mass: 1.0, can_sleep: false })
+            let _ = w.ball_joint(last, b, v3(20.0, y + 0.25, 0.0))
+            last = b
+        }
+        let load = w.add(BodyDesc { shape: s, pos: v3(20.0, 5.9, 0.0), mass: 100.0, can_sleep: false, steady })
+        let _ = w.ball_joint(last, load, v3(20.0, 6.5, 0.0))
+        // A pile far off, and a lift that carries one box of the group and one that is not of it.
+        let far = V0
+        let pile: Vec<u32> = []
+        for i in 0..12u32 { pile.push(w.add(BodyDesc { shape: s, pos: v3(-10.0 + (i % 3).to_f32() * 0.4, 0.6 + i.to_f32() * 1.05, 0.0) })) }
+        let deck = w.add(BodyDesc { shape: w.box(v3(6.0, 0.2, 2.0)), kind: .Kinematic, pos: v3(0.0, 1.0, 10.0) })
+        let one = w.add(BodyDesc { shape: s, pos: v3(-1.5, 1.6, 10.0), steady })
+        let two = w.add(BodyDesc { shape: s, pos: v3(1.5, 1.6, 10.0) })
+        provide { std.tasks.PoolTasks } {
+            for t in 0..240u32 {
+                w.move_to(deck, v3(0.0, 1.0 + t.to_f32() * 0.01, 10.0), QI)
+                w.step()
+            }
+        }
+        assert (w.position(deck).y - 3.39).abs() < 1.0e-4
+        assert (w.position(one).y - w.position(deck).y - 0.6).abs() < 0.01 && (w.position(two).y - w.position(deck).y - 0.6).abs() < 0.01
+        for p in pile { far = far.add(w.position(p)) }
+        ends.push(w.position(load))
+        ends.push(far)
+        ends.push(w.position(two))
+    }
+    assert ends[1] == ends[4] && ends[2] == ends[5]
+    // What the chain gives way is a third.
+    assert 5.95 - ends[3].y < 0.5 * (5.95 - ends[0].y)
+}
+fn load_on_boxes() -> World {
+    let w = floor_world()
+    let s = w.box(v3(1.0, 1.0, 1.0))
+    for i in 0..40u32 {
+        let _ = w.add(BodyDesc { shape: s, pos: v3((i % 5).to_f32() * 1.02, 0.6 + (i / 5).to_f32() * 1.05, 0.0), steady: i == 7, mass: if i > 30 { 5000.0 } else { 50.0 } })
+    }
+    w
+}
+test "a steady world goes on bit for bit from a snapshot, on any number of threads" {
+    let (w, v) = (load_on_boxes(), load_on_boxes())
+    provide { std.tasks.PoolTasks } { run(mut w, 90) }
+    assert v.restore(w.snapshot()) == ""
+    provide { std.tasks.PoolTasks } { run(mut w, 90) }
+    provide { std.tasks.Tasks.Deterministic } { run(mut v, 90) }
+    assert w.hash() == v.hash()
+}

@@ -1,0 +1,96 @@
+namespace model
+
+/// A recipe put right as the tool does it: what it says, and the text that comes of it.
+fn put_right(text: str) -> (str, str) needs { std.tasks.Tasks } {
+    let (_, said) = try_build(text, "")
+    let w = Bench { name: "", files: [File.of("", text)], settings: "", choice: style.Choice {} }
+    let out = if said.is_empty() { "" } else { w.all(said) }
+    (out, std.text.join(w.rows, "\n"))
+}
+/// What a recipe looks like: of each part its box, volume and paint, without the names.
+fn looks(text: str) -> str needs { std.tasks.Tasks } {
+    let (k, said) = try_build(text, "")
+    if !said.is_empty() { return said }
+    let world = k.world()
+    let o: Vec<str> = []
+    for i in 0..k.parts.len() {
+        let b = k.parts[i].body.clone()
+        if b.mat.is_empty() { continue }
+        b.transform(world[i])
+        let q = b.bounds()
+        let m = k.finishes[b.mat[0].to_u64()].mat.albedo
+        let n = [q.min.x, q.min.y, q.min.z, q.max.x, q.max.y, q.max.z, b.volume(), m.x, m.y, m.z]
+        o.push(std.text.join(["${(v * 200.0).round().to_i64()}" for v in n], " "))
+    }
+    std.text.join(o, "\n")
+}
+/// Wrong text and right text: the tool finds a line for each mistake, and the model that comes of it is the one that was meant.
+fn meant_as(cases: [(str, str)]) needs { std.tasks.Tasks } {
+    for q in cases {
+        let (said, now) = put_right(q.0)
+        let good = !said.is_empty() && looks(now) == looks(q.1)
+        if !good { let _ = dbg((q.0.clone(), said, now, looks(q.1))) }
+        assert good
+    }
+}
+test "slips of the pen and words of habit get a line that means the same" {
+    provide { std.tasks.PoolTasks } {
+        meant_as([("a: spere 0.5", "a: ball 0.5"), ("a: bxo 1\nb: baal 1 mat=ook at=(3,0,0)", "a: box 1\nb: ball 1 mat=oak at=(3,0,0)"), ("a: BOX 1", "a: box 1"),
+            ("a: box 1 bevle=0.1", "a: box 1 bevel=0.1"), ("a: box 1 mat=wood", "a: box 1 mat=oak"), ("a: box 1 mat=wodo colr=red", "a: box 1 mat=oak color=red"), ("a: cilinder 0.5 1", "a: cylinder 0.5 1"), ("a: box 1 roation=(0,45,0)", "a: box 1 rot=(0,45,0)"), ("a: box 1 mat=dark", "a: box 1 color=black"), ("a: box 1 color=blu", "a: box 1 color=blue"),
+            ("a: cylinder radius=0.1 height=2", "a: cylinder 0.1 2"), ("a: cylinder d=0.4 h=2", "a: cylinder 0.2 2"), ("a: cylinder r1=0.4 r2=0.2 h=2", "a: cylinder 0.4 2 top=0.2"),
+            ("a: cylinder(h=2, r=0.1)", "a: cylinder 0.1 2"), ("a: box width=1 height=2 depth=3", "a: box (1,2,3)"), ("a: box 1 rotate=(0,45,0) position=(0,1,0)", "a: box 1 rot=(0,45,0) at=(0,1,0)"),
+            ("a: box 1 rx=45", "a: box 1 rot=(45,0,0)"), ("a: box 1 y=2", "a: box 1 at=(0,2,0)"), ("a: box 1 fillet=0.1", "a: box 1 round=0.1"), ("a: box 1 chamfer=0.1 material=metal", "a: box 1 bevel=0.1 mat=steel"),
+            ("a: donut 0.5 0.1", "a: torus 0.5 0.1"), ("a: ball 0.5 segments=16", "a: ball 0.5 sides=16"), ("a: torus 0.5 0.1 tube_sides=6", "a: torus 0.5 0.1 ring=6"), ("a: torus 0.5 0.1 major_segments=12 minor_segments=6", "a: torus 0.5 0.1 sides=12 ring=6"), ("a: gear 12 0.5 0.1 hole=0.1", "a: gear 12 0.5 0.1 bore=0.1"), ("a: lathe points=[(0.1,0),(0.2,1)] segments=12", "a: lathe [(0.1,0),(0.2,1)] sides=12"),
+            ("a: extrude [(0,0),(1,0),(0,1)] height=0.2", "a: extrude [(0,0),(1,0),(0,1)] 0.2"), ("a: ball r=math.sin(30)", "a: ball 0.5"), ("a: text OPEN 0.2", "a: text \"OPEN\" 0.2"), ("style bevel=0\na: box 1", "style soft=0\na: box 1")])
+    }
+}
+test "signs, places and the order of lines are put right" {
+    provide { std.tasks.PoolTasks } {
+        meant_as([("a: box 1;", "a: box 1"), ("a box 1 at=(0,1,0)", "a: box 1 at=(0,1,0)"), ("box 1 at=(0,1,0)", "a: box 1 at=(0,1,0)"), ("a: box 1 at=(0,1,0", "a: box 1 at=(0,1,0)"),
+            ("a: box 1 at (0,1,0)", "a: box 1 at=(0,1,0)"), ("a: box 1 at=0,1,0", "a: box 1 at=(0,1,0)"), ("a: box 1 at=0 1 0", "a: box 1 at=(0,1,0)"), ("a: box 1 at:(0,1,0) mat:oak", "a: box 1 at=(0,1,0) mat=oak"),
+            ("group lid at:(0,1,0)\n  a: box 1", "a: box 1 at=(0,1,0)"), ("let x 5\na: box x", "a: box 5"), ("x = 0.5\na: box x", "a: box 0.5"), ("param s: 2\na: box s", "a: box 2"), ("```\na: box 1\n```", "a: box 1"),
+            ("a: box 1\nb: ball 0.2 on=a.up", "a: box 1\nb: ball 0.2 on=a.top"), ("a: box 1\nb: ball 0.2 on=aa.top", "a: box 1\nb: ball 0.2 on=a.top"), ("b: ball 0.2 on=table.top\ntable: box 1", "table: box 1\nb: ball 0.2 on=table.top"),
+            ("a: box 1 at=(0,1,0) | cut ball 0.6 at=(0,1.5,0)", "a: box 1 at=(0,1,0)\ncut a: ball 0.6 at=(0,1.5,0)"), ("a: box 1\nsubtract a: ball 0.6", "a: box 1\ncut a: ball 0.6"), ("a: box 1\ncut ball 0.6 from a", "a: box 1\ncut a: ball 0.6"),
+            ("for i in range(3):\n  a: box 0.1 at=(i,0,0)", "repeat i 3\n  a: box 0.1 at=(i,0,0)"), ("for (i = [0:2]) {\n  a: box 0.1 at=(i,0,0)\n}", "repeat i 3\n  a: box 0.1 at=(i,0,0)"), ("for (let i = 1; i < 3; i++) {\n  a: box 0.1 at=(i,0,0)\n}", "repeat i 1..3\n  a: box 0.1 at=(i,0,0)"),
+            ("def leg(h=1):\n  a: box (0.1,h,0.1)\nb: leg h=2", "b: box (0.1,2,0.1)"), ("shape leg h=1\n  a: box (0.1,h,0.1) colour=red\nb: leg h=2", "b: box (0.1,2,0.1) color=red")])
+    }
+}
+// Their worlds have Z up; what is told here stands the same way round in ours: (x, y, z) becomes (x, z, -y).
+test "lines of OpenSCAD, CadQuery, Blender and three.js become ours" {
+    provide { std.tasks.PoolTasks } {
+        meant_as([("cube([1,2,3]);", "a: box (1,3,2) at=(0.5,1.5,-1)"), ("cube([1,2,3], center=true);", "a: box (1,3,2)"), ("translate([0,0,5]) cube([1,2,3], center=true);", "a: box (1,3,2) at=(0,5,0)"),
+            ("translate([1,2,3]) rotate([90,0,0]) cylinder(h=4, r=0.5, $$fn=32);", "a: cylinder 0.5 sides=32 from=(1,3,-2) to=(1,3,2)"), ("rotate([0,90,0]) cylinder(h=4, r1=1, r2=0.5);", "a: cylinder 1 top=0.5 from=(0,0,0) to=(4,0,0)"), ("color(\"red\") sphere(d=2);", "a: ball 1 color=red"),
+            ("rotate_extrude() translate([2,0,0]) circle(r=0.5);", "a: torus 2 0.5"), ("linear_extrude(height=2) polygon([[0,0],[1,0],[0,1]]);", "a: extrude [(0,0),(1,0),(0,1)] 2 axis=y at=(0,1,0)"), ("linear_extrude(2) square([1,3], center=true);", "a: box (1,2,3) at=(0,1,0)"),
+            ("difference() {\n  cube([2,2,2], center=true);\n  cylinder(h=3, r=0.5, center=true); // hole\n}\nb: ball 1 at=(3,0,0)", "a: box 2\ncut a: cylinder 0.5 3\nb: ball 1 at=(3,0,0)"),
+            ("seat = cq.Workplane(\"XY\").box(1, 2, 0.1).edges().fillet(0.02)", "seat: box (1,0.1,2) round=0.02"), ("r = cq.Workplane(\"XY\").circle(0.5).extrude(2).faces(\">Z\").workplane().hole(0.4)", "r: cylinder 0.5 2 at=(0,1,0)\ncut r: cylinder 0.2 3 at=(0,1,0)"),
+            ("leg = cq.Workplane(\"XY\").cylinder(2, 0.1).translate((1,0,1))", "leg: cylinder 0.1 2 at=(1,1,0)"), ("bpy.ops.mesh.primitive_cube_add(size=1, location=(0,3,0.5))", "a: box 1 at=(0,0.5,-3)"),
+            ("bpy.ops.mesh.primitive_cylinder_add(radius=0.1, depth=2, location=(1,0,1), rotation=(0,1.5708,0))", "a: cylinder 0.1 from=(0,1,0) to=(2,1,0)"), ("bpy.ops.mesh.primitive_uv_sphere_add(radius=0.5, location=(0, 0, 2))", "a: ball 0.5 at=(0,2,0)"),
+            ("bpy.ops.mesh.primitive_torus_add(major_radius=1, minor_radius=0.1)", "a: torus 1 0.1"), ("const g = new THREE.CylinderGeometry(0.2, 0.4, 1, 32);", "g: cylinder 0.4 1 top=0.2")])
+    }
+}
+test "what cannot be put right for certain gets no line, and every line keeps its number" {
+    provide { std.tasks.PoolTasks } {
+        for q in ["a: box 1 bogus=3", "a: box 1\nb: box 1 on=top", "a: cq.Workplane(\"XZ\").box(1,2,3)", "part = cq.Workplane(\"XY\").box(1,2,3).edges(\"|Z\").fillet(0.1)", "minkowski() { cube(1); sphere(0.1); }", "rotate([30,40,0]) cube(1);", "a: box 1 on=a.top"] {
+            let (said, _) = put_right(q)
+            if said.contains("\n  write") { let _ = dbg(said.clone()) }
+            assert said.contains("line ") && !said.contains("\n  write")
+        }
+        // All mistakes in one answer, also those that only building finds, with the lines as the maker counts them.
+        let (said, _) = put_right("model m\na: box 1 | cut ball 0.6\n# note\nb: spere 1\nc: box 1 mat=wood\nd: box 1 at=(0,q,0)")
+        assert said.contains("line 2: `|`") && said.contains("write: a: box 1\n         cut a: ball 0.6") && said.contains("line 4: there is no shape `spere`\n  write: b: sphere 1") && said.contains("line 5: ") && said.contains("line 6: ")
+        // In a used file.
+        let files: Vec<File> = [File.of("a.txt", "use b.txt\nx: dot\n"), File.of("b.txt", "shape dot\n  d: ball 1 mat=glod\n")]
+        let (_, f) = built_of(files)
+        assert mended("a.txt", files, "", style.Choice {}, f) == "b.txt line 2: there is no material `glod`; did you mean `gold`?\n  write: d: ball 1 mat=gold"
+        // With settings that name a param below the mistake.
+        assert mended("", [File.of("", "a: box 1 mat=wood\nparam s=1\nb: ball s at=(3,0,0)")], "s=2", style.Choice {}, "line 1: there is no material `wood`; did you mean `wool`?").contains("write: a: box 1 mat=oak")
+    }
+}
+fn built_of(files: Vec<File>) -> (Kit, str) needs { std.tasks.Tasks } {
+    let said = ""
+    let k = build_files("a.txt", files.clone(), "") catch { Bad { text } => {
+        said = text.clone()
+        Kit {}
+    } }
+    (k, said)
+}

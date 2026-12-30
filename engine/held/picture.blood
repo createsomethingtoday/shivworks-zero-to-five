@@ -1,0 +1,44 @@
+namespace held
+
+/// PNG.
+@inline(never) pub fn png() -> bool { true.black_box() }
+/// JPEG.
+@inline(never) pub fn jpeg() -> bool { true.black_box() }
+/// WebP, GIF, BMP, QOI and PPM: the formats a game seldom has.
+@inline(never) pub fn webp() -> bool { true.black_box() }
+/// FBX, by `gltf`.
+@inline(never) pub fn fbx() -> bool { true.black_box() }
+
+/// The pixels of a picture file, as `image.decode` gives them, and only with the readers this build holds. What a file is, its first bytes say, not its name.
+pub fn picture(bytes: [u8], caps: image.Caps) -> image.Image fails { image.Error } {
+    if is_png(bytes) {
+        if !png() { fail image.Error.Unsupported }
+        return image.png_decode(bytes, caps, .Libpng)?
+    }
+    if is_jpeg(bytes) {
+        if !jpeg() { fail image.Error.Unsupported }
+        return image.jpeg_decode_with(bytes, caps, image.JpegOptions {})?
+    }
+    if !webp() { fail image.Error.Unsupported }
+    image.decode(bytes, caps)?
+}
+/// Why `picture` refuses this file though it is sound: "" when that is not so.
+pub fn unread(bytes: [u8]) -> str {
+    if is_png(bytes) { return if png() { "" } else { missing("PNG pictures") } }
+    if is_jpeg(bytes) { return if jpeg() { "" } else { missing("JPEG pictures") } }
+    if webp() { "" } else { missing("pictures other than PNG and JPEG") }
+}
+fn is_png(b: [u8]) -> bool { b.len() >= 4 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' }
+fn is_jpeg(b: [u8]) -> bool { b.len() >= 2 && b[0] == 0xFF && b[1] == 0xD8 }
+
+test "a native build reads every picture as `image.decode` does" {
+    let px: Vec<u8> = [((i * 37) % 251).to_u8() for i in 0..1024u64]
+    for i in 0..256u64 { px[i * 4 + 3] = 255 }
+    let m = image.Image { w: 16, h: 16, pixels: px }
+    for f in [image.png_encode(m)?, image.jpeg_encode(m, 90)?, image.bmp_encode(m)?] {
+        assert held.unread(f) == ""
+        assert held.picture(f, image.Caps {})?.pixels == image.decode(f, image.Caps {})?.pixels
+    }
+    assert (try held.picture([1, 2, 3], image.Caps {})) is .Err(_)
+    assert png() && jpeg() && webp() && fbx()
+}

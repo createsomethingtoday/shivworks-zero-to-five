@@ -1,0 +1,239 @@
+namespace sprite
+
+test "a ramp goes from dark to light, keeps its middle colour and shifts its hue" {
+    for c in [0xb83c42u32, 0x4e8a4a, 0x40589a, 0x8a8a92] {
+        for n in 4..8u32 {
+            let r = ramp(c, n)
+            assert(r.len() == n.to_u64())
+            assert(r.contains(c))
+            for i in 1..r.len() { holds(Eye.of(r[i]).l > Eye.of(r[i - 1]).l + 0.03, "$n colours: step $i") }
+        }
+    }
+    // Red in shadow leans to violet, red in light to yellow.
+    let r = ramp(0xb83c42, 5)
+    assert(Eye.of(r[0]).b < Eye.of(r[2]).b && Eye.of(r[4]).a < Eye.of(r[2]).a)
+}
+test "a colour comes back from the eye's order as it was" {
+    for c in [0u32, 0xffffff, 0x123456, 0xff0000, 0x00ff00, 0x0000ff, 0x808080, 0xe8ac80] {
+        let d = Eye.of(c).color()
+        holds(apart(c, d) <= 1, "${hex_text(c)} came back as ${hex_text(d)}")
+    }
+}
+test "palettes have the colours of their machines and pull others in" {
+    for p in palettes() { holds(palette(p.0).is_some(), p.0) }
+    assert(palette("nonsense") is .None)
+    let four = named("handheld")
+    assert(four.colors.len() == 4 && four.nearest(0xffffff) == 0xd9e8a2 && four.nearest(0) == 0x14261e)
+    assert(named("8-bit").colors.len() <= 54)
+    assert(named("home computer").colors.len() == 16)
+    let many = named("16-bit")
+    assert(many.has(0xffffff) && many.has(0) && !many.has(0x010203) && many.has(many.nearest(0x7b3f91)))
+    let a = Art.new(16, 16)
+    a.rect(0, 0, 16, 16, ui.rgb(0x7fae60))
+    a.set(3, 3, ui.rgba(0xffffff, 0.3))
+    a.to_palette(four, 0.0)
+    assert(a.colors().len() == 1 && !a.full(3, 3))
+}
+test "painters keep to the colours of their ramps and leave no noise" {
+    let (r, s) = (ramp(0x4e8a4a, 6), ramp(0x7a7c90, 5))
+    let p = Palette.of("two", [r.clone(), s.clone()])
+    let a = Art.new(200, 120)
+    a.bands(60, r, 0.8)
+    a.hills(60, 30.0, 40.0, s, 1)
+    a.crown(50.0, 40.0, 60.0, 40.0, r, 2)
+    a.trunk(50, 90, 40, 4, s)
+    a.rock(120, 90, 40, 30, s, 3)
+    a.cloud(150.0, 30.0, 60.0, 18.0, s, 3)
+    a.bricks(0, 92, 64, 24, s, Course {}, 1)
+    a.planks(70, 92, 30, 24, 6, true, r, 1)
+    a.plate(104, 92, 40, 24, s, r, 0.5, 1)
+    a.crate(150, 116, 20, r, 1)
+    a.barrel(172, 116, 16, 22, r, s)
+    a.tube(180, 10, 40, 4, false, s, 12)
+    a.dome(20.0, 80.0, 12.0, 12.0, s, 3.0, false)
+    a.tufts(90, 60, 110, 7, r, 5)
+    a.pine(190, 90, 30, r)
+    for f in a.faults(Craft { palette: .Some(p), lonely: 3.0 }) { holds(false, f.text()) }
+    // The same words give the same picture.
+    let b = Art.new(60, 40)
+    b.crown(30.0, 20.0, 50.0, 30.0, r, 2)
+    let c = Art.new(60, 40)
+    c.crown(30.0, 20.0, 50.0, 30.0, r, 2)
+    assert(b.px == c.px)
+}
+test "ground tiles fit each other and stand in the order that auto wants" {
+    let list = ground_tiles(16, ramp(0x7a5038, 5), ramp(0x58a048, 5), 1)
+    let masks = blob_masks()
+    assert(list.len() == masks.len() * 3)
+    for i in 0..masks.len() {
+        // With a neighbour above no grass on top; without one the first row is grass.
+        let c = list[i].get(8, 0)
+        holds(if masks[i] & 1 == 0 { c.g > c.r } else { c.r > c.g }, "tile $i")
+        holds(list[i].full(0, 0) == !(masks[i] & 9 == 0), "corner of tile $i")
+    }
+}
+test "water moves and comes round" {
+    let w = water(32, 20, ramp(0x2c6494, 4), 4, 1)
+    assert(w.len() == 4 && w[0].px != w[1].px && w[0].px != w[3].px)
+}
+test "flames stand on their foot, keep to their ramp and never stop" {
+    let ramp_ = ramp(0xe88030, 6)
+    let list = flames(20, 28, ramp_, 8, 1)
+    assert(list.len() == 8)
+    for k in 0u64..8 {
+        let f = list[k]
+        assert(f.full(10, 27))
+        for c in f.colors() { assert(ramp_.contains(c.0)) }
+        // From each to the next about as much changes, from the last to the first too.
+        let (moved, next): (u32, u64) = (0, (k + 1) % 8)
+        for i in 0u64..560 { if f.hex_at(i * 4) != list[next].hex_at(i * 4) { moved += 1 } }
+        assert(moved > 20 && moved < 260)
+    }
+}
+test "a dark stuff stays dark in the light, one of middling brightness reaches up" {
+    let (night, leaf) = (ramp(0x1e2840, 5), ramp(0x58a048, 5))
+    assert(Eye.of(night[4]).l < 0.72 && Eye.of(night[4]).l > Eye.of(0x1e2840).l + 0.3)
+    assert(Eye.of(leaf[4]).l > 0.9)
+}
+test "a painter leaves the dither behind it alone" {
+    let sky = Art.new(80, 60)
+    sky.bands(60, [0x4c94d0, 0x70c4f0, 0xb8f8e8], 0.8)
+    for turn in 0..3i32 {
+        let a = Art.new(80, 60)
+        a.stamp(sky, 0, 0)
+        let own = Art.new(80, 60)
+        for on in 0..2i32 {
+            if turn == 0 { a.cloud(40.0, 40.0, 50.0, 18.0, [0x8890a0, 0xc0c8d8, 0xffffff], 2) } else if turn == 1 { a.crown(40.0, 30.0, 40.0, 30.0, [0x183818, 0x306030, 0x58a048, 0xa0d070], 2) } else { a.rock(40, 50, 40, 30, [0x303040, 0x606070, 0x9090a0], 2) }
+            if on == 0 { std.mem.swap(mut a, mut own) }
+        }
+        // `own` stands before the sky now, `a` before nothing: what is clear there must be sky here.
+        for i in 0u64..4800 { if a.px[i * 4 + 3] == 0 { assert(own.hex_at(i * 4) == sky.hex_at(i * 4)) } }
+    }
+}
+test "settle takes lonely points away and leaves lines and pairs" {
+    let a = Art.new(9, 9)
+    a.rect(0, 0, 9, 9, ui.rgb(0x202020))
+    a.set(4, 4, ui.rgb(0xff0000))
+    a.set(1, 1, ui.rgb(0x00ff00))
+    a.set(2, 2, ui.rgb(0x00ff00))
+    assert(a.settle() == 1)
+    assert(a.get(4, 4) == ui.rgb(0x202020) && a.get(1, 1) == ui.rgb(0x00ff00))
+}
+test "the rim is darker away from the light and never leaves the picture" {
+    let a = Art.new(12, 12)
+    a.disc(6.0, 6.0, 4.0, 4.0, ui.rgb(0x60a0e0))
+    a.rim(-1.0, -1.0, 0.7)
+    let (l, r) = (Eye.of(a.word(3, 3) & 0xffffff).l, Eye.of(a.word(9, 9) & 0xffffff).l)
+    assert(a.full(3, 3) || a.full(2, 4))
+    assert(l == 0.0 || r == 0.0 || l > r)
+    let (lit_, dark) = (Eye.of(a.word(6, 1) & 0xffffff).l, Eye.of(a.word(6, 10) & 0xffffff).l)
+    assert(lit_ > dark)
+}
+test "a doll has all its movements, its feet stay on the ground and its colours in its ramps" {
+    let (all, bad) = moves_of(MOVES)
+    holds(bad.is_empty(), std.text.join(bad, "; "))
+    assert(std.text.join(moves(), " ") == "idle walk run jump strike hurt fall creep")
+    for m in all { if m.name == "walk" || m.name == "run" || m.name == "creep" { holds(m.keys.len() == 8, m.name) } }
+    let d = Doll { outline: 0.0 }
+    let (w, h) = d.size()
+    let p = Palette.of("doll", [d.skin.clone(), d.hair.clone(), d.coat.clone(), d.legs.clone(), d.boots.clone(), [d.eye]])
+    for m in ["idle", "walk", "strike", "creep"] { for side in 0..8u32 { for i in 0..4u32 {
+        let a = d.picture(m, i, side)
+        assert(a.w == w && a.h == h)
+        for c in a.colors() { holds(p.has(c.0), "$m $i $side: ${hex_text(c.0)}") }
+        let low: i32 = 0
+        for y in 0..a.h { for x in 0..a.w { if a.full(x, y) {
+            low = std.num.max(low, y)
+            holds(x > 0 && x < a.w - 1 && y > 0, "$m $i $side leaves its picture")
+        } } }
+        holds(low >= h - 4 && low <= h - 1, "$m $i $side stands at $low of $h")
+    } } }
+}
+test "a doll becomes a look with a clip for each side" {
+    let s = Sheet.new()
+    let d = Doll { tall: 18 }
+    let one = d.look(mut s, 1)
+    assert(one.find("walk").is_some() && one.clips.len() == 8)
+    let eight = d.look(mut s, 8)
+    assert(eight.find("walk 0").is_some() && eight.find("walk 7").is_some())
+    let own = d.look_with(mut s, 1, "wave 6 0 hello@1\n0 0  0 0 0 0  0 0  150 20  0\n0 0  0 0 0 0  0 0  170 40  0\n")
+    assert(own.clips.len() == 1 && own.clips[0].poses.len() == 2 && own.clips[0].cues[0].name == "hello")
+    assert(moves_of("wave\n0 0 1").1.len() == 2)
+    assert(side_of(1.0, 0.0) == 2 && side_of(0.0, 1.0) == 0 && side_of(-1.0, -1.0) == 5 && side_of(-1.0, 0.1) == 6 && side_of(1.0, 1.0) == 1)
+}
+test "the check finds a fifth colour, a lonely point, a wrong size, half clear points and an enlarged picture" {
+    let p = named("handheld")
+    let a = Art.new(32, 16)
+    a.rect(0, 0, 32, 16, ui.rgb(0x86ab5a))
+    a.rect(5, 3, 8, 8, ui.rgb(0x14261e))
+    assert(a.faults(Craft { palette: .Some(named("handheld")), w: 16, h: 16 }).is_empty())
+    a.rect(20, 3, 2, 2, ui.rgb(0x88ab5a))
+    a.set(28, 9, ui.rgb(0x14261e))
+    a.set(30, 1, ui.rgba(0x14261e, 0.5))
+    let f = a.faults(Craft { palette: .Some(p), w: 16, h: 24 })
+    let all = std.text.join([q.text() for q in f], "\n")
+    holds(all.contains("20, 3: #88ab5a is not in the palette handheld, 4 points. Take #86ab5a"), all)
+    holds(all.contains("28, 9: one point of #14261e alone"), all)
+    holds(all.contains("no whole number of pictures of 16 x 24. Make it 32 x 24"), all)
+    holds(all.contains("1 point is half clear"), all)
+    // Without a palette the slip is still seen.
+    let g = std.text.join([q.text() for q in a.faults(Craft {})], "\n")
+    holds(g.contains("#88ab5a is almost #86ab5a"), g)
+    let big = shown(a, 3)
+    let e = big.faults(Craft {})
+    holds(e.len() == 1 && e[0].what.contains("3 x 3"), e[0].what)
+}
+fn shown(a: Art, k: i32) -> Art {
+    let b = Art.new(a.w * k, a.h * k)
+    for y in 0..b.h { for x in 0..b.w { b.set(x, y, a.get(x / k, y / k)) } }
+    b
+}
+test "the check of a screen finds other point sizes and places between points" {
+    let r = ramp(0x4e8a4a, 6)
+    let a = Art.new(160, 96)
+    a.rect(0, 0, 160, 96, ui.rgb(r[1]))
+    for i in 0..5 { a.crown(16.0 + i.to_f32() * 32.0, 48.0, 32.0, 90.0, r, i.to_u32()) }
+    let s = shown(a, 4)
+    let c = Craft { palette: .Some(Palette.of("leaves", [r.clone()])), near: 2, lonely: 5.0 }
+    let (k, f) = s.screen_faults(c)
+    holds(k == 4 && f.is_empty(), "$k ${std.text.join([q.text() for q in f], "\n")}")
+    // The last step of a frame changes colours by one here and there, against bands in skies: that is no fault.
+    let rough = s.clone()
+    for y in 0..rough.h { for x in 0..rough.w { if noise(x, y, 3) > 0.7 {
+        let i = ((y * rough.w + x) * 4 + x % 3).to_u64()
+        if rough.px[i] < 255 { rough.px[i] += 1 }
+    } } }
+    let (j, e) = rough.screen_faults(c)
+    holds(j == 4 && e.is_empty(), "$j ${std.text.join([q.text() for q in e], "\n")}")
+    // One tree of points twice as large, one a pixel and a half beside the others.
+    let t = Art.new(32, 32)
+    t.rect(0, 0, 32, 32, ui.rgb(r[0]))
+    t.crown(16.0, 16.0, 30.0, 30.0, r, 9)
+    s.stamp(shown(t, 8), 0, 0)
+    s.stamp(shown(t, 4), 384 + 2, 192 + 1)
+    let (n, g) = s.screen_faults(c)
+    let all = std.text.join([q.text() for q in g], "\n")
+    holds(n == 4 && all.contains("0, 0: points of 8 pixels where the others have 4"), all)
+    holds(all.contains("384, 192: points begin 2, 1 pixels beside the others"), all)
+}
+test "the check of a batch finds enlarged pictures, boxes between points and tints outside the palette" {
+    let b = Batch.new()
+    let c = b.sheet.add(Art.from_text(["ab", "ba"], [("a", 0x14261e), ("b", 0xd9e8a2)]))
+    b.begin(View { w: 64.0, h: 64.0 })
+    b.put(Sprite { cell: c, x: 10.0, y: 10.0 })
+    b.put(Sprite { cell: c, x: 20.0, y: 10.0, sx: -1.0 })
+    assert(b.faults(Craft {}).is_empty())
+    b.put(Sprite { cell: c, x: 30.0, y: 30.0, sx: 2.0, sy: 2.0 })
+    b.rect(ui.rect(4.0, 4.0, 10.5, 2.0), ui.rgb(0xff0000), 1, 1.0)
+    let f = b.faults(Craft { palette: .Some(named("handheld")) })
+    let all = std.text.join([q.text() for q in f], "\n")
+    holds(all.contains("shown 2 x 2 times as large as it is drawn, among 2 that are not"), all)
+    holds(all.contains("it begins between two points") && all.contains("tint #ff0000 is not in the palette"), all)
+    assert(b.count() == 4)
+}
+fn named(n: str) -> Palette { palette(n) ?? Palette { name: "" } }
+/// `assert` that says why.
+fn holds(ok: bool, why: str) {
+    if !ok { let _ = dbg(why.clone()) }
+    assert(ok)
+}

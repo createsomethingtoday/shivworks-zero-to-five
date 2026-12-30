@@ -1,0 +1,332 @@
+namespace assettest
+
+fn folder(name: str) -> str needs { std.sys.Fs } {
+    let d = "build/assettest/$name"
+    let _ = (try std.sys.Fs.make_dir_all(d)).is_ok()
+    d
+}
+fn settle(mut s: asset.Store) needs { plat.Plat } {
+    s.wait()
+    assert s.progress() == 1.0
+}
+test "models arrive with their files, are shared, reload when edited and leave when the budget is spent" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("store")
+        let m = gltf.swatches()
+        for f in gltf.write_obj(m, "thing")? { std.sys.Fs.write("$d/${f.name}", f.bytes)? }
+        std.sys.write_text("$d/all.list", "# everything\n$d/thing.obj\n$d/note.txt\n$d/missing.png\n")?
+        std.sys.write_text("$d/note.txt", "one")?
+        let s = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1000.0 })
+        let all = s.load("$d/all.list")
+        assert s.state(all) == asset.State.Loading
+        settle(mut s)
+        let parts = s.members(all)
+        assert parts.len() == 3 && s.state(parts[2]) == asset.State.Failed && s.error(parts[2]).contains("not found")
+        assert s.model(parts[0]) is .Some(k) && k.textures.len() == 4 && k.meshes.len() == 10
+        assert s.warnings(parts[0]).len() == 0
+        assert s.text(parts[1]) == "one"
+        // Asking again shares the same asset.
+        let again = s.load("$d/note.txt")
+        assert again == parts[1]
+        s.release(again)
+
+        // Editing a file replaces the text under the same handle; editing a model's material file reloads the model.
+        let v = s.version(parts[0])
+        std.sys.write_text("$d/note.txt", "two")?
+        std.sys.write_text("$d/thing.mtl", "newmtl material_0\nKd 1 0 0\n")?
+        for _i in 0..200u32 { let _ = s.tick() }
+        settle(mut s)
+        assert s.text(parts[1]) == "two" && s.version(parts[1]) == 2
+        assert s.version(parts[0]) == v + 1
+        assert s.model(parts[0]) is .Some(k) && k.materials[0].albedo.x == 1.0 && k.materials[0].albedo.y == 0.0
+
+        // Released assets stay until room is needed, and a stale handle is harmless.
+        s.release(all)
+        let _ = s.tick()
+        assert s.state(parts[1]) == asset.State.Ready
+        s.desc.budget = 1
+        let _ = s.tick()
+        assert s.used == 0 && s.model(parts[0]) is .None && s.state(parts[1]) == asset.State.Failed
+    }
+}
+test "thousands of names that come and go leave nothing behind" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("many")
+        std.sys.write_text("$d/one.txt", "one")?
+        let s = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1000.0, budget: 100 })
+        for n in 0..300u32 {
+            let some = [s.load(if k == 0 { "$d/one.txt" } else { "$d/none${n * 8 + k}.txt" }) for k in 0..8u32]
+            settle(mut s)
+            assert s.text(some[0]) == "one" && s.error(some[7]).contains("not found")
+            for h in some { s.release(h) }
+            let _ = s.tick()
+        }
+        assert s.describe().len() < 400
+    }
+}
+test "a pack is used before loose files" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("pack")
+        let p = asset.Packer {}
+        p.add("walker.glb", .Model, asset.encode_model(gltf.walker(), asset.Compact {}), [])
+        p.add("skin.png", .Image, asset.encode_image(gltf.panel_maps(64)[0], asset.Compact {}), [])
+        std.sys.Fs.write("$d/game.pack", p.finish())?
+        let s = asset.Store.new(asset.StoreDesc { pack: "$d/game.pack", slice_ms: 1000.0 })
+        let (w, i) = (s.load("walker.glb"), s.load("skin.png"))
+        settle(mut s)
+        assert s.model(w) is .Some(k) && k.clips.len() == 2
+        assert s.image(i) is .Some(q) && q.w == 64 && q.pixels.view_of() == gltf.panel_maps(64)[0].pixels.view_of()
+    }
+}
+test "lists that name each other or themselves still finish loading" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("rings")
+        std.sys.write_text("$d/a.list", "$d/b.list\n$d/note.txt\n")?
+        std.sys.write_text("$d/b.list", "$d/c.list\n")?
+        std.sys.write_text("$d/c.list", "$d/a.list\n$d/c.list\n")?
+        std.sys.write_text("$d/note.txt", "one")?
+        let s = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1000.0 })
+        let a = s.load("$d/a.list")
+        let start = plat.Plat.now_ms()
+        while s.progress() < 1.0 && plat.Plat.now_ms() - start < 5000.0 { let _ = s.tick() }
+        assert s.state(a) == asset.State.Ready && s.members(a).len() == 2 && s.text(s.members(a)[1]) == "one"
+    }
+}
+/// A square with a picture where somebody else's disk had it.
+const SQUARE: str = """
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXVersion: 7400
+}
+GlobalSettings:  {
+	Properties70:  {
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}
+}
+Objects:  {
+	Geometry: 1, "Geometry::square", "Mesh" {
+		Vertices: *12 {
+			a: 0,0,0,SIZE,0,0,SIZE,SIZE,0,0,SIZE,0
+		}
+		PolygonVertexIndex: *4 {
+			a: 0,1,2,-4
+		}
+	}
+	Model: 2, "Model::square", "Mesh" {
+	}
+	Material: 3, "Material::wood", "" {
+	}
+	Texture: 4, "Texture::wood", "" {
+		FileName: "D:\\work\\old\\wood.png"
+		RelativeFilename: "..\\old\\wood.png"
+	}
+}
+Connections:  {
+	C: "OO",2,0
+	C: "OO",1,2
+	C: "OO",3,2
+	C: "OP",4,3, "DiffuseColor"
+}
+"""
+fn paint(c: u8) -> Vec<u8> { image.png_encode(image.Image { w: 2, h: 2, pixels: Vec.filled(16, c) }) ?? [] }
+test "an FBX finds its pictures in the folder beside it, and both reload when edited" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("fbx")
+        let _ = folder("fbx/textures")
+        std.sys.write_text("$d/square.fbx", SQUARE.replace("SIZE", "1"))?
+        std.sys.Fs.write("$d/textures/wood.png", paint(200))?
+        let s = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1000.0 })
+        let h = s.load("$d/square.fbx")
+        settle(mut s)
+        assert s.error(h) == "" && s.warnings(h).len() == 0
+        assert s.model(h) is .Some(m) && m.meshes[0].bounds().max.x == 1.0 && m.textures.len() == 1 && m.textures[0].pixels[0] == 200
+        let v = s.version(h)
+        std.sys.Fs.write("$d/textures/wood.png", paint(90))?
+        for _i in 0..200u32 { let _ = s.tick() }
+        settle(mut s)
+        assert s.version(h) == v + 1
+        assert s.model(h) is .Some(m) && m.textures.len() == 1 && m.textures[0].pixels[0] == 90
+        std.sys.write_text("$d/square.fbx", SQUARE.replace("SIZE", "2"))?
+        for _i in 0..200u32 { let _ = s.tick() }
+        settle(mut s)
+        assert s.model(h) is .Some(m) && m.meshes[0].bounds().max.x == 2.0 && m.textures.len() == 1
+        // Without the picture the model still comes, and says what it misses.
+        std.sys.Fs.remove("$d/textures/wood.png")?
+        let t = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1000.0 })
+        let k = t.load("$d/square.fbx")
+        settle(mut t)
+        assert t.model(k) is .Some(m) && m.textures.len() == 0
+        assert t.warnings(k).len() == 1 && t.warnings(k)[0].contains("wood.png")
+    }
+}
+
+test "unreferenced lists allow eviction of cyclic dependencies" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("eviction")
+        std.sys.write_text("$d/a.list", "$d/b.list\n$d/note.txt\n")?
+        std.sys.write_text("$d/b.list", "$d/a.list\n")?
+        std.sys.write_text("$d/note.txt", "one")?
+        let s = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1000.0 })
+        let a = s.load("$d/a.list")
+        settle(mut s)
+        assert s.state(a) == asset.State.Ready && s.members(a).len() == 2
+        let b = s.members(a)[0]
+        s.retain(b)
+        s.release(a)
+        s.desc.budget = 1
+        let _ = s.tick()
+        assert s.state(a) == asset.State.Ready && s.state(b) == asset.State.Ready
+        assert s.text(s.members(a)[1]) == "one"
+        s.release(b)
+        for _tick in 0..4 { let _ = s.tick() }
+        assert s.used == 0 && s.state(a) == asset.State.Failed
+        let next = s.load("$d/note.txt")
+        settle(mut s)
+        assert next != a && next != b && s.text(next) == "one"
+        assert s.state(a) == asset.State.Failed && s.state(b) == asset.State.Failed
+    }
+}
+
+test "a failed file read triggers a change notification" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("notifications")
+        let s = asset.Store.new(asset.StoreDesc { pack: "" })
+        let h = s.load("$d/unavailable.txt")
+        let changed = false
+        let start = plat.Plat.now_ms()
+        while s.progress() < 1.0 && plat.Plat.now_ms() - start < 5000.0 {
+            changed = s.tick() || changed
+        }
+        assert s.state(h) == asset.State.Failed
+        assert changed && !s.tick()
+    }
+}
+/// The swatches with four pictures of coarse noise, which packs to half and is more than a millisecond's work to unpack.
+fn heavy(seed: u64) -> geo.Model {
+    let m = gltf.swatches()
+    let x = seed
+    for i in 0..m.textures.len() {
+        let px: Vec<u8> = Vec.filled(512 * 512 * 4, 255u8)
+        for k in 0..px.len() {
+            x = (x * 1103515245 + 12345) % 2147483648
+            px[k] = (x / 134217728 * 16).to_u8()
+        }
+        m.textures[i].w = 512
+        m.textures[i].h = 512
+        m.textures[i].pixels = move px
+    }
+    m
+}
+fn same(a: geo.Model, b: geo.Model) -> bool {
+    if a.textures.len() != b.textures.len() || a.meshes.len() != b.meshes.len() || a.materials.len() != b.materials.len() { return false }
+    for i in 0..a.textures.len() { if a.textures[i].w != b.textures[i].w || a.textures[i].pixels != b.textures[i].pixels { return false } }
+    for i in 0..a.meshes.len() { if a.meshes[i].pos != b.meshes[i].pos || a.meshes[i].idx != b.meshes[i].idx { return false } }
+    true
+}
+/// The same file with the data of one picture wiped out; its head, which says the size, stays.
+fn wiped(file: [u8], picture: [u8]) -> Vec<u8> {
+    let out = file.to_vec()
+    for at in 0..file.len() - picture.len() + 1 { if file[at..at + picture.len()] == picture {
+        for i in at + 41..at + picture.len() - 12 { out[i] = 0 }
+        break
+    } }
+    out
+}
+/// A store whose game is past its start: something was asked for, and a tick found it ready.
+fn running(d: str) -> asset.Store needs { plat.Plat, std.sys.Fs } {
+    let _ = (try std.sys.write_text("$d/first.txt", "first")).is_ok()
+    let s = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1.0 })
+    let first = s.load("$d/first.txt")
+    settle(mut s)
+    s.release(first)
+    s
+}
+/// Loads `name` and counts the ticks that end with pictures of it still to decode. Never a model with some of its pictures.
+fn waits(mut s: asset.Store, name: str) -> (asset.Handle, u32) needs { plat.Plat } {
+    let h = s.load(name)
+    let (n, ticks): (u32, u32) = (0, 0)
+    while s.state(h) == asset.State.Loading && ticks < 100000 {
+        assert s.model(h) is .None
+        let _ = s.tick()
+        if s.describe().contains("pictures to decode") { n += 1 }
+        ticks += 1
+    }
+    (h, n)
+}
+test "while a game starts a model is decoded in one tick, and once it runs a picture a tick: the same model" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("aside")
+        let file = gltf.write(heavy(1))?
+        std.sys.Fs.write("$d/a.glb", file)?
+        std.sys.Fs.write("$d/b.glb", file)?
+        let plain = gltf.read_any("a.glb", file, gltf.Options {})?
+        let s = asset.Store.new(asset.StoreDesc { pack: "", slice_ms: 1.0 })
+        // The start: the tick that has the file decodes its four pictures and builds the model, as ever.
+        let (a, at_start) = waits(mut s, "$d/a.glb")
+        assert at_start == 0
+        assert s.model(a) is .Some(m) && same(m, plain.model)
+        // Everything asked for is there: the game runs. Natively a tick of one millisecond now decodes one picture, so three ticks end with some left.
+        let (b, later) = waits(mut s, "$d/b.glb")
+        assert later >= 3
+        assert s.model(b) is .Some(m) && same(m, plain.model)
+        assert s.warnings(a).len() == 0 && s.warnings(b).len() == 0
+    }
+}
+test "a load given up at any moment ends, leaves when room is wanted and comes again whole" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("given-up")
+        let file = gltf.write(heavy(2))?
+        std.sys.Fs.write("$d/a.glb", file)?
+        let plain = gltf.read_any("a.glb", file, gltf.Options {})?
+        for after in 0..10u32 {
+            let s = running(d)
+            let h = s.load("$d/a.glb")
+            for _i in 0..after { let _ = s.tick() }
+            s.release(h)
+            settle(mut s)
+            let room = s.desc.budget
+            s.desc.budget = 1
+            let _ = s.tick()
+            assert s.used == 0 && s.model(h) is .None
+            s.desc.budget = room
+            let again = s.load("$d/a.glb")
+            settle(mut s)
+            assert s.model(again) is .Some(m) && same(m, plain.model)
+        }
+    }
+}
+test "two models and a picture asked for at once each get their own" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("at-once")
+        let (one, two) = (gltf.write(heavy(3))?, gltf.write(heavy(4))?)
+        let alone = image.png_encode(image.Image { w: 512, h: 512, pixels: heavy(5).textures[0].pixels.clone() }) ?? []
+        std.sys.Fs.write("$d/one.glb", one)?
+        std.sys.Fs.write("$d/two.glb", two)?
+        std.sys.Fs.write("$d/alone.png", alone)?
+        let s = running(d)
+        let (a, b, c) = (s.load("$d/one.glb"), s.load("$d/two.glb"), s.load("$d/alone.png"))
+        settle(mut s)
+        assert s.model(a) is .Some(m) && same(m, gltf.read_any("one.glb", one, gltf.Options {})?.model)
+        assert s.model(b) is .Some(m) && same(m, gltf.read_any("two.glb", two, gltf.Options {})?.model)
+        assert s.model(a) is .Some(m) && s.model(b) is .Some(n) && !same(m, n)
+        assert s.image(c) is .Some(q) && q.w == 512 && q.pixels.view_of() == heavy(5).textures[0].pixels.view_of()
+    }
+}
+test "a broken picture in a model is left out with the same words, and one alone fails" {
+    provide { plat.Plat, std.sys.Host } {
+        let d = folder("broken")
+        let whole = gltf.write(heavy(6))?
+        let broken = wiped(whole, gltf.coded(whole, gltf.Options {})[1].bytes)
+        let alone = image.png_encode(image.Image { w: 512, h: 512, pixels: heavy(7).textures[0].pixels.clone() }) ?? []
+        std.sys.Fs.write("$d/broken.glb", broken)?
+        std.sys.Fs.write("$d/broken.png", wiped(alone, alone))?
+        let plain = gltf.read_any("broken.glb", broken, gltf.Options {})?
+        assert plain.warnings.len() == 1 && plain.warnings[0].contains("image 1 is damaged and was left out")
+        let s = running(d)
+        let (h, p) = (s.load("$d/broken.glb"), s.load("$d/broken.png"))
+        settle(mut s)
+        assert s.model(h) is .Some(m) && same(m, plain.model)
+        assert s.warnings(h) == plain.warnings
+        assert s.state(p) == asset.State.Failed && s.error(p).contains("that can be read")
+    }
+}

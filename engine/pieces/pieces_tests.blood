@@ -1,0 +1,159 @@
+namespace pieces
+
+fn set_of(text: str) -> Set { Set.parse(text) catch { Bad { text } => { dbg(text); assert false; return Set { name: "" } } } }
+fn refused(text: str) -> str { match try Set.parse(text) { .Ok(_) => "", .Err(e) => e.text } }
+/// Everything a town needs, without shapes.
+const PLAIN: str = """
+pieces plain cell=4 high=3 levels=6
+side path open
+side wall
+piece rock for=base all=wall on=ground,rock top=rock
+piece end for=way front=path rest=wall on=ground,rock
+piece lane for=way front=path back=path rest=wall on=ground,rock
+piece bend for=way front=path right=path rest=wall on=ground,rock
+piece fork for=way front=path right=path back=path left=wall on=ground,rock
+piece open for=way all=path on=ground,rock
+piece stair for=stair tall=2 front=path rest=wall up.back=path on=ground,rock
+piece door for=house front=path rest=wall on=ground,rock,house top=house
+piece room for=house all=wall on=ground,rock,house top=house
+piece roof for=cap all=wall on=house
+plan
+  grid loose rings=3
+  land hill high=2..3
+  way start -> top
+  branch 2..4
+  houses share=0.7 tall=1..2 lot=1..3
+prove top
+prove all ways
+"""
+/// The first fault of a set, or "".
+fn fault_in(text: str) -> str {
+    for f in set_of(text).check() { if f.hard { return f.print() } }
+    ""
+}
+
+test "a text that cannot be read is refused with its line and the word that was meant" {
+    for (from, to, said) in [
+        ("side wall", "side wall ope", "Line 3: 'ope' says nothing about a side; did you mean 'open'?")
+        ("for=base", "for=bas", "Line 4: nothing in a plan is a 'bas'; did you mean 'base'?")
+        ("rest=wall up.back", "rest=wal up.back", "Line 10:")
+        ("on=ground,rock top=rock", "on=ground,rok top=rock", "Line 4: rock stands on 'rok', but no piece has top=rok; did you mean 'rock'?")
+        ("land hill", "land hil", "did you mean 'hill'?")
+        ("  branch 2..4", "  brunch 2..4", "did you mean 'branch'?")
+        ("prove top", "prove tops", "did you mean 'top'?")
+        ("piece roof", "piece room", "the piece 'room' is there already, in line 12")
+        ("front=path rest=wall on=ground,rock\npiece lane", "front=path on=ground,rock\npiece lane", "end says nothing of its right")
+        ("side wall", "side wall meets=path", "they can never meet")
+    ] {
+        let r = refused(PLAIN.trim().replace(from, to))
+        if !r.contains(said) { dbg("$to: $r") }
+        assert r.contains(said)
+    }
+    assert refused("") != "" && refused("piece") != "" && refused("side path open") != ""
+}
+test "the check names what is missing, with the line to add, and that line mends it" {
+    assert fault_in(PLAIN) == "" && fault_in(HARBOUR) == "" && fault_in(STATION) == ""
+    for name in ["rock", "end", "lane", "bend", "fork", "open", "stair", "door", "room", "roof"] {
+        let lines = PLAIN.trim().lines()
+        let without = [l.clone() for l in lines if !l.starts_with("piece $name ")]
+        let text = std.text.join(without, "\n")
+        // Nothing may name the top that nobody shows any more.
+        if name == "rock" { text = text.replace("ground,rock", "ground") }
+        let f = fault_in(text)
+        if !f.contains(" is missing. Add: piece NAME for=") { dbg("$name: $f") }
+        assert f.contains(" is missing. Add: piece NAME for=")
+        if name == "rock" { continue }
+        let at = f.find("piece NAME") ?? 0
+        let line = f[at..f.len()].clone().replace("NAME", "NEW")
+        let mended = text.replace("plan\n", "$line\nplan\n")
+        let g = fault_in(mended)
+        if g != "" { dbg("$name: $line: $g") }
+        assert g == ""
+    }
+}
+test "the check names what stands on nothing, what cannot stand side by side, and what is never used" {
+    assert fault_in(PLAIN.replace("piece roof for=cap all=wall on=house", "piece roof for=cap all=wall on=rock")).contains("roof may not stand on what is for=house, but the plan puts it there. Add house to its on=")
+    assert fault_in(PLAIN.replace("side wall", "side wall\nside smooth meets=smooth").replace("piece room for=house all=wall", "piece room for=house all=smooth")).contains("they do not meet")
+    assert fault_in(PLAIN.replace("up.back=path", "up.front=path")).contains("must climb from its front to its back")
+    let soft = set_of(PLAIN.replace("side wall", "side wall\nside lonely")).check()
+    assert soft.any { f => !f.hard && f.text == "no piece shows the side 'lonely'" }
+    // A piece that is only there for one choice leaves the other without.
+    let half = PLAIN.replace("side path", "pick age\n  1 old\n  1 new\nside path").replace("piece roof for=cap", "piece roof if=old for=cap")
+    assert fault_in(half).contains("the roof of a house alone is missing when the choice is new")
+}
+test "what the check calls sound is built from every seed, and all that must be true is true" {
+    for text in [PLAIN, PLAIN.replace("loose rings=3", "square size=9x8"), HARBOUR, STATION] {
+        let s = set_of(text)
+        for i in 0..25u64 {
+            let t = s.build(seed.Seed.new(i))
+            if !t.ok { dbg("${s.name} $i: ${t.why}") }
+            assert t.ok && t.faults(s) == 0
+            // The way up is there, and it climbs.
+            let (seen, n) = (t.reached(s), t.columns.len())
+            let top = t.columns[t.goal.to_u64()]
+            assert seen[top.base.to_u64() * n + t.goal.to_u64()] && top.base > t.columns[t.start.to_u64()].base
+        }
+    }
+}
+test "the same seed is the same town, another seed another" {
+    let s = set_of(HARBOUR)
+    let (a, b, c) = (s.build(seed.Seed.new(5)).save(s), s.build(seed.Seed.new(5)).save(s), s.build(seed.Seed.new(6)).save(s))
+    assert a == b && a != c
+}
+test "a player adds and takes away: rules and ways hold, and what is refused changes nothing" {
+    for text in [HARBOUR, STATION] {
+        let s = set_of(text)
+        let t = s.build(seed.Seed.new(3))
+        let (d, done, no) = (seed.Seed.new(9).dice(), 0u32, 0u32)
+        for _i in 0..150u32 {
+            let before = t.save(s)
+            match t.change(s, d.index(t.columns.len()), [Wish.Up, Wish.Down, Wish.Way, Wish.Garden][d.pick([5, 5, 2, 1])]) {
+                .Ok(c) => {
+                    done += 1
+                    assert t.ok && t.faults(s) == 0 && t.whole(s) && c.parts.len() > 0 && c.parts.all { p => p < t.parts() }
+                }
+                .Err(why) => {
+                    no += 1
+                    assert why.len() > 10 && t.save(s) == before
+                }
+            }
+        }
+        assert done > 40 && no > 0
+    }
+}
+test "a house grows to the most that fits, comes down again and is gone" {
+    let s = set_of(PLAIN)
+    let t = s.build(seed.Seed.new(2))
+    let free = [q for q in 0..t.columns.len() if t.columns[q].use_ == Use.None]
+    let q = free[0]
+    let up: u32 = 0
+    while t.change(s, q, .Up) is .Ok(_) { up += 1 }
+    assert up >= 1 && t.columns[q].tall.to_u32() == up
+    for _i in 0..up { assert t.change(s, q, .Down).is_ok() }
+    assert t.columns[q].use_ == Use.None && t.change(s, q, .Down).is_err()
+    assert t.change(s, 1000000, .Up).is_err()
+}
+test "a town is saved whole, and broken bytes are refused" {
+    let s = set_of(PLAIN)
+    let t = s.build(seed.Seed.new(4))
+    let b = t.save(s)
+    let u = s.load(b) catch { Bad { text } => { dbg(text); assert false; return } }
+    assert u.ok && u.save(s) == b && u.seed.n == t.seed.n
+    for n in 0..b.len() / 7 { assert (try s.load(b[0..n * 7])).is_err() }
+    // Another set with other pieces says so.
+    let r = try set_of(HARBOUR).load(b)
+    assert r.is_err()
+}
+test "a loose grid is of four-sided cells that know their neighbours" {
+    let g = Grid.loose(4, 5.0, seed.Seed.new(1))
+    assert g.quads.len() > 100
+    for q in 0..g.quads.len() {
+        for k in 0..4u64 {
+            let (a, j) = g.next[q][k]
+            if a >= 0 { assert g.next[a.to_u64()][j.to_u64()].0 == q.to_i32() && g.next[a.to_u64()][j.to_u64()].1.to_u64() == k }
+        }
+        let m = g.middle[q]
+        assert g.cell_at(m.x, m.y) == .Some(q)
+    }
+    assert g.cell_at(1000.0, 0.0) is .None
+}

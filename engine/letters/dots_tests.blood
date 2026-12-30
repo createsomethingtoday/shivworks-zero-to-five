@@ -1,0 +1,48 @@
+namespace letters
+
+fn drawn_as(d: Dots, t: str) -> str {
+    let on: Vec<(i32, i32)> = []
+    d.write(t, 10) { x, y => on.push((x, y)) }
+    let out = ""
+    for y in 0..7i32 {
+        for x in 0..d.wide * t.len().to_i32() { out.push(if on.contains((x, y)) { "#" } else { "." }) }
+        if y < 6 { out.push("\n") }
+    }
+    out
+}
+test "the faces of points hold the letters that were drawn" {
+    let five = dots(PIXEL5)
+    assert drawn_as(five, "A7") == """
+.###..#####.
+#...#.....#.
+#...#....#..
+#####....#..
+#...#...#...
+#...#...#...
+#...#...#...
+"""
+    let eight = dots(PIXEL8)
+    assert eight.wide == 8 && five.wide == 6
+    assert drawn_as(eight, "N") == """
+##...##.
+###..##.
+####.##.
+##.####.
+##..###.
+##...##.
+##...##.
+"""
+}
+test "both faces of points have the letters of European languages, frames, blocks and arrows" {
+    for d in [dots(PIXEL5), dots(PIXEL8)] {
+        for r in [(32u32, 126u32), (0xa0, 0x17f), (0x218, 0x21b), (0x2500, 0x259f), (0x2190, 0x2193), (0x2018, 0x201a), (0x20ac, 0x20ac), (0x1e9e, 0x1e9e)] { for c in r.0..=r.1 { assert d.has(c) } }
+        // An accent lies above its letter, which keeps its form.
+        for y in 0..7i32 { assert d.row(0xc9, y) == d.row('E', y) }
+        assert d.row(0xc9, -2) != 0 && d.row('E', -2) == 0
+        assert !d.has(0x4e00) && d.row(0x4e00, 0) == d.row(0xfffd, 0)
+        // Frames join: a line leaves its cell on both sides.
+        let ends = 0x80u32 | 0x100 >> d.wide.to_u32()
+        assert [y for y in 0..8i32 if d.row(0x2500, y) & ends == ends].len() > 0
+        assert d.row(0x2502, 0) != 0 && d.row(0x2502, 7) == d.row(0x2502, 0)
+    }
+}

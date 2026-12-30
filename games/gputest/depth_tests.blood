@@ -1,0 +1,255 @@
+namespace gputest
+
+// The depth of a scene is copied only where something reads it (`gfx.Frame.finish`). Each kind of reader is tried on its own, for once one is known the copy stays: the
+// picture has to be that of `keep_depth`, to the last bit.
+
+const LOW: gfx.Post = gfx.Post { fine_edges: false, ..BARE }
+/// Grey by distance, so that a missing or an old depth is seen at once.
+const FAR_WGSL: str = "fn far(z: f32) -> vec4f { let d = 0.1 / max(z, 1e-6); return vec4f(vec3f(fract(d * 0.7), fract(d * 0.31), select(0.0, 1.0, z > 0.0)), 1.0); }\n"
+const READ: str = "@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return far(textureLoad(bones_scene_depth, vec2i(p.xy), 0).r); }\n"
+/// The same without the prelude, and under a name of its own.
+const STRANGE: str = "@group(0) @binding(6) var mine: texture_2d<f32>;\n@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f { return far(textureLoad(mine, vec2i(p.xy), 0).r); }\n"
+/// A pass over the whole of `to`, not into the scene.
+fn after_pass(f: gfx.Frame, fs: str) -> rhi.Pipeline needs { rhi.Host } {
+    let s = rhi.shader("${COVER_VS}${FAR_WGSL}$fs")
+    rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, layouts: [f.layout], cull: .None, targets: [rhi.Target { format: rhi.Format.BGRA8 }] })
+}
+/// Eight pictures of a box that moves, in one pass, and what reads their depth: `how`, from picture `from` on. The last four of them, and the passes of the last.
+fn deep_shots(how: str, from: u32, keep: bool, post: gfx.Post) -> (Vec<Vec<u8>>, u32) needs { rhi.Host } {
+    let f = gfx.Frame.new()
+    f.post = post
+    f.keep_depth = keep
+    let b = gfx.Batch.new(f)
+    let box = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material { rough: 0.5, albedo: math.Vec3.new(0.7, 0.3, 0.1) })
+    let show: Option<rhi.Pipeline> = .None
+    let own = rhi.layout([rhi.Slot.texture(0, rhi.FRAGMENT, .D2)])
+    let bound: Option<rhi.Group> = .None
+    let held: Option<rhi.Texture> = .None
+    let screen = mat.Screen.new(f)
+    let seen: Vec<Vec<u8>> = []
+    let n: u32 = 0
+    for i in 0..8u32 {
+        b.clear()
+        b.push(box, math.Mat4.from_translation(math.Vec3.new(-0.8 + i.to_f32() * 0.1, 0.0, 0.0)))
+        b.push(box, math.Mat4.from_translation(math.Vec3.new(0.9, 0.3, i.to_f32() * -0.3)))
+        b.upload()
+        let env = gfx.Environment { sun_dir: math.Vec3.new(0.4, 0.8, 0.5), contact: if how == "contact" && i >= from { 0.3 } else { 0.0 }, mirror: if how == "mirror" && i >= from { 1.0 } else { 0.0 } }
+        if how == "labels" && i >= from { f.labels(gfx.Layers.ALL, SIDE, SIDE, i.to_u64()) }
+        if how == "effect" && i == from { let _ = f.add_effect("fn effect(uv: vec2f, color: vec3f) -> vec3f { return mix(color, vec3f(fract(depth_at(uv) * 0.7)), 0.5); }", false) }
+        if how == "light effect" && i == from { let _ = f.add_effect("fn effect(uv: vec2f, color: vec3f) -> vec3f { return color * (0.5 + fract(depth_at(uv))); }", true) }
+        if how == "screen" && i == from { let _ = screen.add("deep", "fn effect(in: ScreenIn) -> vec3f { return mix(scene(in.uv), vec3f(fract(depth_at(in.uv) * 0.7)), 0.5); }") }
+        f.begin(SIDE, SIDE, i.to_f64() / 60.0, gfx.Camera { eye: math.Vec3.new(0.0, 0.8, 3.5), target: math.Vec3.ZERO }, env, [])
+        screen.upload(f)
+        let c = rhi.Cmd.new()
+        f.begin_opaque(mut c)
+        b.draw(mut c)
+        c.end()
+        f.skip_late(mut c)
+        if i == from {
+            if how == "pass" { show = .Some(after_pass(f, "${gfx.PRELUDE}$READ")) }
+            if how == "strange" { show = .Some(after_pass(f, STRANGE)) }
+            if how == "group" || how == "copy" {
+                let s = rhi.shader("${COVER_VS}${FAR_WGSL}${STRANGE.replace("(6)", "(0)")}")
+                show = .Some(rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, layouts: [own], cull: .None, targets: [rhi.Target { format: rhi.Format.BGRA8 }] }))
+            }
+            if how == "group" { bound = .Some(rhi.group(own, [rhi.Bind.texture(0, f.scene_depth)])) }
+            if how == "copy" {
+                let t = rhi.texture(rhi.TextureDesc { w: SIDE, h: SIDE, format: rhi.Format.R32F, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST })
+                held = .Some(t)
+                bound = .Some(rhi.group(own, [rhi.Bind.texture(0, t)]))
+            }
+        }
+        if held is .Some(t) { c.copy_texture(f.scene_depth, t, rhi.Region { w: SIDE, h: SIDE }) }
+        f.finish(mut c)
+        if show is .Some(p) {
+            c.render([rhi.Color { view: rhi.SCREEN_VIEW, clear: .Some((0.0f32, 0.0f32, 0.0f32, 1.0f32)) }], .None, 0)
+            c.pipeline(p)
+            c.group(0, bound ?? f.group(true))
+            c.draw(3, 1)
+            c.end()
+        }
+        screen.apply(f, mut c, 0)
+        n = passes_of(c.words).0
+        assert c.submit()
+        if how == "labels" && i >= from { assert f.take_labels(true) is .Some(_) }
+        if i >= 4 { seen.push(rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true)) }
+    }
+    let e = rhi.take_error()
+    if e != "" { rhi.Host.say(e.clone()) }
+    assert e == ""
+    (seen, n)
+}
+/// `how` appears in picture 0 and, tried first because nothing is known then, in the middle: the very picture it comes in is right.
+fn reads(how: str, post: gfx.Post) needs { rhi.Host, plat.Plat } {
+    assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+    assert !rhi.caps().reads_depth
+    for from in [5u32, 0] {
+        let (a, b) = (deep_shots(how, from, false, post), deep_shots(how, from, true, post))
+        rhi.Host.say("$how from $from: ${a.1} passes, ${b.1} with the depth kept")
+        assert a.1 == b.1
+        for k in 0..4u64 { assert unchanged(a.0[k], b.0[k]) }
+    }
+}
+test "deep: without a reader the copy is gone and the picture is the same" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        for post in [BARE, LOW, gfx.Post { bloom: 0.3, ..BARE }, gfx.Post { fxaa: true, ..BARE }, gfx.Post { sharpen: 0.4, ..LOW }] {
+            let (a, b) = (deep_shots("", 0, false, post), deep_shots("", 0, true, post))
+            assert a.1 + 1 == b.1
+            for k in 0..4u64 { assert unchanged(a.0[k], b.0[k]) }
+        }
+        assert !rhi.caps().reads_depth
+    }
+}
+test "deep: occlusion" { provide { rhi.Host, plat.Plat } { reads("", gfx.Post { ao: 0.9, ..LOW }) } }
+test "deep: contact shadows" { provide { rhi.Host, plat.Plat } { reads("contact", LOW) } }
+test "deep: a mirror" { provide { rhi.Host, plat.Plat } { reads("mirror", LOW) } }
+test "deep: a lens" { provide { rhi.Host, plat.Plat } { reads("", gfx.Post { lens: 0.4, focus: 3.0, ..BARE }) } }
+test "deep: an aperture" { provide { rhi.Host, plat.Plat } { reads("", gfx.Post { aperture: 0.2, focus: 3.0, ..BARE }) } }
+test "deep: motion blur" { provide { rhi.Host, plat.Plat } { reads("", gfx.Post { motion_blur: 0.8, ..BARE }) } }
+test "deep: taa" { provide { rhi.Host, plat.Plat } { reads("", gfx.Post { taa: true, ..BARE }) } }
+test "deep: labels" { provide { rhi.Host, plat.Plat } { reads("labels", BARE) } }
+test "deep: an effect on the finished picture" { provide { rhi.Host, plat.Plat } { reads("effect", LOW) } }
+test "deep: an effect on the light" { provide { rhi.Host, plat.Plat } { reads("light effect", LOW) } }
+test "deep: an effect of mat.Screen, after the frame is finished" { provide { rhi.Host, plat.Plat } { reads("screen", LOW) } }
+test "deep: a pass of the game after the frame is finished" { provide { rhi.Host, plat.Plat } { reads("pass", LOW) } }
+test "deep: a pass that does not use the prelude" { provide { rhi.Host, plat.Plat } { reads("strange", LOW) } }
+test "deep: a group of the game" { provide { rhi.Host, plat.Plat } { reads("group", LOW) } }
+test "deep: a copy, in the very commands of the frame" { provide { rhi.Host, plat.Plat } { reads("copy", LOW) } }
+/// What the last depth says in the middle of the box, read by a compute pass before the scene from picture `from` of eight on. In picture `resized` the window gets smaller.
+fn deep_sums(from: u32, keep: bool, resized: u32) -> Vec<f32> needs { rhi.Host } {
+    let f = gfx.Frame.new()
+    f.post = LOW
+    f.keep_depth = keep
+    let b = gfx.Batch.new(f)
+    let box = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+    let own = rhi.layout([rhi.Slot.storage(0, rhi.COMPUTE)])
+    let out = rhi.buffer(16, rhi.BUF_STORAGE | rhi.BUF_COPY_SRC)
+    let group = rhi.group(own, [rhi.Bind.buffer(0, out)])
+    let work: Option<rhi.Pipeline> = .None
+    let sums: Vec<f32> = []
+    for i in 0..8u32 {
+        b.clear()
+        b.push(box, math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, i.to_f32() * -0.3)))
+        b.upload()
+        let side = if i < resized { SIDE } else { SIDE / 2 }
+        f.begin(side, side, i.to_f64() / 60.0, gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 3.5), target: math.Vec3.ZERO }, dim(), [])
+        if i == from {
+            let s = rhi.shader("${gfx.PRELUDE}@group(1) @binding(0) var<storage, read_write> out: vec4f;\n@compute @workgroup_size(1) fn main() { out = vec4f(textureLoad(bones_scene_depth, vec2i(bones.screen.xy * 0.5), 0).r); }")
+            work = .Some(rhi.compute(s, "main", [f.layout, own]))
+        }
+        let c = rhi.Cmd.new()
+        if work is .Some(p) {
+            c.compute(0)
+            c.pipeline(p)
+            c.group(0, f.group(true))
+            c.group(1, group)
+            c.dispatch(1, 1, 1)
+            c.end()
+        }
+        f.begin_opaque(mut c)
+        b.draw(mut c)
+        c.end()
+        f.skip_late(mut c)
+        f.finish(mut c)
+        assert c.submit()
+        if work is .Some(_) { sums.push(f32_at(rhi.read_now(out, 0, 4), 0)) }
+    }
+    assert rhi.take_error() == ""
+    sums
+}
+test "deep: a compute pass before the scene finds the depth of the picture before, from the second time on" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        // One that comes in the middle of a game cannot be known a picture ahead: `keep_depth` is for that.
+        let (a, b) = (deep_sums(4, false, 99), deep_sums(4, true, 99))
+        rhi.Host.say("${a[0]} ${a[1]} ${a[2]} ${a[3]} beside ${b[0]} ${b[1]} ${b[2]} ${b[3]}")
+        // Until then it holds the first picture, which is always copied.
+        let first = deep_sums(1, true, 99)[0]
+        assert first > b[0] && a[0] == first
+        assert a.len() == 4 && a[1..4] == b[1..4] && b[0] > b[1] && b[1] > b[2] && b[3] > 0.0
+        assert deep_sums(0, false, 99) == deep_sums(0, true, 99)
+    }
+}
+test "deep: before anything was ever copied the depth says that all is far" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let a = deep_sums(0, false, 99)
+        assert a[0] == 0.0 && a[1] > 0.0
+    }
+}
+test "deep: after a change of size all is far for one picture, never what another size left" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        // The reader comes two pictures after the new size, while none is known yet, then in the very picture that has it, and one after it.
+        let later = deep_sums(6, false, 4)
+        let (now, next) = (deep_sums(4, false, 4), deep_sums(5, false, 4))
+        let kept = deep_sums(4, true, 4)
+        rhi.Host.say("${now[0]} ${now[1]}, ${next[0]} ${next[1]}, ${later[0]} ${later[1]} beside ${kept[0]} ${kept[1]} ${kept[2]} ${kept[3]}")
+        assert now[0] == 0.0 && kept[0] == 0.0 && now[1..4] == kept[1..4]
+        assert next[0] == kept[1] && next[1] == kept[2] && later[0] == kept[1] && later[1] == kept[3]
+    }
+}
+const RAIN: str = "effect rain\nduration 1\nlayer drops sprites\n rate 400\n shape box 1 0.1 1\n offset 0 1.5 -2\n gravity 9.8\n life 2\n collide scene bounce 0.4\n look glow\n soft 0\n cover 0\n lit 0\n size 0.05\n glow #ffffff*4\n"
+/// A small game of the kit without occlusion or anything after the scene, by itself and with the depth kept: whether both have as many passes.
+fn kits(x: Kind) -> bool needs { rhi.Host, plat.Plat } {
+    assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+    assert !rhi.caps().reads_depth
+    let (a, b) = (game(Kind { look: .Some(LOW), ..x.clone() }), game(Kind { look: .Some(LOW), keep: true, ..x.clone() }))
+    rhi.Host.say("${a.1} passes, ${b.1} with the depth kept")
+    assert unchanged(a.0, b.0)
+    a.1 == b.1
+}
+// The particles of a kit are ready from the start, but only those that fall on the scene ask the last picture for it.
+test "deep: a bare game of the kit does without" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert !kits(Kind {}) } }
+test "deep: a pane that only colours does without" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert !kits(Kind { window: true }) } }
+test "deep: rain that bounces off the scene" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { burst: RAIN }) && rhi.caps().reads_depth } }
+test "deep: rain that bounces off the ground asks for no depth" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+    let _ = kits(Kind { burst: RAIN.replace("scene", "ground") })
+    assert !rhi.caps().reads_depth
+} }
+test "deep: sparks" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { burst: "sparks" }) } }
+test "deep: soft dust" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { burst: "big puff of brown dust" }) } }
+test "deep: fire" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { burst: "fire" }) } }
+test "deep: a shockwave" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { burst: "shockwave" }) } }
+test "deep: glass" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { glass: true }) } }
+test "deep: a pool" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { pool: true }) } }
+test "deep: a veil of the game's own" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { assert kits(Kind { own: true }) } }
+test "deep: weather" { provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } { let _ = kits(Kind { weather: .Some(sky.Weather.STORM) }) } }
+/// A material of the game's own that fades where it comes near to something, in the late pass.
+fn mist(keep: bool) -> Vec<u8> needs { rhi.Host } {
+    let f = gfx.Frame.new()
+    f.post = LOW
+    f.keep_depth = keep
+    let p = mat.Painter.new(f)
+    let (ball, wall) = (p.mesh(geo.sphere(0.8, 24)), p.mesh(geo.box(math.Vec3.new(3.0, 3.0, 0.2))))
+    let plain_id = p.shader("grey", "fn surface(in: SurfaceIn) -> Look { return look(vec3f(0.5, 0.3, 0.2), in.normal, 0.8, 0.0); }\n")
+    let grey = p.custom(plain_id, .None)
+    let mist_id = p.shader("mist", "// @blend\nfn surface(in: SurfaceIn) -> Look { var l = look(vec3f(0.9), in.normal, 0.9, 0.0); l.alpha = clamp(gap_behind(in), 0.0, 1.0); return l; }\n")
+    let soft = p.custom(mist_id, .None)
+    for i in 0..5u32 {
+        p.clear()
+        p.push(wall, grey, math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, i.to_f32() * -0.1)))
+        p.push(ball, soft, math.Mat4.from_translation(math.Vec3.new(i.to_f32() * 0.1, 0.0, 0.5)))
+        p.upload()
+        f.begin(SIDE, SIDE, i.to_f64() / 60.0, gfx.Camera { eye: math.Vec3.new(0.0, 0.8, 4.5), target: math.Vec3.ZERO }, gfx.Environment { sun_dir: math.Vec3.new(0.4, 0.8, 0.5) }, [])
+        let c = rhi.Cmd.new()
+        f.begin_opaque(mut c)
+        p.draw(mut c)
+        c.end()
+        f.begin_late(mut c)
+        p.draw_late(mut c)
+        c.end()
+        f.finish(mut c)
+        assert c.submit()
+    }
+    for m in [plain_id, mist_id] { assert p.problem(m) == "" }
+    assert rhi.take_error() == ""
+    rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true)
+}
+test "deep: a material of mat.Painter that fades near things" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        assert unchanged(mist(false), mist(true))
+    }
+}

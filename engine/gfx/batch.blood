@@ -1,0 +1,2430 @@
+namespace gfx
+
+const BATCH_SKIN: str = """
+/// Joints of a firm mesh mix as dual quaternions (Kavan et al. 2007), so what lies between two of them turns about where they meet.
+fn firm_at(b: u32, j: vec4u, w: vec4f) -> mat3x4f {
+  var real = vec4f(0); var dual = vec4f(0); var size = 0.0; var first = vec4f(0);
+  for (var k = 0u; k < 4u; k++) {
+    if (w[k] == 0.0) { continue; } let m = palette[b + j[k]]; let s = length(m[0].xyz); var q = turn_of(m, s); if (all(first == vec4f(0))) { first = q; } if (dot(q, first) < 0.0) { q = -q; }
+    real += q * w[k]; dual += times(vec4f(m[0].w, m[1].w, m[2].w, 0), q) * (0.5 * w[k]); size += s * w[k];
+  }
+  let l = 1.0 / length(real); let q = real * l; let t = 2.0 * times(dual * l, vec4f(-q.xyz, q.w)).xyz; let d = q.xyz * 2.0; let xx = q.xyz * d; let xy = q.xyz * d.yzx; let wx = q.w * d;
+  return mat3x4f(vec4f(vec3f(1.0 - xx.y - xx.z, xy.x - wx.z, xy.z + wx.y) * size, t.x), vec4f(vec3f(xy.x + wx.z, 1.0 - xx.x - xx.z, xy.y - wx.x) * size, t.y), vec4f(vec3f(xy.z - wx.y, xy.y + wx.x, 1.0 - xx.x - xx.y) * size, t.z));
+}
+fn mixed_at(b: u32, j: vec4u, w: vec4f) -> mat3x4f { return palette[b + j.x] * w.x + palette[b + j.y] * w.y + palette[b + j.z] * w.z + palette[b + j.w] * w.w; }
+fn skin_at(base: u32, s: Skin) -> mat3x4f {
+  if (base == 0u) { return STILL; } let b = base - 1u; let w = s.w / max(s.w.x + s.w.y + s.w.z + s.w.w, 1e-4); let j = s.j & vec4u(0x7fffu);
+  // Top bits: the first joint's marks a firm mesh, the others count the eighths by which this vertex is loose.
+  let top = s.j >> vec4u(15u); if (top.x == 0u || w.x == 1.0) { return mixed_at(b, j, w); } let k = top.y + 2u * top.z + 4u * top.w; let m = firm_at(b, j, w);
+  if (k == 0u) { return m; } let l = f32(k) * 0.125; return m * (1.0 - l) + mixed_at(b, j, w) * l;
+}
+"""
+const BATCH_BEND: str = """
+/// A vertex with its morph targets mixed in. The palette then starts with: first shift, vertices, targets in use, joints;
+/// after that two targets a vector, each with its weight.
+fn bent(t: BonesItem, i: u32, p: vec3f, n: vec3f) -> Bent {
+  if (t.k.x == 0u) { return Bent(p, n, 0u); } let b = t.k.x - 1u; let h = vec4u(palette[b][0]); var o = Bent(p, n, h.w);
+  for (var k = 0u; k < h.z; k++) {
+    let q = 1u + k / 2u; let two = palette[b + q / 3u][q % 3u]; let use_ = select(two.xy, two.zw, (k & 1u) == 1u); let d = shifts[h.x + u32(use_.x) * h.y + i];
+    o.p += bitcast<vec3f>(d.xyz) * use_.y; o.n += vec3f((vec3u(d.w, d.w >> 11u, d.w >> 22u) & vec3u(2047u, 2047u, 1023u))) * vec3f(4.0 / 2046.0, 4.0 / 2046.0, 4.0 / 1022.0) * use_.y - 2.0 * use_.y;
+  } return o;
+}
+"""
+const BATCH_IO: str = """
+struct BonesItem { x: vec4f, y: vec4f, z: vec4f, k: vec4u };  // matrix rows; k = palette base + 1, material and glass size, tint
+struct BonesMaterial { a: vec4f, b: vec4f, e: vec4f, f: vec4f, t: vec4f };  // f.w = its groups, negative with a skeleton; t = two pairs of layers, kind, how much of it
+/// What a surface is made of, in `t.z`; `t.w` says how much its hair shines, or how many pixels wide the contour of paint is.
+const KIND_HAIR = 1.0; const KIND_SKIN = 2.0; const KIND_FACE = 3.0; const KIND_EYE = 4.0; const KIND_PAINT = 5.0; const KIND_PAINTED_HAIR = 6.0;
+/// The layers of colour, normal, surface and glow; -1 for none. Each pair is one number below 2^24, which a float holds exactly.
+fn layers_of(m: BonesMaterial) -> vec4i { let a = u32(m.t.x); let b = u32(m.t.y); return vec4i(vec4u(a & 4095u, a >> 12u, b & 4095u, b >> 12u)) - 1; }
+@group(1) @binding(0) var<storage, read> items: array<BonesItem>;
+@group(1) @binding(1) var<storage, read> palette: array<mat3x4f>;
+@group(1) @binding(2) var<storage, read> materials: array<BonesMaterial>;
+@group(1) @binding(3) var<storage, read> shifts: array<vec4u>;  // morph targets: offset of the place, and packed that of the normal
+@group(2) @binding(0) var colours: texture_2d_array<f32>;
+@group(2) @binding(1) var data: texture_2d_array<f32>;
+@group(2) @binding(2) var wrap: sampler;
+struct V { @location(0) p: vec3f, @location(1) n: vec2f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) i: u32, @builtin(vertex_index) at: u32 };
+/// Where the item of a vertex lies. A call may go over a list of copies, see rolls.blood; or over many meshes, each with an item of its own: then what the call names leads to a
+/// list with one for every eight corners, see sheets.blood. Whoever has morph targets is in neither.
+fn slot_of(v: V) -> u32 {
+  var k = v.i; if (k < 0x40000000u) { let t = items[k].k; if (t.x != 0xffffffffu) { return k; } k = t.y + (v.at >> 3u); } else { k -= 0x40000000u; } let q = shifts[k >> 2u]; return q[k & 3u];
+}
+fn item_of(v: V) -> BonesItem { return items[slot_of(v)]; }
+/// How much a vertex covers: the way hair runs lies in alpha too, from 2 on, see `gfx.combed`.
+fn alpha_of(v: V) -> f32 { return select(v.c.a, 1.0, v.c.a > 1.5); }
+struct Skin { @location(4) j: vec4u, @location(5) w: vec4f };
+fn place(t: BonesItem, p: vec3f) -> vec3f { let q = vec4f(p, 1); return vec3f(dot(t.x, q), dot(t.y, q), dot(t.z, q)); }
+const STILL = mat3x4f(vec4f(1, 0, 0, 0), vec4f(0, 1, 0, 0), vec4f(0, 0, 1, 0));
+/// The turn of a joint as a quaternion, and its size.
+fn turn_of(m: mat3x4f, size: f32) -> vec4f {
+  let x = m[0] / size; let y = m[1] / size; let z = m[2] / size; let d = vec4f(1.0 + x.x - y.y - z.z, 1.0 - x.x + y.y - z.z, 1.0 - x.x - y.y + z.z, 1.0 + x.x + y.y + z.z);
+  let a = vec3f(z.y - y.z, x.z - z.x, y.x - x.y); let b = vec3f(z.y + y.z, x.z + z.x, y.x + x.y); let most = max(max(d.x, d.y), max(d.z, d.w));
+  if (most == d.w) { return normalize(vec4f(a, d.w)); } if (most == d.x) { return normalize(vec4f(d.x, b.z, b.y, a.x)); } if (most == d.y) { return normalize(vec4f(b.z, d.y, b.x, a.y)); } return normalize(vec4f(b.y, b.x, d.z, a.z));
+}
+fn times(a: vec4f, b: vec4f) -> vec4f { return vec4f(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz)); }
+${BATCH_SKIN}fn skin_of(t: BonesItem, s: Skin) -> mat3x4f { return skin_at(t.k.x, s); }
+struct Bent { p: vec3f, n: vec3f, joints: u32 };
+${BATCH_BEND}fn tint_of(t: BonesItem) -> vec4f { return vec4f(unpack2x16float(t.k.z), unpack2x16float(t.k.w)); }
+"""
+/// Said before `BATCH_DRAW`: what this shader is for besides plain surfaces without textures, see `rhi.shader`. Textures; those and clear coats, cloth and what
+/// light shines through; and all that with skin, eyes and hair.
+const MAPS: str = "const KNOWS_MAPS = true;\n"
+const RICH: str = "const KNOWS_MAPS = true; const KNOWS_COATS = true;\n"
+const ALIVE: str = "const KNOWS_MAPS = true; const KNOWS_COATS = true; const KNOWS_LIVING = true;\n"
+/// Said in the place of the same words of `PRELUDE` and `BATCH_DRAW` for a blended sheet in one plane without textures, see `flat_sheet`. What is one for all of it is worked out at its
+/// corners: the light of the sky from either side of it. And its normal turns nowhere, so nothing asks how fast it does.
+const SHEET_WORDS: [(str, str); 5] = [
+    ("@location(8) spot: vec4f };", "@location(8) spot: vec4f, @location(9) @interpolate(flat) day: vec3f, @location(10) @interpolate(flat) dusk: vec3f };\nvar<private> sheet_sky: vec3f;"),
+    ("vec4f(v.p * k, c.a));", "vec4f(v.p * k, c.a), bones_sky_irradiance(up, w), bones_sky_irradiance(-up, w));"),
+    ("vec4f(v.p, c.a)); }", "vec4f(v.p, c.a), bones_sky_irradiance(up, w), bones_sky_irradiance(-up, w)); }"),
+    ("let nx = dpdx(turn); let ny = dpdy(turn);", "let nx = vec3f(0); let ny = nx;"),
+    ("bones_veiled = true; let q = shade(i, front);", "bones_veiled = true; sheet_sky = select(i.dusk, i.day, front); let q = shade(i, front);"),
+]
+/// The light of the sky on a sheet. Whatever may turn a normal, puts another light in its place or lets a game do so has a part of its own here, and then each pixel asks as everywhere else.
+const SHEET_SKY: str = """
+fn sheet_around(n: vec3f, world: vec3f) -> vec3f {
+//#gi
+  if (!WEBGL2 && bones_gi_info.size.w != 0u) { return bones_irradiance(n, world); }
+//#end
+//#decals
+  if (bones.decals.x > 0u) { return bones_irradiance(n, world); }
+//#end
+//#wet
+  if (bones.look.x > 0.0) { return bones_irradiance(n, world); }
+//#end
+//#ink
+  if (bones.eye.w > -1e30) { return bones_irradiance(n, world); }
+//#end
+  return sheet_sky;
+}
+"""
+const AROUND: str = "let around = bones_irradiance(s.normal, world); ahead = "
+fn sheet_text() -> str {
+    let draw = "${PRELUDE.replace(AROUND, AROUND.replace("bones_irradiance", "sheet_around"))}${BATCH_IO}${BATCH_DRAW}${SHEET_SKY}"
+    for w in SHEET_WORDS { draw = draw.replace(w.0, w.1) }
+    draw
+}
+test "the shader of a sheet has all of its words" {
+    let old = "${PRELUDE}${BATCH_IO}${BATCH_DRAW}"
+    for w in SHEET_WORDS { assert old.split(w.0).len() == 2 }
+    assert old.split(AROUND).len() == 2 && sheet_text().split("sheet_around(").len() == 3
+}
+const BATCH_DRAW: str = """
+// `mid`, `lay` and `spot` hold place, normal, uv, `local` and alpha once more, in the middle of the pixel. Derivatives come from these alone: beside an edge
+// they look at pixels that the triangle does not cover, where a centroid is undefined and another one in every run.
+struct O { @invariant @builtin(position) p: vec4f, @location(0) @interpolate(perspective, centroid) w: vec3f, @location(1) @interpolate(perspective, centroid) n: vec3f, @location(2) @interpolate(perspective, centroid) c: vec4f, @location(3) @interpolate(perspective, centroid) uv: vec2f, @location(4) @interpolate(perspective, centroid) local: vec3f, @location(5) @interpolate(flat) k: vec2u, @location(6) mid: vec4f, @location(7) lay: vec4f, @location(8) spot: vec4f };
+fn unfold(e: vec2f) -> vec3f { var n = vec3f(e, 1.0 - abs(e.x) - abs(e.y)); let t = max(-n.z, 0.0); n.x += select(t, -t, n.x >= 0.0); n.y += select(t, -t, n.y >= 0.0); return normalize(n); }
+fn out_of(v: V, p: vec3f, n: vec3f) -> O { let t = item_of(v); let w = place(t, p); let m = vec3f(dot(cross(t.y.xyz, t.z.xyz), n), dot(cross(t.z.xyz, t.x.xyz), n), dot(cross(t.x.xyz, t.y.xyz), n)); let up = normalize(m); let c = v.c * tint_of(t);
+//#ink
+  if (bones.eye.w >= 0.0) { let p4 = bones.vp * vec4f(w, 1); let k = mix(1.0, p4.w, LOOK_SWIM); return O(ink_snapped(p4), w, up, c, v.uv, v.p, vec2u(t.k.y & 0xffffu, t.k.y >> 16u), vec4f(w, v.uv.x * k), vec4f(up, v.uv.y * k), vec4f(v.p * k, c.a)); }
+//#end
+  return O(bones.vp * vec4f(w, 1), w, up, c, v.uv, v.p, vec2u(t.k.y & 0xffffu, t.k.y >> 16u), vec4f(w, v.uv.x), vec4f(up, v.uv.y), vec4f(v.p, c.a)); }
+/// Strands of hair carry the way they run in alpha, as 2 and an angle about the normal, see `gfx.combed`. It takes the place of `local`.
+fn combed(o0: O, v: V, m: mat3x4f) -> O {
+  var o = o0; if (v.c.a < 1.5) { return o; } let kind = materials[o.k.x].t.z; if (kind == KIND_SKIN || kind == KIND_FACE) { return o; } let n = unfold(v.n); let s = select(-1.0, 1.0, n.z >= 0.0); let a = -1.0 / (s + n.z); let b = n.x * n.y * a; let t = item_of(v);
+  let d = vec4f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x) * cos(v.c.a - 2.0) + vec3f(b, s + n.y * n.y * a, -n.y) * sin(v.c.a - 2.0), 0) * m; o.local = vec3f(dot(t.x.xyz, d), dot(t.y.xyz, d), dot(t.z.xyz, d)); o.c.a = tint_of(t).a; o.spot.w = o.c.a; return o;
+}
+@vertex fn vs(v: V) -> O { return combed(out_of(v, v.p, unfold(v.n)), v, STILL); }
+@vertex fn vs_skin(v: V, s: Skin) -> O { let m = skin_of(item_of(v), s); return combed(out_of(v, vec4f(v.p, 1) * m, vec4f(unfold(v.n), 0) * m), v, m); }
+@vertex fn vs_bent(v: V, s: Skin) -> O { let q = bent(items[v.i], v.at, v.p, unfold(v.n)); let m = skin_at(q.joints, s); return combed(out_of(v, vec4f(q.p, 1) * m, vec4f(q.n, 0) * m), v, m); }
+
+// Hash without Sine, David Hoskins, MIT: see THIRD_PARTY.md.
+fn hash3(p: vec3f) -> vec3f { var q = fract(p * vec3f(0.1031, 0.1030, 0.0973)); q += dot(q, q.yxz + 33.33); return fract((q.xxy + q.yxx) * q.zyx); }
+//#if KNOWS_COATS
+/// Metal flakes in paint: each cell of a fine grid tilts the normal its own way. Cells grow with distance, so they never shimmer.
+fn flakes(n: vec3f, p: vec3f, foot: f32, amount: f32) -> vec3f {
+  let level = max(log2(max(foot * 1.2, 1e-5) / 0.0005), 0.0); let a = floor(level); var t = vec3f(0);
+  for (var k = 0; k < 2; k++) { let cell = floor(p / (0.0005 * exp2(a + f32(k)))) + 7.0; t += (hash3(cell) * 2.0 - 1.0) * select(1.0 - fract(level), fract(level), k == 1); } return normalize(n + t * amount * 0.35 / (1.0 + level * 0.25));
+}
+//#end if
+//#if KNOWS_LIVING
+/// Smooth noise 0..1 in w, about a hill per unit, and its slope.
+fn hills(p: vec3f) -> vec4f {
+  let i = floor(p); let f = p - i; let u = f * f * (3.0 - 2.0 * f); let d = 6.0 * f * (1.0 - f); var h = array<f32, 8>(); for (var k = 0; k < 8; k++) { h[k] = hash3(i + vec3f(f32(k & 1), f32((k >> 1u) & 1), f32(k >> 2u)) + 91.0).x; }
+  let a = mix(vec4f(h[0], h[2], h[4], h[6]), vec4f(h[1], h[3], h[5], h[7]), u.x); let dx = vec4f(h[1] - h[0], h[3] - h[2], h[5] - h[4], h[7] - h[6]);
+  let b = mix(a.xz, a.yw, u.y); let ex = mix(dx.xz, dx.yw, u.y); let ey = a.yw - a.xz; return vec4f(mix(ex.x, ex.y, u.z) * d.x, mix(ey.x, ey.y, u.z) * d.y, (b.y - b.x) * d.z, mix(b.x, b.y, u.z));
+}
+/// Skin near by: pores, blotches of colour, stubble or freckles. `foot` is the width of a pixel in metres.
+struct Flesh { colour: vec3f, slope: vec3f, rough: f32 };
+fn flesh(c: vec4f, p: vec3f, foot: f32) -> Flesh {
+  let q = mat3x3f(0.61, -0.52, 0.60, 0.77, 0.55, -0.31, -0.17, 0.65, 0.74) * p * 1000.0; let near = saturate(2.0 - foot / 0.0048); let fine = saturate(1.8 - foot / 0.0026); let wide = hills(q / 11.0); let mid = hills(q / 2.9 + 7.0); let a0 = hills(q / 1.25 + 40.0); let sweat = (mid.w * 0.55 + a0.w * 0.45 - 0.5) * 0.18; var o = Flesh(c.rgb, vec3f(0), clamp(1.0 + sweat + (wide.w - 0.5) * 0.14, 0.80, 1.22));
+  o.colour *= mix(vec3f(1.060, 0.970, 0.955), vec3f(0.940, 1.018, 1.028), smoothstep(0.15, 0.85, wide.w * 0.45 + mid.w * 0.55));
+  if (near > 0.0) { let a = hills(q / 0.66); let b = hills(q / 0.34 + 3.0); let cr = hills(vec3f(q.x / 2.2, q.y / 0.85, q.z / 2.2) + 19.0); let pit = smoothstep(0.47, 0.13, a.w); let meso = smoothstep(0.45, 0.15, a0.w); let ridge = smoothstep(0.55, 0.85, a.w * 0.60 + mid.w * 0.40); o.slope = mat3x3f(0.61, 0.77, -0.17, -0.52, 0.55, 0.65, 0.60, -0.31, 0.74) * (a.xyz * (0.145 + 0.34 * pit) + b.xyz * (0.095 * fine) + a0.xyz * (0.105 + 0.21 * meso) + mid.xyz * 0.082 + cr.xyz * vec3f(0.035, 0.075, 0.035)) * near; o.colour *= 1.0 - (0.090 * pit + 0.052 * meso) * near; o.rough *= 1.0 + (0.16 * b.w * fine + 0.24 * pit + 0.11 * meso - 0.16 * ridge) * near; }
+  if (c.a < 0.995) {
+    // Each hair is a dark speck of its own; from further away they are a cool shade.
+    let beard = saturate(1.0 - c.a); let cell = q / 0.72; let i = floor(cell); let r = hash3(i + 31.0); let d = length(cell - i - 0.25 - 0.5 * r); let grown = step(hash3(i + 57.0).y, 0.35 + 0.65 * beard);
+    let speck = grown * smoothstep(0.34, 0.16, d); o.colour *= mix(vec3f(1), vec3f(0.26, 0.29, 0.33), 0.85 * beard); o.colour *= 1.0 - 0.62 * speck * beard * near; o.rough *= 1.0 + 0.12 * beard;
+  } else if (c.a > 1.005) { let cell = q / 2.7; let i = floor(cell); let r = hash3(i + 31.0); let d = length(cell - i - 0.3 - 0.4 * r) + 0.12 * a0.w; o.colour *= mix(vec3f(1), vec3f(0.70, 0.50, 0.40), smoothstep(0.16 + 0.22 * r.x, 0.06 + 0.10 * r.x, d) * step(hash3(i + 57.0).y, 0.55) * saturate(c.a - 1.0)); }
+  return o;
+}
+/// An eyeball: an iris that lies behind the cornea, its dark rim, the white with a few veins. `across` and `down` are the ways of uv
+/// in the world, a unit long at the rim of the iris.
+struct Ball { colour: vec3f, rough: f32, inner: vec3f };
+fn eyeball(c: vec4f, uv: vec2f, n: vec3f, v: vec3f, across: vec3f, down: vec3f) -> Ball {
+  // What one sees of the iris is moved by the light bending in the cornea.
+  let into = refract(-v, n, 0.75); let deep = 0.26 * sqrt(saturate(1.0 - dot(uv, uv))); let k = max(dot(across, across), 1e-9); let run = into * (deep * sqrt(k) / max(-dot(into, n), 0.3)); let q = uv + vec2f(dot(run, across), dot(run, down)) / k; let r = length(q); let d = q / max(r, 1e-4);
+  let fibre = hills(vec3f(d * 9.0, r * 1.3)).w * 0.55 + hills(vec3f(d * 21.0, r * 2.6 + 5.0)).w * 0.45; let frill = 0.52 + 0.10 * hills(vec3f(d * 5.0, 3.0)).w;
+  var iris = c.rgb * mix(0.45, 1.75, fibre) * mix(1.25, 0.85, smoothstep(frill - 0.06, frill + 0.10, r)); iris = mix(iris, iris * vec3f(1.5, 1.05, 0.55), 0.5 * smoothstep(0.62, 0.36, r));
+  // Light from above gathers in the lower half.
+  iris *= 0.80 + 0.75 * smoothstep(0.5, -0.8, q.y); iris *= 1.0 - 0.82 * smoothstep(0.74, 1.0, r); iris *= smoothstep(0.34, 0.40, r);
+  iris = mix(vec3f(dot(iris, vec3f(0.3, 0.6, 0.1))), iris, 0.78);
+  let out = length(uv); let vein = smoothstep(0.66, 0.80, hills(vec3f(uv * 3.2, 1.0)).w) * smoothstep(1.3, 2.6, out); let white = mix(mix(vec3f(0.58, 0.55, 0.51), vec3f(0.52, 0.34, 0.30), smoothstep(1.5, 2.9, out) * 0.65), vec3f(0.55, 0.14, 0.11), vein * 0.35);
+  let edge = smoothstep(0.93, 1.09, out); return Ball(mix(iris, white, edge) * c.a, mix(0.30, 0.42, edge), mix(-into * 0.35 + n * 0.65 - normalize(across) * uv.x * 0.5 - normalize(down) * uv.y * 0.5, n, edge));
+}
+//#end if
+struct Shade { s: BonesSurface, alpha: f32 };
+//#ink
+/// `swim`: what lies on a surface runs evenly over the screen and not over the thing. `out_of` has it times the distance, which the card divides by again on its way here.
+/// It strays no further than `STRAY` (of a picture, or metres) from its place: across a whole wall the consoles tore patterns apart, and their makers cut walls into small pieces against it.
+const STRAY: f32 = 0.16;
+fn swum(o: O) -> O {
+  var i = o; if (LOOK_SWIM > 0.0) {
+    let k = 1.0 / mix(1.0, 1.0 / o.p.w, LOOK_SWIM); let d = vec2f(o.mid.w, o.lay.w) * k - o.uv; i.uv = o.uv + d * STRAY / (STRAY + length(d)); i.mid.w = i.uv.x; i.lay.w = i.uv.y;
+    var e = o.spot.xyz * k; if (materials[o.k.x].t.z != KIND_HAIR) { e -= o.local; e = o.local + e * STRAY / (STRAY + length(e)); } i.spot = vec4f(e, o.spot.w);
+  }
+  if (LOOK_TEXELS > 0.0 && layers_of(materials[o.k.x]).x >= 0) { i.uv = (floor(i.uv * LOOK_TEXELS) + 0.5) / LOOK_TEXELS; } return i;
+}
+//#end
+fn shade(i: O, front: bool) -> Shade {
+//#ink
+  { let i = swum(i);
+//#end
+  let m = materials[i.k.x]; let map = layers_of(m); var ahead = front || m.t.z >= KIND_PAINT;
+//#if KNOWS_LIVING
+  ahead = ahead || m.t.z == KIND_HAIR;
+//#end if
+  let base = normalize(select(-i.n, i.n, ahead)); let uv = vec2f(i.mid.w, i.lay.w); let dx = dpdx(uv) * bones.ground.w; let dy = dpdy(uv) * bones.ground.w; let px = dpdx(i.mid.xyz); let py = dpdy(i.mid.xyz); let lx = dpdx(i.spot.xyz); let ly = dpdy(i.spot.xyz);
+  var c = vec4f(m.a.rgb, 1.0) * i.c; var n = base; var turn = normalize(select(-i.lay.xyz, i.lay.xyz, ahead)); var orm = vec3f(1, m.b.x, m.b.y); var glow = m.e.rgb; var spread = 0.0;
+  var ink = vec4f(1);
+//#if KNOWS_MAPS
+  if (map.x >= 0) { ink = textureSampleGrad(colours, wrap, i.uv, map.x, dx, dy); c *= ink; }
+  if (map.z >= 0) { let o = textureSampleGrad(data, wrap, i.uv, map.z, dx, dy).rgb; orm = vec3f(o.r, o.g * m.b.x, o.b * m.b.y); }
+  if (map.w >= 0) { glow *= textureSampleGrad(colours, wrap, i.uv, map.w, dx, dy).rgb; }
+  if (map.y >= 0) {
+    let q = textureSampleGrad(data, wrap, uv, map.y, dx, dy).xyz * 2.0 - 1.0; let len = clamp(length(q), 0.3, 1.0); spread = (1.0 - len) / len;
+    let det = dx.x * dy.y - dy.x * dx.y; let g = select(-1.0, 1.0, det >= 0.0); let t = (px * dy.y - py * dx.y) * g; let b = (py * dx.x - px * dy.x) * g; let k = max(dot(t, t), dot(b, b)); if (k > 0.0) { let tilt = (t * q.x - b * q.y) * inverseSqrt(k); n = normalize(tilt + base * q.z); turn = normalize(tilt + turn * q.z); }
+  }
+//#end if
+//#if KNOWS_LIVING
+  if (m.t.z == KIND_HAIR) { let way = i.local - base * dot(i.local, base); bones_strand = vec4f(way * inverseSqrt(max(dot(way, way), 1e-12)), m.t.w); }
+//#end if
+  // Roughness grows where the normal turns within a pixel, which stops highlights from sparkling (Tokuyoshi and Kaplanyan 2019).
+  let nx = dpdx(turn); let ny = dpdy(turn); let a = orm.g * orm.g; let r = sqrt(sqrt(saturate(a * a + min(0.5 * (dot(nx, nx) + dot(ny, ny)) + spread, 0.18))));
+  var s = bones_surface(c.rgb, n, clamp(r, 0.03, 1.0), saturate(orm.b)); s.ao = orm.r; s.emissive = glow; s.ior = m.f.x; bones_groups = u32(abs(m.f.w)); bones_decal_groups = select(bones_groups, (bones_groups & ~1u) | ((bones_groups & 1u) << 1u), m.f.w < 0.0);
+  bones_flat_normal = base;
+//#if KNOWS_COATS
+  s.clearcoat = m.b.z; s.sheen = m.b.w; s.translucency = m.e.w;
+//#end if
+//#if KNOWS_LIVING
+  bones_skin = 0.0;
+  if (m.t.z == KIND_SKIN || m.t.z == KIND_FACE) {
+    let f = flesh(i.c, i.local, max(length(px), length(py))); s.albedo = m.a.rgb * f.colour * ink.rgb; bones_skin = select(1.0, 0.85, map.x >= 0); var shine = 0.35; if (m.t.z == KIND_FACE) { shine = i.uv.x; s.ao *= i.uv.y; }
+    let g = cross(py, base); let h = cross(base, px); let det = dot(px, g); let slope = (g * dot(f.slope, lx) + h * dot(f.slope, ly)) * sign(det) / max(abs(det), 1e-12); let steep = min(length(slope), 0.82) / max(length(slope), 1e-4);
+    s.normal = normalize(n - slope * steep); s.ao *= clamp(1.0 - 0.12 * max(f.rough - 1.0, 0.0), 0.84, 1.0); s.rough = clamp(s.rough * f.rough * mix(1.18, 0.78, shine), 0.34, 0.96); if (m.t.z == KIND_FACE) { let open = smoothstep(0.02, 0.45, i.uv.y); s.ior = mix(1.0, s.ior, open); s.rough = mix(1.0, s.rough, open); if (i.uv.y < 0.1) { bones_skin = 0.0; } }  // nothing glints inside a mouth, nor does light come through its walls
+  } else if (m.t.z == KIND_EYE) {
+    // A picture of an eye brings its own iris: only the wet surface is ours, and the iris is where the picture is dark.
+    let det = dx.x * dy.y - dy.x * dx.y; let turn = sign(det) / max(abs(det), 1e-12) * bones.ground.w; var b = Ball(c.rgb, 0.30, n); var cornea = smoothstep(0.55, 0.35, dot(c.rgb, vec3f(0.3, 0.6, 0.1)));
+    if (map.x < 0) { cornea = i.c.a * smoothstep(1.25, 0.95, length(i.uv)); b = eyeball(i.c, i.uv, base, bones_to_eye(i.w), (px * dy.y - py * dx.y) * turn, (py * dx.x - px * dy.x) * turn); }
+    s.albedo = b.colour; s.rough = select(b.rough, min(s.rough, 0.14), map.x >= 0); s.normal = normalize(b.inner);
+    // The light every painter puts into an eye: a window high to the left plus a cool secondary rim catchlight for wet depth.
+    let v = bones_to_eye(i.w); let left = normalize(cross(v, vec3f(0, 1, 0)) + vec3f(1e-5)); let refl = reflect(-v, base);
+    let window = normalize(v + vec3f(0, 0.62, 0) + left * 0.42); let q = dot(refl, window);
+    let fill_win = normalize(v + vec3f(0.0, 0.35, 0.0) - left * 0.35); let q2 = dot(refl, fill_win);
+    s.emissive += (max(bones_irradiance(window, i.w), vec3f(0.28, 0.31, 0.38)) * 2.4 * smoothstep(0.945, 0.985, q) + max(bones_irradiance(fill_win, i.w), vec3f(0.18, 0.23, 0.34)) * 1.15 * smoothstep(0.955, 0.990, q2)) * cornea;  // on the cornea only: on the white it looks like a notch
+  } else if (m.t.z == KIND_HAIR) {
+    // Procedural 3D object-space fibrous hair strands (uses i.spot.xyz, which retains rest position even on combed meshes where i.local holds strand flow).
+    let h_foot = max(length(px), length(py)); let h_fade = saturate(1.6 - h_foot / 0.0045); let h_fine = saturate(1.5 - h_foot / 0.0025);
+    let hp = i.spot.xyz * vec3f(175.0, 28.0, 175.0); let st1 = hills(hp); let st2 = hills(hp * 2.2 + 11.0);
+    let g = cross(py, base); let h = cross(base, px); let det = dot(px, g);
+    let obj_g = (st1.xyz * 0.65 + st2.xyz * 0.35 * h_fine) * vec3f(1.0, 0.16, 1.0);
+    let w_grad = (g * dot(obj_g, lx) + h * dot(obj_g, ly)) * sign(det) / max(abs(det), 1e-12);
+    let st_across = cross(base, bones_strand.xyz); let st_al = dot(st_across, st_across);
+    if (st_al > 1e-8 && h_fade > 0.0) { let across_dir = st_across * inverseSqrt(st_al); s.normal = normalize(s.normal - across_dir * clamp(dot(w_grad, across_dir) * 0.24 * h_fade, -0.35, 0.35)); }
+    s.ao *= mix(1.0, mix(0.66, 1.0, st1.w * 0.65 + st2.w * 0.35), h_fade);
+    s.albedo *= mix(1.0, mix(0.80, 1.08, st1.w * 0.6 + st2.w * 0.4), h_fade);
+    s.rough = clamp(s.rough * mix(1.0, mix(0.86, 1.16, st2.w), h_fade), 0.18, 1.0);
+  }
+//#end if
+//#if KNOWS_COATS
+  if (m.b.z > 0.0) { bones_coat_normal = base; if (s.metal > 0.05) { s.normal = flakes(n, i.local, max(length(px), length(py)), s.metal); } }
+//#end if
+//#ink
+  bones_rest = vec4f(i.spot.xyz, 1); bones_mark = f32(i.k.x); bones_what = u32(m.t.z); bones_living = m.f.w < 0.0;
+  // A plain thing may still say what it is: ground in its material, see `Batch.is_ground`, and a body in one material, which has no pictures, in its texture coordinates.
+  if (m.t.z == 0.0) { if (m.t.w < 0.0) { bones_what = BONES_GROUND; } else if (bones_living && i.uv.x > 100.5 && all(map < vec4i(0))) { bones_what = u32(i.uv.x - 99.5); } }
+  // Strands of hair with holes between them have a line only before what is well behind them (0.5, see `page_lines`), not before each other and the face.
+  if (bones_what == BONES_HAIR && m.f.y > 0.0) { bones_line = 0.5; }
+  let gw = normalize(cross(px, py) + vec3f(0, 1e-20, 0)); let gl = normalize(cross(lx, ly) + vec3f(0, 1e-20, 0)); let tw = normalize(px + vec3f(1e-12, 0, 0)); let tl = normalize(lx + vec3f(1e-12, 0, 0));
+  bones_turn = mat3x3f(tw, cross(gw, tw), gw) * transpose(mat3x3f(tl, cross(gl, tl), gl)); bones_unit = length(px) / max(length(lx), 1e-9);
+//#end
+  return Shade(s, c.a * m.a.a);
+//#ink
+  }
+//#end
+}
+@fragment fn fs(i: O, @builtin(front_facing) front: bool) -> @location(0) vec4f { let q = shade(i, front); return bones_weigh(bones_fog_solid(bones_light(q.s, i.w, i.p.xy), i.w)); }
+/// Cut-outs come twice: first only their shape, as depth and coverage; then `fs` lights what is still in front, once a pixel.
+@fragment fn fs_shape(i: O) -> @location(0) vec4f {
+  let m = materials[i.k.x]; let uv = vec2f(i.mid.w, i.lay.w); let dx = dpdx(uv) * bones.ground.w; let dy = dpdy(uv) * bones.ground.w; var a = i.spot.w * m.a.a; if (layers_of(m).x >= 0) { a *= textureSampleGrad(colours, wrap, uv, layers_of(m).x, dx, dy).a; }
+  let edge = (a - m.f.y) / max(fwidth(a), 1e-3) + 0.5; if (edge <= 0.0) { discard; }
+//#single
+  if (edge <= bones_noise(i.p.xy)) { discard; }
+//#end
+  return vec4f(0, 0, 0, saturate(edge));
+}
+/// Blended over what is already there, premultiplied.
+@fragment fn fs_blend(i: O, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  bones_veiled = true; let q = shade(i, front); var s = q.s; let haze = bones_haze(i.w); s.albedo *= q.alpha; let c = bones_light(s, i.w, i.p.xy); return vec4f(mix(c, haze.rgb * q.alpha, haze.w), q.alpha);
+}
+/// How much of what is behind comes through, `far` as the light goes from face to face, in thicknesses.
+fn through_of(s: BonesSurface, clear: f32, nv: f32, far: f32) -> vec3f { let r = (s.ior - 1.0) / (s.ior + 1.0); return clear * (1.0 - r * r) * (1.0 - pow(1.0 - nv, 5.0)) * pow(max(s.albedo, vec3f(0.002)), vec3f(far)); }
+/// A flat clear pane (`Part.pane`) colours what lies in the target and adds its own light, so it needs no picture of the scene and every sample keeps its own background.
+@fragment fn fs_pane_tint(i: O, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let s = shade(i, front).s; let v = bones_to_eye(i.w); let into = refract(-v, s.normal, 1.0 / max(s.ior, 1.001)); return vec4f(through_of(s, materials[i.k.x].f.z, saturate(dot(s.normal, v)), 1.0 / max(-dot(into, s.normal), 0.05)), 1);
+}
+@fragment fn fs_pane_add(i: O, @builtin(front_facing) front: bool) -> @location(0) vec4f { bones_veiled = true; var s = shade(i, front).s; s.albedo *= 1.0 - materials[i.k.x].f.z; return vec4f(bones_light(s, i.w, i.p.xy) * (1.0 - bones_haze(i.w).w), 0); }
+struct Glass { light: vec3f, scale: vec3f };
+/// Whether an opaque outline crosses this pixel. Its samples then differ, and only the glass's own colour suits them all.
+fn on_edge(p: vec2i) -> bool {
+  let z = textureLoad(bones_scene_depth, p, 0).x; let x = textureLoad(bones_scene_depth, p + vec2i(1, 0), 0).x + textureLoad(bones_scene_depth, p - vec2i(1, 0), 0).x; let y = textureLoad(bones_scene_depth, p + vec2i(0, 1), 0).x + textureLoad(bones_scene_depth, p - vec2i(0, 1), 0).x;
+  return max(abs(x - 2.0 * z), abs(y - 2.0 * z)) > 0.02 * z;
+}
+/// What arrives through glass from the opaque picture, bent and coloured; and that as a factor on the picture straight
+/// behind. The factor is multiplied onto the target, so other glass behind keeps its own colour.
+fn glass(i: O, s: BonesSurface) -> Glass {
+  let clear = materials[i.k.x].f.z; let v = bones_to_eye(i.w); let n = s.normal; let nv = saturate(dot(n, v)); let size = max(unpack2x16float(i.k.y & 0x7fffu).x, 1e-4); let solid = (i.k.y & 0x8000u) != 0u;
+  let into = refract(-v, n, 1.0 / max(s.ior, 1.001)); let deep = max(-dot(into, n), 0.05); let len = select(size / deep, size * deep, solid); let exit = i.w + into * len; let here = vec2i(i.p.xy);
+  // A deep piece bends light a second time on leaving, as a ball lens does; a thin one only shifts it.
+  var onward = -v; if (solid) { let out = normalize(exit - (i.w - n * size * 0.5)); let o = refract(into, -out, s.ior); onward = select(into, o, dot(o, o) > 0.5); }
+  let behind = length(bones_world_from_depth(i.p.xy * bones.screen.zw, max(textureLoad(bones_scene_depth, here, 0).x, 1e-5)) - i.w); let far = select(min(behind, 60.0), 3.0, solid);
+  // A pane is taken to look at something near it: bending by the true distance would tear where that jumps.
+  let p = bones.vp * vec4f(exit + onward * select(0.5, 3.0, solid), 1); var uv = p.xy / max(p.w, 1e-3) * vec2f(0.5, -0.5) + 0.5; let fit = select(0.0, saturate(min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y)) * 10.0), p.w > 0.0);
+  if (!solid && textureLoad(bones_scene_depth, vec2i(clamp(uv, vec2f(0), vec2f(0.999)) * bones.screen.xy), 0).x > i.p.z) { uv = i.p.xy * bones.screen.zw; }  // something in front of the glass: look straight through instead
+  let level = min(sqrt(s.rough) * 5.5 * saturate(far * 0.6 + select(0.1, 0.6, solid)), f32(textureNumLevels(bones_scene_color)) - 1.0); let seen = mix(textureSampleLevel(bones_env, bones_linear, onward, s.rough * 5.0).rgb, textureSampleLevel(bones_scene_color, bones_linear, uv, level).rgb, fit);
+  let through = through_of(s, clear, nv, len / size); let light = seen * through; let base = max(textureLoad(bones_scene_color, here, 0).rgb, vec3f(1e-4)); let keep = select(1.0 - smoothstep(0.1, 0.4, s.rough), 0.0, solid);
+  return Glass(light, min(light / base, select(vec3f(6.0), through, on_edge(here))) * keep);  // lenses and frost replace what is straight behind
+}
+@fragment fn fs_glass_tint(i: O, @builtin(front_facing) front: bool) -> @location(0) vec4f { return vec4f(glass(i, shade(i, front).s).scale, 1); }
+@fragment fn fs_glass_add(i: O, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  bones_veiled = true; var s = shade(i, front).s; let g = glass(i, s); let rest = g.light - g.scale * textureLoad(bones_scene_color, vec2i(i.p.xy), 0).rgb; let haze = bones_haze(i.w); s.albedo *= 1.0 - materials[i.k.x].f.z; return vec4f(max(rest, vec3f(0)) + bones_light(s, i.w, i.p.xy) * (1.0 - haze.w), 0);
+}
+/// Faint reflections from the inside of the far wall.
+@fragment fn fs_glass_far(i: O, @builtin(front_facing) front: bool) -> @location(0) vec4f { bones_veiled = true; var s = shade(i, front).s; s.albedo = vec3f(0); return vec4f(bones_light(s, i.w, i.p.xy) * 0.3 * (1.0 - bones_haze(i.w).w), 0); }
+"""
+const BATCH_CAST: str = """
+fn rigid(v: V) -> vec4f { return bones_cast.vp * vec4f(place(item_of(v), v.p), 1); }
+fn skinned(v: V, s: Skin) -> vec4f { let t = item_of(v); return bones_cast.vp * vec4f(place(t, vec4f(v.p, 1) * skin_of(t, s)), 1); }
+fn moved(v: V, s: Skin) -> vec4f { let t = items[v.i]; let q = bent(t, v.at, v.p, vec3f(0)); return bones_cast.vp * vec4f(place(t, vec4f(q.p, 1) * skin_at(q.joints, s)), 1); }
+@vertex fn vs(v: V) -> @builtin(position) vec4f { return rigid(v); }
+@vertex fn vs_skin(v: V, s: Skin) -> @builtin(position) vec4f { return skinned(v, s); }
+@vertex fn vs_bent(v: V, s: Skin) -> @builtin(position) vec4f { return moved(v, s); }
+struct M { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) a: f32, @location(2) @interpolate(flat) m: u32 };
+@vertex fn vs_mask(v: V) -> M { let t = item_of(v); return M(rigid(v), v.uv, alpha_of(v) * tint_of(t).a, t.k.y & 0xffffu); }
+@vertex fn vs_mask_skin(v: V, s: Skin) -> M { let t = item_of(v); return M(skinned(v, s), v.uv, alpha_of(v) * tint_of(t).a, t.k.y & 0xffffu); }
+@vertex fn vs_mask_bent(v: V, s: Skin) -> M { let t = items[v.i]; return M(moved(v, s), v.uv, alpha_of(v) * tint_of(t).a, t.k.y & 0xffffu); }
+@fragment fn fs_mask(i: M) { let m = materials[i.m]; let dx = dpdx(i.uv); let dy = dpdy(i.uv); var a = i.a; if (layers_of(m).x >= 0) { a *= textureSampleGrad(colours, wrap, i.uv, layers_of(m).x, dx, dy).a; } if (a < m.f.y) { discard; } }
+"""
+
+/// Instances that are culled together.
+const CHUNK: u64 = 32
+/// So many triangles take a graphics card about as long as one more draw call takes to record and send in a browser. Fewer are drawn unseen rather than left out by a call
+/// more; a mesh with twice as many is sorted into heaps of so many, and a view draws those that it sees. Measured: see "Numbers" in the README.
+pub const DRAW_WORTH: u32 = 3000
+const PIPES: u64 = 17
+/// The look of a part that shows pictures of a model.
+const LOOK_FAR: u32 = 4
+const NONE: u32 = 0xffffffff
+/// The pipeline that draws the shape of cut-outs before their light.
+const SHAPE: u64 = 9
+/// What draws painted parts (`geo.Material.paint`) in place of the solid pipeline, and their contours.
+const PAINT: u64 = 10
+const INK: u64 = 11
+/// What draws the solid and the painted parts that are closed, without the far sides of their triangles.
+const SHUT: u64 = 14
+const PAINT_SHUT: u64 = 15
+/// What draws a clear pane: its colour, then its light. Its far side is drawn as that of other glass.
+const PANE: u64 = 12
+/// What draws a blended part that lies in one plane, see `flat_sheet`: both sides in one call, for nobody sees more than one of them.
+const FLAT: u64 = 16
+
+/// A mesh on the GPU with one material. `look`: 0 solid, 1 cut-out, 2 blended, 3 glass.
+struct Part {
+    vb: rhi.Buffer
+    words: u64
+    skin: rhi.Buffer = rhi.Buffer {}
+    ib: rhi.Buffer
+    /// The same triangles for shadows: corners that lie in one place, however many normals and colours meet there, are one corner. None where that saves little.
+    outline: rhi.Buffer = rhi.Buffer {}
+    count: u32
+    short: bool
+    look: u32
+    casts: bool
+    material: u32
+    shelf: u64
+    hidden: bool = false
+    /// Solid, rigid and without an edge, and with something solid behind every triangle: see closed.blood. The second may be known a little later than the first.
+    seamless: bool = false
+    /// Sums of the places of its corners and of its triangles, if it was seamless when it came. Without the first nothing is asked of it again.
+    places: u64 = 0
+    order: u64 = 0
+    /// Whether one of the copies pushed in this frame is a mirror image.
+    mirrored: bool = false
+    shut: bool = false
+    /// Its material shows front sides only (`geo.Material.sides`): the far ones are left out also where they could be seen.
+    front: bool = false
+    local: math.Mat4
+    centre: math.Vec3
+    radius: f32
+    /// Half the size of its box, which has the same centre.
+    half: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Packed thickness for refraction; see `glass_bits`.
+    glass: u32
+    /// Glass that needs no picture of what is behind it, see `clear_pane`.
+    pane: bool = false
+    /// Blended, rigid and in one plane.
+    flat: bool = false
+    vertices: u32
+    /// Which change of the batch gave it its present mesh, 0 when its place is free. See `Batch.changes`.
+    stamp: u32
+    /// The ladder it belongs to, or NONE.
+    ladder: u32 = NONE
+    /// Which vertex shader: RIGID, SKINNED or BENT.
+    kind: u64 = 0
+    /// Where it came from in its model: a node, a mesh, and a skeleton counted over all models; NONE for none.
+    node: u32 = NONE
+    mesh: u32 = 0
+    skeleton: u32 = NONE
+    /// Index into `Batch.morphs` when BENT.
+    morph: u32 = NONE
+    /// Glows evenly, like a bulb or a lamp's glass: a lamp inside it shines out, so it throws no shadow from lamps.
+    lit: bool = false
+    /// Solid, but shaded as if painted by hand, and with a contour. See paint.blood. With `living` it is `geo.Paint.Written`.
+    paint: bool = false
+    /// Skin, eyes or hair: drawn by a shader that knows them.
+    living: bool = false
+    /// Has a clear coat, sheen, or light that shines through: drawn by a shader that knows those. Not beside `living`, whose shader knows them too.
+    rich: bool = false
+    /// No texture on it, and no other part of a shader needed: drawn by one that asks for none, see `Batch.apart`.
+    bare: bool = false
+    ink: bool = false
+    /// Room in the buffers for so many vertices and indices, once `remesh` had to make larger ones.
+    room: u64 = 0
+    room_idx: u64 = 0
+    /// A large mesh whose triangles are sorted into `Batch.heaps`, and its indices in that order. `ib` keeps the maker's order: a copy that is wholly in view
+    /// is drawn with it, for nothing can be left out then, and the order may be one that hides much early. `outline` has the order of the heaps.
+    heaped: bool = false
+    heap_ib: rhi.Buffer = rhi.Buffer {}
+    /// Coarser meshes, finest first; see thin.blood and levels.blood. `asked`: nobody needs to make any, for they were made or it is no use.
+    thin: Vec<Thin> = []
+    /// Every copy chooses its own, however few triangles that saves: where the processor draws.
+    each: bool = false
+    asked: bool = false
+    /// A sum of all that its levels depend on but how it shines: parts that have the same share the work, see levels.blood.
+    alike: u64 = 0
+    /// Which of `Batch.pages` its mesh lies in, from which corner and which index on; NONE where it has buffers of its own.
+    page: u32 = NONE
+    base: u32 = 0
+    from: u32 = 0
+    /// `local` moves nothing.
+    home: bool = false
+}
+/// What a model holds besides its parts: its first material and how many, its first skeleton and how many, its texture layers
+/// (size, whether colour, layer), and the models that are its levels.
+struct Own { live: bool = false, stamp: u32 = 0, first: u32 = 0, rows: u32 = 0, bones: u32 = 0, skeletons: u32 = 0, layers: Vec<(u64, bool, u32)> = [], levels: Vec<u32> = [] }
+const RIGID: u64 = 0
+const SKINNED: u64 = 1
+const BENT: u64 = 2
+/// The morph targets of a part: where they start in `shifts`, how far each moves a vertex at most, and its resting weight.
+struct Morphs { first: u32, vertices: u32, reach: Vec<f32>, rest: Vec<f32> }
+@derive(Copy) struct Ball { at: math.Vec3, radius: f32 }
+/// `ball` is where the balls of single copies begin in `Lot.balls`, for models so heavy that a view looks at each: see `Part.heavy`.
+/// `stand` is the same for `Lot.stands`, where the mesh is closed and no copy a mirror image.
+@derive(Copy) struct Run { part: u32, first: u32, count: u32, chunk: u64, ball: Option<u64> = Option.None, stand: Option<u64> = Option.None }
+/// Instances on the GPU, sorted by part, with a bounding ball for every CHUNK of a run.
+/// `sizes` has the radius of the smallest and of the largest copy of each chunk. `quarters`, for what stays where it was placed, has a ball for every quarter of a chunk, and the radius of its largest copy.
+/// `sheet` draws its things if not NONE, and `seats` says where they are in it; `listed`: `Batch.loose` names it. `roll` binds the lists of rolls.blood.
+/// `bare`: it has no list of its own on the card yet, see `Batch.settle_fresh`; `lent`: its sheet's list stands in, for passes that draw every lot by itself. `tag` names a
+/// lot that began bare, for as long as it lives.
+struct Lot { buf: rhi.Buffer = rhi.Buffer {}, room: u64 = 0, group: rhi.Group = rhi.Group {}, runs: Vec<Run> = [], chunks: Vec<Ball> = [], sizes: Vec<(f32, f32)> = [], quarters: Vec<(Ball, f32)> = [], glass: Vec<Pane> = [], herds: Vec<Herd> = [], balls: Vec<Ball> = [], held: u64 = 0, live: bool = true, words: Vec<u32> = [], model: u32 = 0, copies: u32 = 0, seal: u64 = 0, top: f32 = -1.0e9, sheet: u32 = NONE, seats: Vec<u32> = [], listed: bool = false, roll: rhi.Group = rhi.Group {}, stands: Vec<Stand> = [], bare: bool = false, lent: bool = false, tag: u32 = 0 }
+/// A see-through part. When its model has levels: herd, instance and step, to be drawn only where that step is chosen.
+@derive(Copy) struct Pane { part: u32, slot: u32, ball: Ball, herd: u32 = NONE, who: u32 = 0, step: u8 = 0 }
+
+/// Draws many models with few calls. Each frame: `clear`, `push` every object, `upload`, then `cast` in every shadow
+/// pass, `draw` in the opaque pass and `draw_late` in the late pass. Things that never move go in once, with `place`.
+/// Every pass skips what it cannot see.
+pub struct Batch {
+    parts: Vec<Part> = []
+    /// The heaps of each part that is `heaped`, by its number; shorter than `parts` where no later one is.
+    heaps: Vec<Vec<geo.Heap>> = []
+    models: Vec<Vec<u32>> = []
+    /// What else each model holds, and what removed ones left to be used again.
+    owned: Vec<Own> = []
+    spare_models: Vec<u32> = []
+    /// Meshes that still have to be looked through, see `Batch.look_on`; whether they are in their order, how much each picture does, and pictures in which that went on.
+    waits: Vec<Wait> = []
+    waits_sorted: bool = false
+    looks: u64 = 0
+    looked: u32 = 0
+    /// What was found out beforehand, by the sums of the meshes, see `Batch.know`.
+    known: Map<u64, bool> = Map.new()
+    spare_parts: Vec<u32> = []
+    spare_rows: Vec<(u32, u32)> = []
+    spare_bones: Vec<(u32, u32)> = []
+    spare_shifts: Vec<(u32, u32)> = []
+    spare_morphs: Vec<u32> = []
+    spare_ladders: Vec<u32> = []
+    materials: Vec<f32> = []
+    shelf: Shelf
+    /// This frame's instances in push order: 16 words each, their parts and bounds.
+    words: Vec<u32> = []
+    part_of: Vec<u32> = []
+    balls: Vec<Ball> = []
+    count: u64 = 0
+    sorted: Vec<u32> = []
+    palette: Vec<f32> = []
+    /// How much of it is this frame's. It keeps its length, for to write into what is there is much faster than to push.
+    filled: u64 = 0
+    stay: Stay = Stay {}
+    /// Where each set of joints begins in it, in matrices.
+    sets: Vec<u32> = []
+    /// See `between`.
+    blend: Option<Blend> = .None
+    /// See `hold`.
+    still: Option<Still> = .None
+    /// Lot 0 holds this frame's instances, the others are placed.
+    lots: Vec<Lot>
+    /// Numbers that `unplace` left.
+    spare_lots: Vec<u32> = []
+    /// Placed lots that are bare since the last upload, and how many tags were given out.
+    fresh: Vec<u32> = []
+    tags: u32 = 0
+    /// `upload` has run since the last `clear`.
+    uploaded: bool = false
+    /// Buffers that small meshes share, see pages.blood.
+    pages: Vec<Page> = []
+    /// Placed things that are drawn together, and the lots that are drawn by themselves: see sheets.blood.
+    sheets: Vec<Sheet> = []
+    loose: Vec<u32> = [0]
+    /// Something could be gathered. Then `changed` when it was looked at last, uploads since it changed, and uploads since something was gathered.
+    untidy: bool = false
+    quiet_at: u32 = 0
+    calm: u32 = 0
+    waited: u32 = 0
+    /// Some model was hidden once.
+    shy: bool = false
+    /// The pushes came in the order of their parts: `words` went to the card as they are, and `sorted` has nothing.
+    direct: bool = false
+    /// Of this frame's pushes: how many copies each part has, the part of the last, whether one came out of order, and which chunks are known already.
+    tally: Vec<u32> = []
+    latest: u32 = 0
+    jumbled: bool = false
+    /// Where the row of `latest` began, and which copies are only written down so far: see throng.blood.
+    since: u64 = 0
+    rough: Vec<Rough> = []
+    /// The model whose next copy only has to be written down, for the one before was: until anything else is pushed, or `finish`.
+    again: u32 = NONE
+    grouped: Vec<Grouped> = []
+    pens: Vec<Copies> = []
+    /// The lists of rolls.blood, and how many numbers they have room for.
+    roll_buf: rhi.Buffer = rhi.Buffer {}
+    roll_room: u64 = 0
+    pal_buf: rhi.Buffer = rhi.Buffer {}
+    pal_room: u64 = 0
+    mat_buf: rhi.Buffer = rhi.Buffer {}
+    mat_room: u64 = 0
+    mat_sent: u64 = 0
+    morphs: Vec<Morphs> = []
+    skeletons: Vec<geo.Skeleton> = []
+    shifts: Vec<u32> = []
+    shift_buf: rhi.Buffer = rhi.Buffer {}
+    shift_sent: u64 = 0
+    layout: rhi.Layout
+    scene: Vec<rhi.Layout>
+    shadow: Vec<rhi.Layout>
+    lit: rhi.Shader = rhi.Shader {}
+    dark: rhi.Shader = rhi.Shader {}
+    painted: rhi.Shader = rhi.Shader {}
+    plainly: rhi.Shader = rhi.Shader {}
+    alive: rhi.Shader = rhi.Shader {}
+    rich: rhi.Shader = rhi.Shader {}
+    bare: rhi.Shader = rhi.Shader {}
+    sheet: rhi.Shader = rhi.Shader {}
+    /// PIPES rigid ones, then as many skinned and as many bent: solid, cut-out, shadow, cut-out shadow, blended far side and near
+    /// side, glass far side, glass colour, glass light, shape of a cut-out, painted, contour, colour and light of a clear pane, two of closed meshes, a blended sheet. Then the same again for skin, eyes and hair,
+    /// and for coats, cloth and leaves, both without shadows. Id 0 until `prepare` is asked for one.
+    pipes: Vec<rhi.Pipeline>
+    /// Error in pixels that levels of detail may show. Below 1 is finer, 2 is twice as coarse.
+    pub detail: f32 = 1.0
+    ladders: Vec<Ladder> = []
+    /// Index into `ladders` for each model, or NONE.
+    ladder_of: Vec<u32> = []
+    /// This frame's instances of each ladder.
+    herds: Vec<Vec<Ball>> = []
+    shot: rhi.Layout
+    far_bake: rhi.Pipeline = rhi.Pipeline {}
+    far_draw: rhi.Pipeline = rhi.Pipeline {}
+    far_cast: rhi.Pipeline = rhi.Pipeline {}
+    /// See `extend`.
+    prelude: str = ""
+    /// What it adds to `PRELUDE` names the picture or the depth of the scene.
+    reads_scene: bool = false
+    extra: Option<BatchGroup> = Option.None
+    changed: u32 = 0
+    /// Why a KTX2 texture of a model could not go to this card, or "". Its stand-in is shown then, if it has one.
+    pub trouble: str = ""
+    /// Placed instances stay in memory too, for whoever builds a ray scene of them.
+    traced: bool
+    /// What labels call each model: a name and a class. See `name`.
+    names: Vec<str> = []
+    /// From which push on which thing is drawn. See `thing`.
+    keys: Vec<(u64, u32)> = []
+    /// New colours for the next `upload`, see `painted`.
+    dyed: Vec<Vec<(u32, u32, Vec<u32>)>> = []
+    /// Models that are drawn in great numbers get coarser meshes by themselves, shown where nobody can tell: see levels.blood. False: none are made from now on, and
+    /// those that are there rest.
+    pub thins: bool = true
+    /// Whether what has no textures gets a shader of its own that knows none. Say it before the first model is added: what is there already keeps its shader.
+    /// It takes 13 to 20 % off the time in which the card lights such things, and the picture stays the same. In a browser with WebGPU it is on, for there the shader of
+    /// before draws until this one is made. Natively it is off: all shaders are made before the first picture, which then comes 0.1 to 0.45 s later as long as the
+    /// driver has not kept them. It changes nothing with WebGL2 and where the processor draws.
+    pub apart: bool = false
+    /// Whether any part is `mirrored`.
+    mirrors: bool = false
+    /// Uploads so far, and the mesh that is being thinned out, if any.
+    turns: u64 = 0
+    thinning: Vec<Thinning> = []
+    /// Models that are still being made, see `reserve`.
+    awaited: Vec<Awaited> = []
+}
+
+fn at(format: u32, offset: u32, location: u32) -> rhi.Attr { rhi.Attr { format, offset, location } }
+fn batch_vertices(skinned: bool) -> Vec<rhi.VertexBuffer> {
+    let v: Vec<rhi.VertexBuffer> = [rhi.VertexBuffer { stride: 32, attrs: [at(rhi.VF_F32X3, 0, 0), at(rhi.VF_SNORM16X2, 12, 1), at(rhi.VF_F32X2, 16, 2), at(rhi.VF_F16X4, 24, 3)] }]
+    if skinned { v.push(rhi.VertexBuffer { stride: 12, attrs: [at(rhi.VF_U16X4, 0, 4), at(rhi.VF_UNORM8X4, 8, 5)] }) }
+    v
+}
+
+//# Models
+pub fn Batch.new(f: Frame) -> Batch needs { rhi.Host } {
+    let vf = rhi.VERTEX | rhi.FRAGMENT
+    let own = rhi.layout([rhi.Slot.read(0, vf), rhi.Slot.read(1, rhi.VERTEX), rhi.Slot.read(2, vf), rhi.Slot.read(3, rhi.VERTEX)])
+    let shelf = Shelf.new(f.press)
+    let maps = shelf.layout
+    Batch { shelf, layout: own, scene: [f.layout, own, maps], shadow: [f.cast_layout, own, maps], pipes: Vec.filled(PIPES * 12, rhi.Pipeline {}), lots: [Lot {}], shot: rhi.layout([rhi.Slot.uniform_dynamic(0, vf)]), traced: rhi.has_rays(), apart: std.os.target() is .Wasm }
+}
+/// Asks for what nearly every game in space draws its ground, walls and things with, before the first of them comes. In a browser it is then made while the game still
+/// builds its world, where the first picture would wait for it afterwards. For a batch with a prelude of its own, call it after `extend`. Natively it does nothing.
+pub fn Batch.expect(mut b: Batch) needs { rhi.Host } { if std.os.target() is .Wasm { b.make(0, 0, PLAIN, false) } }
+/// Gives back all GPU memory of a batch: models, textures, instances. For viewers and tools that change what they show.
+pub fn Batch.free(move b: Batch) needs { rhi.Host } {
+    for p in b.parts { {
+        if p.page == NONE { for x in [p.vb, p.skin, p.ib, p.outline, p.heap_ib] { if x.id != 0 { rhi.destroy_buffer(x) } } }
+    } }
+    for p in b.pages { for x in [p.vb, p.ib, p.outline] { if x.id != 0 { rhi.destroy_buffer(x) } } }
+    for s in b.sheets { s.free() }
+    for l in b.lots {
+        if l.buf.id != 0 { rhi.destroy_buffer(l.buf) }
+        for g in [l.group, l.roll] { if g.id != 0 && !l.lent { rhi.destroy_group(g) } }
+    }
+    for x in [b.roll_buf, b.pal_buf, b.mat_buf, b.shift_buf] { if x.id != 0 { rhi.destroy_buffer(x) } }
+    for p in b.pipes { if p.id != 0 { rhi.destroy_pipeline(p) } }
+    for p in [b.far_bake, b.far_draw, b.far_cast] { if p.id != 0 { rhi.destroy_pipeline(p) } }
+    for g in b.shelf.groups { rhi.destroy_group(g) }
+    for l in b.shelf.live { for v in l.views { rhi.destroy_view(v) } }
+    for p in b.shelf.pages { if p.tex.id != 0 { rhi.destroy_texture(p.tex) } }
+    for t in b.shelf.desks { if t.id != 0 { rhi.destroy_texture(t) } }
+    for p in b.shelf.fill { rhi.destroy_pipeline(p) }
+    for p in b.shelf.halve { rhi.destroy_pipeline(p) }
+    for s in [b.lit, b.bare, b.sheet, b.dark, b.painted, b.plainly, b.alive, b.rich] { if s.id != 0 { rhi.destroy_shader(s) } }
+    for l in [b.layout, b.shot, b.shelf.layout, b.shelf.blit_layout] { rhi.destroy_layout(l) }
+    for s in [b.shelf.lin, b.shelf.aniso] { rhi.destroy_sampler(s) }
+    rhi.destroy_texture(b.shelf.blank)
+}
+/// A picture can do without glass until its pipelines are made.
+const SEE_THROUGH: str = "//#later fs_blend fs_glass_far fs_glass_tint fs_glass_add fs_pane_tint fs_pane_add\n"
+/// No shelf, see `Batch.add_for`.
+const NOTHING: u64 = 0xffffffff
+/// Where the pipelines of a kind of part begin.
+fn pipe_row(kind: u64, tone: u64) -> u64 { (kind + tone * 3) * PIPES }
+const PLAIN: u64 = 0
+const LIVING: u64 = 1
+const COATED: u64 = 2
+const BARE: u64 = 3
+/// Which of the four shaders for lit surfaces a part needs. Each has the light that its materials ask for and nothing else: what no pixel uses would still be compiled.
+fn Part.tone(p: Part) -> u64 { if p.living { LIVING } else if p.rich { COATED } else if p.bare { BARE } else { PLAIN } }
+fn is_rich(k: geo.Material) -> bool { k.clearcoat > 0.0 || k.sheen > 0.0 || k.translucency > 0.0 }
+/// Builds the pipelines one kind of part needs, the first time a model brings such a part. A game without glass or
+/// skinned meshes never waits for theirs. `pane`: a clear pane of glass, or a blended part in one plane.
+fn Batch.prepare(mut b: Batch, look: u32, kind: u64, tone: u64, pane: bool) needs { rhi.Host } {
+    // In a browser the shader that also reads textures draws first what has none: it is asked for before anyone knows the materials (`expect`), and one is made sooner than two.
+    if tone == BARE && look == 0 && std.os.target() is .Wasm { b.make(look, kind, PLAIN, pane) }
+    b.make(look, kind, tone, pane)
+    if look == 0 && kind == RIGID && b.pipes[pipe_row(kind, tone) + SHUT].id == 0 {
+        let (row, whole) = (pipe_row(kind, tone), b.pipes[pipe_row(kind, if tone == BARE { PLAIN } else { tone })])
+        let s = [b.lit, b.alive, b.rich, b.bare][tone]
+        b.pipes[row + SHUT] = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, layouts: b.scene.clone(), cull: .Back, until: whole, depth_format: DEPTH, samples: SAMPLES, targets: [rhi.Target { format: HDR }], buffers: batch_vertices(false) })
+    }
+}
+fn Batch.make(mut b: Batch, look: u32, kind: u64, tone: u64, pane: bool) needs { rhi.Host } {
+    let row = pipe_row(kind, tone)
+    let first = row + if pane { if look == 2 { FLAT } else { PANE } } else { [0u64, 1u64, 4u64, 7u64][look.to_u64()] }
+    if b.pipes[first].id != 0 { return }
+    let whole = if b.extra.is_some() { b.prelude } else { PRELUDE }
+    if tone == LIVING && b.alive.id == 0 { b.alive = rhi.shader("${SEE_THROUGH}${whole}${BATCH_IO}${ALIVE}${BATCH_DRAW}") }
+    if tone == COATED && b.rich.id == 0 { b.rich = rhi.shader("${SEE_THROUGH}${whole}${BATCH_IO}${RICH}${BATCH_DRAW}") }
+    if tone == PLAIN && b.lit.id == 0 { b.lit = rhi.shader("${SEE_THROUGH}${whole}${BATCH_IO}${MAPS}${BATCH_DRAW}") }
+    if tone == BARE && b.bare.id == 0 { b.bare = rhi.shader("${SEE_THROUGH}${whole}${BATCH_IO}${BATCH_DRAW}") }
+    if b.dark.id == 0 { b.dark = rhi.shader("${SHADOW_PRELUDE}${BATCH_IO}${BATCH_CAST}") }
+    let (s, k) = ([b.lit, b.alive, b.rich, b.bare][tone], b.dark)
+    let hdr = rhi.Target { format: HDR }
+    // What draws the same until this one is made.
+    let until = [if tone == BARE { b.pipes[first + i - row + pipe_row(kind, PLAIN)] } else { rhi.Pipeline {} } for i in 0..2u64]
+    if look < 2 {
+        let mask = look == 1
+        let tail = ["", "_skin", "_bent"][kind]
+        b.pipes[first] = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, vs_entry: "vs$tail", layouts: b.scene.clone(), cull: .None, until: until[0], depth_format: DEPTH, depth_write: !mask, depth_cmp: if mask { .Equal } else { .Greater }, samples: SAMPLES, targets: [hdr], buffers: batch_vertices(kind != RIGID) })
+        if mask { b.pipes[row + SHAPE] = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, vs_entry: "vs$tail", fs_entry: "fs_shape", layouts: b.scene.clone(), cull: .None, depth_format: DEPTH, samples: SAMPLES, alpha_to_coverage: true, targets: [rhi.Target { format: HDR, mask: 0 }], buffers: batch_vertices(kind != RIGID) }) }
+        let cast = pipe_row(kind, PLAIN) + 2 + look.to_u64()
+        if b.pipes[cast].id == 0 { b.pipes[cast] = rhi.pipeline(rhi.PipelineDesc { vs: k, fs: if mask { k } else { rhi.Shader {} }, vs_entry: if mask { "vs_mask$tail" } else { "vs$tail" }, fs_entry: if mask { "fs_mask" } else { "fs" }, layouts: b.shadow.clone(), cull: .None, depth_format: DEPTH, depth_cmp: .Less, depth_bias: 2, depth_slope: 2.0, buffers: batch_vertices(kind != RIGID) }) }
+    } else if look == 2 {
+        let over = rhi.Target { format: HDR, blend: .Premul }
+        if pane {
+            // With parts of a game's own, or those of rays, in the shader the light is no longer what a sheet takes it for.
+            if tone == BARE && b.extra is .None {
+                if b.sheet.id == 0 { b.sheet = rhi.shader("${SEE_THROUGH}${sheet_text()}") }
+                s = b.sheet
+            }
+            b.pipes[first] = late_pipe(s, kind, "fs_blend", b.scene, .None, over, until[0])
+            return
+        }
+        b.pipes[first] = late_pipe(s, kind, "fs_blend", b.scene, .Front, over, until[0])
+        b.pipes[first + 1] = late_pipe(s, kind, "fs_blend", b.scene, .Back, over, until[1])
+    } else {
+        let plus = rhi.Target { format: HDR, blend: .Additive }
+        if b.pipes[row + 6].id == 0 { b.pipes[row + 6] = late_pipe(s, kind, "fs_glass_far", b.scene, .Front, plus, if tone == BARE { b.pipes[pipe_row(kind, PLAIN) + 6] } else { rhi.Pipeline {} }) }
+        b.pipes[first] = late_pipe(s, kind, if pane { "fs_pane_tint" } else { "fs_glass_tint" }, b.scene, .Back, rhi.Target { format: HDR, blend: .Multiply }, until[0])
+        b.pipes[first + 1] = late_pipe(s, kind, if pane { "fs_pane_add" } else { "fs_glass_add" }, b.scene, .Back, plus, until[1])
+    }
+}
+/// What draws the parts of this kind that show front sides only. Those of rigid ones are there already, for what is closed.
+fn Batch.prepare_front(mut b: Batch, kind: u64, tone: u64, paint: bool, written: bool) needs { rhi.Host } {
+    let row = pipe_row(kind, if written { LIVING } else { tone })
+    let to = row + if paint { PAINT_SHUT } else { SHUT }
+    if b.pipes[to].id != 0 { return }
+    let s = if written { b.plainly } else if paint { b.painted } else { [b.lit, b.alive, b.rich, b.bare][tone] }
+    b.pipes[to] = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, vs_entry: ["vs", "vs_skin", "vs_bent"][kind].clone(), fs_entry: if written { "fs_written" } else if paint { "fs_paint" } else { "fs" }, layouts: b.scene.clone(), cull: .Back, until: b.pipes[if paint { row + PAINT } else { pipe_row(kind, if tone == BARE { PLAIN } else { tone }) }], depth_format: DEPTH, samples: SAMPLES, targets: [rhi.Target { format: HDR }], buffers: batch_vertices(kind != RIGID) })
+}
+/// The two pipelines of painted parts, in a shader of their own. Those of `geo.Paint.Written` lie where living things would have theirs, which are never painted.
+fn Batch.prepare_paint(mut b: Batch, kind: u64, written: bool) needs { rhi.Host } {
+    let row = pipe_row(kind, if written { LIVING } else { PLAIN })
+    let first = row + PAINT
+    if b.pipes[first].id != 0 { return }
+    let whole = if b.extra.is_some() { b.prelude } else { PRELUDE }
+    if b.painted.id == 0 && !written { b.painted = rhi.shader("${whole}${BATCH_IO}${RICH}${BATCH_DRAW}${BATCH_PAINT}") }
+    if b.plainly.id == 0 && written { b.plainly = rhi.shader("${whole}${BATCH_IO}${RICH}${BATCH_DRAW}${BATCH_PAINT}${BATCH_WRITTEN}") }
+    let s = if written { b.plainly } else { b.painted }
+    let names: [str; 2] = if written { ["fs_written", "fs_written_ink"] } else { ["fs_paint", "fs_ink"] }
+    let tail = ["", "_skin", "_bent"][kind]
+    for k in 0..2u64 { b.pipes[first + k] = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, vs_entry: "${["vs", "vs_ink"][k]}$tail", fs_entry: names[k].clone(), layouts: b.scene.clone(), cull: if k == 0 { .None } else { .Front }, depth_format: DEPTH, samples: SAMPLES, targets: [rhi.Target { format: HDR }], buffers: batch_vertices(kind != RIGID) }) }
+    if kind == RIGID { b.pipes[row + PAINT_SHUT] = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, fs_entry: names[0].clone(), layouts: b.scene.clone(), cull: .Back, until: b.pipes[first], depth_format: DEPTH, samples: SAMPLES, targets: [rhi.Target { format: HDR }], buffers: batch_vertices(false) }) }
+}
+fn late_pipe(s: rhi.Shader, kind: u64, entry: str, layouts: [rhi.Layout], cull: rhi.Cull, target: rhi.Target, until: rhi.Pipeline) -> rhi.Pipeline needs { rhi.Host } {
+    rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, vs_entry: ["vs", "vs_skin", "vs_bent"][kind].clone(), fs_entry: entry.clone(), layouts: [l for l in layouts], cull, until, depth_format: DEPTH, depth_write: false, samples: SAMPLES, targets: [target], buffers: batch_vertices(kind != RIGID) })
+}
+
+/// In a run that looks through its models, says which places of one will flicker. `Batch.add` does it for every model; call it
+/// for triangles sent to the GPU in another way, inside `if rhi.noting()`.
+pub fn watch(name: str, f: geo.Faces) needs { rhi.Host } {
+    let t = geo.told(f.clashes())
+    if t != "" { rhi.note("${if name == "" { "a model" } else { name }} flickers: ${t.replace("\n", "; ")}") }
+}
+/// Uploads a model and returns its handle. Node transforms are baked in; skinned meshes stay in bind space.
+/// Textures of any size work; each material's maps are stored at the size of its largest, 2048 at most.
+/// A material with clearcoat over metal shows flakes, like car paint. Transmission bends light: `albedo` is then the
+/// colour after passing straight through. With `alpha: .Blend` as well it is a thin wall around air, like a bottle or a
+/// dome, and what is inside shows undistorted.
+pub fn Batch.add(mut b: Batch, m: geo.Model) -> u32 needs { rhi.Host } { b.add_for(m, []) }
+/// `later`: the shelf of textures that the caller puts on a material afterwards, or `NOTHING`. Which pipeline draws a part and what lies beside it in a page depend on that.
+fn Batch.add_for(mut b: Batch, m: geo.Model, later: [u64]) -> u32 needs { rhi.Host } {
+    if rhi.noting() { watch(m.name, m.faces()) }
+    let mats: Vec<geo.Material> = if m.materials.len() == 0 { [geo.Material {}] } else { m.materials.clone() }
+    let base = b.rows_for(mats.len().to_u32())
+    let bones = b.keep_bones(m.skeletons)
+    let own = Own { live: true, first: base, rows: mats.len().to_u32(), bones, skeletons: m.skeletons.len().to_u32() }
+    let row = base.to_u64() * 20
+    let shelves: Vec<(u64, bool)> = []
+    // Layer of each (image, size, colour or data) already stored for this model.
+    let kept: Vec<(i32, u64, bool, u32)> = []
+    for k in mats {
+        let edge: u32 = 0
+        for t in [k.albedo_tex, k.normal_tex, k.orm_tex, k.emissive_tex] { edge = std.num.max(edge, b.edge(m, t)) }
+        let size = size_for(edge) + b.ready(m, k, size_for(edge))
+        let put = if shelves.len() < later.len() { later[shelves.len()] } else { NOTHING }
+        shelves.push(if put != NOTHING { (put, true) } else if edge == 0 { (0, false) } else { (size, true) })
+        let cut: f32 = if k.alpha is .Mask { k.cutoff } else { 0.0 }
+        let blend = k.alpha is .Blend || k.transmission > 0.0
+        let (kind, amount) = kind_of(k)
+        for f in [k.albedo.x, k.albedo.y, k.albedo.z, if blend { k.opacity } else { 1.0 }, k.rough, k.metal, k.clearcoat, k.sheen, k.emissive.x, k.emissive.y, k.emissive.z, k.translucency, k.ior, cut, k.transmission, (k.groups & 0xffffff).to_f32() * if m.skeletons.len() > 0 { -1.0 } else { 1.0 }, 0.0, 0.0, kind, amount] {
+            b.materials[row] = f
+            row += 1
+        }
+        for (way, want) in [(0u64, (k.albedo_tex, true)), (1u64, (k.normal_tex, false)), (2u64, (k.orm_tex, false)), (3u64, (k.emissive_tex, true))] {
+            if b.edge(m, want.0) == 0 { continue }
+            let layer: Option<u32> = .None
+            for q in kept { if q.0 == want.0 && q.1 == size && q.2 == want.1 { layer = .Some(q.3) } }
+            let l = layer ?? b.shelf.add(m.textures[want.0.to_u64()], size, want.1, want.0 == k.normal_tex)
+            if layer is .None {
+                kept.push((want.0, size, want.1, l))
+                own.layers.push((size, want.1, l))
+            }
+            b.set_layer(row - 20, way, l)
+        }
+    }
+    let parts: Vec<u32> = []
+    if m.nodes.len() == 0 {
+        for i in 0..m.meshes.len() {
+            parts.push(b.part(m.meshes[i], mats, shelves, base, math.Mat4.IDENTITY))
+            b.parts[parts[i].to_u64()].mesh = i.to_u32()
+        }
+    } else {
+        let world: Vec<math.Mat4> = []
+        for n in m.nodes {
+            let l = n.local.to_mat4()
+            let w = if n.parent < 0 { l } else { world[n.parent.to_u64()].mul(l) }
+            world.push(w)
+            if n.mesh >= 0 {
+                let g = m.meshes[n.mesh.to_u64()]
+                let p = b.part(g, mats, shelves, base, if g.joints.len() > 0 { math.Mat4.IDENTITY } else { w })
+                parts.push(p)
+                b.parts[p.to_u64()].node = (world.len() - 1).to_u32()
+                b.parts[p.to_u64()].mesh = n.mesh.to_u32()
+                if g.joints.len() > 0 && m.skeletons.len() > 0 { b.parts[p.to_u64()].skeleton = bones + std.num.max(n.skin, 0).to_u32() }
+            }
+        }
+    }
+    b.keep_model(parts, own, NONE)
+}
+/// The kind of a surface and how much of it, as BATCH_IO names them. Paint goes before all else.
+fn kind_of(k: geo.Material) -> (f32, f32) {
+    if k.paint is .Hair { return (6.0, k.contour.clamp(0.0, 10.0)) }
+    if k.paint is .Written { return (7.0, k.contour.clamp(0.0, 10.0)) }
+    if k.paint is .Plain { return (5.0, k.contour.clamp(0.0, 10.0)) }
+    if k.skin < 0.0 { return (4.0, 0.0) }
+    if k.skin > 0.0 { return (if k.skin > 1.5 { 3.0 } else { 2.0 }, 0.0) }
+    if k.strands > 0.0 { (1.0, std.f32.min(k.strands, 1.0)) } else { (0.0, 0.0) }
+}
+/// Notes the layer of a texture in the row of a material that starts at `row`; `way` 0 colour, 1 normal, 2 surface, 3 glow.
+fn Batch.set_layer(mut b: Batch, row: u64, way: u64, layer: u32) {
+    let (at, by) = (row + 16 + way / 2, (way % 2 * 12).to_u32())
+    b.materials[at] = ((b.materials[at].to_u32() & (0xfff000 >> by)) | ((layer + 1) << by)).to_f32()
+}
+/// Files a model under a handle that a removed one left, or a new one.
+fn Batch.keep_model(mut b: Batch, move parts: Vec<u32>, move own: Own, ladder: u32) -> u32 {
+    b.changed += 1
+    // A handle can be reused between two pictures. Its stamp lasts until removal, even through a repaint.
+    own.stamp = b.changed
+    if b.spare_models.len() > 0 {
+        let id = b.spare_models.pop() ?? 0
+        b.models[id.to_u64()] = parts
+        b.owned[id.to_u64()] = own
+        b.ladder_of[id.to_u64()] = ladder
+        return id
+    }
+    b.models.push(parts)
+    b.owned.push(own)
+    b.ladder_of.push(ladder)
+    (b.models.len() - 1).to_u32()
+}
+fn Batch.keep_part(mut b: Batch, move part: Part) -> u32 {
+    if b.spare_parts.len() > 0 {
+        let at = b.spare_parts.pop() ?? 0
+        b.parts[at.to_u64()] = part
+        return at
+    }
+    b.parts.push(part)
+    b.tally.push(0)
+    (b.parts.len() - 1).to_u32()
+}
+/// Takes `n` in a row out of what was given back, as (first, how many).
+fn claim(mut spare: Vec<(u32, u32)>, n: u32) -> Option<u32> {
+    for i in 0..spare.len() {
+        let (from, room) = spare[i]
+        if room < n || n == 0 { continue }
+        spare[i] = (from + n, room - n)
+        return .Some(from)
+    }
+    .None
+}
+/// Gives `n` in a row back.
+fn give(mut spare: Vec<(u32, u32)>, from: u32, n: u32) {
+    let left: Vec<(u32, u32)> = [x for x in spare if x.1 > 0]
+    if n > 0 { left.push((from, n)) }
+    spare = left
+}
+/// Keeps the skeletons of a model in a row and returns the number of the first.
+fn Batch.keep_bones(mut b: Batch, list: [geo.Skeleton]) -> u32 {
+    if claim(mut b.spare_bones, list.len().to_u32()) is .Some(from) {
+        for i in 0..list.len() { b.skeletons[from.to_u64() + i] = list[i].clone() }
+        return from
+    }
+    let from = b.skeletons.len().to_u32()
+    for k in list { b.skeletons.push(k.clone()) }
+    from
+}
+/// Room for `n` materials in a row: where a removed model had some, or at the end.
+fn Batch.rows_for(mut b: Batch, n: u32) -> u32 {
+    if claim(mut b.spare_rows, n) is .Some(from) {
+        b.mat_sent = std.num.min(b.mat_sent, from.to_u64() * 20)
+        return from
+    }
+    let from = (b.materials.len() / 20).to_u32()
+    for _ in 0..n * 20 { b.materials.push(0.0) }
+    from
+}
+/// Takes a model out of the batch, with everything of it that was pushed or placed. Its memory and its handle are used again
+/// by a later `add`. Levels that come and go need this; what is only out of sight does not.
+pub fn Batch.remove(mut b: Batch, model: u32) needs { rhi.Host } {
+    let m = model.to_u64()
+    if m >= b.owned.len() || !b.owned[m].live { return }
+    b.finish()
+    if b.waiting(model) is .Some(i) { let _ = b.awaited.try_remove(i) }
+    for i in 1..b.lots.len() { if b.lots[i].live && b.lots[i].model == model { b.unplace(i.to_u32()) } }
+    if m * 2 + 1 < b.names.len() {
+        b.names[m * 2] = ""
+        b.names[m * 2 + 1] = ""
+    }
+    let gone: Vec<bool> = Vec.filled(b.parts.len(), false)
+    let l = b.ladder_of[m]
+    if l != NONE {
+        for h in mut b.lots[0].herds { if h.ladder == l { h.count = 0 } }
+        b.ladders[l.to_u64()] = Ladder {}
+        b.herds[l.to_u64()].clear()
+        b.spare_ladders.push(l)
+    }
+    for p in std.mem.take(mut b.models[m]) {
+        let q = p.to_u64()
+        // The levels of a model are models too, and give back what they own below.
+        if b.owned[m].levels.len() > 0 && b.parts[q].look != LOOK_FAR { continue }
+        let morph = b.parts[q].morph
+        if morph != NONE {
+            let g = b.morphs[morph.to_u64()]
+            let (first, n) = (g.first, g.vertices * g.reach.len().to_u32())
+            give(mut b.spare_shifts, first, n)
+            b.spare_morphs.push(morph)
+        }
+        b.drop_outline(q)
+        b.drop_heaps(q)
+        b.leave_page(q)
+        for x in [b.parts[q].vb, b.parts[q].skin, b.parts[q].ib] { if x.id != 0 { rhi.destroy_buffer(x) } }
+        b.parts[q].vb = rhi.Buffer {}
+        b.parts[q].skin = rhi.Buffer {}
+        b.parts[q].ib = rhi.Buffer {}
+        gone[q] = true
+        b.parts[q].stamp = 0
+        b.spare_parts.push(p)
+    }
+    if b.direct {
+        // What was sent is read again when it is drawn, and the pushes close ranks below.
+        b.sorted = b.words.clone()
+        b.direct = false
+    }
+    b.lots[0].runs = [x for x in b.lots[0].runs if !gone[x.part.to_u64()]]
+    b.lots[0].glass = [x for x in b.lots[0].glass if !gone[x.part.to_u64()]]
+    let kept: u64 = 0
+    let key: u64 = 0
+    for i in 0..b.count {
+        while key < b.keys.len() && b.keys[key].0 == i {
+            b.keys[key].0 = kept
+            key += 1
+        }
+        if gone[b.part_of[i].to_u64()] { continue }
+        for k in 0..16u64 { b.words[kept * 16 + k] = b.words[i * 16 + k] }
+        b.part_of[kept] = b.part_of[i]
+        b.balls[kept] = b.balls[i]
+        kept += 1
+    }
+    while key < b.keys.len() {
+        b.keys[key].0 = kept
+        key += 1
+    }
+    b.count = kept
+    b.grouped.clear()
+    for n in mut b.tally { n = 0 }
+    for i in 0..kept { b.tally[b.part_of[i].to_u64()] += 1 }
+    let own = std.mem.replace(mut b.owned[m], Own {})
+    for x in own.layers { b.shelf.release(x.0, x.1, x.2) }
+    give(mut b.spare_rows, own.first, own.rows)
+    give(mut b.spare_bones, own.bones, own.skeletons)
+    b.ladder_of[m] = NONE
+    b.spare_models.push(model)
+    for x in own.levels { b.remove(x) }
+    b.changed += 1
+}
+/// `COOKED` when every map of a material can go to the card as it is, else 0. Rays read the first shelves only.
+fn Batch.ready(mut b: Batch, m: geo.Model, k: geo.Material, size: u64) -> u64 needs { rhi.Host } {
+    if b.traced || b.shelf.press is .Some(_) { return 0 }
+    let some = false
+    for (t, colour) in [(k.albedo_tex, true), (k.normal_tex, false), (k.orm_tex, false), (k.emissive_tex, true)] {
+        if t < 0 { continue }
+        if t.to_u64() >= m.textures.len() || m.textures[t.to_u64()].ktx.is_empty() { return 0 }
+        let f = press.peek_ktx2(m.textures[t.to_u64()].ktx) catch { press.Bad { .. } => return 0 }
+        let empty = true
+        for i in 10..20u64 { if b.shelf.pages[i].tex.id != 0 { empty = false } }
+        if empty && !some { b.shelf.astc = f.format == rhi.Format.ASTC4 || f.format == rhi.Format.ASTC4_SRGB }
+        if f.layers != 1 || !f.trouble(rhi.caps()).is_empty() || !b.shelf.fits(f, size + COOKED, colour) { return 0 }
+        some = true
+    }
+    if some { COOKED } else { 0 }
+}
+/// The longer side of a picture of a model as it will be shown, or 0 if it cannot be: its material then goes without.
+fn Batch.edge(mut b: Batch, m: geo.Model, tex: i32) -> u32 needs { rhi.Host } {
+    if tex < 0 || tex.to_u64() >= m.textures.len() { return 0 }
+    let t = m.textures[tex.to_u64()]
+    if t.ktx.len() > 0 {
+        let why = ktx_trouble(t)
+        if why.is_empty() {
+            let k = press.peek_ktx2(t.ktx) catch { press.Bad { .. } => return 0 }
+            return std.num.max(k.w, k.h)
+        }
+        b.trouble = "a KTX2 texture of \"${m.name}\" cannot be shown: $why"
+    }
+    if t.pixels.len() == t.w.to_u64() * t.h.to_u64() * 4 { std.num.max(t.w, t.h) } else { 0 }
+}
+pub fn Batch.add_mesh(mut b: Batch, m: geo.Mesh, k: geo.Material) -> u32 needs { rhi.Host } {
+    b.add(geo.Model { meshes: [geo.Mesh { material: 0, ..m.clone() }], materials: [k] })
+}
+/// Adds a mesh whose material uses `textures`: `albedo_tex: 0` is the first of them.
+pub fn Batch.add_textured(mut b: Batch, m: geo.Mesh, k: geo.Material, textures: [geo.Image]) -> u32 needs { rhi.Host } {
+    b.add(geo.Model { meshes: [geo.Mesh { material: 0, ..m.clone() }], materials: [k], textures: [t.clone() for t in textures] })
+}
+/// Adds a mesh whose textures are on the GPU already, such as `mat`'s baked materials, without reading them back.
+/// `k` gives the rest; its texture numbers are ignored. The batch keeps copies: destroy the originals when you like. Models share a copy when `Maps.tag` says that the maps are the same.
+pub fn Batch.add_maps(mut b: Batch, m: geo.Mesh, k: geo.Material, maps: Maps) -> u32 needs { rhi.Host } {
+    b.add_mapped(geo.Model { meshes: [geo.Mesh { material: 0, ..m.clone() }], materials: [k] }, [maps])
+}
+/// The same for a whole model: material `i` takes `maps[i]`, and materials beyond them keep the model's own textures.
+pub fn Batch.add_mapped(mut b: Batch, m: geo.Model, maps: [Maps]) -> u32 needs { rhi.Host } {
+    let own = m.clone()
+    if own.materials.len() == 0 { own.materials.push(geo.Material {}) }
+    for i in 0..own.materials.len() {
+        if i < maps.len() { own.materials[i] = geo.Material { albedo_tex: -1, normal_tex: -1, orm_tex: -1, emissive_tex: -1, ..own.materials[i] } }
+    }
+    let id = b.add_for(own, [if t.albedo.id == 0 && t.normal.id == 0 && t.orm.id == 0 && t.glow.id == 0 { NOTHING } else { size_for(t.size) } for t in maps])
+    let first = b.owned[id.to_u64()].first
+    let parts = b.models[id.to_u64()].clone()
+    for i in 0..maps.len() {
+        if i >= own.materials.len() { break }
+        let t = maps[i]
+        let size = size_for(t.size)
+        let none = rhi.Texture {}
+        let ways: Vec<(u64, rhi.Texture, rhi.Texture, bool, bool)> = [(0, t.albedo, none, true, false), (1, t.normal, none, false, true), (2, t.orm, none, false, false), (3, if t.glow.id != 0 { t.albedo } else { none }, t.glow, true, false)]
+        for w in ways {
+            if w.1.id == 0 { continue }
+            let layer = b.shelf.again(t.tag, w.0, size, w.3) ?? {
+                let l = b.shelf.take(w.1, w.2, size, w.3, w.4)
+                if t.tag != 0 { b.shelf.prints.push(Print { print: tagged(t.tag, w.0), size, colour: w.3, layer: l, users: 1 }) }
+                l
+            }
+            b.set_layer(first.to_u64() * 20 + i * 20, w.0, layer)
+            b.owned[id.to_u64()].layers.push((size, w.3, layer))
+        }
+        for id in parts {
+            let p = id.to_u64()
+            if b.parts[p].material != first + i.to_u32() { continue }
+            // These textures may bring bumps and rough places.
+            if b.parts[p].pane && (t.normal.id != 0 || t.orm.id != 0) {
+                b.parts[p].pane = false
+                b.prepare(3, b.parts[p].kind, b.parts[p].tone(), false)
+            }
+        }
+    }
+    id
+}
+fn half2(a: f32, b: f32) -> u32 { half(a) | (half(b) << 16) }
+/// The bits of the nearest half float. Browsers have no instruction for it, and every colour that is pushed needs four.
+fn half(x: f32) -> u32 {
+    let b = x.to_bits()
+    let most = b & 0x7fffffff
+    if most == 0x3f800000 { return 0x3c00 | ((b >> 16) & 0x8000) }
+    if most == 0 { return b >> 16 }
+    // From the smallest normal half on, up to where the next one would be endless.
+    if most < 0x38800000 || most >= 0x47800000 { return x.to_f16().to_bits().to_u32() }
+    let (k, rest) = ((most - 0x38000000) >> 13, most & 0x1fff)
+    (k + if rest > 0x1000 || (rest == 0x1000 && (k & 1) == 1) { 1 } else { 0 }) | ((b >> 16) & 0x8000)
+}
+fn snorm(x: f32) -> u32 { ((x.clamp(-1.0, 1.0) * 32767.0).round() + 65536.0).to_u32() & 0xffff }
+/// Octahedral normal in two 16-bit numbers.
+fn fold(n: math.Vec3) -> u32 {
+    let k = std.f32.max(n.x.abs() + n.y.abs() + n.z.abs(), 0.000001)
+    let (x, y) = (n.x / k, n.y / k)
+    let (u, v) = if n.z >= 0.0 { (x, y) } else { ((1.0 - y.abs()) * std.f32.copysign(1.0, x), (1.0 - x.abs()) * std.f32.copysign(1.0, y)) }
+    snorm(u) | (snorm(v) << 16)
+}
+/// Half-float thickness of a glass part, with bit 15 set when it is about as deep as wide and so acts as a lens.
+fn glass_bits(size: math.Vec3) -> u32 {
+    let least = std.f32.min(size.x, std.f32.min(size.y, size.z))
+    let most = std.f32.max(size.x, std.f32.max(size.y, size.z))
+    half2(std.f32.max(least, 0.0001), 0.0) | if least > most * 0.4 { 0x8000 } else { 0 }
+}
+/// How rough glass may be to count as clear: what is behind it is then blurred by less than two pixels.
+const CLEAR_ROUGH: f32 = 0.05
+/// What a pane shifts the picture behind it by is at most a third of its thickness where one looks through it, and may be so small a part of the pane's own width.
+const PANE_SHIFT: f32 = 0.01
+/// Whether glass of this size shows what is behind it as it is but for its colour. Lenses, frost, bumps and thick pieces bend or blur it.
+fn clear_pane(k: geo.Material, size: math.Vec3) -> bool {
+    if k.transmission <= 0.0 || k.rough > CLEAR_ROUGH || k.normal_tex >= 0 || k.orm_tex >= 0 { return false }
+    let least = std.f32.min(size.x, std.f32.min(size.y, size.z))
+    let wide = size.x + size.y + size.z - least - std.f32.max(size.x, std.f32.max(size.y, size.z))
+    // Hollow glass has walls of 3 % of its least size: thin enough in every shape.
+    k.alpha is .Blend || least <= wide * PANE_SHIFT * 3.0
+}
+fn place_in(v: [u32], i: u64) -> math.Vec3 { math.Vec3.new(std.f32.from_bits(v[i * 8]), std.f32.from_bits(v[i * 8 + 1]), std.f32.from_bits(v[i * 8 + 2])) }
+/// Whether all triangles lie in one plane, look the same way and have one normal, `v` as `vertex_words` packs it.
+fn flat_sheet(idx: [u32], v: [u32]) -> bool {
+    let up = math.Vec3.ZERO
+    let (from, far) = (math.Vec3.ZERO, 0.0f32)
+    for k in 1..v.len() / 8 { if v[k * 8 + 3] != v[3] { return false } }
+    for i in 0..idx.len() / 3 {
+        let (a, b, c) = (place_in(v, idx[i * 3].to_u64()), place_in(v, idx[i * 3 + 1].to_u64()), place_in(v, idx[i * 3 + 2].to_u64()))
+        let n = b.sub(a).cross(c.sub(a))
+        if n.length_sq() == 0.0 { continue }
+        n = n.normalize_or_zero()
+        if far == 0.0 {
+            up = n
+            from = a
+            for k in 0..v.len() / 8 { far = std.f32.max(far, place_in(v, k).distance(a)) }
+        }
+        if n.dot(up) < 0.999 { return false }
+        for p in [a, b, c] { if p.sub(from).dot(up).abs() > far * 0.00001 { return false } }
+    }
+    far > 0.0
+}
+/// Sends new places, normals and colours for a model already added, for example one repainted by its player. Every mesh
+/// must have as many vertices as before; one that does not is left alone. Materials and textures stay as they are.
+pub fn Batch.repaint(mut b: Batch, model: u32, m: geo.Model) needs { rhi.Host } {
+    let all = b.painted(model, m)
+    b.wear(all)
+    b.look_again(all, m)
+}
+/// The parts of a model that change with it: whose, which, and their corners in words.
+fn Batch.painted(b: Batch, model: u32, m: geo.Model) -> Vec<(u32, u32, Vec<u32>)> {
+    let parts = b.models[model.to_u64()].clone()
+    // The same order as in `add`.
+    let order: Vec<u64> = if m.nodes.len() == 0 { [i for i in 0..m.meshes.len()] } else { [n.mesh.to_u64() for n in m.nodes if n.mesh >= 0] }
+    if parts.len() != order.len() { return [] }
+    [(model, parts[i], vertex_words(m.meshes[order[i]])) for i in 0..parts.len()]
+}
+fn Batch.wear(mut b: Batch, all: [(u32, u32, Vec<u32>)]) needs { rhi.Host } {
+    if all.len() == 0 { return }
+    b.changed += 1
+    for (model, part, v) in all {
+        let p = part.to_u64()
+        if v.len() != b.parts[p].words || !b.models[model.to_u64()].contains(part) { continue }
+        b.drop_outline(p)
+        // Its corners may lie elsewhere now.
+        b.drop_heaps(p)
+        b.moved(p, v, b.changed)
+        rhi.write_u32(b.parts[p].vb, b.parts[p].base.to_u64() * 32, v)
+        b.parts[p].stamp = b.changed
+        if b.parts[p].flat {
+            b.parts[p].flat = false
+            b.prepare(2, b.parts[p].kind, b.parts[p].tone(), false)
+        }
+    }
+}
+/// What `cast` asks of whoever draws its characters. New colours wait for the next `upload`.
+impl geo.Crowd for Batch {
+    fn push_skinned(mut b: Self, model: u32, m: math.Mat4, joints: [math.Mat4]) { Batch.push_skinned(mut b, model, m, joints) }
+    fn push_posed(mut b: Self, model: u32, m: math.Mat4, nodes: [math.Mat4], weights: [Vec<f32>]) { Batch.push_posed(mut b, model, m, nodes, weights) }
+    fn dye(mut b: Self, model: u32, m: geo.Model) {
+        let all = b.painted(model, m)
+        b.dyed.push(all)
+    }
+}
+fn vertex_words(m: geo.Mesh) -> Vec<u32> { vertices_from(m, 0) }
+/// The vertices of a mesh from `first` on, as the card keeps them.
+fn vertices_from(m: geo.Mesh, first: u64) -> Vec<u32> {
+    let n = m.vertex_count()
+    let v: Vec<u32> = Vec.filled((n - first) * 8, 0u32)
+    for i in first..n {
+        let o = (i - first) * 8
+        for k in 0..3u64 { v[o + k] = m.pos[i * 3 + k].to_bits() }
+        v[o + 3] = fold(m.normal_at(i))
+        if m.uv.len() > 0 {
+            v[o + 4] = m.uv[i * 2].to_bits()
+            v[o + 5] = m.uv[i * 2 + 1].to_bits()
+        }
+        let has = m.color.len() > 0
+        v[o + 6] = if has { half2(m.color[i * 4], m.color[i * 4 + 1]) } else { half2(1.0, 1.0) }
+        v[o + 7] = if has { half2(m.color[i * 4 + 2], m.color[i * 4 + 3]) } else { half2(1.0, 1.0) }
+    }
+    v
+}
+/// The joints and weights of a mesh from vertex `first` on.
+fn skin_from(m: geo.Mesh, first: u64) -> Vec<u32> {
+    let n = m.vertex_count()
+    let w: Vec<u32> = Vec.filled((n - first) * 3, 0u32)
+    if m.joints.len() > 0 { for i in first..n {
+        let o = (i - first) * 3
+        // The top bit of the first joint marks a firm mesh.
+        w[o] = m.joints[i * 4] | (m.joints[i * 4 + 1] << 16) | (if m.firm { 0x8000 } else { 0 })
+        w[o + 1] = m.joints[i * 4 + 2] | (m.joints[i * 4 + 3] << 16)
+        if m.firm && i < m.loose.len() {
+            let k = (m.loose[i].clamp(0.0, 0.875) * 8.0).round().to_u32()
+            w[o] |= (k & 1) << 31
+            w[o + 1] |= ((k >> 1) & 1) << 15 | (k >> 2) << 31
+        }
+        for k in 0..4u64 { w[o + 2] |= (m.weights[i * 4 + k].clamp(0.0, 1.0) * 255.0).round().to_u32() << (k * 8).to_u32() }
+    } }
+    w
+}
+fn Batch.part(mut b: Batch, m: geo.Mesh, mats: [geo.Material], shelves: [(u64, bool)], base: u32, local: math.Mat4) -> u32 needs { rhi.Host } {
+    let n = m.vertex_count()
+    let v = vertex_words(m)
+    let skin = rhi.Buffer {}
+    let kind = if m.morphs.len() > 0 { BENT } else if m.joints.len() > 0 { SKINNED } else { RIGID }
+    let joints: Vec<u32> = if kind != RIGID { skin_from(m, 0) } else { [] }
+    let short = n < 65536
+    let which = std.num.min(m.material.to_u64(), mats.len() - 1)
+    let k = mats[which]
+    let box = m.bounds()
+    let centre = if n == 0 { math.Vec3.ZERO } else { box.min.add(box.max).scale(0.5) }
+    let radius: f32 = 0.0
+    for i in 0..n { radius = std.f32.max(radius, m.at(i).distance(centre)) }
+    let look: u32 = if k.transmission > 0.0 { 3 } else if k.alpha is .Blend { 2 } else if k.alpha is .Mask { 1 } else { 0 }
+    // What bends has no fixed place, and what is seen through is drawn whole, in its order.
+    let heaped = kind == RIGID && look < 2 && m.triangle_count() >= DRAW_WORTH.to_u64() * 2
+    let (sorted, heaps): (Vec<u32>, Vec<geo.Heap>) = if heaped { m.heaps(DRAW_WORTH.to_u64()) } else { ([], []) }
+    // A mesh that may get levels is read back for that.
+    let level = kind != BENT && levels_suit(m.triangle_count(), n, k, look) && !rhi.caps().software
+    if kind != RIGID { skin = rhi.buffer_u32(joints, if level { rhi.BUF_VERTEX | rhi.BUF_COPY_SRC } else { rhi.BUF_VERTEX }) }
+    let paged = b.paged(m, kind, look)
+    let living = k.paint is .Off && (k.skin != 0.0 || k.strands > 0.0)
+    let pane = look == 3 && n > 0 && clear_pane(k, box.max.sub(box.min).mul(math.Vec3.new(local.x_axis.truncate().length(), local.y_axis.truncate().length(), local.z_axis.truncate().length())))
+    let paint = look == 0 && !(k.paint is .Off)
+    let rich = !living && !paint && is_rich(k)
+    let bare = b.apart && !living && !rich && !paint && look != 1 && !shelves[which].1 && rhi.caps().compute && !rhi.caps().software
+    let flat = look == 2 && kind == RIGID && flat_sheet(m.idx, v)
+    b.prepare(look, kind, if living { LIVING } else if rich { COATED } else if bare { BARE } else { PLAIN }, pane || flat)
+    let written = paint && k.paint is .Written
+    if paint { b.prepare_paint(kind, written) }
+    let front = look == 0 && k.sides is .Front && !k.double_sided && local.determinant() > 0.0
+    if front { b.prepare_front(kind, if living { LIVING } else if rich { COATED } else if bare { BARE } else { PLAIN }, paint, written) }
+    let morph = if kind == BENT { b.keep_morphs(m) } else { NONE }
+    let first = if look == 0 && kind != BENT { geo.places_of(m.pos, joints) } else { [] }
+    let order: Vec<u32> = if look == 0 && k.casts && kind != BENT { outline_of(if heaped { sorted } else { m.idx }, first) ?? [] } else { [] }
+    let tight = look == 0 && kind == RIGID && local.determinant() > 0.0 && geo.seamless(m.idx, first)
+    let (thin, more): (Vec<Thin>, Vec<u32>) = ([], [])
+    if rhi.caps().software && look < 2 { for q in thinned(m, centre, shelves[which].0 != 0) {
+        thin.push(Thin { first: (m.idx.len() + more.len()).to_u32(), count: q.0.len().to_u32(), pixel: q.1 / THIN_PIXELS, texel: q.1 / THIN_PIXELS * CASTING, shut: false })
+        for i in q.0 { more.push(i) }
+    } }
+    let whole = m.idx.clone()
+    for i in more { whole.push(i) }
+    if order.len() > 0 { for i in more { order.push(i) } }
+    let ib = if paged { rhi.Buffer {} } else { index_buffer(whole, short, level) }
+    let outline = if order.len() > 0 && !paged { index_buffer(order, short, level) } else { rhi.Buffer {} }
+    let scale = largest_scale(local)
+    let glass = if n == 0 { 0 } else if k.alpha is .Blend { half2(0.03 * scale * std.f32.min(box.max.x - box.min.x, std.f32.min(box.max.y - box.min.y, box.max.z - box.min.z)) + 0.0001, 0.0) } else { glass_bits(box.max.sub(box.min).scale(scale)) }
+    let part = Part { vb: if paged { rhi.Buffer {} } else { rhi.buffer_u32(v, if level { rhi.BUF_VERTEX | rhi.BUF_COPY_SRC } else { rhi.BUF_VERTEX }) }, asked: !level, alike: if level { alike_of(v, m.idx, joints, shelves[which].0 != 0) } else { 0 }, words: v.len(), skin, ib, outline, count: m.idx.len().to_u32(), short, look, casts: k.casts, material: base + which.to_u32(), shelf: shelves[which].0, local, centre, radius, half: if n == 0 { math.Vec3.ZERO } else { box.max.sub(box.min).scale(0.5) }, glass, pane, flat, vertices: n.to_u32(), heaped, heap_ib: if heaped { index_buffer(sorted, short, level) } else { rhi.Buffer {} }, thin, each: thin.len() > 0, stamp: b.changed + 1, kind, morph, lit: k.emissive_tex < 0 && std.num.max(k.emissive.x, std.num.max(k.emissive.y, k.emissive.z)) >= 0.5, paint, ink: paint && k.contour > 0.0, living: living || written, rich, bare, seamless: tight, front, home: is_identity(local) }
+    if paged { b.settle(mut part, v, m.idx, order) }
+    let id = b.keep_part(part)
+    // What shows its front only needs no verdict.
+    if tight && !front {
+        b.parts[id.to_u64()].places = geo.sum_of(m.pos, [])
+        b.parts[id.to_u64()].order = geo.sum_of([], m.idx)
+        b.parts[id.to_u64()].shut = b.told(m) ?? b.learn(id, 0, m.idx, m.pos, first)
+        for i in 0..b.parts[id.to_u64()].thin.len() {
+            let t = b.parts[id.to_u64()].thin[i]
+            let from = t.first.to_u64() - m.idx.len()
+            b.parts[id.to_u64()].thin[i].shut = b.learn(id, i + 1, more[from..from + t.count.to_u64()], m.pos, first)
+        }
+    }
+    if heaped {
+        while b.heaps.len() <= id.to_u64() { b.heaps.push([]) }
+        b.heaps[id.to_u64()] = heaps
+    }
+    id
+}
+fn is_identity(m: math.Mat4) -> bool {
+    let ok = true
+    for (a, b) in [(m.x_axis, math.Vec4.X), (m.y_axis, math.Vec4.Y), (m.z_axis, math.Vec4.Z), (m.w_axis, math.Vec4.W)] { ok = ok && a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w }
+    ok
+}
+/// `kept`: they are copied later, with those of levels behind them.
+fn index_buffer(idx: [u32], short: bool, kept: bool) -> rhi.Buffer needs { rhi.Host } {
+    let usage = if kept { rhi.BUF_INDEX | rhi.BUF_COPY_SRC } else { rhi.BUF_INDEX }
+    if short { rhi.buffer_u32(pack_short(idx), usage) } else { rhi.buffer_u32(idx, usage) }
+}
+fn Batch.drop_outline(mut b: Batch, part: u64) needs { rhi.Host } {
+    if b.parts[part].outline.id != 0 {
+        // In a page it belongs to all.
+        if b.parts[part].page == NONE { rhi.destroy_buffer(b.parts[part].outline) } else { b.unsheet_part(part.to_u32()) }
+    }
+    b.parts[part].outline = rhi.Buffer {}
+}
+/// From now on this part is drawn whole or not at all.
+fn Batch.drop_heaps(mut b: Batch, part: u64) needs { rhi.Host } {
+    if b.parts[part].heap_ib.id != 0 { rhi.destroy_buffer(b.parts[part].heap_ib) }
+    b.parts[part].heap_ib = rhi.Buffer {}
+    b.parts[part].heaped = false
+    if part < b.heaps.len() { b.heaps[part] = [] }
+    b.parts[part].thin = []
+    b.parts[part].asked = true
+}
+fn eleven(x: f32, most: f32) -> u32 { ((x.clamp(-2.0, 2.0) + 2.0) * 0.25 * most).round().to_u32() }
+fn Batch.keep_morphs(mut b: Batch, m: geo.Mesh) -> u32 {
+    let n = m.vertex_count()
+    let room = (n * m.morphs.len()).to_u32()
+    let again = claim(mut b.spare_shifts, room)
+    let first = again ?? (b.shifts.len() / 4).to_u32()
+    if again is .None { for _ in 0..room * 4 { b.shifts.push(0) } }
+    b.shift_sent = 0
+    let o = Morphs { first, vertices: n.to_u32(), reach: [], rest: [q.weight for q in m.morphs] }
+    for k in 0..m.morphs.len() {
+        let q = m.morphs[k]
+        let to = (first.to_u64() + k * n) * 4
+        let w: Vec<u32> = Vec.filled(n * 4, 0u32)
+        let far: f32 = 0.0
+        for i in 0..n {
+            let d = math.Vec3.new(q.pos[i * 3], q.pos[i * 3 + 1], q.pos[i * 3 + 2])
+            far = std.f32.max(far, d.length())
+            w[i * 4] = d.x.to_bits()
+            w[i * 4 + 1] = d.y.to_bits()
+            w[i * 4 + 2] = d.z.to_bits()
+            let has = q.nrm.len() > 0
+            w[i * 4 + 3] = eleven(if has { q.nrm[i * 3] } else { 0.0 }, 2046.0) | (eleven(if has { q.nrm[i * 3 + 1] } else { 0.0 }, 2046.0) << 11) | (eleven(if has { q.nrm[i * 3 + 2] } else { 0.0 }, 1022.0) << 22)
+        }
+        o.reach.push(far)
+        for i in 0..w.len() { b.shifts[to + i] = w[i] }
+    }
+    if b.spare_morphs.len() > 0 {
+        let at = b.spare_morphs.pop() ?? 0
+        b.morphs[at.to_u64()] = o
+        return at
+    }
+    b.morphs.push(o)
+    (b.morphs.len() - 1).to_u32()
+}
+fn pack_short(idx: [u32]) -> Vec<u32> {
+    let v: Vec<u32> = Vec.filled((idx.len() + 1) / 2, 0u32)
+    for i in 0..idx.len() { v[i / 2] |= idx[i] << (if i % 2 == 0 { 0u32 } else { 16u32 }) }
+    v
+}
+@inline(always) fn largest_scale(m: math.Mat4) -> f32 {
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis)
+    std.f32.max(x.x * x.x + x.y * x.y + x.z * x.z, std.f32.max(y.x * y.x + y.y * y.y + y.z * y.z, z.x * z.x + z.y * z.y + z.z * z.z)).sqrt()
+}
+
+//# Copies of models, each frame or standing
+/// Forgets this frame's instances. Placed ones stay.
+pub fn Batch.clear(mut b: Batch) {
+    b.count = 0
+    b.uploaded = false
+    b.keys.clear()
+    b.sets.clear()
+    b.grouped.clear()
+    b.rough.clear()
+    b.again = NONE
+    b.since = 0
+    b.jumbled = false
+    b.latest = 0
+    for n in mut b.tally { n = 0 }
+    b.settle_poses()
+    for h in 0..b.herds.len() { b.herds[h].clear() }
+    if b.mirrors { for p in mut b.parts { p.mirrored = false } }
+    b.mirrors = false
+}
+pub fn Batch.push(mut b: Batch, model: u32, m: math.Mat4) { b.push_tinted(model, m, math.Vec4.splat(1.0)) }
+pub fn Batch.push_tinted(mut b: Batch, model: u32, m: math.Mat4, tint: math.Vec4) {
+    if (model != b.again || b.count == b.part_of.len()) && b.count >= b.since + ROUGH_FROM { b.open_row(model) }
+    if model == b.again && b.parts[b.latest.to_u64()].plain() {
+        let i = b.count
+        b.count = i + 1
+        b.part_of[i] = b.latest
+        b.tally[b.latest.to_u64()] += 1
+        b.rough[b.rough.len() - 1].to = i + 1
+        rough_words(mut b.words[i * 16..i * 16 + 16], m, tint)
+        return
+    }
+    let l = b.ladder_of[model.to_u64()]
+    let t = (half2(tint.x, tint.y), half2(tint.z, tint.w))
+    if l != NONE { b.herds[l.to_u64()].push(b.ladders[l.to_u64()].ball(m)) }
+    for k in 0..b.models[model.to_u64()].len() {
+        let p = b.models[model.to_u64()][k]
+        let (bend, swell) = b.bend(p, 0, [])
+        b.put(p, if b.parts[p.to_u64()].home { m } else { m.mul(b.parts[p.to_u64()].local) }, t, bend, .None, swell)
+    }
+}
+/// Writes the morph weights of a part to the palette, if it has any in use: without `weights` the resting ones. Returns the
+/// palette word for the part and how far the weights may move a vertex.
+fn Batch.bend(mut b: Batch, part: u32, joints: u32, weights: [f32]) -> (u32, f32) {
+    let q = b.parts[part.to_u64()]
+    if q.kind == RIGID { return (0, 0.0) }
+    if q.kind == SKINNED { return (joints, 0.0) }
+    let g = b.morphs[q.morph.to_u64()]
+    let used: Vec<f32> = [g.first.to_f32(), g.vertices.to_f32(), 0.0, joints.to_f32()]
+    let far: f32 = 0.0
+    for i in 0..g.reach.len() {
+        let w = if weights.len() > 0 { if i < weights.len() { weights[i] } else { 0.0 } } else { g.rest[i] }
+        // `between` mixes two palettes word by word: then every target keeps its place.
+        if w.abs() < 0.0005 && b.blend is .None { continue }
+        used.push(i.to_f32())
+        used.push(w)
+        used[2] += 1.0
+        far += g.reach[i] * w.abs()
+    }
+    if joints == 0 && used[2] == 0.0 { return (0, 0.0) }
+    while used.len() % 12 != 0 { used.push(0.0) }
+    let base = b.begin_set()
+    b.keep_floats(used)
+    (base, far)
+}
+/// The palette word for joints or weights pushed next.
+fn Batch.begin_set(mut b: Batch) -> u32 {
+    b.sets.push((b.filled / 12).to_u32())
+    b.sets[b.sets.len() - 1] + 1
+}
+/// Makes room for so many floats more in the palette, and says where they go.
+fn Batch.palette_room(mut b: Batch, n: u64) -> u64 {
+    let o = b.filled
+    b.filled = o + n
+    if b.filled > b.palette.len() { b.palette = widened(b.palette, std.num.max(b.filled * 2, 1024), 0.0f32) }
+    o
+}
+fn Batch.keep_floats(mut b: Batch, all: [f32]) {
+    let o = b.palette_room(all.len())
+    for i in 0..all.len() { b.palette[o + i] = all[i] }
+}
+/// Three rows for each joint.
+fn Batch.push_joints(mut b: Batch, joints: [math.Mat4]) {
+    let from = b.palette_room(joints.len() * 12)
+    fill_joints(mut b.palette[from..from + joints.len() * 12], joints)
+}
+fn fill_joints(mut out: [f32], joints: [math.Mat4]) {
+    for i in 0..joints.len() {
+        let (j, o) = (joints[i], i * 12)
+        out[o] = j.x_axis.x
+        out[o + 1] = j.y_axis.x
+        out[o + 2] = j.z_axis.x
+        out[o + 3] = j.w_axis.x
+        out[o + 4] = j.x_axis.y
+        out[o + 5] = j.y_axis.y
+        out[o + 6] = j.z_axis.y
+        out[o + 7] = j.w_axis.y
+        out[o + 8] = j.x_axis.z
+        out[o + 9] = j.y_axis.z
+        out[o + 10] = j.z_axis.z
+        out[o + 11] = j.w_axis.z
+    }
+}
+/// Shows a model as an animation left it. `nodes` are the matrices of all its nodes in model space, as `model.pose` returns
+/// them; meshes ride on their nodes and skins follow their joints. `weights` holds morph weights for each mesh of the model;
+/// leave it, or a mesh in it, empty for the resting ones.
+pub fn Batch.push_posed(mut b: Batch, model: u32, m: math.Mat4, nodes: [math.Mat4], weights: [Vec<f32>]) { b.push_posed_tinted(model, m, nodes, weights, math.Vec4.splat(1.0)) }
+pub fn Batch.push_posed_tinted(mut b: Batch, model: u32, m: math.Mat4, nodes: [math.Mat4], weights: [Vec<f32>], tint: math.Vec4) {
+    let t = (half2(tint.x, tint.y), half2(tint.z, tint.w))
+    let l = b.ladder_of[model.to_u64()]
+    // Skeletons in this call: which, its palette base, and the ball its joints span around the rest of the model.
+    let done: Vec<(u32, u32, Vec<math.Mat4>)> = []
+    let whole: Option<Ball> = .None
+    for k in 0..b.models[model.to_u64()].len() {
+        let p = b.models[model.to_u64()][k]
+        let (kind, node, mesh, skeleton) = (b.parts[p.to_u64()].kind, b.parts[p.to_u64()].node, b.parts[p.to_u64()].mesh.to_u64(), b.parts[p.to_u64()].skeleton)
+        let (at, joints): (math.Mat4, u32) = (m.mul(if node == NONE || node.to_u64() >= nodes.len() { b.parts[p.to_u64()].local } else { nodes[node.to_u64()] }), 0)
+        let ball: Option<Ball> = .None
+        if kind != RIGID && skeleton != NONE && nodes.len() > 0 {
+            at = m
+            let i: u64 = 0
+            while i < done.len() && done[i].0 != skeleton { i += 1 }
+            if i == done.len() {
+                let s = b.skeletons[skeleton.to_u64()]
+                let js: Vec<math.Mat4> = [nodes[s.joints[j].to_u64()].mul(s.inverse_bind[j]) for j in 0..s.joints.len()]
+                done.push((skeleton, b.begin_set(), js.clone()))
+                b.push_joints(js)
+            }
+            joints = done[i].1
+            ball = .Some(carried(b.parts[p.to_u64()].centre, b.parts[p.to_u64()].radius, m, done[i].2))
+        }
+        let (bend, swell) = if mesh < weights.len() { b.bend(p, joints, weights[mesh]) } else { b.bend(p, joints, []) }
+        b.put(p, at, t, bend, ball, swell)
+        if l != NONE {
+            let q = b.balls[b.count - 1]
+            whole = .Some(if whole is .Some(w) { joined(w, q) } else { q })
+        }
+    }
+    if l != NONE && whole is .Some(w) { b.herds[l.to_u64()].push(w) }
+}
+/// The smallest ball around two.
+fn joined(a: Ball, b: Ball) -> Ball {
+    let d = a.at.distance(b.at)
+    if d + b.radius <= a.radius { return a }
+    if d + a.radius <= b.radius { return b }
+    let r = (d + a.radius + b.radius) * 0.5
+    Ball { at: a.at.mix(b.at, (r - a.radius) / d), radius: r }
+}
+/// Pushes one instance per matrix.
+pub fn Batch.push_many(mut b: Batch, model: u32, at: [math.Mat4]) { for m in at { b.push(model, m) } }
+/// `joints` are skinning matrices: joint world (in model space) times inverse bind.
+pub fn Batch.push_skinned(mut b: Batch, model: u32, m: math.Mat4, joints: [math.Mat4]) {
+    let stood = b.stood(model, joints)
+    let (base, balls): (u32, u64) = (0, 0)
+    if stood is .Some(i) {
+        base = b.stay.all[i].word
+        balls = b.stay.all[i].ball.to_u64()
+    } else {
+        base = b.begin_set()
+        b.push_joints(joints)
+    }
+    let white = half2(1.0, 1.0)
+    let l = b.ladder_of[model.to_u64()]
+    if l != NONE { b.herds[l.to_u64()].push(if stood is .Some(_) { b.stay.balls[balls + b.models[model.to_u64()].len()].moved(m) } else { carried(b.ladders[l.to_u64()].centre, b.ladders[l.to_u64()].radius, m, joints) }) }
+    for k in 0..b.models[model.to_u64()].len() {
+        let p = b.models[model.to_u64()][k]
+        let (bend, swell) = b.bend(p, base, [])
+        let q = b.parts[p.to_u64()]
+        let (at, ball): (math.Mat4, Option<Ball>) = if q.kind == RIGID { (m.mul(q.local), .None) } else { (m, .Some(if stood is .Some(_) { b.stay.balls[balls + k].moved(m) } else { carried(q.centre, q.radius, m, joints) })) }
+        b.put(p, at, (white, white), bend, ball, swell)
+    }
+}
+/// A ball around a skinned mesh: every vertex lies between the places its joints would carry the whole mesh to.
+fn carried(centre: math.Vec3, radius: f32, m: math.Mat4, joints: [math.Mat4]) -> Ball {
+    let mid = math.Vec3.ZERO
+    for j in joints { mid = mid.add(j.transform_point3(centre)) }
+    if joints.len() > 0 { mid = mid.scale(1.0 / joints.len().to_f32()) }
+    let far: f32 = 0.0
+    for j in joints {
+        let d = j.transform_point3(centre).distance_sq(mid)
+        if d > far { far = d }
+    }
+    Ball { at: m.transform_point3(mid), radius: (far.sqrt() + radius) * largest_scale(m) }
+}
+fn rows(m: math.Mat4) -> [math.Vec4; 3] {
+    let t = m.transpose()
+    [t.x_axis, t.y_axis, t.z_axis]
+}
+fn Batch.put(mut b: Batch, part: u32, m: math.Mat4, tint: (u32, u32), palette: u32, ball: Option<Ball>, swell: f32) {
+    // Emptied by `remesh`.
+    if b.parts[part.to_u64()].count == 0 { return }
+    let i = b.enroll(part, 1)
+    if mirrors(m) {
+        b.parts[part.to_u64()].mirrored = true
+        b.mirrors = true
+    }
+    let q = b.parts[part.to_u64()]
+    let size = largest_scale(m)
+    b.balls[i] = ball ?? Ball { at: m.transform_point3(q.centre), radius: q.radius * size }
+    if swell > 0.0 { b.balls[i].radius += swell * size }
+    pack_item(mut b.words, i * 16, m, palette, q.surface(size), tint)
+}
+/// Room for `n` more copies of a part: the slot of the first. It counts them, and sees whether they still lie as they should, part after part.
+@inline(always) fn Batch.enroll(mut b: Batch, part: u32, n: u64) -> u64 {
+    let i = b.count
+    if i + n > b.part_of.len() { b.widen(i + n) }
+    b.count = i + n
+    b.again = NONE
+    for k in i..i + n { b.part_of[k] = part }
+    if part < b.latest { b.jumbled = true }
+    if part != b.latest || i == 0 { b.since = i }
+    b.latest = part
+    b.tally[part.to_u64()] += n.to_u32()
+    i
+}
+/// Doubled by hand: indexing into filled vectors is much faster than pushing.
+@cold fn Batch.widen(mut b: Batch, least: u64) {
+    let room = std.num.max(std.num.max(b.part_of.len() * 2, least), 256)
+    b.words = widened(b.words, room * 16, 0u32)
+    b.part_of = widened(b.part_of, room, 0u32)
+    b.balls = widened(b.balls, room, Ball { at: math.Vec3.ZERO, radius: 0.0 })
+}
+fn widened<T: Copy>(v: [T], n: u64, move x: T) -> Vec<T> {
+    let o: Vec<T> = Vec.filled(n, move x)
+    for i in 0..v.len() { o[i] = v[i] }
+    o
+}
+/// The second word of an item: which material, and how thick its glass is.
+fn Part.surface(p: Part, scale: f32) -> u32 { if p.look != 3 { p.material } else { p.material | (((p.glass & 0x8000) | half2(std.f16.from_bits((p.glass & 0x7fff).to_u16()).to_f32() * scale, 0.0)) << 16) } }
+fn pack_item(mut w: [u32], o: u64, m: math.Mat4, palette: u32, surface: u32, tint: (u32, u32)) { pack_words(mut w[o..o + 16], m, palette, surface, tint) }
+/// Into a row of exactly 16, whose end is looked up once and not for every word.
+@inline(always) fn pack_words(mut w: [u32], m: math.Mat4, palette: u32, surface: u32, tint: (u32, u32)) {
+    let (x, y, z, t) = (m.x_axis, m.y_axis, m.z_axis, m.w_axis)
+    w[0] = x.x.to_bits()
+    w[1] = y.x.to_bits()
+    w[2] = z.x.to_bits()
+    w[3] = t.x.to_bits()
+    w[4] = x.y.to_bits()
+    w[5] = y.y.to_bits()
+    w[6] = z.y.to_bits()
+    w[7] = t.y.to_bits()
+    w[8] = x.z.to_bits()
+    w[9] = y.z.to_bits()
+    w[10] = z.z.to_bits()
+    w[11] = t.z.to_bits()
+    w[12] = palette
+    w[13] = surface
+    w[14] = tint.0
+    w[15] = tint.1
+}
+/// Puts instances down for good, uploaded once: fences, trees, crowds of props, by the hundred thousand. They are
+/// drawn by `cast`, `draw` and `draw_late` like the others. `tint` may be empty. Returns a handle for `unplace`.
+pub fn Batch.place(mut b: Batch, model: u32, at: [math.Mat4], tint: [math.Vec4]) -> u32 needs { rhi.Host } {
+    let lot = b.lot_of(model, at, tint)
+    b.changed += 1
+    // A handle freed by `unplace` is used again, so streaming parts of a world in and out does not grow the list.
+    let slot = (b.spare_lots.pop() ?? b.lots.len().to_u32()).to_u64()
+    if slot == b.lots.len() { b.lots.push(lot) } else {
+        lot.listed = b.lots[slot].listed
+        b.lots[slot] = lot
+    }
+    if !b.lots[slot].listed { b.loose.push(slot.to_u32()) }
+    b.lots[slot].listed = true
+    b.untidy = true
+    b.enlist(slot)
+    // A bare lot binds nothing yet: its material goes along with the others at `upload`.
+    if !b.lots[slot].bare { b.sync_lot(slot) }
+    b.await_lot(model, slot.to_u32(), at, tint)
+    slot.to_u32()
+}
+fn Batch.lot_of(b: Batch, model: u32, at: [math.Mat4], tint: [math.Vec4]) -> Lot needs { rhi.Host } {
+    let n = at.len()
+    let spots: Vec<math.Vec3> = [m.w_axis.truncate() for m in at]
+    let order = near_order(spots)
+    let parts = b.models[model.to_u64()].clone()
+    let words: Vec<u32> = Vec.filled(std.num.max(n * parts.len(), 1) * 16, 0u32)
+    let balls: Vec<Ball> = Vec.filled(n * parts.len(), Ball { at: math.Vec3.ZERO, radius: 0.0 })
+    let lot = Lot { model, copies: n.to_u32(), seal: seal_of(b.owned[model.to_u64()].stamp, spots) }
+    let ladder = b.ladder_of[model.to_u64()]
+    for p in 0..parts.len() {
+        let q = b.parts[parts[p].to_u64()]
+        for i in 0..n {
+            let o = order[i].to_u64()
+            let m = at[o].mul(q.local)
+            let c = if tint.len() == n { tint[o] } else { math.Vec4.splat(1.0) }
+            balls[p * n + i] = Ball { at: m.transform_point3(q.centre), radius: q.radius * largest_scale(m) }
+            lot.top = std.f32.max(lot.top, q.top(math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y)))
+            pack_item(mut words, (p * n + i) * 16, m, 0, q.surface(largest_scale(m)), (half2(c.x, c.y), half2(c.z, c.w)))
+        }
+        if ladder == NONE { lot.add_run(parts[p], q, (p * n).to_u32(), n.to_u32(), balls, []) }
+    }
+    if ladder != NONE {
+        let whole: Vec<Ball> = [b.ladders[ladder.to_u64()].ball(at[o.to_u64()]) for o in order]
+        let first: Vec<u32> = [(p * n).to_u32() for p in 0..parts.len()]
+        b.add_herd(mut lot, ladder, whole, first)
+    }
+    b.stand(mut lot, words)
+    if ladder == NONE { lot.quarter(balls) }
+    // One thing alone waits for `upload`: where hundreds come at once they go straight into sheets, and none needs a list of its own.
+    lot.bare = n == 1 && ladder == NONE && !b.traced && lot.runs.len() > 0 && lot.glass.len() == 0 && parts.all({ p => b.parts[p.to_u64()].kind == RIGID && !b.parts[p.to_u64()].heaped })
+    if !lot.bare { lot.buf = rhi.buffer_u32(words, rhi.BUF_STORAGE) }
+    // Where a copy stands tells where its heaps are, and a few may move into a sheet.
+    if b.traced || n <= SHEET_COPIES.to_u64() || parts.any({ p => b.parts[p.to_u64()].heaped }) { lot.words = words }
+    lot
+}
+/// A lot that was placed bare gets its tag, and `upload` will see to it. After `upload` the passes of this frame come next: what is placed then gets its list at once,
+/// as ever, and is in them.
+fn Batch.enlist(mut b: Batch, slot: u64) needs { rhi.Host } {
+    if !b.lots[slot].bare { return }
+    if b.uploaded {
+        b.own_list(slot)
+        return
+    }
+    b.tags += 1
+    b.lots[slot].tag = 0x80000000 | b.tags
+    b.fresh.push(slot.to_u32())
+}
+/// Removes what `place` put down.
+pub fn Batch.unplace(mut b: Batch, handle: u32) needs { rhi.Host } {
+    let i = handle.to_u64()
+    if i == 0 || i >= b.lots.len() || !b.lots[i].live { return }
+    b.unsheet(i)
+    if !b.lots[i].bare { rhi.destroy_buffer(b.lots[i].buf) }
+    b.lots[i].unbind()
+    b.lots[i] = Lot { live: false, listed: b.lots[i].listed }
+    b.spare_lots.push(handle)
+    for k in 0..b.awaited.len() {
+        let kept = [l.clone() for l in b.awaited[k].lots if l.0 != handle]
+        b.awaited[k].lots = kept
+    }
+    b.changed += 1
+}
+/// Instance order along a space-filling curve, so that neighbours share a chunk.
+fn near_order(at: [math.Vec3]) -> Vec<u32> {
+    if at.len() == 0 { return [] }
+    let lo = at[0]
+    let hi = lo
+    for p in at {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let size = std.f32.max(std.f32.max(hi.x - lo.x, hi.y - lo.y), std.f32.max(hi.z - lo.z, 0.001))
+    let keys: Vec<u64> = Vec.with_capacity(at.len())
+    for i in 0..at.len() {
+        let p = at[i].sub(lo).scale(1023.0 / size)
+        keys.push(((spread_bits(p.x) | (spread_bits(p.y) << 1) | (spread_bits(p.z) << 2)) << 32) | i)
+    }
+    keys.sort()
+    [(k & 0xffffffff).to_u32() for k in keys]
+}
+fn spread_bits(x: f32) -> u64 {
+    let v = x.clamp(0.0, 1023.0).to_u64()
+    let r: u64 = 0
+    for i in 0..10u64 { r |= ((v >> i) & 1) << (i * 3) }
+    r
+}
+/// Whether a few copies are worth a draw call of their own, so that a view looks at each and not only at whole chunks.
+fn Part.heavy(p: Part) -> bool { p.each || p.count / 3 * 8 >= DRAW_WORTH }
+fn Lot.add_run(mut l: Lot, part: u32, q: Part, first: u32, count: u32, balls: [Ball], known: [Grouped]) {
+    if count == 0 { return }
+    if q.look == 2 || q.look == 3 {
+        for i in first..first + count { l.glass.push(Pane { part, slot: i, ball: balls[i.to_u64()] }) }
+        return
+    }
+    let ball: Option<u64> = if q.heavy() { .Some(l.keep(balls[first.to_u64()..(first + count).to_u64()])) } else { .None }
+    l.runs.push(Run { part, first, count, chunk: l.chunks.len(), ball })
+    for g in known { if g.first == first.to_u64() && g.count == count.to_u64() {
+        for c in g.chunks {
+            l.chunks.push(c.0)
+            l.sizes.push(c.1)
+        }
+        return
+    } }
+    l.add_chunks(balls, first.to_u64(), (first + count).to_u64())
+}
+/// Balls around the quarters of all chunks, for `quarters`. `balls` are those of all copies, in the order of the lot.
+fn Lot.quarter(mut l: Lot, balls: [Ball]) {
+    let small = Lot {}
+    for r in l.runs {
+        while l.quarters.len() < r.chunk * 4 { l.quarters.push((Ball { at: math.Vec3.ZERO, radius: 0.0 }, 0.0)) }
+        for i in 0..(r.count.to_u64() + CHUNK / 4 - 1) / (CHUNK / 4) {
+            let from = r.first.to_u64() + i * (CHUNK / 4)
+            let to = std.num.min(from + CHUNK / 4, (r.first + r.count).to_u64())
+            small.chunks.clear()
+            small.sizes.clear()
+            small.add_chunks(balls, from, to)
+            l.quarters.push((small.chunks[0], small.sizes[0].1))
+        }
+    }
+}
+fn Lot.add_chunks(mut l: Lot, balls: [Ball], from: u64, end: u64) {
+    let i = from
+    while i < end {
+        let to = std.num.min(i + CHUNK, end)
+        let g = group_of(balls[i..to])
+        l.chunks.push(g.0)
+        l.sizes.push(g.1)
+        i = to
+    }
+}
+/// The ball around a group of copies, and the radius of the smallest and of the largest.
+fn group_of(balls: [Ball]) -> (Ball, (f32, f32)) {
+    let mid = math.Vec3.ZERO
+    for x in balls { mid = mid.add(x.at) }
+    mid = mid.scale(1.0 / balls.len().to_f32())
+    let radius: f32 = 0.0
+    let (least, most) = (balls[0].radius, balls[0].radius)
+    for x in balls {
+        radius = std.f32.max(radius, x.at.distance(mid) + x.radius)
+        least = std.f32.min(least, x.radius)
+        most = std.f32.max(most, x.radius)
+    }
+    (Ball { at: mid, radius }, (least, most))
+}
+/// Copies balls to the end of `Lot.balls`, in one piece, and tells where they begin.
+fn Lot.keep(mut l: Lot, balls: [Ball]) -> u64 {
+    let at = l.held
+    l.held = at + balls.len()
+    if l.held > l.balls.len() { l.balls = widened(l.balls, std.num.max(l.held, l.balls.len() * 2), Ball { at: math.Vec3.ZERO, radius: 0.0 }) }
+    let _ = std.slice.copy_from(mut l.balls.items.slice_mut(at, l.held), balls)
+    at
+}
+/// Instances of a model with levels, one ball each.
+fn Batch.add_herd(b: Batch, mut l: Lot, ladder: u32, balls: [Ball], first: [u32]) {
+    if balls.len() == 0 { return }
+    let herd = Herd { ladder, count: balls.len().to_u32(), ball: l.keep(balls), chunk: l.chunks.len(), first: [x for x in first] }
+    l.add_chunks(balls, 0, balls.len())
+    let k: u64 = 0
+    let g = b.ladders[ladder.to_u64()]
+    for s in 0..g.steps.len() { for p in g.steps[s].parts {
+        let look = b.parts[p.to_u64()].look
+        if look == 2 || look == 3 { for i in 0..herd.count { l.glass.push(Pane { part: p, slot: first[k] + i, ball: balls[i.to_u64()], herd: l.herds.len().to_u32(), who: i, step: s.to_u8() }) } }
+        k += 1
+    } }
+    l.herds.push(herd)
+}
+/// The pushes of the last step and of this one.
+struct Blend { t: f32, was: Pushed, now: Pushed }
+struct Pushed { count: u64 = 0, words: Vec<u32> = [], part_of: Vec<u32> = [], palette: Vec<f32> = [], sets: Vec<u32> = [] }
+/// The floats of the set of joints that a palette word stands for.
+fn Pushed.set(p: Pushed, word: u32) -> (u64, u64) {
+    let (lo, hi): (u64, u64) = (0, p.sets.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.sets[mid] < word { lo = mid + 1 } else { hi = mid }
+    }
+    ((word - 1).to_u64() * 12, if lo < p.sets.len() { p.sets[lo].to_u64() * 12 } else { p.palette.len() })
+}
+/// How much of a morph target a palette word asks for.
+fn Pushed.weight(p: Pushed, word: u32, target: f32) -> f32 {
+    if word == 0 { return 0.0 }
+    let at = (word - 1).to_u64() * 12
+    for i in 0..p.palette[at + 2].to_u64() { if p.palette[at + 4 + i * 2] == target { return p.palette[at + 5 + i * 2] } }
+    0.0
+}
+/// For pictures between the ticks of a game, on any screen (`app.Ticks.between`) or in films: draws what is pushed `t` of the way
+/// from the pushes of the last step to these, exactly these at 1. `fresh` tells that the game has moved on since the last `upload`.
+/// Call before `upload`, every frame. It knows a model by how many of the same part were pushed before it, and
+/// where there are fewer than before, by its place too: so one may go from the middle, but push the others in the same order.
+pub fn Batch.between(mut b: Batch, t: f32, fresh: bool) {
+    let k = b.blend.take() ?? Blend { t, was: Pushed {}, now: Pushed {} }
+    k.t = t
+    if fresh { k.was = std.mem.replace(mut k.now, Pushed {}) }
+    b.blend = .Some(k)
+}
+/// Parts of one model share their joints: the blend is written from the two steps, so doing it again changes nothing.
+fn Batch.ease_joints(mut b: Batch, old: Pushed, now: Pushed, from: u32, to: u32, t: f32) {
+    if from == 0 || to == 0 { return }
+    let (a, a1) = old.set(from)
+    let (z, z1) = now.set(to)
+    if a1 - a != z1 - z { return }
+    for i in 0..z1 - z { b.palette[z + i] = old.palette[a + i] + (now.palette[z + i] - old.palette[a + i]) * t }
+}
+/// Moves the pushes back towards those of the last step: each to the instance that `Pairs` finds for it.
+fn Batch.ease(mut b: Batch) {
+    let .Some(k) = b.blend.take() else { return }
+    b.grouped.clear()
+    let n = b.count
+    let now = Pushed { count: n, words: b.words[0..n * 16].to_vec(), part_of: b.part_of[0..n].to_vec(), palette: b.palette[0..b.filled].to_vec(), sets: b.sets.clone() }
+    let old = k.was
+    if k.t >= 1.0 {
+        b.blend = .Some(Blend { t: k.t, was: old, now })
+        return
+    }
+    let pairs = Pairs.new(old, now, b.parts.len())
+    for i in 0..n {
+        let p = b.part_of[i].to_u64()
+        let .Some(found) = pairs.find(old, now, i) else { continue }
+        let o = found * 16
+        let far: f32 = 0.0
+        for c in [3u64, 7, 11] { far = std.f32.max(far, (f32.from_bits(old.words[o + c]) - f32.from_bits(now.words[i * 16 + c])).abs()) }
+        if far > LEAP { continue }
+        for c in 0..12u64 {
+            let x = f32.from_bits(old.words[o + c])
+            b.words[i * 16 + c] = (x + (f32.from_bits(now.words[i * 16 + c]) - x) * k.t).to_bits()
+        }
+        let (to, from) = (now.words[i * 16 + 12], old.words[o + 12])
+        let kind = b.parts[p].kind
+        if kind == SKINNED { b.ease_joints(old, now, from, to, k.t) } else if kind == BENT && (from > 0 || to > 0) {
+            // Which targets are in use may differ, so the blend is a set of its own.
+            let head = if to > 0 { now.palette[(to - 1).to_u64() * 12..(to - 1).to_u64() * 12 + 4].to_vec() } else { old.palette[(from - 1).to_u64() * 12..(from - 1).to_u64() * 12 + 4].to_vec() }
+            if to == 0 { head[3] = 0.0 } else if from > 0 { b.ease_joints(old, now, old.palette[(from - 1).to_u64() * 12 + 3].to_u32(), head[3].to_u32(), k.t) }
+            head[2] = 0.0
+            for j in 0..b.morphs[b.parts[p].morph.to_u64()].reach.len() {
+                let (was, is_) = (old.weight(from, j.to_f32()), now.weight(to, j.to_f32()))
+                if was == 0.0 && is_ == 0.0 { continue }
+                head.push(j.to_f32())
+                head.push(was + (is_ - was) * k.t)
+                head[2] += 1.0
+            }
+            while head.len() % 12 != 0 { head.push(0.0) }
+            b.words[i * 16 + 12] = b.begin_set()
+            b.keep_floats(head)
+        }
+    }
+    b.blend = .Some(Blend { t: k.t, was: old, now })
+}
+//# Drawing them
+/// Sends this frame's instances to the GPU. Call once, before recording passes.
+pub fn Batch.upload(mut b: Batch) needs { rhi.Host } {
+    b.finish()
+    if b.dyed.len() > 0 {
+        let dyed = std.mem.take(mut b.dyed)
+        for all in dyed { b.wear(all) }
+    }
+    b.ease()
+    b.keep_still()
+    let n = b.count
+    let next: Vec<u32> = Vec.filled(b.parts.len() + 1, 0u32)
+    for p in 0..b.tally.len() { next[p + 1] = b.tally[p] }
+    // Most games push the copies of a model one after the other. Then they lie as they should already.
+    let direct = !b.jumbled
+    for h in b.herds { if h.len() > 0 { direct = false } }
+    for p in 0..b.parts.len() {
+        if next[p + 1] > 0 && b.parts[p].heaped { direct = false }
+        next[p + 1] += next[p]
+    }
+    b.direct = direct
+    let start = next.clone()
+    // Neighbours of one herd go side by side, so that they share a level and a draw call.
+    let orders: Vec<Vec<u32>> = []
+    let places: Vec<Vec<u32>> = []
+    for h in b.herds {
+        let spots: Vec<math.Vec3> = [x.at for x in h]
+        let o = near_order(spots)
+        let v: Vec<u32> = Vec.filled(o.len(), 0u32)
+        for i in 0..o.len() { v[o[i].to_u64()] = i.to_u32() }
+        orders.push(o)
+        places.push(v)
+    }
+    if !direct && b.sorted.len() < n * 16 { b.sorted = Vec.filled(b.words.len(), 0u32) }
+    if !direct { b.grouped.clear() }
+    let balls: Vec<Ball> = if direct { std.mem.take(mut b.balls) } else { Vec.filled(n, Ball { at: math.Vec3.ZERO, radius: 0.0 }) }
+    if !direct { for i in 0..n {
+        let p = b.part_of[i].to_u64()
+        let l = b.parts[p].ladder
+        let to = (if l == NONE { next[p] } else { start[p] + places[l.to_u64()][(next[p] - start[p]).to_u64()] }).to_u64()
+        next[p] += 1
+        balls[to] = b.balls[i]
+        for k in 0..16u64 { b.sorted[to * 16 + k] = b.words[i * 16 + k] }
+    } }
+    b.lots[0].runs.clear()
+    b.lots[0].chunks.clear()
+    b.lots[0].sizes.clear()
+    b.lots[0].glass.clear()
+    b.lots[0].herds.clear()
+    b.lots[0].held = 0
+    let lot = std.mem.replace(mut b.lots[0], Lot {})
+    for l in 0..b.herds.len() {
+        let first: Vec<u32> = []
+        for s in b.ladders[l].steps { for p in s.parts { first.push(start[p.to_u64()]) } }
+        let whole: Vec<Ball> = [b.herds[l][o.to_u64()] for o in orders[l]]
+        b.add_herd(mut lot, l.to_u32(), whole, first)
+    }
+    b.lots[0] = lot
+    for p in 0..b.parts.len() { if b.parts[p].ladder == NONE && start[p + 1] > start[p] { b.lots[0].add_run(p.to_u32(), b.parts[p], start[p], start[p + 1] - start[p], balls, b.grouped) } }
+    if direct { b.balls = balls }
+    b.stand_pushed(mut b.lots[0])
+    b.look_on()
+    if n > b.lots[0].room || b.lots[0].room == 0 {
+        if b.lots[0].room > 0 { rhi.destroy_buffer(b.lots[0].buf) }
+        b.lots[0].room = std.num.max(n * 2, 16)
+        b.lots[0].buf = rhi.buffer(b.lots[0].room * 64, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        b.lots[0].unbind()
+    }
+    if n > 0 { if direct { rhi.write_u32(b.lots[0].buf, 0, b.words[0..n * 16]) } else { rhi.write_u32(b.lots[0].buf, 0, b.sorted[0..n * 16]) } }
+    b.sync_lot(0)
+    // Poses that stand are sent once.
+    if b.filled > b.stay.sent { rhi.write_f32(b.pal_buf, b.stay.sent * 4, b.palette[b.stay.sent..b.filled]) }
+    b.stay.sent = b.stay.floats
+    if b.fresh.len() > 0 { b.settle_fresh() }
+    b.gather()
+    b.supply_rolls()
+    b.make_levels()
+    b.uploaded = true
+}
+/// The words of this frame's instances as the card has them.
+fn Batch.sent(b: Batch) -> view Vec<u32> { if b.direct { b.words } else { b.sorted } }
+/// Makes room for materials and joints, sends new materials, and binds whatever changed.
+fn Batch.sync(mut b: Batch) needs { rhi.Host } { b.bind_lots(b.supply(), 0, b.lots.len()) }
+/// The same where only one lot can be new.
+fn Batch.sync_lot(mut b: Batch, l: u64) needs { rhi.Host } { if b.supply() { b.bind_lots(true, 0, b.lots.len()) } else { b.bind_lots(false, l, l + 1) } }
+/// What all lots read. True when they have to be bound again.
+fn Batch.supply(mut b: Batch) -> bool needs { rhi.Host } {
+    let stale = false
+    if b.pal_room == 0 || b.filled > b.pal_room {
+        b.pal_room = std.num.max(b.filled * 2, 48)
+        if b.pal_buf.id != 0 { rhi.destroy_buffer(b.pal_buf) }
+        b.pal_buf = rhi.buffer(b.pal_room * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        b.stay.sent = 0
+        stale = true
+    }
+    if b.mat_room == 0 || b.materials.len() > b.mat_room {
+        b.mat_room = std.num.max(b.materials.len() * 2, 20)
+        if b.mat_buf.id != 0 { rhi.destroy_buffer(b.mat_buf) }
+        b.mat_buf = rhi.buffer(b.mat_room * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        b.mat_sent = 0
+        stale = true
+    }
+    if b.materials.len() != b.mat_sent {
+        rhi.write_f32(b.mat_buf, b.mat_sent * 4, b.materials[b.mat_sent..])
+        b.mat_sent = b.materials.len()
+    }
+    if b.shift_buf.id == 0 || b.shifts.len() != b.shift_sent {
+        if b.shift_buf.id != 0 { rhi.destroy_buffer(b.shift_buf) }
+        b.shift_buf = if b.shifts.len() == 0 { rhi.buffer(16, rhi.BUF_STORAGE) } else { rhi.buffer_u32(b.shifts, rhi.BUF_STORAGE) }
+        b.shift_sent = b.shifts.len()
+        stale = true
+    }
+    stale
+}
+/// What a lot is drawn with goes. It is bound again before it is drawn.
+@cold fn Lot.unbind(mut l: Lot) needs { rhi.Host } {
+    // A list that the sheet lent is the sheet's to end.
+    if l.group.id != 0 && !l.lent { rhi.destroy_group(l.group) }
+    l.lent = false
+    l.group = rhi.Group {}
+    l.unroll()
+}
+@cold fn Lot.unroll(mut l: Lot) needs { rhi.Host } {
+    if l.roll.id != 0 { rhi.destroy_group(l.roll) }
+    l.roll = rhi.Group {}
+}
+/// Items, palette, materials, and what else a lot needs.
+@cold fn Batch.bound(b: Batch, items: rhi.Buffer, more: rhi.Buffer) -> rhi.Group needs { rhi.Host } { rhi.group(b.layout, [rhi.Bind.buffer(0, items), rhi.Bind.buffer(1, b.pal_buf), rhi.Bind.buffer(2, b.mat_buf), rhi.Bind.buffer(3, more)]) }
+fn Batch.bind_lots(mut b: Batch, stale: bool, from: u64, to: u64) needs { rhi.Host } {
+    if stale { for s in 0..b.sheets.len() { b.bind_sheet(s) } }
+    for i in from..to {
+        if !b.lots[i].live || b.lots[i].bare || b.lots[i].buf.id == 0 || (!stale && b.lots[i].group.id != 0) { continue }
+        b.lots[i].unbind()
+        b.lots[i].group = b.bound(b.lots[i].buf, b.shift_buf)
+    }
+}
+
+/// Binds the mesh and textures of a part.
+fn Batch.bind(b: Batch, mut c: rhi.Cmd, p: Part, outline: bool) {
+    c.group(2, b.shelf.groups[p.shelf])
+    if p.vb.id == 0 { return }
+    c.vertices(0, p.vb, 0)
+    if p.skin.id != 0 { c.vertices(1, p.skin, 0) }
+    p.indices(mut c, if outline { p.outline } else { p.ib })
+}
+fn Part.indices(p: Part, mut c: rhi.Cmd, ib: rhi.Buffer) { if p.short { c.indices_u16(ib) } else { c.indices(ib) } }
+/// What the pass being recorded has bound. `picks` asks for the indices sorted into heaps and `step` is the mesh that is drawn, as `Part.step` counts them; `vb` and `ib` are bound, for parts of one page share them. `rolls`: the call goes over a list. `list`: what of a run is seen, where that may be worth one.
+/// `extra` the corners that copies in this call have too many because they came along with finer ones.
+struct Pen { pipe: u32 = 0, lot: u32 = NONE, part: u32 = NONE, casting: bool = false, from: u32 = 0, to: u32 = 0, picks: bool = false, step: u64 = 0, extra: u64 = 0, vb: u32 = 0, ib: u32 = 0, rolls: bool = false, lists: bool = false, list: Vec<Stretch> = [], heeds: bool = false, moves: bool = false, sum: u64 = 0, pushed: u32 = 0 }
+/// So many pushed copies in one shadow pass are looked at one by one, whether they stand where they stood. More count as moving.
+const STANDING: u32 = 64
+/// Notes what the words of a shadow pass do not tell of `n` copies from slot `first` on.
+@inline(never) fn Batch.heed(b: Batch, mut pen: Pen, lot: u64, part: u32, first: u32, n: u32) {
+    if !pen.heeds || pen.moves { return }
+    if lot == 0 { pen.pushed += n }
+    pen.moves = pen.pushed > STANDING || b.parts[part.to_u64()].kind != RIGID
+    if lot != 0 || pen.moves { return }
+    let w = b.sent().view_of()
+    for i in first.to_u64() * 16..(first + n).to_u64() * 16 { pen.sum = mixed(pen.sum, w[i].to_u64()) }
+}
+/// One more number in a sum that tells lists of numbers apart.
+@overflow(wrap) fn mixed(sum: u64, x: u64) -> u64 {
+    let h = (sum ^ x) * 0x9e3779b97f4a7c15
+    h ^ (h >> 29)
+}
+/// Draws what `span` has gathered: copies of one part, in slots that follow each other.
+fn Batch.flush(b: Batch, mut c: rhi.Cmd, mut pen: Pen, lot: u64, part: u32, pipe: rhi.Pipeline) {
+    if pen.to > pen.from {
+        b.ink(mut c, mut pen, lot, part, pipe)
+        let (first, base) = b.parts[part.to_u64()].place(pen.step)
+        c.draw_indexed(b.parts[part.to_u64()].corners(pen.step), pen.to - pen.from, first, base, pen.from)
+        b.heed(mut pen, lot, part, pen.from, pen.to - pen.from)
+    }
+    pen.from = 0
+    pen.to = 0
+    pen.extra = 0
+}
+/// The next `n` copies want the mesh `step`. Between finer ones they come along with these while that is cheaper than a call of their own. `pipe` becomes what draws them:
+/// `plain`, or where the eye is outside of them all (`away`) and the mesh is closed, what leaves out the far sides.
+fn Batch.turn_to(b: Batch, mut c: rhi.Cmd, mut pen: Pen, lot: u64, part: u32, mut pipe: rhi.Pipeline, away: bool, plain: rhi.Pipeline, step: u64, n: u32) {
+    let p = b.parts[part.to_u64()]
+    if step != pen.step {
+        let extra = if step > pen.step && pen.to > pen.from { pen.extra + (p.corners(pen.step) - p.corners(step)).to_u64() * n.to_u64() } else { DRAW_WORTH.to_u64() * 4 }
+        if extra <= DRAW_WORTH.to_u64() * 3 { pen.extra = extra } else {
+            b.flush(mut c, mut pen, lot, part, pipe)
+            pen.step = step
+        }
+    }
+    let best = if away && p.closed(pen.step) { b.shut_pipe(p) } else { plain }
+    if best.id != pipe.id {
+        b.flush(mut c, mut pen, lot, part, pipe)
+        pipe = best
+    }
+}
+/// Gathers `n` copies from slot `at`. Copies between them and those before that are not worth a call of their own come along, if `join`: they are out of sight.
+fn Batch.span(b: Batch, mut c: rhi.Cmd, mut pen: Pen, lot: u64, part: u32, pipe: rhi.Pipeline, at: u32, n: u32, join: bool) {
+    if pen.to > pen.from && (at == pen.to || (join && (at - pen.to).to_u64() * b.parts[part.to_u64()].corners(pen.step).to_u64() <= DRAW_WORTH.to_u64() * 3)) {
+        pen.to = at + n
+        return
+    }
+    b.flush(mut c, mut pen, lot, part, pipe)
+    pen.from = at
+    pen.to = at + n
+}
+/// Balls grow by no more than this under a matrix with these columns: exactly the longest one where they stand at right angles, and a little more than needed where a
+/// scale after a turn has put them askew. There the longest column would be too little.
+fn widest(x: [f32; 3], y: [f32; 3], z: [f32; 3]) -> f32 {
+    let (a, b, c) = (dot3(x, y).abs(), dot3(y, z).abs(), dot3(x, z).abs())
+    std.f32.max(dot3(x, x) + a + c, std.f32.max(dot3(y, y) + a + b, dot3(z, z) + b + c)).sqrt()
+}
+fn dot3(p: [f32; 3], q: [f32; 3]) -> f32 { p[0] * q[0] + p[1] * q[1] + p[2] * q[2] }
+/// One copy whose ball `at` lies partly in view: only the heaps of its mesh that the view sees.
+fn Batch.pick(b: Batch, mut c: rhi.Cmd, mut pen: Pen, lot: u64, part: u32, pipe: rhi.Pipeline, slot: u32, v: View) {
+    b.flush(mut c, mut pen, lot, part, pipe)
+    let w = if lot == 0 { b.sent().view_of() } else { b.lot_at(lot).words.view_of() }
+    let o = slot.to_u64() * 16
+    let m = [std.f32.from_bits(w[o + k]) for k in 0..12u64]
+    let grown = widest([m[0], m[4], m[8]], [m[1], m[5], m[9]], [m[2], m[6], m[10]])
+    let edge: f32 = if b.parts[part.to_u64()].ink { CONTOUR } else { 0.0 }
+    pen.picks = true
+    b.heed(mut pen, lot, part, slot, 1)
+    let (from, to): (u32, u32) = (0, 0)
+    for h in b.heaps[part.to_u64()] {
+        let at = math.Vec3.new(m[0] * h.at.x + m[1] * h.at.y + m[2] * h.at.z + m[3], m[4] * h.at.x + m[5] * h.at.y + m[6] * h.at.z + m[7], m[8] * h.at.x + m[9] * h.at.y + m[10] * h.at.z + m[11])
+        if v.holds(at, h.radius * grown + edge) is .Out { continue }
+        if to > from && h.first - to > DRAW_WORTH * 3 {
+            b.ink(mut c, mut pen, lot, part, pipe)
+            c.draw_indexed(to - from, 1, from, 0, slot)
+            from = h.first
+        }
+        if to == from { from = h.first }
+        to = h.first + h.count
+    }
+    if to > from {
+        b.ink(mut c, mut pen, lot, part, pipe)
+        c.draw_indexed(to - from, 1, from, 0, slot)
+    }
+    pen.picks = false
+}
+/// A contour stands out from its model by so much at most, in metres: see paint.blood.
+const CONTOUR: f32 = 0.003
+fn Batch.ink(b: Batch, mut c: rhi.Cmd, mut pen: Pen, lot: u64, part: u32, pipe: rhi.Pipeline) {
+    if pipe.id != pen.pipe {
+        c.pipeline(pipe)
+        pen.pipe = pipe.id
+        if c.noting {
+            b.note(mut c, b.parts[part.to_u64()])
+            pen.lot = NONE
+        }
+    }
+    let named = lot.to_u32() | if pen.rolls { ROLL } else { 0 }
+    if named != pen.lot {
+        if c.noting { c.notes.push(rhi.Note { at: c.words.len(), pipe: b.layout.id, things: lot.to_u32() + 1 }) }
+        c.group(1, if pen.rolls { b.lot_at(lot).roll } else { b.lot_at(lot).group })
+        pen.lot = named
+    }
+    let p = b.parts[part.to_u64()]
+    if part != pen.part {
+        c.group(2, b.shelf.groups[p.shelf])
+        if p.skin.id != 0 { c.vertices(1, p.skin, 0) }
+        pen.part = part
+    }
+    if p.vb.id == 0 { return }
+    if p.vb.id != pen.vb {
+        c.vertices(0, p.vb, 0)
+        pen.vb = p.vb.id
+    }
+    // The outline is sorted as it is.
+    let ib = if pen.casting && p.outline.id != 0 { p.outline } else if pen.picks { p.heap_ib } else { p.ib }
+    if ib.id != pen.ib {
+        p.indices(mut c, ib)
+        pen.ib = ib.id
+    }
+}
+/// What draws this part where a rigid, plain one has `pipe`. All cast shadows alike.
+fn Batch.pipe_for(b: Batch, p: Part, pipe: u64) -> rhi.Pipeline { b.pipes[(if pipe == 0 && p.paint { PAINT } else { pipe }) + pipe_row(p.kind, if pipe == 2 || pipe == 3 { PLAIN } else { p.tone() })] }
+/// The same for closed parts that are seen from outside, and for those that show front sides only, in the camera's pass.
+fn Batch.shut_pipe(b: Batch, p: Part) -> rhi.Pipeline { b.pipes[pipe_row(p.kind, p.tone()) + if p.paint { PAINT_SHUT } else { SHUT }] }
+/// The step of every instance of every herd in this view, by lot and herd. Empty where no lot has any.
+fn Batch.choose(b: Batch, view: Option<View>) -> Vec<Vec<Vec<u8>>> {
+    if !b.lots.any({ l => l.herds.len() > 0 }) { return [] }
+    [[l.levels(h, b.ladders[h.ladder.to_u64()], view, b.detail) for h in l.herds] for l in b.lots]
+}
+/// The runs of solid things in the order in which the camera's pass draws them: near ones first, so that what they hide is not lit only to be painted over. A run counts
+/// as far as the group of its copies that ends nearest: a ground, whose ball holds everything on it, then comes last. Distances go in steps of a fifth, and in one step the
+/// old order stays: a pass that is the same from frame to frame is recorded once.
+fn Batch.nearest_first(b: Batch, lots: [u64], view: Option<View>) -> Vec<(u32, u64, u64)> {
+    let out: Vec<(u32, u64, u64)> = []
+    let .Some(v) = view else { return out }
+    for l in lots {
+        let lot = b.lot_at(l)
+        if lot.group.id == 0 { continue }
+        for r in 0..lot.runs.len() {
+            let run = lot.runs[r]
+            if b.parts[run.part.to_u64()].look != 0 { continue }
+            let chunks = (run.count.to_u64() + CHUNK - 1) / CHUNK
+            if v.nearest(lot.chunks[run.chunk..run.chunk + chunks]) is .Some(near) { out.push((near, l, r)) }
+        }
+        if l < b.lots.len() { continue }
+        let sheet = b.sheets[l - b.lots.len()]
+        for r in 0..sheet.rows.len() { if b.parts[sheet.rows[r].part.to_u64()].look == 0 { if v.nearest(sheet.rows[r].chunks) is .Some(near) { out.push((near, l, lot.runs.len() + r)) } } }
+    }
+    sorting.by(mut out) { p, q => if p.0 != q.0 { p.0.cmp(q.0) } else if p.1 != q.1 { p.1.cmp(q.1) } else { p.2.cmp(q.2) } }
+    out
+}
+/// Where the group that ends nearest ends, in steps of a fifth. None if all are out of sight.
+fn View.nearest(v: View, chunks: [Ball]) -> Option<u32> {
+    let far: f32 = 1.0e12
+    for q in chunks { if v.sees(q.at, q.radius) { far = std.f32.min(far, v.ahead(q.at) + q.radius) } }
+    if far >= 1.0e12 { return .None }
+    .Some(if v.even > 0.0 { (std.f32.max(far, 0.0) / v.even * 12.0).to_u32() } else { ((std.f32.max(far, 0.01) * 100.0).log2() * 4.0).to_u32() })
+}
+/// One run of copies, as far as a view sees it.
+fn Batch.record_run(b: Batch, mut c: rhi.Cmd, mut pen: Pen, l: u64, r: u64, look: u32, pipe: u64, view: Option<View>) {
+    let lot = b.lot_at(l)
+    if r >= lot.runs.len() {
+        b.record_row(mut c, mut pen, l, b.sheets[l - b.lots.len()].rows[r - lot.runs.len()], look, pipe, view)
+        return
+    }
+    let run = lot.runs[r]
+    let part = b.parts[run.part.to_u64()]
+    if !b.wanted(part, look, pipe, view) || (part.hidden && pipe != 2 && pipe != 3) { return }
+    let plain = b.pipe_for(part, pipe)
+    let with = plain
+    // What its sheet holds for it, where a pass draws every lot by itself: one thing, so one item of each run.
+    let first = if lot.lent { lot.seats[run.first.to_u64()] } else { run.first }
+    let .Some(v) = view else {
+        b.span(mut c, mut pen, l, run.part, with, first, run.count, false)
+        b.flush(mut c, mut pen, l, run.part, with)
+        return
+    }
+    let count = run.count.to_u64()
+    let chunks = (count + CHUNK - 1) / CHUNK
+    pen.lists = chunks > ROLL_CHUNKS && lot.roll.id != 0 && !part.heaped && part.kind != BENT
+    let still = lot.quarters.len() > 0
+    // What a copy must save to choose for itself. What stays lies near its neighbours, so a quarter of a chunk is one place; what is pushed comes in any order, and 32 people in a row
+    // are fifty metres: the nearest would keep them all fine.
+    let worth = if still { DRAW_WORTH * 3 } else { DRAW_WORTH }
+    let asks = still || part.each || (part.thin.len() > 0 && part.corners(0) - part.corners(part.thin.len()) >= worth)
+    for k in 0..chunks {
+        let whole = lot.chunks[run.chunk + k]
+        if !v.sees(whole.at, whole.radius) { continue }
+        let from = k * CHUNK
+        let to = std.num.min(from + CHUNK, count)
+        let away = pipe == 0 && (part.shut || part.front) && if run.stand is .Some(s) { if part.front { true } else if l == 0 { b.outside_pushed(v, run, whole, from, to) } else { lot.outside(v, whole, s + from, s + to) } } else { false }
+        // The mesh for the nearest and largest copy that may be in the chunk, and, where it may matter, that for the farthest and smallest.
+        let (fine, coarse): (u64, u64) = (0, 0)
+        if part.thin.len() > 0 && b.thins {
+            let (least, most) = lot.sizes[run.chunk + k]
+            fine = part.step(v, whole.at, whole.radius, most, b.detail)
+            coarse = if asks { part.step(v, whole.at, 0.0 - whole.radius, least, b.detail) } else { fine }
+        }
+        // A copy that saves enough chooses for itself. Others go by the quarter of a chunk, and what moves by the chunk: to ask takes time as well.
+        let spare = (part.corners(fine) - part.corners(coarse)).to_u64()
+        let each = spare > 0 && (part.each || spare >= worth.to_u64())
+        let by: u64 = if spare * (to - from) > DRAW_WORTH.to_u64() * 6 && still { CHUNK / 4 } else { CHUNK }
+        let cuts = if run.ball.is_some() { v.cuts(whole.at, whole.radius) } else { 0 }
+        let singly = run.ball.is_some() && (each || cuts != 0)
+        let i = from
+        while i < to {
+            let end = std.num.min(i + by, to)
+            let step = fine
+            if by < CHUNK {
+                let q = lot.quarters[(run.chunk + k) * 4 + (i - from) / by]
+                step = part.step(v, q.0.at, q.0.radius, q.1, b.detail)
+            }
+            if singly && run.ball is .Some(ball) { for o in i..end {
+                let (one, slot) = (lot.balls[ball + o], first + o.to_u32())
+                let held = v.within(cuts, one.at, one.radius)
+                if held is .Out { continue }
+                let s = if each { part.step(v, one.at, one.radius, one.radius, b.detail) } else { step }
+                if pen.lists {
+                    pen.note(slot, 1, s, away)
+                    continue
+                }
+                b.turn_to(mut c, mut pen, l, run.part, mut with, away, plain, s, 1)
+                if held is .Partly && part.heaped && pen.step == 0 { b.pick(mut c, mut pen, l, run.part, with, slot, v) } else { b.span(mut c, mut pen, l, run.part, with, slot, 1, true) }
+            } } else if pen.lists { pen.note(first + i.to_u32(), (end - i).to_u32(), step, away) } else {
+                b.turn_to(mut c, mut pen, l, run.part, mut with, away, plain, step, (end - i).to_u32())
+                b.span(mut c, mut pen, l, run.part, with, first + i.to_u32(), (end - i).to_u32(), true)
+            }
+            i = end
+        }
+    }
+    if pen.lists { b.call_list(mut c, mut pen, l, run.part, mut with, plain) }
+    b.flush(mut c, mut pen, l, run.part, with)
+    pen.step = 0
+}
+/// Whether a pass draws a part at all: `pipe` of the things of this `look`. What is hidden still casts its shadow.
+fn Batch.wanted(b: Batch, part: Part, look: u32, pipe: u64, view: Option<View>) -> bool {
+    let casting = pipe == 2 || pipe == 3
+    part.look == look && !(part.lit && if view is .Some(v) { v.lamp } else { false }) && !(casting && !part.casts) && !(pipe == INK && !part.ink)
+}
+/// Draws everything in view that is solid (look 0), cut out (1) or a picture (LOOK_FAR), with these pipelines.
+fn Batch.record(b: Batch, mut c: rhi.Cmd, mut pen: Pen, work: [(u32, u64)], far: rhi.Pipeline) {
+    let view = view_of(c)
+    let chosen = b.choose(view)
+    // Labels number the things of each lot, so with them all are drawn by themselves.
+    let all: Vec<u64> = if c.naming { [l for l in 0..b.lots.len()] } else { [l.to_u64() for l in b.loose] }
+    if !c.naming { for s in 0..b.sheets.len() { all.push(b.lots.len() + s) } }
+    let near = if view is .Some(v) { !v.lamp && !v.ortho } else { false }
+    for q in work {
+        let (look, pipe) = q
+        let casting = pipe == 2 || pipe == 3
+        pen.casting = pipe == 2
+        let sorts = near && look == 0 && pipe == 0
+        if sorts { for q in b.nearest_first(all, view) { b.record_run(mut c, mut pen, q.1, q.2, look, pipe, view) } }
+        for l in all {
+            let lot = b.lot_at(l)
+            if lot.group.id == 0 { continue }
+            if !sorts {
+                for r in 0..lot.runs.len() { b.record_run(mut c, mut pen, l, r, look, pipe, view) }
+                if l >= b.lots.len() && look < 2 { for r in 0..b.sheets[l - b.lots.len()].rows.len() { b.record_run(mut c, mut pen, l, lot.runs.len() + r, look, pipe, view) } }
+            }
+            for h in 0..lot.herds.len() {
+                let herd = lot.herds[h]
+                let steps = chosen[l][h]
+                let k: u64 = 0
+                for s in 0..b.ladders[herd.ladder.to_u64()].steps.len() {
+                    for p in b.ladders[herd.ladder.to_u64()].steps[s].parts {
+                        let part = b.parts[p.to_u64()]
+                        k += 1
+                        if !b.wanted(part, look, pipe, view) || (part.hidden && !casting) { continue }
+                        let i: u64 = 0
+                        while i < steps.len() {
+                            let from = i
+                            while i < steps.len() && steps[i].to_u64() == s { i += 1 }
+                            if i > from {
+                                let (n, first) = ((i - from).to_u32(), herd.first[k - 1] + from.to_u32())
+                                if look == LOOK_FAR {
+                                    b.ink(mut c, mut pen, l, p, far)
+                                    c.draw_range(6, n, 0, first)
+                                    b.heed(mut pen, l, p, first, n)
+                                } else {
+                                    let away = pipe == 0 && herd.upright && (part.front || part.shut && if view is .Some(v) { v.outside(lot.balls[herd.ball + from..herd.ball + i]) } else { false })
+                                    let with = if away { b.shut_pipe(part) } else { b.pipe_for(part, pipe) }
+                                    if part.heaped && view is .Some(v) { for q in from..i {
+                                        let one = lot.balls[herd.ball + q]
+                                        let slot = herd.first[k - 1] + q.to_u32()
+                                        if v.holds(one.at, one.radius) is .Whole { b.span(mut c, mut pen, l, p, with, slot, 1, false) } else { b.pick(mut c, mut pen, l, p, with, slot, v) }
+                                    } } else { b.span(mut c, mut pen, l, p, with, first, n, false) }
+                                    b.flush(mut c, mut pen, l, p, with)
+                                }
+                            }
+                            i += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+/// The same as `geo.combed`, where it lives now.
+pub fn combed(n: math.Vec3, way: math.Vec3) -> f32 { geo.combed(n, way) }
+/// Inside `Frame.begin_shadow`.
+pub fn Batch.cast(b: Batch, mut c: rhi.Cmd) {
+    let (from, pen) = (c.words.len(), Pen { heeds: true })
+    b.record(mut c, mut pen, [(0, 2), (1, 3), (LOOK_FAR, 2)], b.far_cast)
+    if !pen.moves { c.still(from, mixed(mixed(pen.sum, b.changed.to_u64()), b.mat_sent)) }
+}
+/// Inside `Frame.begin_opaque`.
+pub fn Batch.draw(b: Batch, mut c: rhi.Cmd) {
+    if c.noting { b.tell(mut c) }
+    b.bind_extra(mut c)
+    b.record(mut c, mut Pen {}, [(0, 0), (1, SHAPE), (1, 1), (LOOK_FAR, 0)], b.far_draw)
+    if b.painted.id != 0 || b.plainly.id != 0 { b.record(mut c, mut Pen {}, [(0, INK)], b.far_draw) }
+}
+/// How high what is drawn reaches, and how far from `eye`, at most. Exact boxes are looked at only for what might reach above `under`: the ball round a wide ground does,
+/// though the ground is flat. Ask after `upload`.
+pub fn Batch.reach(b: Batch, eye: math.Vec3, under: f32) -> (f32, f32) {
+    let (top, far) = (-1.0e9f32, 0.0f32)
+    for l in 0..b.lots.len() {
+        let high: f32 = -1.0e9
+        for x in b.lots[l].chunks {
+            high = std.f32.max(high, x.at.y + x.radius)
+            far = std.f32.max(far, x.at.distance(eye) + x.radius)
+        }
+        top = std.f32.max(top, if high <= under { high } else if l == 0 { b.height() } else { std.f32.min(high, b.lots[l].top) })
+    }
+    (top, far)
+}
+/// The highest point of this frame's instances.
+fn Batch.height(b: Batch) -> f32 {
+    let top: f32 = -1.0e9
+    for i in 0..b.count {
+        let ball = b.balls[i].at.y + b.balls[i].radius
+        if ball <= top { continue }
+        let q = b.parts[b.part_of[i].to_u64()]
+        let row = math.Vec4.new(std.f32.from_bits(b.words[i * 16 + 4]), std.f32.from_bits(b.words[i * 16 + 5]), std.f32.from_bits(b.words[i * 16 + 6]), std.f32.from_bits(b.words[i * 16 + 7]))
+        top = std.f32.max(top, if q.kind == RIGID { std.f32.min(ball, q.top(row)) } else { ball })
+    }
+    top
+}
+/// How high the box of the mesh reaches, by the second row of the matrix it stands with.
+fn Part.top(p: Part, y: math.Vec4) -> f32 { y.x * p.centre.x + y.y * p.centre.y + y.z * p.centre.z + y.w + y.x.abs() * p.half.x + y.y.abs() * p.half.y + y.z.abs() * p.half.z }
+/// Whether `draw_late` would draw glass that shows a picture of the scene through itself, with the view of the pass that `c` records. What is only blended does without, and so do
+/// flat clear panes.
+pub fn Batch.looks_through(b: Batch, c: rhi.Cmd) -> bool {
+    // What a game added to the shaders may read anything.
+    let least: u32 = if b.reads_scene { 2 } else { 3 }
+    let view = view_of(c)
+    for l in b.lots { for p in l.glass {
+        let q = b.parts[p.part.to_u64()]
+        if q.look < least || q.hidden || (q.pane && !b.reads_scene) { continue }
+        if view is .Some(v) { if !v.sees(p.ball.at, p.ball.radius) { continue } }
+        return true
+    } }
+    false
+}
+/// Leaves a model out of the pictures drawn from now on, not out of shadows, until it is shown again: for one of several cameras.
+pub fn Batch.hide(mut b: Batch, model: u32, hidden: bool) {
+    b.shy = b.shy || hidden
+    for p in b.models[model.to_u64()] { b.parts[p.to_u64()].hidden = hidden }
+    if b.waiting(model) is .Some(i) { b.awaited[i].hidden = hidden }
+}
+/// Inside `Frame.begin_late`: blended and transmitting materials, farthest first, far sides before near sides.
+pub fn Batch.draw_late(b: Batch, mut c: rhi.Cmd) {
+    let view = view_of(c)
+    let chosen = b.choose(view)
+    let order: Vec<(f32, u32, u32)> = []
+    for l in 0..b.lots.len() {
+        for g in 0..b.lots[l].glass.len() {
+            let p = b.lots[l].glass[g]
+            if p.herd != NONE && chosen[l][p.herd.to_u64()][p.who.to_u64()] != p.step { continue }
+            let far: f32 = 0.0
+            if view is .Some(v) {
+                if !v.sees(p.ball.at, p.ball.radius) { continue }
+                far = if v.even > 0.0 { v.ahead(p.ball.at) } else { p.ball.at.distance_sq(v.eye) }
+            }
+            order.push((far, l.to_u32(), g.to_u32()))
+        }
+    }
+    sorting.by(mut order) { p, q => if p.0 > q.0 { .Less } else if p.0 < q.0 { .Greater } else if p.1 != q.1 { p.1.cmp(q.1) } else { p.2.cmp(q.2) } }
+    let pen = Pen {}
+    b.bind_extra(mut c)
+    for o in order {
+        let g = b.lots[o.1.to_u64()].glass[o.2.to_u64()]
+        let p = b.parts[g.part.to_u64()]
+        if p.hidden { continue }
+        let with: Vec<u64> = if p.flat { [FLAT] } else if p.pane { [6, PANE, PANE + 1] } else if p.look == 3 { [6, 7, 8] } else { [4, 5] }
+        for pipe in with {
+            b.ink(mut c, mut pen, o.1.to_u64(), g.part, b.pipe_for(p, pipe))
+            c.draw_indexed(p.count, 1, 0, 0, g.slot)
+        }
+    }
+}
+
+test "instances of one place share a chunk" {
+    let at: Vec<math.Vec3> = []
+    for i in 0..64u64 { at.push(math.Vec3.new(if i % 2 == 0 { 0.0 } else { 100.0 }, 0.0, i.to_f32() * 0.01)) }
+    let o = near_order(at)
+    for i in 0..32u64 { assert o[i] % 2 == 0 && o[i + 32] % 2 == 1 }
+}
+test "flat clear glass is a pane, lenses, frost and slabs are not" {
+    let k = geo.Material { rough: 0.05, transmission: 1.0 }
+    let window = math.Vec3.new(1.2, 0.02, 0.8)
+    assert clear_pane(k, window) && clear_pane(k, window.scale(0.01)) && clear_pane(geo.Material { albedo_tex: 0, ..k }, window)
+    for no in [geo.Material { rough: 0.2, ..k }, geo.Material { normal_tex: 0, ..k }, geo.Material { orm_tex: 0, ..k }, geo.Material { transmission: 0.0, ..k }] { assert !clear_pane(no, window) }
+    assert !clear_pane(k, math.Vec3.new(1.0, 1.0, 1.0)) && !clear_pane(k, math.Vec3.new(2.0, 2.0, 0.1))
+    // Hollow glass with thin walls, whatever its shape.
+    assert clear_pane(geo.Material { alpha: .Blend, ..k }, math.Vec3.new(0.1, 0.3, 0.1))
+}
+test "a sheet is flat in any plane, two sheets back to back are not" {
+    let turned = math.Mat4.from_rotation_y(0.7).mul(math.Mat4.from_rotation_x(1.1))
+    let sheet = geo.Mesh { pos: [], nrm: [], idx: [0, 1, 2, 0, 2, 3] }
+    for q in [(-3.0f32, -2.0f32), (3.0, -2.0), (3.0, 2.0), (-3.0, 2.0)] {
+        let p = turned.transform_point3(math.Vec3.new(q.0, q.1, 0.0))
+        for x in [p.x, p.y, p.z] { sheet.pos.push(x) }
+        for x in [0.0f32, 0.0, 1.0] { sheet.nrm.push(x) }
+    }
+    let v = vertex_words(sheet)
+    assert flat_sheet(sheet.idx, v) && !flat_sheet([], v)
+    assert !flat_sheet([0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2], v)
+    sheet.pos[2] += 0.01
+    assert !flat_sheet(sheet.idx, vertex_words(sheet))
+    let ball = geo.sphere(1.0, 12)
+    assert !flat_sheet(ball.idx, vertex_words(ball))
+}
+test "normals and indices survive packing" {
+    assert fold(math.Vec3.Z) == 0 && fold(math.Vec3.X) == 0x7fff
+    assert pack_short([1, 2, 3]) == [0x20001, 3]
+}
+test "halves are those of the language, whatever the number" {
+    let x: u32 = 1
+    for i in 0..200000u32 {
+        // All exponents with chance below them; then the middle between two halves, where even wins.
+        x = (x ^ (x << 13)) & 0xffffffff
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        let bits = if i % 4 == 0 { (x & 0xffffe000) | 0x1000 } else { x }
+        let f = std.f32.from_bits(bits)
+        if f == f { assert half(f) == f.to_f16().to_bits().to_u32() }
+    }
+    for f in [0.0f32, -0.0, 1.0, -1.0, 65504.0, 65519.9, 65520.0, 65535.0, 65536.0, 0.00006103515625, 0.00006103, 1.0e-8, 1.0e30, 0.5, 0.33333] { assert half(f) == f.to_f16().to_bits().to_u32() }
+}

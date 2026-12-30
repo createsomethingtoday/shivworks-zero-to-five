@@ -1,0 +1,167 @@
+namespace phys
+
+/// Bodies of every kind on every kind of ground, some of it moving; nothing sleeps unless `sleep`.
+struct Yard { w: World, lift: u32, plate: u32, blocks: u32 }
+fn yard(sleep: bool) -> Yard {
+    let w = World.new()
+    let cube = w.box(v3(0.5, 0.5, 0.5))
+    let gem = w.hull([v3(0.3, 0.0, 0.0), v3(-0.3, 0.0, 0.0), v3(0.0, 0.0, 0.3), v3(0.0, 0.0, -0.3), v3(0.0, 0.4, 0.0), v3(0.2, -0.3, 0.2), v3(-0.2, -0.3, 0.2), v3(0.0, -0.3, -0.25)]) ?? NONE
+    let kinds = [cube, w.sphere(0.25), w.capsule(0.2, 0.8), w.cylinder(0.25, 0.5), gem, w.compound([Part { shape: cube, pos: v3(-0.4, 0.0, 0.0) }, Part { shape: cube, pos: v3(0.4, 0.2, 0.0) }])]
+    let g = geo.Mesh { name: "ground" }
+    for (x, z) in [(6.0f32, -6.0f32), (6.0, 6.0), (18.0, 6.0), (18.0, -6.0)] { let _ = g.add(v3(x, 0.0, z), UP, 0.0, 0.0) }
+    g.tri(0, 1, 2)
+    g.tri(0, 2, 3)
+    let shapes = [w.box(v3(12.0, 1.0, 12.0)), w.mesh(g, []), w.heights(geo.Heights.from_fn(33, 1.0) { x, z => (x * 0.4).sin() * 0.2 + (z * 0.5).cos() * 0.2 - 3.0 })]
+    let _ = w.add(BodyDesc { shape: shapes[0], kind: .Static, pos: v3(0.0, -0.5, 0.0) })
+    let _ = w.add(BodyDesc { shape: shapes[1], kind: .Static })
+    let _ = w.add(BodyDesc { shape: shapes[2], kind: .Static })
+    let grid = w.grid(GridDesc { size: [12, 2, 8], cell: 0.5, rows: cells(12, 2, 8, 0) })
+    let blocks = w.add(BodyDesc { shape: grid, kind: .Static, pos: v3(-16.0, 0.0, -2.0) })
+    let deck = w.box(v3(3.0, 0.2, 3.0))
+    let lift = w.add(BodyDesc { shape: deck, kind: .Kinematic, pos: v3(0.0, 0.3, 9.0) })
+    let plate = w.add(BodyDesc { shape: deck, kind: .Kinematic, pos: v3(0.0, 0.3, -9.0) })
+    for i in 0..90u32 {
+        let (at, k) = ([v3(0.0, 0.0, 0.0), v3(12.0, 0.0, 0.0), v3(0.0, -2.5, 13.5), v3(-13.0, 1.0, 0.0), v3(0.0, 0.5, 9.0), v3(0.0, 0.5, -9.0)][(i % 6).to_u64()], i / 6)
+        let _ = w.add(BodyDesc { shape: kinds[((i + k) % 6).to_u64()], pos: at.add(v3((k % 3).to_f32() * 0.7 - 0.7, 0.6 + (k / 3).to_f32() * 0.8, (k % 2).to_f32() * 0.6 - 0.3)), can_sleep: sleep, friction: 0.7 })
+    }
+    Yard { w: move w, lift, plate, blocks }
+}
+/// Rows for a grid of `x` by `y` by `z` solid cells, without every `gap`th one along x if that is not 0.
+fn cells(x: i32, y: i32, z: i32, gap: i32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in -1..=z { for j in -1..=y {
+        let bits: u64 = 0
+        for i in 0..x { if j >= 0 && j < y && k >= 0 && k < z && (gap == 0 || i % gap != 0) { bits |= 1u64 << (i + 1).to_u32() } }
+        out.push(bits)
+    } }
+    out
+}
+/// Takes the yard back to `tick`. Voxels are not in a snapshot: whoever restores one sees to them first.
+fn Yard.back(mut y: Yard, tick: u64, saved: [u8]) {
+    y.w.set_cells(y.blocks, cells(12, 2, 8, if tick > 100 { 3 } else { 0 }), [])
+    assert y.w.restore(saved) == ""
+}
+/// What happens in the yard at `tick`, the same every time.
+fn Yard.act(mut y: Yard, tick: u64) {
+    let t = tick.to_f32() * TICK
+    y.w.move_to(y.lift, v3(0.0, 0.3 + 0.5 * (1.0 - (t * 1.5).cos()), 9.0), QI)
+    y.w.move_to(y.plate, v3(0.0, 0.3, -9.0), qunit(math.Quat { x: 0.08 * (t * 2.0).sin(), y: (t * 0.4).sin(), z: 0.0, w: (t * 0.4).cos() }))
+    if tick == 100 {
+        y.w.set_cells(y.blocks, cells(12, 2, 8, 3), [])
+    }
+    if tick % 70 == 30 { y.w.remove((20 + tick / 70).to_u32()) }
+}
+fn Yard.play(mut y: Yard, from: u64, to: u64) needs { std.tasks.Tasks } { for t in from..to {
+    y.act(t)
+    y.w.step()
+} }
+
+test "a world restored in the midst of kept contacts goes on bit for bit, whatever then happens to them" {
+    for sleep in [false, true] {
+        let y = yard(sleep)
+        // Moments before, on and after the ticks in which something is taken away or the voxels change.
+        let ends: Vec<u64> = []
+        for at in [1u64, 25, 30, 31, 99, 100, 101, 160] {
+            let from = y.w.tick
+            provide { std.tasks.PoolTasks } { y.play(from, at) }
+            let saved = y.w.snapshot()
+            let v = yard(sleep)
+            v.back(at, saved)
+            provide { std.tasks.Tasks.Deterministic } { v.play(at, at + 12) }
+            ends.push(v.w.hash())
+            // And back in the same world, over what it has done since.
+            provide { std.tasks.PoolTasks } { y.play(at, at + 12) }
+            assert y.w.hash() == ends[ends.len() - 1]
+            y.back(at, saved)
+        }
+        let kept = 0u64
+        for n in y.w.now { for e in n.stand { if e.ok { kept += 1 } } }
+        assert kept > 40
+    }
+}
+test "towers of 20 and of 50 boxes stand without falling asleep" {
+    for n in [20u32, 50] {
+        let w = floor_world()
+        let s = w.box(v3(1.0, 1.0, 1.0))
+        let top: u32 = 0
+        for i in 0..n { top = w.add(BodyDesc { shape: s, pos: v3(0.0, 0.5 + i.to_f32(), 0.0), can_sleep: false }) }
+        provide { std.tasks.PoolTasks } { run(mut w, 1200) }
+        let p = w.position(top)
+        assert v3(p.x, 0.0, p.z).length() < 0.05 && p.y > n.to_f32() * 0.97 - 0.5
+    }
+}
+test "what rests awake on a thing that changes under it falls in the same moment" {
+    for change in 0..6u32 {
+        let w = World.new()
+        let (big, low) = (w.box(v3(4.0, 1.0, 4.0)), w.box(v3(4.0, 0.96, 4.0)))
+        let grid = w.grid(GridDesc { size: [8, 1, 8], cell: 0.5, rows: cells(8, 1, 8, 0) })
+        let both = w.compound([Part { shape: big }])
+        let land = w.heights(geo.Heights.from_fn(9, 1.0) { _x, _z => 0.5 })
+        let shape = if change == 1 { grid } else if change == 2 { both } else if change == 3 { land } else { big }
+        let under = w.add(BodyDesc { shape, kind: .Static })
+        // Another body with the same voxels: they change for it as well.
+        let twin = w.add(BodyDesc { shape: grid, kind: .Static, pos: v3(20.0, 0.0, 0.0) })
+        let dice = w.box(v3(0.4, 0.4, 0.4))
+        let x = w.add(BodyDesc { shape: dice, pos: v3(0.3, 0.7, 0.3), can_sleep: false })
+        let z = w.add(BodyDesc { shape: dice, pos: v3(20.3, 0.7, 0.3), can_sleep: false })
+        provide { std.tasks.PoolTasks } {
+            run(mut w, 60)
+            let (was, there) = (w.position(x).y, w.position(z).y)
+            assert (was - 0.7).abs() < 0.01
+            // Down by four centimetres each time, less than contacts are kept for, or away altogether.
+            if change == 0 { w.set_shape(under, low) }
+            if change == 1 { w.set_cells(twin, cells(8, 1, 8, 1), []) }
+            if change == 2 { assert w.recompound(both, [Part { shape: low }]) }
+            if change == 3 {
+                w.remove(under)
+                assert w.reheight(land, geo.Heights.from_fn(9, 1.0) { _x, _z => 0.46 })
+                assert w.add(BodyDesc { shape: land, kind: .Static }) == under
+            }
+            if change == 4 { w.teleport(under, v3(0.0, -0.04, 0.0), QI) }
+            if change == 5 {
+                w.remove(under)
+                assert w.add(BodyDesc { shape: low, kind: .Static }) == under
+            }
+            run(mut w, 12)
+            let fell = was - w.position(x).y
+            if change == 1 { assert fell > 0.1 && there - w.position(z).y > 0.1 } else { assert fell > 0.015 && fell < 0.05 }
+        }
+    }
+}
+test "a crate stays where it is on a heavy thing that turns freely" {
+    let w = World.new()
+    let _ = w.add(BodyDesc { shape: w.box(v3(20.0, 1.0, 20.0)), kind: .Static, pos: v3(0.0, -0.5, 0.0), friction: 0.0 })
+    let disc = w.add(BodyDesc { shape: w.cylinder(3.0, 0.5), pos: v3(0.0, 0.25, 0.0), mass: 4000.0, friction: 1.0, can_sleep: false })
+    let crate = w.add(BodyDesc { shape: w.box(v3(0.8, 0.8, 0.8)), pos: v3(2.0, 0.9, 0.0), friction: 1.0, vel: v3(0.0, 0.0, -1.2), spin: v3(0.0, 0.6, 0.0), can_sleep: false })
+    w.set_spin(disc, v3(0.0, 0.6, 0.0))
+    provide { std.tasks.PoolTasks } {
+        run(mut w, 20)
+        let start = w.to_local(disc, w.position(crate))
+        run(mut w, 300)
+        assert w.spin_of(disc).y > 0.4
+        assert w.to_local(disc, w.position(crate)).sub(start).length() < 0.05
+    }
+}
+test "a tilting and turning deck carries a crate, and little things fall off an edge" {
+    let w = floor_world()
+    let deck = w.add(BodyDesc { shape: w.box(v3(4.0, 0.2, 4.0)), kind: .Kinematic, pos: v3(0.0, 3.0, 0.0) })
+    let crate = w.add(BodyDesc { shape: w.box(v3(0.8, 0.8, 0.8)), pos: v3(1.0, 3.5, 0.5), friction: 0.9 })
+    let start = V0
+    provide { std.tasks.PoolTasks } {
+        for t in 0..600u32 {
+            let a = t.to_f32() * TICK
+            w.move_to(deck, v3(0.0, 3.0, 0.0), qunit(math.Quat { x: 0.1 * (a * 1.2).sin(), y: (a * 0.3).sin(), z: 0.0, w: (a * 0.3).cos() }))
+            w.step()
+            if t == 20 { start = w.to_local(deck, w.position(crate)) }
+        }
+    }
+    assert w.to_local(deck, w.position(crate)).sub(start).length() < 0.05
+    // A die of two centimetres, pushed slowly over the edge of a table.
+    let table = w.add(BodyDesc { shape: w.box(v3(1.0, 0.1, 1.0)), kind: .Static, pos: v3(10.0, 1.0, 0.0), friction: 0.1 })
+    let die = w.add(BodyDesc { shape: w.box(v3(0.02, 0.02, 0.02)), pos: v3(10.45, 1.06, 0.0), vel: v3(0.3, 0.0, 0.0), friction: 0.0, can_sleep: false })
+    provide { std.tasks.PoolTasks } {
+        // Its middle passes the edge after a sixth of a second, its last corner a thirtieth later.
+        run(mut w, 16)
+        assert w.position(die).y < w.position(table).y + 0.058
+    }
+}

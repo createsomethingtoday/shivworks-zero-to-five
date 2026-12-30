@@ -1,0 +1,430 @@
+/// Four views of `engine/town`: a street, the village from above, a palace on floating islands, a room.
+/// Keys 1 to 4 change the view; WASD, the mouse and shift walk; doors open as you come near.
+/// `VIEW=2`, `RECIPE="alpine village with an inn"`, `EYE="x y z"` and `AIM="x y z"` set things from outside;
+/// `PLAN` takes a floor plan (see `town.Kit.sketch`) and shows that house alone.
+/// `PEOPLE=60` says how many are in the streets, `CROWD=7` which; `NEAR=talk`, `NEAR=lean` and `NEAR=walk` stand close to some of them.
+/// `HOUSES="house style nordic; inn style brick"` puts buildings side by side on level ground instead, a line of `House.text` each.
+/// `ROOM=attic` stands at one end of the first room of that name and looks along it.
+/// `ISO=40` shows 40 m of the village without perspective, from the corner as games on a grid do; WASD slide it. `NIGHT=1` leaves it to its lamps.
+namespace town_demo
+
+/// Mountains beyond the map, so the land has no edge.
+fn beyond() -> geo.Mesh {
+    let g = geo.Heights.from_fn(121, 26.0) { x, z =>
+        let d = (x * x + z * z).sqrt()
+        let k = std.f32.smoothstep(150.0, 900.0, d)
+        (if d < 190.0 { -14.0f32 } else { 6.0f32 }) + k * (70.0 + 110.0 * town.noise(v3(x * 0.0035, 0.0, z * 0.0035), 5) + 40.0 * town.noise(v3(x * 0.011, 0.0, z * 0.011), 6))
+    }
+    let m = g.mesh()
+    for i in 0..m.vertex_count() {
+        let c = town.rgb(0x5f7a3c).lerp(town.rgb(0x7f8078), std.f32.smoothstep(40.0, 130.0, m.at(i).y)).lerp(town.rgb(0xe8ecf0), std.f32.smoothstep(120.0, 160.0, m.at(i).y))
+        for f in [c.x, c.y, c.z, 1.0] { m.color.push(f) }
+    }
+    m
+}
+/// A sea of cloud far below the floating islands.
+fn clouds() -> geo.Mesh {
+    let g = geo.Heights.from_fn(181, 16.0) { x, z =>
+        let a = town.noise(v3(x * 0.009, 0.0, z * 0.009), 21)
+        let b = 1.0 - town.noise(v3(x * 0.022, 4.0, z * 0.022), 22).abs()
+        let c = 1.0 - town.noise(v3(x * 0.05, 9.0, z * 0.05), 23).abs()
+        -46.0 + 20.0 * a + 17.0 * b * b + 6.0 * c * c
+    }
+    g.mesh()
+}
+/// `people` walk the streets, of the ground of which they need the height.
+struct World { people: cast.Throng, town: town.Town, view: town.View, open: Vec<f32>, ground: geo.Heights, hills: Vec<u32> = [], water: Vec<u32> = [] }
+pub struct Game {
+    app: app.App
+    frame: gfx.Frame
+    batch: gfx.Batch
+    worlds: Vec<World>
+    view: u32 = 0
+    /// Metres of the picture without perspective, 0 with it.
+    iso: f32 = 0.0
+    night: bool = false
+    eye: math.Vec3
+    yaw: f32
+    pitch: f32
+    fov: f32
+    /// Shortest time one frame took to record, nanoseconds.
+    record_ns: u64 = std.u64.MAX
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn number(name: str, fallback: f32) -> f32 needs { plat.Plat } { try { std.num.parse_f64(app.env(name) ?? "")?.to_f32() } catch { std.Malformed { .. } => fallback } }
+fn point(name: str, fallback: math.Vec3) -> math.Vec3 needs { plat.Plat } {
+    let w = (app.env(name) ?? "").split(" ")
+    if w.len() != 3 { return fallback }
+    let v: Vec<f32> = []
+    for q in w { v.push(try { std.num.parse_f64(q)?.to_f32() } catch { std.Malformed { .. } => 0.0 }) }
+    v3(v[0], v[1], v[2])
+}
+
+/// Hills with a broad valley floor.
+fn land() -> geo.Heights {
+    geo.Heights.from_fn(449, 1.0) { x, z =>
+        let d = (x * x + z * z).sqrt()
+        let far = std.f32.smoothstep(60.0, 190.0, d)
+        4.0 * town.noise(v3(x * 0.012, 0.0, z * 0.012), 3) + 1.2 * town.noise(v3(x * 0.04, 0.0, z * 0.04), 4) + far * (16.0 + 13.0 * town.noise(v3(x * 0.018, 0.0, z * 0.018), 9)) + x * 0.018
+    }
+}
+/// Grass with worn earth by the streets and pebbles by the water.
+fn paint(g: geo.Heights, t: town.Town, desert: bool) -> geo.Mesh {
+    let m = g.mesh()
+    let worn: Vec<f32> = Vec.filled(g.h.len(), 9.0f32)
+    let wet: Vec<f32> = Vec.filled(g.h.len(), 9.0f32)
+    let near: Vec<(math.Vec3, f32, bool)> = []
+    for r in t.roads { for p in r.points { near.push((p, r.width * 0.5, false)) } }
+    for w in t.waters { for p in w.points { near.push((p, w.width * 0.5, true)) } }
+    for d in t.doors { if d.outside < 0 { near.push((d.hinge, 0.6, false)) } }
+    for q in near {
+        let reach = q.1 + 5.0
+        let (i0, j0, i1, j1) = ((q.0.x - reach - g.origin_x).to_i32(), (q.0.z - reach - g.origin_z).to_i32(), (q.0.x + reach - g.origin_x).to_i32(), (q.0.z + reach - g.origin_z).to_i32())
+        for j in std.num.max(j0, 0)..std.num.min(j1, g.n.to_i32() - 1) {
+            for i in std.num.max(i0, 0)..std.num.min(i1, g.n.to_i32() - 1) {
+                let (dx, dz) = (g.origin_x + i.to_f32() - q.0.x, g.origin_z + j.to_f32() - q.0.z)
+                let k = (j * g.n.to_i32() + i).to_u64()
+                let d = (dx * dx + dz * dz).sqrt() - q.1
+                if q.2 { wet[k] = wet[k].min(d) } else { worn[k] = worn[k].min(d) }
+            }
+        }
+    }
+    let (grass, dry, earth, rock) = (town.rgb(0x5f7d38), town.rgb(0x8a8c48), town.rgb(0x86694a), town.rgb(0x8b8578))
+    if desert { grass = town.rgb(0xc09a64) }
+    if desert { dry = town.rgb(0xb08850) }
+    m.color = Vec.filled(m.vertex_count() * 4, 1.0f32)
+    for i in 0..m.vertex_count() {
+        let p = m.at(i)
+        let n = town.noise(v3(p.x * 0.05, 0.0, p.z * 0.05), 2)
+        let f = town.noise(v3(p.x * 0.6, 0.0, p.z * 0.6), 7)
+        let c = grass.lerp(dry, (0.35 + 0.5 * n).clamp(0.0, 1.0)).scale(1.0 + 0.22 * f)
+        c = c.lerp(rock, std.f32.smoothstep(0.28, 0.5, 1.0 - m.normal_at(i).y))
+        c = c.lerp(earth.scale(1.0 + 0.15 * f), 0.85 * (1.0 - std.f32.smoothstep(0.0, 1.8, worn[i] + 0.8 * f)))
+        c = c.lerp(rock.scale(0.85 + 0.2 * f), 1.0 - std.f32.smoothstep(-0.5, 1.2, wet[i] + 0.7 * f))
+        m.color[i * 4] = c.x
+        m.color[i * 4 + 1] = c.y
+        m.color[i * 4 + 2] = c.z
+    }
+    m
+}
+/// A river surface: a ribbon along its line.
+fn ribbon(w: town.Water) -> geo.Mesh {
+    let m = geo.Mesh { name: "water" }
+    for i in 0..w.points.len() {
+        let (a, b) = (w.points[if i > 0 { i - 1 } else { 0 }], w.points[std.num.min(i + 1, w.points.len() - 1)])
+        let d = v3(b.x - a.x, 0.0, b.z - a.z).normalize_or_zero()
+        for s in [-1.0f32, 1.0f32] { let _ = m.add(w.points[i].add(v3(-d.z, 0.0, d.x).scale(s * w.width * 0.5)), math.Vec3.Y, s, i.to_f32()) }
+        if i > 0 {
+            let k = (i * 2).to_u32()
+            m.tri(k - 2, k, k - 1)
+            m.tri(k - 1, k, k + 1)
+        }
+    }
+    m
+}
+/// A river that comes down a hill at the edge of the map stands there like a ramp when one looks up it. Here it stays low
+/// past the last houses, swings back against its bend before, and is lost behind the slope.
+fn swing(mut t: town.Town, g: geo.Heights) {
+    if t.waters.len() == 0 || t.edits.len() < 2 { return }
+    let old = t.waters[0].points.clone()
+    let mid = math.Vec3.ZERO
+    for p in t.places { if p.kind == "settlement" { mid = p.pos } }
+    let k: u64 = 0
+    while k + 9 < old.len() && flat_distance(old[k], mid) > 100.0 { k += 1 }
+    if k == 0 || old[0].y - old[k].y < 2.0 { return }
+    let (d, e) = (old[k - 1].sub(old[k]), old[k + 7].sub(old[k + 8]))
+    let turn = if e.x * d.z - e.z * d.x > 0.0 { -1.0f32 } else { 1.0f32 }
+    let (p, a) = (old[k], std.f32.atan2(d.z, d.x))
+    let far: Vec<math.Vec3> = []
+    let half = (g.n - 1).to_f32() * g.cell * 0.5 + 8.0
+    while (p.x - g.origin_x - half + 8.0).abs() < half && (p.z - g.origin_z - half + 8.0).abs() < half && far.len() < 200 {
+        a += turn * 0.075 * (1.0 - std.f32.smoothstep(8.0, 22.0, far.len().to_f32()))
+        p = p.add(v3(a.cos() * 3.0, 0.012, a.sin() * 3.0))
+        far.push(p)
+    }
+    let line: Vec<math.Vec3> = [far[far.len() - 1 - i] for i in 0..far.len()]
+    for i in k..old.len() { line.push(old[i]) }
+    // The first two edits are its valley and its bed. The valley is narrow where it turns, to leave the hill and its lanes.
+    let edits: Vec<town.Edit> = []
+    for i in 0..t.edits.len() { match t.edits[i].clone() {
+        .Bed { points, half, blend } => if i < 2 && points.len() == old.len() {
+            let bed: Vec<math.Vec3> = [q.add(v3(0.0, points[0].y - old[0].y, 0.0)) for q in line]
+            if i == 0 {
+                edits.push(.Bed { points: [bed[j] for j in far.len()..bed.len()], half, blend })
+                edits.push(.Bed { points: [bed[j] for j in 0..far.len() + 1], half, blend: 13.0 })
+            } else { edits.push(.Bed { points: bed, half, blend }) }
+        } else { edits.push(t.edits[i].clone()) }
+        _ => edits.push(t.edits[i].clone())
+    } }
+    t.edits = edits
+    t.waters[0].points = line
+}
+/// Buildings side by side along X, facing +Z, from lines of `House.text` with `;` between them.
+fn row(text: str) -> town.Town needs { plat.Plat } {
+    let t = town.Town {}
+    let x: f32 = 0.0
+    for line in text.split(";") {
+        match town.House.parse(line) {
+            .Ok(h) => {
+                let b = h.build()
+                let (lo, hi): (f32, f32) = (0.0, 0.0)
+                for r in b.rooms {
+                    lo = lo.min(r.centre.x - r.half.x)
+                    hi = hi.max(r.centre.x + r.half.x)
+                }
+                x += -lo + 1.5
+                t.join(move b, v3(x, if h.kind == "temple" || h.kind == "pagoda" { 0.75 } else if h.kind == "palace" { 1.7 } else { 0.0 }, 0.0), 0.0)
+                x += hi + 1.5
+            }
+            .Err(e) => app.log("HOUSES: $e")
+        }
+    }
+    t
+}
+fn load(f: gfx.Frame, mut b: gfx.Batch, r: town.Recipe, move g: geo.Heights) -> World needs { rhi.Host, plat.Plat } {
+    let t0 = std.perf.now_ns()
+    let t = r.build(g)
+    if app.env("PLAN") is .Some(text) {
+        match town.Kit.sketch(text) {
+            .Ok(k) => {
+                for s in k.check() { app.log(s) }
+                t = k.build()
+                // A step below the floor, or grass would show through it.
+                g = geo.Heights.from_fn(301, 1.0) { _, _ => -0.15 }
+            }
+            .Err(e) => app.log("PLAN: $e")
+        }
+    }
+    if app.env("HOUSES") is .Some(text) {
+        t = row(text)
+        g = geo.Heights.from_fn(301, 1.0) { _, _ => -0.15 }
+    }
+    swing(mut t, g)
+    t.terrace(mut g)
+    let t1 = std.perf.now_ns()
+    app.log(t.summary())
+    for l in t.left_out { app.log(l.why) }
+    for s in t.check(if r.islands > 0 { .None } else { .Some(geo.Heights { n: g.n, cell: g.cell, origin_x: g.origin_x, origin_z: g.origin_z, h: g.h.clone() }) }) { app.log(s) }
+    let v = town.View.new(f, t, town.ViewDesc {})
+    app.log("built in ${(t1 - t0) / 1000000} ms, loaded in ${(std.perf.now_ns() - t1) / 1000000} ms")
+    let folk = cast.Throng {}
+    let streets = [q.points.clone() for q in t.roads if q.kind == town.Way.Street]
+    let many = number("PEOPLE", if streets.len() > 0 { 40.0 } else { 0.0 }).to_u32()
+    if many > 0 {
+        let first = number("CROWD", 0.0).to_u32()
+        try {
+            folk.fill(mut b, streets, 3.4, many, first)?
+            folk.lean(mut b, t.nooks(), many / 8, first + many)?
+        } catch { cast.Bad { why } => app.log(why) }
+        app.log("${folk.people.len()} people, ${t.nooks().len()} places to lean at")
+    }
+    let w = World { people: move folk, view: v, open: Vec.filled(t.doors.len(), 0.0f32), town: t, ground: g }
+    if r.islands == 0 { for m in [paint(w.ground, w.town, r.style == "adobe"), beyond()] { w.hills.push(b.add_mesh(m, geo.Material { albedo: math.Vec3.ONE, rough: 0.95 })) } }
+    if r.islands > 0 { w.hills.push(b.add_mesh(clouds(), geo.Material { albedo: v3(0.93, 0.94, 0.97), rough: 1.0 })) }
+    for q in w.town.waters { w.water.push(b.add_mesh(ribbon(q), geo.Material { albedo: town.rgb(0x3f7480), rough: 0.05, alpha: .Blend, opacity: 0.72 })) }
+    w
+}
+
+pub fn init() -> Game needs { rhi.Host, plat.Plat } {
+    let a = app.App.open("Bones town", 1280, 720)
+    let f = gfx.Frame.new()
+    if app.packs() { f.pack_textures() }
+    f.set_sky(gfx.Sky { wgsl: gfx.SKY_PAINTED })
+    f.post = gfx.Post { contrast: 1.1, saturation: 1.15 }
+    let b = gfx.Batch.new(f)
+    let r = town.Town.describe(app.env("RECIPE") ?? "timber river village with a chapel, an inn, a smithy and a market")
+    r.seed = number("SEED", r.seed.to_f32()).to_u32()
+    let view = number("VIEW", 1.0).to_u32()
+    let worlds: Vec<World> = []
+    // A picture needs only the world it shows.
+    if !a.headless || view != 3 || app.env("RECIPE").is_some() { worlds.push(load(f, mut b, r, land())) }
+    if app.env("RECIPE").is_none() && (!a.headless || view == 3) { worlds.push(load(f, mut b, town.Town.describe("floating islands with a palace"), geo.Heights.flat(2, 1.0))) }
+    let g = Game { app: a, frame: f, batch: b, worlds, eye: math.Vec3.ZERO, yaw: 0.0, pitch: 0.0, fov: number("FOV", 0.95), iso: number("ISO", 0.0), night: app.env("NIGHT").is_some() }
+    g.look(view)
+    // A look that repeats exactly, for comparing pictures.
+    if app.env("STILL").is_some() { g.frame.post = gfx.Post.STILL }
+    let at = point("EYE", g.eye)
+    let room = app.env("ROOM") ?? ""
+    for r in g.worlds[g.world()].town.rooms {
+        if r.name != room { continue }
+        let d = math.Quat.from_rotation_y(r.yaw).mul_vec3(v3(r.half.x - 0.5, 0.0, 0.0))
+        let eye = r.centre.add(d).add(v3(0.0, 1.6 - r.half.y, 0.0))
+        g.aim(eye, eye.sub(d).add(v3(0.0, -0.15, 0.0)))
+        break
+    }
+    if app.env("NEAR") is .Some(what) { g.meet(what) }
+    if app.env("EYE").is_some() { g.aim(at, point("AIM", math.Vec3.ZERO)) }
+    g
+}
+/// Moves the people in steps of a 60th of a second.
+fn World.stir(mut w: World, eye: math.Vec3, dt: f32) {
+    let ground = w.ground
+    for _i in 0..(dt * 60.0).round().clamp(1.0, 4.0).to_u32() { w.people.tick(eye, 1.0 / 60.0) { x, z => ground.height(x, z) } }
+}
+fn Game.world(g: Game) -> u64 { if g.view == 3 { g.worlds.len() - 1 } else { 0 } }
+fn Game.aim(mut g: Game, eye: math.Vec3, at: math.Vec3) {
+    let d = at.sub(eye).normalize_or_zero()
+    g.eye = eye
+    g.yaw = std.f32.atan2(-d.x, -d.z)
+    g.pitch = d.y.asin()
+}
+/// Close to people who talk, lean at a wall or walk.
+fn Game.meet(mut g: Game, what: str) {
+    let folk = g.worlds[g.world()].people
+    let chest = v3(0.0, 1.25, 0.0)
+    if what == "talk" && folk.circles.len() > 0 {
+        // From the street, over the gap between two of them.
+        let c = folk.circles[folk.circles.len() / 2]
+        let a = folk.people[c.first.to_u64()].actor.walker
+        g.aim(c.at.add(math.Quat.from_rotation_y(a.yaw + 1.3).mul_vec3(v3(0.0, 0.0, -3.2))).add(v3(0.0, 1.6, 0.0)), c.at.add(chest))
+        return
+    }
+    for q in folk.people {
+        if (q.line >= 0) != (what == "walk") || q.circle >= 0 { continue }
+        let w = q.actor.walker
+        g.aim(w.at.add(math.Quat.from_rotation_y(w.yaw + 0.5).mul_vec3(v3(0.0, 0.0, -3.0))).add(v3(0.0, 1.6, 0.0)), w.at.add(chest))
+        if what == "lean" { continue }
+        return
+    }
+}
+fn Game.look(mut g: Game, view: u32) {
+    g.view = view
+    let t = g.worlds[g.world()].town
+    let up = v3(0.0, 1.7, 0.0)
+    let mid = math.Vec3.ZERO
+    for p in t.places { if p.kind == "settlement" { mid = p.pos } }
+    if g.iso > 0.0 {
+        g.aim(mid, mid.add(v3(-1.0, 0.0, -1.0)))
+        return
+    }
+    let eye = mid.add(if view == 3 { v3(44.0, 19.0, 78.0) } else { v3(-50.0, 28.0, 40.0) })
+    let at = mid
+    if view == 1 {
+        // Down the first street that stays dry, towards the square.
+        for r in t.roads {
+            if r.kind != town.Way.Street || r.points.len() < 14 || flat_distance(r.points[0], mid) > 17.0 { continue }
+            eye = r.points[r.points.len() * 62 / 100].add(up)
+            at = r.points[r.points.len() / 4].add(v3(0.0, 2.6, 0.0))
+        }
+    } else if view == 4 {
+        for r in t.rooms {
+            if r.kind != "tavern" { continue }
+            let (c, s) = (r.yaw.cos(), r.yaw.sin())
+            // By the west wall, past the reach of the front door, looking at the hearth and the stairs.
+            let q = v3(0.5 - r.half.x, 0.45, r.half.z - 2.3)
+            eye = r.centre.add(v3(q.x * c + q.z * s, q.y, q.z * c - q.x * s))
+            at = r.centre.add(v3(r.half.x * 0.5 * c, -0.4, -r.half.x * 0.5 * s))
+        }
+    }
+    g.aim(eye, at)
+}
+fn flat_distance(a: math.Vec3, b: math.Vec3) -> f32 { v3(a.x - b.x, 0.0, a.z - b.z).length() }
+fn Game.forward(g: Game) -> math.Vec3 { v3(-(g.yaw.sin()) * g.pitch.cos(), g.pitch.sin(), -(g.yaw.cos()) * g.pitch.cos()) }
+
+pub fn frame(mut g: Game) needs { rhi.Host, plat.Plat } {
+    if !g.app.begin() { return }
+    let start = std.perf.now_ns()
+    for k in 0..4u32 { if g.app.input.hit(app.KEY_1 + k) { g.look(k + 1) } }
+    let i = g.app.input
+    if i.button[1] {
+        g.yaw -= i.mouse_dx * 0.004
+        g.pitch = (g.pitch - i.mouse_dy * 0.004).clamp(-1.5, 1.5)
+    }
+    let speed = (if i.held(app.KEY_LSHIFT) { 24.0f32 } else { 5.0f32 }) * g.app.dt
+    let fwd = g.forward()
+    let side = v3(g.yaw.cos(), 0.0, -(g.yaw.sin()))
+    g.eye = g.eye.add(fwd.scale(-i.axis(app.KEY_W, app.KEY_S) * speed)).add(side.scale(i.axis(app.KEY_A, app.KEY_D) * speed))
+    let at = g.world()
+    g.batch.clear()
+    for h in g.worlds[at].hills { g.batch.push(h, math.Mat4.IDENTITY) }
+    for w in g.worlds[at].water { g.batch.push(w, math.Mat4.IDENTITY) }
+    for k in 0..g.worlds[at].town.doors.len() {
+        let d = g.worlds[at].town.doors[k]
+        let want: f32 = if d.hinge.distance(g.eye) < 3.2 { 1.0 } else { 0.0 }
+        g.worlds[at].open[k] += (want - g.worlds[at].open[k]) * (g.app.dt * 5.0).min(1.0)
+    }
+    let (eye, dt) = (g.eye, g.app.dt)
+    g.worlds[at].stir(eye, dt)
+    g.worlds[at].people.draw(mut g.batch, eye)
+    g.batch.upload()
+    let inside = false
+    for r in g.worlds[at].town.rooms {
+        let (dx, dz) = (g.eye.x - r.centre.x, g.eye.z - r.centre.z)
+        let (c, s) = (r.yaw.cos(), r.yaw.sin())
+        if (dx * c - dz * s).abs() < r.half.x && (dx * s + dz * c).abs() < r.half.z && (g.eye.y - r.centre.y).abs() < r.half.y { inside = true }
+    }
+    // The nearest lamps light the scene; all of them would cost every pixel.
+    let camera = gfx.Camera { eye: g.eye, target: g.eye.add(g.forward()), fov: g.fov }
+    if g.iso > 0.0 {
+        camera = gfx.parallel(g.eye, v3(1.0, 0.82, 1.0), g.iso)
+        camera.snap = true
+        inside = false
+    }
+    let near: Vec<(f32, u64)> = []
+    for k in 0..g.worlds[at].town.lamps.len() { near.push((g.worlds[at].town.lamps[k].pos.distance(g.eye), k)) }
+    near.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let lights: Vec<gfx.Light> = []
+    for k in 0..std.num.min(near.len(), if g.night { 64 } else if g.view == 2 { 0 } else { 10 }) {
+        let l = g.worlds[at].town.lamps[near[k].1]
+        lights.push(if g.night { gfx.Light { pos: l.pos, color: l.color.scale(3.0), range: l.range * 1.6 } } else { gfx.Light { pos: l.pos, color: l.color, range: l.range } })
+    }
+    let env = gfx.Environment { sun_dir: v3(0.55, 0.46, 0.5), sun_color: v3(8.2, 6.1, 4.0), zenith: v3(0.11, 0.32, 0.84), horizon: v3(0.86, 0.87, 0.90), ground: v3(0.16, 0.14, 0.10), fog_density: 0.0011, shadow_distance: 170.0 }
+    if g.view == 3 && !inside {
+        // Cloud light from below, and haze that swallows the far edge of the clouds.
+        env.ground = v3(0.52, 0.56, 0.62)
+        env.fog_density = 0.0016
+    }
+    if inside {
+        // No global illumination here: indoors the sky's ambient light is turned down by hand.
+        env.zenith = env.zenith.scale(0.22)
+        env.horizon = env.horizon.scale(0.22)
+        env.exposure = 1.5
+    }
+    if g.night {
+        // The moon.
+        env.sun_color = v3(0.10, 0.15, 0.27)
+        env.zenith = v3(0.012, 0.022, 0.055)
+        env.horizon = v3(0.022, 0.032, 0.06)
+        env.ground = v3(0.008, 0.009, 0.012)
+    }
+    g.frame.begin(g.app.w, g.app.h, g.app.time, camera, env, lights)
+    let open = g.worlds[at].open.clone()
+    g.worlds[at].view.update(g.frame, open)
+    let c = rhi.Cmd.new()
+    for k in g.frame.shadows() {
+        g.frame.begin_shadow(mut c, k)
+        g.batch.cast(mut c)
+        g.worlds[at].view.cast(mut c, k)
+        c.end()
+    }
+    g.frame.begin_opaque(mut c)
+    g.batch.draw(mut c)
+    g.worlds[at].view.draw(mut c)
+    c.end()
+    g.frame.begin_late(mut c)
+    g.batch.draw_late(mut c)
+    g.worlds[at].view.draw_late(mut c)
+    c.end()
+    g.frame.finish(mut c)
+    let _ = c.submit()
+    g.record_ns = std.num.min(g.record_ns, std.perf.now_ns() - start)
+    g.app.end()
+}
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat } {
+        let g = init()
+        while !g.app.quit { frame(mut g) }
+        // Without a graphics card nothing was drawn, and there is nothing to tell.
+        if g.app.frame > 0 { app.log("${g.worlds[g.world()].view.triangles()} triangles in all passes, cpu ${g.record_ns / 1000} us a frame") }
+        0
+    }
+}
+@export("bones_start") pub fn web_start() -> u64 { provide { rhi.Host, plat.Plat } { std.hot.box_new(init()) } }
+@export("bones_frame") pub fn web_frame(h: u64) {
+    provide { rhi.Host, plat.Plat } {
+        let g: Game = std.hot.box_take(h)
+        frame(mut g)
+        std.hot.box_put(h, move g)
+    }
+}

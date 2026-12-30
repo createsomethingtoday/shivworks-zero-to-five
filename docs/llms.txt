@@ -1,0 +1,56 @@
+# Bones
+
+> Bones is a game engine for people who work with coding agents. There is no editor: a world is a text file, rules are code in the language Blood, and tools show pictures, play the game and say what is wrong. One source gives a native game and a browser game (WebGPU). Open source, MIT.
+
+Games live inside a checkout of the engine, in `games/NAME`. `tools/bones` is the whole toolbox, as commands and as MCP tools. An agent that is about to make something should read the skill first; it is short.
+
+## Start here
+- [The skill](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/skills/bones/SKILL.md): how an agent makes, tests and ships a game; which package for what; what the engine cannot do
+- [First page for agents](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/AGENTS.md): what to use for a game, a model, a picture, a sound, a material, a person or a land, and when it is done
+- [Quick start](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/README.md): setting up a machine, and what the engine is
+- [Map of all documents](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/README.md): everything else
+
+## Five uses, each from nothing to a result
+- [Games in 3D](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/uses/games-in-3d.md): `tools/bones new my_game --kind third`; villages, landscapes, characters, vehicles, weather, sea; two to four at one screen with `--kind split`
+- [Games in 2D](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/uses/games-in-2d.md): `tools/bones new my_tiles --kind tiles`; sprites, tile maps, lights with shadows, platform movement; your own pictures, `.aseprite` files and Tiled maps
+- [Worlds for many](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/uses/worlds-for-many.md): a match among friends (`tools/bones new my_coop --kind coop`), or a server for strangers with accounts and a saved world (`tools/bones new my_world --kind world`), with measured numbers
+- [Worlds to learn from](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/uses/worlds-to-learn-from.md): `tools/bones record my_game`; pictures, input and exact labels of play, as training data for world models, with a loader for PyTorch
+- [Worlds that others change](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/uses/worlds-that-others-change.md): mods for finished games in a closed box that nobody independent has checked yet (`tools/bones graft new`), and modules for makers (`tools/bones organ add`); only from authors you trust
+
+## Look up
+- [Characters](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/CHARACTERS.md): people and creatures from lines of text
+- [Controllers](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/CONTROLLERS.md): gamepads, also several at one screen; not tried with real pads yet
+- [Players at one screen, further cameras](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/kit/MORE.md): split screens, monitors, mirrors, maps
+- [Your own 2D files](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/art/README.md): formats and limits; one picture at most 2046 x 2046
+- [2D pictures from text](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/draw/README.md): cards, badges, icons and sheets of them, transparent, from a recipe
+- [Art styles](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/style/README.md): a whole running game as a cartoon, watercolour, pencil drawing or old tape, by one line; one look for drawings and models, as a text file
+- [A land without an end](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/worlds/ENDLESS.md): regions, roads, places and plants round whoever walks
+- [Dungeons](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/dungeon/README.md): crypts, sewers, mines, bunkers and stations in 3D from a sentence, a recipe or rooms drawn in letters
+- [Levels of 2D games](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/gen/README.md): roguelike, platformer, cave, farm, island from a text and a seed
+- [Figures of bones in 2D](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/puppet/README.md): from text or from DragonBones files
+- [Models from other programs](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/gltf/README.md): .glb, .obj, .stl, .ply. **FBX:** versions 6000 to 7700, with skeletons and moves. `tools/bones assets info FILE` says what was left out. Ship .glb: it is smaller and loads faster. Motion capture as .bvh for any figure.
+- [Text in 34 scripts](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/letters/README.md): from Arabic to Thai; needs the call `k.speak()`; no vertical text
+- [A game in several languages](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/ui/README.md#every-language): `k.texts(TABLE)`, a choice in the settings, `tools/bones words my_game --lang ar` for what is missing; the menus come in English only
+- [Bench](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/BENCH.md): who plays a task better. A player runs on your machine with your rights; the Bench measures honest players, it does not catch every cheat. No learned model has been measured.
+- [Players](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/PLAYERS.md): up to five programs play your game and report what is wrong
+- [Residents](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/RESIDENTS.md): experimental; characters who live in a world for days
+- [Recipes](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/RECIPES.md): short code for common wishes
+- [Packages](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/skills/bones/references/packages.md): the dependency line and the smallest working code for each
+- [A whole small game](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/skills/bones/references/frame.md): the order of a frame, and how packages pass data
+- [Blood](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/skills/bones/references/blood.md): the language in brief, with common compiler messages
+- [Tools](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/AGENTS_GUIDE.md): `tools/bones` as commands and as an MCP server, and how a game becomes testable
+- [Text in every language](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/ui/README.md): one call, `speak`, and the interface writes Arabic, Hindi, Thai, Japanese and the others; tables of texts, choice of language, fonts
+- [Guides by topic](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/GUIDES.md): models (from text, or as .fbx, .glb, .gltf, .obj from other programs), terrain, towns, sounds, effects, films, interface, ground and night, worlds, dungeons, physics, speed
+- [Rules for work on the engine](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/ENGINE.md): not for games
+- [Architecture](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/ARCHITECTURE.md): what stands on what
+- [Your first game](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/FIRST_GAME.md): a complete game in five steps
+
+## Optional
+- [Browsers without WebGPU](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/rhi/README.md#browsers-without-webgpu): experimental, through WebGL2; every starter runs, without fluids, bounced light and the grass of foliage; slowly also without a graphics card
+- [Zones](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/engine/realm/ZONES.md): experimental; one world in several processes
+- [Grafts](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/GRAFTS.md): reference for mods. Grafts run in a closed box that nobody independent has checked yet. Switch on only grafts from authors you trust
+- [Organs](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/ORGANS.md): reference for modules; add only organs from authors you trust
+- [World data](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/WORLD_DATA.md): every file, field and unit of a recording
+- [Linux](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/LINUX.md): what a machine needs
+- [Windows](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/docs/WINDOWS.md): games for Windows, built on Linux, tried on one PC
+- [Changelog](https://raw.githubusercontent.com/spacemandev-git/bones-games-engine/main/CHANGELOG.md): what changed

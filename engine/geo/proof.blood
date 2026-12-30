@@ -1,0 +1,462 @@
+namespace geo
+
+// Whether something solid is behind every triangle of a mesh without edges, found out and not looked for. Behind a surface it can only change where the surface runs through
+// itself or touches itself from behind. So the places are sought at which triangles cut each other. The triangles that nothing cuts hang together in patches, and one ray
+// tells for a whole patch how often the mesh lies around what is behind it. A triangle that is cut is asked on both sides of every cut.
+// The number of times a closed surface goes round a point: Jacobson et al., "Robust Inside-Outside Segmentation using Generalized Winding Numbers" (2013).
+
+/// What is smaller than this share of a mesh does not count: a gap of that width shows nowhere, and numbers of 32 bits are not finer.
+const TINY: f64 = 0.000002
+/// So wide, as a share of a mesh, is what may show far sides and nobody sees it: half a millimetre on a thing of 16 metres. `places_of` closes seams of half that width.
+const STRIP: f64 = 0.000030517578125
+/// Triangles that share a box at the bottom of the tree.
+const LEAF: u64 = 2
+const NOBODY: u32 = 0xffffffff
+
+@derive(Copy) struct Wide { x: f64, y: f64, z: f64 }
+@inline(always) fn Wide.sub(a: Wide, b: Wide) -> Wide { Wide { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always) fn Wide.dot(a: Wide, b: Wide) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always) fn Wide.cross(a: Wide, b: Wide) -> Wide { Wide { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+/// The place `t` of the way from `a` along `d`.
+@inline(always) fn Wide.on(a: Wide, d: Wide, t: f64) -> Wide { Wide { x: a.x + d.x * t, y: a.y + d.y * t, z: a.z + d.z * t } }
+@inline(always) fn Wide.length(a: Wide) -> f64 { a.dot(a).sqrt() }
+
+/// The plane of a triangle: its normal, 1 long, and where it lies along that. `thin`: it has no width to speak of, cuts nothing and hides nothing.
+@derive(Copy) struct Plane { n: Wide, d: f64, thin: bool }
+/// A line in triangle `of` along which another one cuts it.
+@derive(Copy) struct Cut { of: u32, p: Wide, q: Wide, mid: Wide, half: f64 }
+
+/// A place on triangle `of`.
+@derive(Copy) struct Ask { of: u32, at: Wide }
+
+/// What is known: there is something behind every triangle, there is not, or numbers do not tell.
+@derive(Copy, Eq) pub enum Backed { All, NotAll, Unclear }
+
+pub struct Proof {
+    /// Three numbers a place, and the places of each triangle.
+    pos: Vec<f32>
+    idx: Vec<u32>
+    planes: Vec<Plane> = []
+    /// Boxes over the triangles in their order, two below each: from x y z, to x y z. The first is number 1.
+    boxes: Vec<[f32; 6]> = []
+    /// The box of each triangle.
+    own: Vec<[f32; 6]> = []
+    leaves: u64 = 1
+    tiny: f64 = 0.0
+    strip: f64 = 0.0
+    /// Pairs of boxes that still have to be compared.
+    open: Vec<(u32, u32)> = []
+    cuts: Vec<Cut> = []
+    /// Sides of triangles along which another one runs: what is behind may change there, though it cuts neither of the two that meet there.
+    bars: Vec<u32> = []
+    /// Places at which it is asked what is behind a triangle, and how many have been.
+    asks: Vec<Ask> = []
+    asked: u64 = 0
+    /// The cuts whose triangles are still to be asked begin here.
+    next: u64 = 0
+    begun: bool = false
+    parted: bool = false
+    unclear: bool = false
+}
+/// `first` has for every corner the first in its place, see `places_of`; the mesh must be `seamless`.
+pub fn Proof.of(idx: [u32], pos: [f32], first: [u32]) -> Proof { Proof { pos: pos.to_vec(), idx: [first[i.to_u64()] for i in idx] } }
+@inline(always) fn Proof.at(s: Proof, i: u64) -> Wide {
+    let o = s.idx[i].to_u64() * 3
+    Wide { x: s.pos[o].to_f64(), y: s.pos[o + 1].to_f64(), z: s.pos[o + 2].to_f64() }
+}
+@inline(always) fn around(a: [f32; 6], b: [f32; 6]) -> [f32; 6] { [std.f32.min(a[0], b[0]), std.f32.min(a[1], b[1]), std.f32.min(a[2], b[2]), std.f32.max(a[3], b[3]), std.f32.max(a[4], b[4]), std.f32.max(a[5], b[5])] }
+fn Proof.begin(mut s: Proof) {
+    let n = s.idx.len() / 3
+    while s.leaves * LEAF < n { s.leaves *= 2 }
+    let none = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    s.boxes = Vec.filled(s.leaves * 2, none)
+    s.own = Vec.with_capacity(n)
+    for i in 0..n {
+        let (p, q, r) = (s.idx[i * 3].to_u64() * 3, s.idx[i * 3 + 1].to_u64() * 3, s.idx[i * 3 + 2].to_u64() * 3)
+        let (px, py, pz, qx, qy, qz) = (s.pos[p], s.pos[p + 1], s.pos[p + 2], s.pos[q], s.pos[q + 1], s.pos[q + 2])
+        let (rx, ry, rz) = (s.pos[r], s.pos[r + 1], s.pos[r + 2])
+        s.own.push([std.f32.min(px, std.f32.min(qx, rx)), std.f32.min(py, std.f32.min(qy, ry)), std.f32.min(pz, std.f32.min(qz, rz)), std.f32.max(px, std.f32.max(qx, rx)), std.f32.max(py, std.f32.max(qy, ry)), std.f32.max(pz, std.f32.max(qz, rz))])
+    }
+    for l in 0..(n + LEAF - 1) / LEAF {
+        let b = s.own[l * LEAF]
+        for i in l * LEAF + 1..std.num.min(l * LEAF + LEAF, n) { b = around(b, s.own[i]) }
+        s.boxes[s.leaves + l] = b
+    }
+    let k = s.leaves - 1
+    while k > 0 {
+        s.boxes[k] = around(s.boxes[k * 2], s.boxes[k * 2 + 1])
+        k -= 1
+    }
+    let w = s.boxes[1]
+    s.tiny = TINY * (w[3] - w[0] + w[4] - w[1] + w[5] - w[2]).to_f64()
+    s.strip = STRIP / TINY * s.tiny
+    s.planes = Vec.with_capacity(n)
+    for i in 0..n {
+        let a = s.at(i * 3)
+        let (g, h) = (s.at(i * 3 + 1).sub(a), s.at(i * 3 + 2).sub(a))
+        let c = g.cross(h)
+        let side = g.sub(h)
+        let (len, wide) = (c.length(), std.f64.max(g.dot(g), std.f64.max(h.dot(h), side.dot(side))))
+        // Twice the surface over the longest side is the height.
+        if len * len <= wide * s.tiny * s.tiny { s.planes.push(Plane { n: Wide { x: 0.0, y: 0.0, z: 0.0 }, d: 0.0, thin: true }) } else {
+            let u = Wide { x: c.x / len, y: c.y / len, z: c.z / len }
+            s.planes.push(Plane { n: u, d: u.dot(a), thin: false })
+        }
+    }
+    s.open.push((1, 1))
+}
+/// Where the triangle `b` cuts the triangle `a`, if behind or through it: the way of `b` through the plane of `a`, as far as that lies in `a`.
+fn Proof.cut(mut s: Proof, a: u64, b: u64, far: [f64; 3]) {
+    let p: [Wide; 3] = [s.at(b * 3), s.at(b * 3 + 1), s.at(b * 3 + 2)]
+    let (ends, n) = ([p[0], p[0]], 0u64)
+    for k in 0..3u64 {
+        let (d, e) = (far[k], far[(k + 1) % 3])
+        if d == 0.0 && n < 2 {
+            ends[n] = p[k]
+            n += 1
+        }
+        if d * e < 0.0 && n < 2 {
+            ends[n] = p[k].on(p[(k + 1) % 3].sub(p[k]), d / (d - e))
+            n += 1
+        }
+    }
+    if n < 2 { return }
+    let way = ends[1].sub(ends[0])
+    let (from, to): (f64, f64) = (0.0, 1.0)
+    let normal = s.planes[a].n
+    for k in 0..3u64 {
+        let c = s.at(a * 3 + k)
+        let side = s.at(a * 3 + (k + 1) % 3).sub(c)
+        let long = side.length()
+        let u = normal.cross(side)
+        let (x, y) = (u.dot(ends[0].sub(c)) / long, u.dot(ends[1].sub(c)) / long)
+        if x <= s.tiny && y <= s.tiny {
+            // Along its side, or beside it.
+            if x >= -s.tiny && y >= -s.tiny { s.bars.push((a * 3 + k).to_u32()) }
+            return
+        }
+        if x < 0.0 { from = std.f64.max(from, x / (x - y)) }
+        if y < 0.0 { to = std.f64.min(to, x / (x - y)) }
+    }
+    if (to - from) * way.length() <= s.tiny { return }
+    let (p, q) = (ends[0].on(way, from), ends[0].on(way, to))
+    s.cuts.push(Cut { of: a.to_u32(), p, q, mid: p.on(q.sub(p), 0.5), half: q.sub(p).length() * 0.5 })
+}
+/// How far the corners of triangle `b` are in front of the plane of `a`; what is next to nothing is nothing.
+@inline(always) fn Proof.before(s: Proof, a: u64, b: u64) -> [f64; 3] {
+    let p = s.planes[a]
+    let (x, y, z) = (p.n.dot(s.at(b * 3)) - p.d, p.n.dot(s.at(b * 3 + 1)) - p.d, p.n.dot(s.at(b * 3 + 2)) - p.d)
+    [if x.abs() <= s.tiny { 0.0 } else { x }, if y.abs() <= s.tiny { 0.0 } else { y }, if z.abs() <= s.tiny { 0.0 } else { z }]
+}
+/// Whether a triangle with these distances meets the plane in one corner at most, or lies in it whole.
+@inline(always) fn aside(d: [f64; 3]) -> bool {
+    let over = (if d[0] > 0.0 { 1u32 } else { 0 }) + (if d[1] > 0.0 { 1 } else { 0 }) + (if d[2] > 0.0 { 1 } else { 0 })
+    let under = (if d[0] < 0.0 { 1u32 } else { 0 }) + (if d[1] < 0.0 { 1 } else { 0 }) + (if d[2] < 0.0 { 1 } else { 0 })
+    over >= 2 && under == 0 || under >= 2 && over == 0 || over + under == 0
+}
+fn Proof.meet(mut s: Proof, a: u64, b: u64) {
+    if s.planes[a].thin || s.planes[b].thin { return }
+    let shared: u32 = 0
+    for i in 0..3u64 {
+        let k = s.idx[a * 3 + i]
+        if k == s.idx[b * 3] || k == s.idx[b * 3 + 1] || k == s.idx[b * 3 + 2] { shared += 1 }
+    }
+    // Two neighbours meet only along their side. One that lies flat on the other, as where two boxes stand side by side, changes nothing behind it.
+    if shared >= 2 { return }
+    // Most are done here: neighbours at a corner have it in common and nothing else.
+    let of_b = s.before(a, b)
+    if aside(of_b) { return }
+    let of_a = s.before(b, a)
+    if aside(of_a) { return }
+    // What only stands on the front of a triangle does not change what is behind it.
+    if of_b[0] < 0.0 || of_b[1] < 0.0 || of_b[2] < 0.0 { s.cut(a, b, of_b) }
+    if of_a[0] < 0.0 || of_a[1] < 0.0 || of_a[2] < 0.0 { s.cut(b, a, of_a) }
+}
+@inline(always) fn touch(p: [f32; 6], q: [f32; 6], by: f32) -> bool { p[0] <= q[3] + by && q[0] <= p[3] + by && p[1] <= q[4] + by && q[1] <= p[4] + by && p[2] <= q[5] + by && q[2] <= p[5] + by }
+/// Seeks the cuts. False when `left` is used up before all pairs are compared; it counts in pairs of boxes and of triangles.
+fn Proof.seek(mut s: Proof, mut left: u64) -> bool {
+    let (n, by) = (s.idx.len() / 3, s.tiny.to_f32())
+    while s.open.len() > 0 {
+        if left == 0 { return false }
+        left -= 1
+        let (a, b) = s.open.pop() ?? { break }
+        let (i, j) = (a.to_u64(), b.to_u64())
+        if i != j && !touch(s.boxes[i], s.boxes[j], by) { continue }
+        if i < s.leaves {
+            // Both lie on the same floor of the tree.
+            s.open.push((a * 2, b * 2))
+            s.open.push((a * 2 + 1, b * 2 + 1))
+            s.open.push((a * 2, b * 2 + 1))
+            if i != j { s.open.push((a * 2 + 1, b * 2)) }
+            continue
+        }
+        let (p, q) = ((i - s.leaves) * LEAF, (j - s.leaves) * LEAF)
+        for x in p..std.num.min(p + LEAF, n) {
+            let box = s.own[x]
+            for y in (if i == j { x + 1 } else { q })..std.num.min(q + LEAF, n) { if touch(box, s.own[y], by) { s.meet(x, y) } }
+        }
+        left -= std.num.min(left, LEAF)
+    }
+    true
+}
+
+/// Rays go in one of these ways, none of them along anything that people build.
+const WAYS: [[f64; 3]; 6] = [[0.1371, 0.9879, 0.0713], [0.9732, -0.1693, 0.1557], [-0.2217, 0.0918, 0.9708], [0.6113, 0.5311, -0.5867], [-0.5231, 0.6397, 0.5632], [0.5519, -0.6071, 0.5717]]
+/// How often the mesh lies around what is right behind this place on triangle `of`. None where a ray runs too close along a side to tell.
+fn Proof.behind(s: Proof, of: u64, at: Wide) -> Option<i32> {
+    let normal = s.planes[of].n
+    for w in WAYS {
+        let d = Wide { x: w[0], y: w[1], z: w[2] }
+        let slope = d.dot(normal)
+        if slope.abs() < 0.2 { continue }
+        if slope > 0.0 { d = Wide { x: 0.0 - d.x, y: 0.0 - d.y, z: 0.0 - d.z } }
+        if s.count(of, at, d, s.tiny * 2.0 / slope.abs()) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+/// Whether the line through `at` along `d` comes close to the longest side of a triangle.
+fn Proof.grazes(s: Proof, i: u64, at: Wide, d: Wide) -> bool {
+    let (p, e): (Wide, Wide) = (s.at(i * 3), Wide { x: 0.0, y: 0.0, z: 0.0 })
+    for k in 0..3u64 {
+        let q = s.at(i * 3 + k)
+        let side = s.at(i * 3 + (k + 1) % 3).sub(q)
+        if side.dot(side) > e.dot(e) {
+            p = q
+            e = side
+        }
+    }
+    let n = d.cross(e)
+    let square = n.dot(n)
+    // How far along the side it is nearest.
+    let t = if square > 0.0 { (at.sub(p).cross(d).dot(n) / square * -1.0).clamp(0.0, 1.0) } else { 0.0 }
+    p.on(e, t).sub(at).cross(d).length() <= s.tiny * 4.0 * d.length()
+}
+fn Proof.count(s: Proof, of: u64, at: Wide, d: Wide, from: f64) -> Option<i32> {
+    let (n, sum): (u64, i32) = (s.idx.len() / 3, 0)
+    let (ix, iy, iz) = (1.0 / d.x, 1.0 / d.y, 1.0 / d.z)
+    let open: Vec<u32> = [1]
+    while open.len() > 0 {
+        let k = (open.pop() ?? 1).to_u64()
+        let b = s.boxes[k]
+        let (x0, x1) = (((b[0]).to_f64() - s.tiny - at.x) * ix, (b[3].to_f64() + s.tiny - at.x) * ix)
+        let (y0, y1) = (((b[1]).to_f64() - s.tiny - at.y) * iy, (b[4].to_f64() + s.tiny - at.y) * iy)
+        let (z0, z1) = (((b[2]).to_f64() - s.tiny - at.z) * iz, (b[5].to_f64() + s.tiny - at.z) * iz)
+        let enter = std.f64.max(std.f64.max(std.f64.min(x0, x1), std.f64.min(y0, y1)), std.f64.min(z0, z1))
+        let leave = std.f64.min(std.f64.min(std.f64.max(x0, x1), std.f64.max(y0, y1)), std.f64.max(z0, z1))
+        if !(enter <= leave) || leave < 0.0 { continue }
+        if k < s.leaves {
+            open.push((k * 2).to_u32())
+            open.push((k * 2 + 1).to_u32())
+            continue
+        }
+        let p = (k - s.leaves) * LEAF
+        for i in p..std.num.min(p + LEAF, n) {
+            if i == of { continue }
+            // It has no width: what passes it by does not meet it, and of what touches it nobody can tell.
+            if s.planes[i].thin {
+                if s.grazes(i, at, d) { return .None }
+                continue
+            }
+            let a = s.at(i * 3)
+            let (g, h) = (s.at(i * 3 + 1).sub(a), s.at(i * 3 + 2).sub(a))
+            let c = d.cross(h)
+            let det = g.dot(c)
+            let y = at.sub(a)
+            let q = y.cross(g)
+            if det.abs() <= 0.000000001 * g.length() * h.length() {
+                // Along its plane.
+                if y.dot(s.planes[i].n).abs() > s.tiny { continue }
+                return .None
+            }
+            let (l, m) = (y.dot(c) / det, d.dot(q) / det)
+            if l < -0.0000001 || m < -0.0000001 || l + m > 1.0000001 { continue }
+            let t = h.dot(q) / det
+            if t <= from { continue }
+            if l < 0.0000001 || m < 0.0000001 || l + m > 0.9999999 { return .None }
+            // Where the ray goes out through a front there was something before it.
+            sum += if det < 0.0 { 1 } else { -1 }
+        }
+    }
+    .Some(sum)
+}
+
+/// Finds the patches and notes one place in each to be asked.
+fn Proof.part(mut s: Proof) {
+    let n = s.idx.len() / 3
+    let up: Vec<u32> = [i.to_u32() for i in 0..n]
+    let whole: Vec<bool> = [!p.thin for p in s.planes]
+    for c in s.cuts { whole[c.of.to_u64()] = false }
+    s.join(whole, mut up)
+    // The largest triangle speaks for its patch: there a ray is least likely to run along a side.
+    let best: Vec<(f64, u32)> = Vec.filled(n, (-1.0f64, NOBODY))
+    for i in 0..n { if whole[i] {
+        let a = s.at(i * 3)
+        let (r, size) = (root(mut up, i.to_u32()).to_u64(), s.at(i * 3 + 1).sub(a).cross(s.at(i * 3 + 2).sub(a)).length())
+        if size > best[r].0 { best[r] = (size, i.to_u32()) }
+    } }
+    for b in best { if b.1 != NOBODY { s.ask_middle(b.1) } }
+    sorting.by(mut s.cuts) { a, b => a.of.cmp(b.of) }
+}
+/// Notes what has to be asked of the next triangle that is cut: two places for each piece of a cut. Gives how many cuts it has.
+fn Proof.ask_next(mut s: Proof) -> u64 {
+    let (from, to) = (s.next, s.next)
+    while to < s.cuts.len() && s.cuts[to].of == s.cuts[from].of { to += 1 }
+    s.asks.clear()
+    s.asked = 0
+    for i in from..to { s.ask_beside(from, to, i) }
+    // Cuts so short that nothing fits beside them do not count.
+    if s.asks.len() == 0 { s.ask_middle(s.cuts[from].of) }
+    s.next = to
+    to - from
+}
+fn Proof.ask_middle(mut s: Proof, of: u32) {
+    let i = of.to_u64() * 3
+    let (p, q, r) = (s.at(i), s.at(i + 1), s.at(i + 2))
+    s.asks.push(Ask { of, at: p.on(q.sub(p), 0.31).on(r.sub(p), 0.35) })
+}
+/// Joins triangles that meet at a side of two triangles, where both are whole and nothing runs along it.
+@overflow(wrap) fn Proof.join(s: Proof, whole: [bool], mut up: Vec<u32>) {
+    let size: u64 = 16
+    while size < s.idx.len() { size *= 2 }
+    let keys: Vec<u64> = Vec.filled(size, 0xffff_ffff_ffff_ffff)
+    // The two at each side, and how many there are.
+    let two: Vec<(u32, u32, u32)> = Vec.filled(size, (0u32, 0u32, 0u32))
+    let bars: Vec<bool> = if s.bars.len() > 0 { Vec.filled(s.idx.len(), false) } else { [] }
+    for k in s.bars { bars[k.to_u64()] = true }
+    for i in 0..s.idx.len() {
+        let (a, b) = (s.idx[i], s.idx[if i % 3 == 2 { i - 2 } else { i + 1 }])
+        if a == b { continue }
+        let key = if a < b { a.to_u64() << 32 | b.to_u64() } else { b.to_u64() << 32 | a.to_u64() }
+        let at = (key * 0x9e3779b97f4a7c15 >> 24) & (size - 1)
+        while keys[at] != key && keys[at] != 0xffff_ffff_ffff_ffff { at = (at + 1) & (size - 1) }
+        let t = two[at]
+        // A side with a bar counts as one of many.
+        let more: u32 = if bars.len() > 0 && bars[i] { 9 } else { 1 }
+        two[at] = if keys[at] == key { (t.0, (i / 3).to_u32(), t.2 + more) } else { ((i / 3).to_u32(), 0, more) }
+        keys[at] = key
+    }
+    for t in two { if t.2 == 2 && whole[t.0.to_u64()] && whole[t.1.to_u64()] {
+        let (a, b) = (root(mut up, t.0), root(mut up, t.1))
+        if a < b { up[b.to_u64()] = a } else { up[a.to_u64()] = b }
+    } }
+}
+/// Asks on both sides of cut `i`, in each piece into which others divide it. Cuts `from` to `to` are those of the same triangle.
+fn Proof.ask_beside(mut s: Proof, from: u64, to: u64, i: u64) {
+    let c = s.cuts[i]
+    let (of, way) = (c.of.to_u64(), c.q.sub(c.p))
+    let long = way.length()
+    let across = s.planes[of].n.cross(way)
+    let u = Wide { x: across.x / long, y: across.y / long, z: across.z / long }
+    let ends: Vec<f64> = [0.0, 1.0]
+    for k in from..to {
+        let (o, reach) = (s.cuts[k], s.cuts[k].half + c.half)
+        let apart = o.mid.sub(c.mid)
+        if k == i || apart.dot(apart) > reach * reach { continue }
+        // How far its ends lie beside the line of this cut.
+        let (x, y) = (u.dot(o.p.sub(c.p)), u.dot(o.q.sub(c.p)))
+        if x.abs() <= s.tiny * 2.0 && y.abs() <= s.tiny * 2.0 {
+            // On one line with it: a piece ends where the other one begins or ends.
+            for q in [o.p, o.q] { ends.push(way.dot(q.sub(c.p)) / (long * long)) }
+            continue
+        }
+        if (x > s.tiny) == (y > s.tiny) && (x < -s.tiny) == (y < -s.tiny) { continue }
+        ends.push(way.dot(o.p.on(o.q.sub(o.p), x / (x - y)).sub(c.p)) / (long * long))
+    }
+    sorting.by(mut ends) { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    for e in 0..ends.len() - 1 {
+        let (a, b) = (ends[e].clamp(0.0, 1.0), ends[e + 1].clamp(0.0, 1.0))
+        if (b - a) * long <= s.tiny * 4.0 { continue }
+        let m = c.p.on(way, (a + b) * 0.5)
+        // Nothing else is so near.
+        let room = std.f64.min((b - a) * long, s.free(of, from, to, i, m))
+        // Beside a narrow strip, or a short piece of a cut, it is asked what lies further away.
+        let away = if room > s.strip { room * 0.5 } else { s.strip * 0.75 }
+        for h in [away, 0.0 - away] {
+            let at = m.on(u, h)
+            if room > s.strip || s.free(of, from, to, NOBODY.to_u64(), at) > s.strip * 0.5 { s.asks.push(Ask { of: c.of, at }) }
+        }
+    }
+}
+/// How far a place on triangle `of` is from its sides and from cuts `from` to `to`, but for cut `but` and those along the same line. Below 0 outside the triangle.
+fn Proof.free(s: Proof, of: u64, from: u64, to: u64, but: u64, at: Wide) -> f64 {
+    let (room, n): (f64, Wide) = (std.f64.INFINITY, s.planes[of].n)
+    for k in 0..3u64 {
+        let q = s.at(of * 3 + k)
+        let side = s.at(of * 3 + (k + 1) % 3).sub(q)
+        room = std.f64.min(room, n.cross(side).dot(at.sub(q)) / side.length())
+    }
+    for k in from..to {
+        if k == but { continue }
+        let (apart, reach) = (at.sub(s.cuts[k].mid), s.cuts[k].half + std.f64.max(room, 0.0))
+        if apart.dot(apart) > reach * reach { continue }
+        let (p, d) = (s.cuts[k].p, s.cuts[k].q.sub(s.cuts[k].p))
+        let far = p.on(d, (d.dot(at.sub(p)) / d.dot(d)).clamp(0.0, 1.0)).sub(at).length()
+        if but < s.cuts.len() && far <= s.tiny * 2.0 {
+            // The same line once more, or one that crosses here: that would be an end of the piece.
+            continue
+        }
+        room = std.f64.min(room, far)
+    }
+    room
+}
+/// Goes on with it, and takes what it does from `left`. None while it is not known yet. It gives up on a mesh that runs through itself
+/// in very many places, such as a heap of feathers, and in a `hurry` sooner.
+pub fn Proof.step(mut s: Proof, hurry: bool, mut left: u64) -> Option<Backed> {
+    let n = s.idx.len() / 3
+    if !s.begun {
+        s.begun = true
+        s.begin()
+        left -= std.num.min(left, n * 6)
+    }
+    if !s.parted {
+        if !s.seek(mut left) { return .None }
+        s.parted = true
+        s.part()
+        left -= std.num.min(left, n * 4)
+    }
+    loop {
+        // The patches come first: wherever one sees far sides of any size, one of these gives it away.
+        while s.asked < s.asks.len() {
+            if left == 0 { return .None }
+            left -= std.num.min(left, 250)
+            let q = s.asks[s.asked]
+            s.asked += 1
+            match s.behind(q.of.to_u64(), q.at) {
+                .Some(k) => if k < 1 { return .Some(.NotAll) }
+                .None => s.unclear = true
+            }
+        }
+        if s.next == s.cuts.len() { break }
+        if s.cuts.len() > std.num.max(if hurry { n / 8 } else { n * 4 }, 64) { return .Some(.Unclear) }
+        if left == 0 { return .None }
+        let k = s.ask_next()
+        left -= std.num.min(left, k * k * 4)
+    }
+    .Some(if s.unclear { .Unclear } else { .All })
+}
+
+/// Finds out whether nobody outside a mesh without edges can see the far side of one of its triangles, a little at a time: by `Proof`, and by `Look` where that does not tell.
+pub struct Judge { proof: Vec<Proof> = [], look: Vec<Look> = [], triangles: u64, hurry: bool }
+/// In a `hurry`, for a game that runs: a mesh that is cut in very many places is only looked at then.
+pub fn Judge.of(idx: [u32], pos: [f32], first: [u32], hurry: bool) -> Judge { Judge { proof: [Proof.of(idx, pos, first)], triangles: idx.len() / 3, hurry } }
+/// About how much of `left` in `step` it will take.
+pub fn Judge.cost(j: Judge) -> u64 { j.triangles * 24 }
+/// `left` counts what is done, about ten nanoseconds each. None while it is not known yet.
+pub fn Judge.step(mut j: Judge, mut left: u64) -> Option<bool> {
+    if j.look.len() == 0 {
+        match j.proof[0].step(j.hurry, mut left) {
+            .None => return .None
+            .Some(.All) => return .Some(true)
+            .Some(.NotAll) => return .Some(false)
+            .Some(.Unclear) => j.look.push(j.proof[0].look())
+        }
+        j.proof = []
+    }
+    // One triangle of these takes as long as many pairs.
+    let some = std.num.max(left / 100, 1)
+    let before = some
+    let known = j.look[0].step(mut some)
+    left -= std.num.min(left, (before - some) * 100)
+    known
+}
+fn Proof.look(s: Proof) -> Look { Look.of(s.idx, s.pos, [i.to_u32() for i in 0..s.pos.len() / 3]) }

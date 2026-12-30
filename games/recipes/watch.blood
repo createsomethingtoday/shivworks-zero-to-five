@@ -1,0 +1,24 @@
+/// Pixel figures in a 3D world
+namespace recipes
+
+pub struct Watch { who: standee.Kin, tree: standee.Kin }
+/// Once, while loading: a doll from eight sides, and a picture of your own that never turns round.
+pub fn Watch.new(mut k: kit.Kit) -> Watch needs { rhi.Host } {
+    let doll = sprite.Doll { coat: sprite.ramp(0xa03840, 5), hat: sprite.ramp(0x708090, 4), tool: sprite.ramp(0xb0b8c8, 4), reach: 0.5 }
+    let a = sprite.Art.new(40, 56)
+    a.trunk(20, 56, 26, 3, sprite.ramp(0x8a5a3a, 5))
+    a.crown(20.0, 18.0, 38.0, 34.0, sprite.ramp(0x58a048, 6), 3)
+    a.rim(-1.0, -1.0, 0.8)
+    Watch { who: k.doll(doll, 8), tree: k.standee("still", [a], 1.0, 0) }
+}
+/// Every picture, before `k.show()`: forty of them walk in a ring round a tree, seen from the side they show.
+pub fn Watch.draw(w: Watch, mut k: kit.Kit) {
+    let t = k.app.time.to_f32()
+    for i in 0..40 {
+        let a = i.to_f32() / 40.0 * std.f32.TAU + t * 0.2
+        let at = math.Vec3.new(a.cos() * 6.0, 0.0, a.sin() * 6.0)
+        k.stand(w.who, w.who.pose("walk", t + i.to_f32() * 0.13), standee.Standee { at, turn: std.f32.PI - a })
+    }
+    k.stand(w.tree, w.tree.pose("still", 0.0), standee.Standee { high: 3.2 })
+}
+// Change `hat`, `coat` and `tool`, or give `cape`, `hood`, `beard`. In a scene the same without code: `standee coat=#a03840 clip=walk`.

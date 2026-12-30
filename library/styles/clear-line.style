@@ -1,0 +1,12 @@
+style clear-line version=1
+about One even line round everything, one flat colour in it and a second for shade.
+for 3d
+needs shader
+
+ground=#cfe3d6 paper=#fffdf6 ink=#22262e main=#d8493c second=#3a78a8 accent=#f2b63c light=#ffffff dark=#5a6272
+normals=smooth pattern=0 steps=2 line=2 inner=2
+
+# in a running game
+own distance=#cfe4da what far things turn into
+own lift=0.24 0 0.6 how much white is in every colour
+game shader=clear-line calm=200 line=2.2 inner=2 thin=0.45 warm=#ffffff cool=#ccccdf ink=#22262e reach=600 air=0

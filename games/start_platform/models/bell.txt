@@ -1,0 +1,9 @@
+model bell ground=yes
+style mat=oak
+post: cylinder 0.05 1.5 at=(0,0.75,0.12)
+foot: box (0.5,0.08,0.34) at=(0,0.04,0.08)
+arm: box (0.09,0.09,0.5) at=(0,1.5,-0.04)
+roof: wedge (0.7,0.16,0.3) at=(0.0,1.66,0) mat=terracotta
+hook: torus 0.045 0.014 at=(0,1.42,-0.12) rot=(90,0,0) mat=iron
+bell: lathe [(0.0,0.3),(0.08,0.29),(0.12,0.2),(0.15,0.08),(0.22,0.0),(0.19,0.0),(0.1,0.1)] smooth=4 at=(0,1.08,-0.12) mat=brass
+clapper: ball 0.05 at=(0,1.06,-0.12) mat=iron

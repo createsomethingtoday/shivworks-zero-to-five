@@ -1,0 +1,6 @@
+/// `fewer`: a mesh with fewer triangles that looks the same, a little at a time. For `gfx` and `vgeo`; a game calls `vgeo.simplify`.
+Package {
+    name: "fewer"
+    caps: []
+    deps: [Dep { name: "geo" }, Dep { name: "math", source: .Blood }]
+}

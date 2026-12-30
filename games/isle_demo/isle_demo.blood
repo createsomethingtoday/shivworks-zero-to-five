@@ -1,0 +1,45 @@
+namespace isle_demo
+
+fn count(said: Option<str>, other: u32) -> u32 { (std.num.parse_u64(said ?? "") ?? other.to_u64()).to_u32() }
+fn form_of(name: str) -> Option<Form> {
+    for k in 0..FORMS.len() { if FORMS[k] == name { return .Some(Form.from(k)) } }
+    .None
+}
+/// `MEASURE=100`: makes so many islands and walks through them; a line for each. `ONCE=1`: only the first plan of each seed.
+fn measure(n: u32) needs { plat.Plat, std.tasks.Tasks } {
+    let first = count(app.env("SEED"), 1)
+    let form = form_of(app.env("FORM") ?? "")
+    let done: Vec<u32> = [0, 0, 0, 0, 0, 0]
+    for s in first..first + n {
+        let t0 = plat.Plat.now_ms()
+        let root = seed.Seed.new(s.to_u64())
+        let i = Isle.made(root, form, if app.env("ONCE").is_some() { 1 } else { 12 }) catch { worlds.Refused { why } => {
+            app.log("seed $s FAILED $why")
+            continue
+        } }
+        let made = plat.Plat.now_ms() - t0
+        let h = i.hash()
+        let p = if app.env("PROVE").is_some() { i.prove(app.env("BODY").is_some()) } else { Proof {} }
+        if app.env("MAPS") is .Some(dir) {
+            let m = i.picture(count(app.env("WIDE"), 480), p.turns)
+            let png = image.png_encode(image.Image { w: m.w, h: m.h, pixels: m.pixels }) ?? []
+            if png.len() == 0 || plat.Plat.file_write("$dir/$s.png", png) != 0 { app.log("no picture of island $s in $dir") }
+        }
+        for q in [(0u64, true), (1u64, i.tries == 1), (2u64, p.way), (3u64, p.there), (4u64, p.back), (5u64, p.way && p.broken == 0)] { if q.1 { done[q.0] += 1 } }
+        app.log("seed $s ok form=${i.plan.form.name()} hash=$h tries=${i.tries} ms=${made.round()} bridges=${i.roads[0].bridges.len() + i.roads[1].bridges.len()} plants=${i.woods.plants.len()} way=${p.way} broken=${p.broken} metres=${p.metres.round()} there=${p.there} back=${p.back} seconds=${p.seconds.round()} | ${p.report} | ${std.text.join(i.left_out, "; ")}")
+    }
+    app.log("sum: $n seeds, ${done[0]} made, ${done[1]} by the first plan, ${done[2]} with a way, ${done[3]} walked there, ${done[4]} and back, ${done[5]} with every road whole")
+}
+pub fn main() -> u8 {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks } {
+        if app.env("MEASURE") is .Some(n) {
+            measure(count(.Some(n), 1))
+            return 0
+        }
+        let g = init()
+        while !g.k.app.quit { frame(mut g) }
+        0
+    }
+}
+/// The hash of the island of a seed, for Node: 0 when it could not be made.
+@export("isle_run") pub fn web_run(n: u64) -> u64 { provide { par.Web } { let i = Isle.new(seed.Seed.new(n), .None) catch { worlds.Refused { .. } => return 0 }; i.hash() } }

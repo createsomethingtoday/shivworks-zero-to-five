@@ -1,0 +1,12 @@
+style pencil version=1
+about Graphite on rough paper: layers of strokes that follow each thing, harder where it is darker.
+for 3d
+needs shader
+
+ground=#efece2 paper=#f3f0e6 ink=#2b2b30 main=#4a4a50 second=#77777c accent=#9a9aa0 light=#ffffff dark=#2b2b30
+normals=smooth pattern=0 steps=3 line=1.5 inner=1
+
+# in a running game
+own tint=0.0 0 1 how much of a thing's own colour the pencils have
+own sharp=0.8 0 1.5 how unsteady the strokes are
+game shader=pencil calm=60 strokes=6 hatch=1 line=1.8 inner=1.4 thin=0.5 swell=0.7 breath=1.6 beat=8 sheet=0.6 paper=#f3f0e6 ink=#2b2b30 reach=250 air=1

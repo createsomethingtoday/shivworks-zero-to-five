@@ -1,0 +1,171 @@
+namespace gfx
+
+// Small meshes lie together in pages: one buffer of corners and one of indices for many of them. Going from one to the next then binds nothing, and neighbours in a page can
+// share a draw call, see sheets.blood. Their indices count from the start of the page.
+
+/// Corners in the largest page. 16 bits count them, and WebGL2 keeps the last number for itself.
+const PAGE_MOST: u32 = 65528
+/// Corners in the first page of a kind; each further one is as large as all before it together, so little is ever empty.
+const PAGE_LEAST: u32 = 1024
+/// A mesh begins at a multiple of so many corners: then a short list tells whose a corner is. `item_of` in batch.blood knows the number too.
+const PAGE_BLOCK: u32 = 8
+/// And at a multiple of so many indices, which are whole triangles and whole words.
+const PAGE_STEP: u32 = 6
+
+struct Page {
+    /// What its meshes have in common, see `kin_of`.
+    kin: u32
+    vb: rhi.Buffer
+    ib: rhi.Buffer
+    /// The triangles once more for shadow maps, as in `Part.outline`.
+    outline: rhi.Buffer = rhi.Buffer {}
+    /// 0: nobody has this page. Its buffers do not tell, for with `BONES_DRAW=0` none has a name.
+    room: u32
+    room_idx: u32
+    /// How much of both is taken, but for what was given back.
+    top: u32 = 0
+    top_idx: u32 = 0
+    spare: Vec<(u32, u32)> = []
+    spare_idx: Vec<(u32, u32)> = []
+    parts: u32 = 0
+}
+fn up_to(n: u32, step: u32) -> u32 { (n + step - 1) / step * step }
+/// Parts alike in this are drawn with the same pipelines and textures, in the same passes.
+fn kin_of(p: Part) -> u32 {
+    let k = p.look | (p.shelf.to_u32() << 9)
+    for (i, x) in [(2u32, p.casts), (3u32, p.lit), (4u32, p.paint), (5u32, p.ink), (6u32, p.living), (7u32, p.rich), (8u32, p.bare)] { if x { k |= 1 << i } }
+    k
+}
+/// Whether a mesh goes into a page: a small one that keeps its shape. For a large one a call of its own is nothing.
+fn Batch.paged(b: Batch, m: geo.Mesh, kind: u64, look: u32) -> bool needs { rhi.Host } {
+    let n = m.vertex_count().to_u32()
+    if kind != RIGID || look > 1 || m.idx.len() == 0 || m.idx.len() % 3 != 0 || m.triangle_count() >= DRAW_WORTH.to_u64() || n > PAGE_MOST / 8 || b.traced || rhi.caps().software { return false }
+    for i in m.idx { if i >= n { return false } }
+    true
+}
+/// Takes `n` in a row out of what was given back.
+@cold fn claim_row(mut spare: Vec<(u32, u32)>, n: u32) -> Option<u32> {
+    for i in 0..spare.len() {
+        let (from, room) = spare[i]
+        if room < n { continue }
+        if room == n { let _ = spare.try_remove(i) } else { spare[i] = (from + n, room - n) }
+        return .Some(from)
+    }
+    .None
+}
+/// Gives `n` in a row back. Neighbours become one again.
+@cold fn give_row(mut spare: Vec<(u32, u32)>, from: u32, n: u32) {
+    let (a, z) = (from, from + n)
+    let left: Vec<(u32, u32)> = []
+    for x in spare { if x.0 + x.1 == a { a = x.0 } else if x.0 == z { z = x.0 + x.1 } else { left.push(x) } }
+    left.push((a, z - a))
+    spare = left
+}
+/// Puts the mesh of a part into a page. `v` has 8 words a corner.
+@cold fn Batch.settle(mut b: Batch, mut p: Part, v: [u32], idx: [u32], outline: [u32]) needs { rhi.Host } {
+    let kin = kin_of(p)
+    let (n, t) = (up_to((v.len() / 8).to_u32(), PAGE_BLOCK), up_to(idx.len().to_u32(), PAGE_STEP))
+    let (at, base, first): (u64, u32, u32) = (b.pages.len(), 0, 0)
+    let all: u32 = 0
+    for i in 0..b.pages.len() {
+        if b.pages[i].kin != kin || b.pages[i].room == 0 { continue }
+        all = std.num.min(all + b.pages[i].room, PAGE_MOST)
+        if b.pages[i].claim(n, t) is .Some(row) {
+            at = i
+            base = row.0
+            first = row.1
+            break
+        }
+    }
+    if at == b.pages.len() {
+        let room = up_to(std.num.min(std.num.max(std.num.max(all, PAGE_LEAST), n), PAGE_MOST), PAGE_BLOCK)
+        let room_idx = std.num.max(room * PAGE_STEP, t)
+        let (vb, ib) = (rhi.BUF_VERTEX | rhi.BUF_COPY_DST | rhi.BUF_COPY_SRC, rhi.BUF_INDEX | rhi.BUF_COPY_DST | rhi.BUF_COPY_SRC)
+        let page = Page { kin, room, room_idx, vb: rhi.buffer(room.to_u64() * 32, vb), ib: rhi.buffer(room_idx.to_u64() * 2, ib), outline: if p.look == 0 && p.casts { rhi.buffer(room_idx.to_u64() * 2, ib) } else { rhi.Buffer {} } }
+        for i in 0..b.pages.len() { if b.pages[i].room == 0 { at = i } }
+        if at < b.pages.len() { b.pages[at] = page } else { b.pages.push(page) }
+    }
+    b.pages[at].house(mut p, base, first, n, t)
+    p.page = at.to_u32()
+    rhi.write_u32(p.vb, base.to_u64() * 32, v)
+    rhi.write_u32(p.ib, first.to_u64() * 2, pack_from(idx, base, t))
+    if p.outline.id != 0 { rhi.write_u32(p.outline, first.to_u64() * 2, pack_from(if outline.len() > 0 { outline } else { idx }, base, t)) }
+}
+/// Where a page has room for `n` corners and `t` indices.
+@cold fn Page.claim(mut g: Page, n: u32, t: u32) -> Option<(u32, u32)> {
+    let corner = claim_row(mut g.spare, n) ?? { if g.top + n > g.room { return .None }; g.top }
+    let index = claim_row(mut g.spare_idx, t) ?? {
+        if g.top_idx + t > g.room_idx {
+            if corner < g.top { give_row(mut g.spare, corner, n) }
+            return .None
+        }
+        g.top_idx
+    }
+    .Some((corner, index))
+}
+/// A part moves in at corner `base` and index `first`.
+@cold fn Page.house(mut g: Page, mut p: Part, base: u32, first: u32, n: u32, t: u32) {
+    g.top = std.num.max(g.top, base + n)
+    g.top_idx = std.num.max(g.top_idx, first + t)
+    g.parts += 1
+    p.vb = g.vb
+    p.ib = g.ib
+    p.outline = g.outline
+    p.base = base
+    p.from = first
+}
+/// And out again. It has no mesh then.
+@cold fn Page.empty(mut g: Page, mut p: Part) {
+    give_row(mut g.spare, p.base, up_to(p.vertices, PAGE_BLOCK))
+    give_row(mut g.spare_idx, p.from, up_to(p.count, PAGE_STEP))
+    g.parts -= 1
+    p.vb = rhi.Buffer {}
+    p.ib = rhi.Buffer {}
+    p.outline = rhi.Buffer {}
+    p.page = NONE
+    p.base = 0
+    p.from = 0
+}
+/// Indices that count from `base`, two a word, up to `room` of them: what is left over is a triangle without a size.
+@cold fn pack_from(idx: [u32], base: u32, room: u32) -> Vec<u32> {
+    let v: Vec<u32> = Vec.filled(room.to_u64() / 2, base | (base << 16))
+    for i in 0..idx.len() / 2 { v[i] = (idx[i * 2] + base) | ((idx[i * 2 + 1] + base) << 16) }
+    if idx.len() % 2 == 1 { v[idx.len() / 2] = (idx[idx.len() - 1] + base) | (base << 16) }
+    v
+}
+/// Gives a part of a page buffers of its own, for its mesh is about to get levels. `corners` and `order` are what was read back, from it
+/// or from another with the same mesh; `base` is what those indices count from.
+@cold fn Batch.move_out(mut b: Batch, part: u64, corners: [u8], order: [u8], base: u32) needs { rhi.Host } {
+    let (words, count) = (b.parts[part].words, b.parts[part].count.to_u64())
+    let v = [word(corners, i) for i in 0..words]
+    let idx = [(order[i * 2].to_u32() | order[i * 2 + 1].to_u32() << 8) - base for i in 0..count]
+    b.leave_page(part)
+    b.parts[part].vb = rhi.buffer_u32(v, rhi.BUF_VERTEX | rhi.BUF_COPY_SRC)
+    b.parts[part].ib = index_buffer(idx, true, true)
+    if b.parts[part].casts { if outline_of(idx, geo.places_of(places_in(v), [])) is .Some(o) { b.parts[part].outline = index_buffer(o, true, true) } }
+}
+/// Takes the mesh of a part out of its page. The part has none then.
+@cold fn Batch.leave_page(mut b: Batch, part: u64) needs { rhi.Host } {
+    let at = b.parts[part].page.to_u64()
+    if at == NONE.to_u64() { return }
+    b.unsheet_part(part.to_u32())
+    b.pages[at].empty(mut b.parts[part])
+    if b.pages[at].parts == 0 {
+        for x in [b.pages[at].vb, b.pages[at].ib, b.pages[at].outline] { if x.id != 0 { rhi.destroy_buffer(x) } }
+        b.pages[at] = Page { kin: 0, vb: rhi.Buffer {}, ib: rhi.Buffer {}, room: 0, room_idx: 0 }
+    }
+}
+
+test "rows that are given back join, and are found again" {
+    let spare: Vec<(u32, u32)> = []
+    give_row(mut spare, 16, 8)
+    give_row(mut spare, 0, 8)
+    assert claim_row(mut spare, 16) is .None
+    give_row(mut spare, 8, 8)
+    assert spare == [(0, 24)]
+    assert (claim_row(mut spare, 16) ?? 99) == 0 && (claim_row(mut spare, 8) ?? 99) == 16 && spare.len() == 0
+}
+test "indices in a page count from its start, and what is left over covers nothing" {
+    assert pack_from([0, 1, 2], 8, 6) == [8 | (9 << 16), 10 | (8 << 16), 8 | (8 << 16)]
+    assert pack_from([0, 1, 2, 2, 1, 3], 16, 6) == [16 | (17 << 16), 18 | (18 << 16), 17 | (19 << 16)]
+}

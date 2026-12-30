@@ -1,0 +1,248 @@
+namespace gputest
+
+/// Balls side by side and one behind the other, as far as 120 metres away.
+fn many_balls() -> Vec<math.Mat4> {
+    let out: Vec<math.Mat4> = []
+    for z in 0..12u32 { for x in 0..9u32 { out.push(math.Mat4.from_translation(math.Vec3.new((x.to_f32() - 4.0) * 2.2, z.to_f32() * 0.8 - 3.0, 0.0 - z.to_f32() * z.to_f32()))) } }
+    out
+}
+fn ball_day() -> gfx.Environment { gfx.Environment { sun_dir: math.Vec3.new(0.5, 0.7, 0.6), fog_density: 0.0 } }
+/// The mean difference of two pictures, and the largest.
+fn unlike(a: [u8], b: [u8]) -> (f32, i32) {
+    let (sum, most): (i32, i32) = (0, 0)
+    for i in 0..a.len() {
+        let d = (a[i].to_i32() - b[i].to_i32()).abs()
+        sum += d
+        most = std.num.max(most, d)
+    }
+    (sum.to_f32() / a.len().to_f32(), most)
+}
+test "many copies of a fine mesh get coarser ones by themselves, and nobody sees it" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let ball = b.add_mesh(geo.sphere(1.0, 48), geo.Material { albedo: math.Vec3.new(0.7, 0.3, 0.1), rough: 0.6 })
+        let crate = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material {})
+        let _ = b.place(ball, many_balls(), [])
+        let _ = b.place(crate, many_balls(), [])
+        let before = shoot(mut f, mut b, ball_day(), [])
+        // As a measure: what changes when the camera turns by half a pixel.
+        let eye = gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 4.0) }
+        eye.target = eye.target.add(math.Vec3.new((eye.fov * 0.5).tan() * 4.0 / SIDE.to_f32(), 0.0, 0.0))
+        let (turned, _) = unlike(before, shoot_from(mut f, mut b, eye, ball_day(), []))
+        // They are made a little at a time, in `upload`.
+        for _ in 0..400u32 { b.upload() }
+        assert b.coarser(ball) >= 3 && b.coarser(crate) == 0
+        let after = shoot(mut f, mut b, ball_day(), [])
+        let (mean, _) = unlike(before, after)
+        assert mean > 0.0 && mean < turned * 0.5
+        // With a finer eye, or none of it, everything is as it was.
+        b.detail = 0.0
+        assert shoot(mut f, mut b, ball_day(), []) == before
+        b.detail = 1.0
+        b.thins = false
+        assert shoot(mut f, mut b, ball_day(), []) == before
+        assert rhi.take_error() == ""
+    }
+}
+/// Puts the first `n` of `many_balls` down as copies of one model.
+fn stand(mut b: gfx.Batch, id: u32, n: u64, bent: bool) {
+    for x in many_balls()[0..n] { if bent { b.push_skinned(id, x, [math.Mat4.IDENTITY, math.Mat4.IDENTITY]) } else { b.push(id, x) } }
+}
+/// Goes on until all of these have coarser meshes, and says how many pictures that took.
+fn until_coarser(mut b: gfx.Batch, ids: [u32]) -> u32 needs { rhi.Host } {
+    let turns: u32 = 0
+    while turns < 900 && ids.any({ id => b.coarser(id) == 0 }) {
+        b.upload()
+        turns += 1
+    }
+    turns
+}
+test "models that differ in their material alone share the work on their levels, and look as if each had its own" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let looks = [geo.Material { rough: 0.6 }, geo.Material { rough: 0.3, metal: 0.5 }, geo.Material { rough: 0.1, metal: 1.0 }, geo.Material { rough: 0.6, albedo: math.Vec3.new(0.9, 0.1, 0.1) }]
+        // Rigid and small, so all lie in one page; and what joints bend.
+        for m in [geo.sphere(1.0, 24), tube()] {
+            let (bent, all) = (m.joints.len() > 0, many_balls().len())
+            let alone: Vec<(u64, Vec<u8>)> = []
+            let longest: u32 = 0
+            for k in looks {
+                let b = gfx.Batch.new(f)
+                let id = b.add_mesh(m, k)
+                stand(mut b, id, all, bent)
+                longest = std.num.max(longest, until_coarser(mut b, [id]))
+                let seen = shoot(mut f, mut b, ball_day(), [])
+                alone.push((b.coarser(id), seen))
+                gfx.Batch.free(move b)
+            }
+            // The last stands only once, which alone would not be worth any.
+            let b = gfx.Batch.new(f)
+            let ids = [b.add_mesh(m, k) for k in looks]
+            for i in 0..ids.len() { stand(mut b, ids[i], if i + 1 == ids.len() { 1 } else { all }, bent) }
+            assert until_coarser(mut b, ids) < longest + 20
+            for i in 0..ids.len() {
+                b.clear()
+                stand(mut b, ids[i], all, bent)
+                assert b.coarser(ids[i]) == alone[i].0 && alone[i].0 >= 1
+                assert shoot(mut f, mut b, ball_day(), []) == alone[i].1
+            }
+            gfx.Batch.free(move b)
+        }
+        assert rhi.take_error() == ""
+    }
+}
+/// A tube of 2,400 triangles, two metres long, that bends in its middle.
+fn tube() -> geo.Mesh {
+    let m = geo.Mesh {}
+    for r in 0..51u32 { for k in 0..24u32 {
+        let (y, a) = (r.to_f32() * 0.04 - 1.0, k.to_f32() * std.f32.TAU / 24.0)
+        let n = math.Vec3.new(a.cos(), 0.0, a.sin())
+        let _ = m.add(math.Vec3.new(n.x * 0.3, y, n.z * 0.3), n, 0.0, 0.0)
+        let up = (y / 0.5 + 0.5).clamp(0.0, 1.0)
+        for x in [0u32, 1, 0, 0] { m.joints.push(x) }
+        for x in [1.0 - up, up, 0.0, 0.0] { m.weights.push(x) }
+        if r < 50 {
+            let (i, j) = (r * 24 + k, r * 24 + (k + 1) % 24)
+            m.tri(i, i + 24, j + 24)
+            m.tri(i, j + 24, j)
+        }
+    } }
+    m
+}
+test "what joints bend gets coarser meshes as well, and bends as it did" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let limb = b.add_mesh(tube(), geo.Material { albedo: math.Vec3.new(0.7, 0.3, 0.1), rough: 0.6 })
+        let bent = [math.Mat4.IDENTITY, math.Mat4.from_rotation_z(0.9)]
+        let push = many_balls()
+        let eye = gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 4.0) }
+        for m in push { b.push_skinned(limb, m, bent) }
+        let before = shoot(mut f, mut b, ball_day(), [])
+        eye.target = eye.target.add(math.Vec3.new((eye.fov * 0.5).tan() * 4.0 / SIDE.to_f32(), 0.0, 0.0))
+        let (aside, _) = unlike(before, shoot_from(mut f, mut b, eye, ball_day(), []))
+        for _ in 0..400u32 { b.upload() }
+        assert b.coarser(limb) >= 2
+        let after = shoot(mut f, mut b, ball_day(), [])
+        let (mean, _) = unlike(before, after)
+        assert mean > 0.0 && mean < aside * 0.5
+        // In no order at all, near ones among far ones, the far ones are as coarse as before.
+        b.clear()
+        for i in 0..push.len() { b.push_skinned(limb, push[i * 41 % push.len()], bent) }
+        let (mixed, _) = unlike(before, shoot(mut f, mut b, ball_day(), []))
+        assert mixed > mean * 0.5 && mixed < aside * 0.5
+        b.detail = 0.0
+        assert shoot(mut f, mut b, ball_day(), []) == before
+        assert rhi.take_error() == ""
+    }
+}
+/// A tube bent by so much. With `mark` it says of itself that it is a kept pose, as `anim.Crowd` does.
+fn bend(by: f32, mark: u32) -> Vec<math.Mat4> {
+    let first = math.Mat4.IDENTITY
+    if mark != 0 { first.x_axis.w = std.f32.from_bits(0x400000 | mark) }
+    [first, math.Mat4.from_rotation_z(by)]
+}
+/// Many limbs in three poses, with or without marks. Two that have a pose to themselves stand before and between those that share theirs.
+fn push_limbs(mut b: gfx.Batch, limb: u32, marks: u32, more: f32) {
+    b.clear()
+    let push = many_balls()
+    for i in 0..push.len() {
+        let k = (i % 3).to_u32()
+        b.push_skinned(limb, push[i], if i == 0 || i == 50 { bend(1.4, 0) } else { bend(k.to_f32() * 0.4 + more, marks * (k + 1)) })
+    }
+}
+test "poses that stay on the card look as if they were sent anew" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let limb = b.add_mesh(tube(), geo.Material { albedo: math.Vec3.new(0.7, 0.3, 0.1), rough: 0.6 })
+        push_limbs(mut b, limb, 0, 0.0)
+        let plain_ = shoot(mut f, mut b, ball_day(), [])
+        // The first time they come, once they stand, and when the buffer has grown under them.
+        for round in 0..5u32 {
+            push_limbs(mut b, limb, 1, 0.0)
+            if round == 3 { for i in 0..400u32 { b.push_skinned(limb, math.Mat4.from_translation(math.Vec3.new(0.0, -900.0, 0.0)), bend(i.to_f32() * 0.01, 0)) } }
+            assert shoot(mut f, mut b, ball_day(), []) == plain_
+        }
+        // Other joints under the same mark: a hand that the game moved.
+        push_limbs(mut b, limb, 0, 0.2)
+        let moved = shoot(mut f, mut b, ball_day(), [])
+        assert moved != plain_
+        push_limbs(mut b, limb, 1, 0.2)
+        assert shoot(mut f, mut b, ball_day(), []) == moved
+        push_limbs(mut b, limb, 1, 0.0)
+        assert shoot(mut f, mut b, ball_day(), []) == plain_
+        // A game that draws between its ticks gives each figure a pose of its own.
+        for t in [0.0f32, 0.5, 1.0] {
+            push_limbs(mut b, limb, 1, 0.0)
+            b.between(1.0, true)
+            b.upload()
+            push_limbs(mut b, limb, 1, 0.2)
+            b.between(t, true)
+            let eased = shoot(mut f, mut b, ball_day(), [])
+            if t == 0.0 { assert eased == plain_ }
+            if t == 1.0 { assert eased == moved }
+        }
+        // Another batch has its own.
+        let b2 = gfx.Batch.new(f)
+        limb = b2.add_mesh(tube(), geo.Material { albedo: math.Vec3.new(0.7, 0.3, 0.1), rough: 0.6 })
+        push_limbs(mut b2, limb, 1, 0.0)
+        assert shoot(mut f, mut b2, ball_day(), []) == plain_
+        assert rhi.take_error() == ""
+    }
+}
+test "a mesh that goes or changes while its levels are made leaves nothing behind" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        for wait in [66u32, 70u32, 75u32, 90u32] {
+            let ball = b.add_mesh(geo.sphere(1.0, 48), geo.Material { albedo: math.Vec3.new(0.9, 0.1, 0.1) })
+            let _ = b.place(ball, many_balls(), [])
+            for _ in 0..wait { b.upload() }
+            if wait == 70 {
+                // Another shape in the same place: no levels of the old one, and none of the new.
+                b.remesh(ball, 0, geo.box(math.Vec3.ONE), 0, 0)
+                for _ in 0..200u32 { b.upload() }
+                assert b.coarser(ball) == 0
+            }
+            b.remove(ball)
+            let cube = b.add_mesh(geo.box(math.Vec3.ONE), geo.Material { albedo: math.Vec3.new(0.1, 0.9, 0.1) })
+            let _ = b.place(cube, [math.Mat4.IDENTITY], [])
+            for _ in 0..100u32 { b.upload() }
+            assert b.coarser(cube) == 0
+            let c = middle(shoot(mut f, mut b, ball_day(), []))
+            assert c.g > c.r + 40
+            b.remove(cube)
+        }
+        assert rhi.take_error() == ""
+    }
+}
+test "what is pushed looks as what is placed, also around the eye and as a mirror image" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let ball = b.add_mesh(geo.sphere(1.0, 24), geo.Material { albedo: math.Vec3.new(0.7, 0.3, 0.1), rough: 0.6 })
+        let mirror = math.Mat4.from_translation(math.Vec3.new(1.2, 0.4, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(-1.0, 1.0, 1.0)))
+        // The eye of `shoot` is at 4 metres; the last holds it.
+        let sets: Vec<Vec<math.Mat4>> = [many_balls(), [mirror], [math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, 4.0))]]
+        for all in sets {
+            let there = b.place(ball, all, [])
+            // Until it is known what is behind every triangle.
+            for _ in 0..40u32 { b.upload() }
+            let placed = shoot(mut f, mut b, ball_day(), [])
+            b.unplace(there)
+            b.push_many(ball, all)
+            let pushed = shoot(mut f, mut b, ball_day(), [])
+            b.clear()
+            assert unlike(placed, pushed).1 == 0
+        }
+        assert rhi.take_error() == ""
+    }
+}

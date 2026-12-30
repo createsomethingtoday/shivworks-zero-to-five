@@ -1,0 +1,197 @@
+/// Rooms and the ways between them, laid into the cells.
+namespace gen
+
+/// What a maker knows about cells besides their letters: which nobody may change, and which belong to a way or a room.
+struct Ground { held: Vec<bool>, way: Vec<bool>, room: Vec<bool>, rock: u8, floor: u8, door: u8, closed: bool }
+/// A letter of a drawing that marks a place.
+@derive(Copy) struct Mark { letter: u8, x: i32, y: i32, room: i32 }
+
+/// Turns a drawing by quarters, `turn` 1 to 3, and mirrors it from 4 on.
+fn turned(rows: [Vec<u8>], turn: u32) -> Vec<Vec<u8>> {
+    let v = [r.clone() for r in rows]
+    if turn >= 4 { for r in mut v { r.reverse() } }
+    for _ in 0..turn & 3 {
+        let (h, w) = (v.len(), v[0].len())
+        v = [[v[h - 1 - y][x] for y in 0..h] for x in 0..w]
+    }
+    v
+}
+/// Repeats the columns that may repeat: as often as chance says when `hard` is below 0, else as far from the least to the most as `hard` runs from 0 to 100. What is measured in `reach` depends on how far `up` it goes.
+fn Piece.stretch_out(p: Piece, r: Reach, up: i32, hard: i32, mut d: seed.Dice) -> Vec<Vec<u8>> {
+    if p.stretch.is_empty() { return p.rows.clone() }
+    let wide: Vec<u64> = []
+    let x: u64 = 0
+    while x < p.rows[0].len() {
+        let run: Option<Stretch> = .None
+        for s in p.stretch { if s.from.to_u64() == x { run = .Some(s) } }
+        if run is .Some(s) {
+            let most = if s.reach > 0 { std.num.min(r.gap(up) * s.reach / ALL, s.most) } else { s.most }
+            let n = if hard < 0 { d.between(s.least, std.num.max(most, s.least)) } else { s.least + (std.num.max(most - s.least, 0) * hard + 50) / 100 }
+            for k in 0..n { wide.push(x + (k % (s.to - s.from)).to_u64()) }
+            x = s.to.to_u64()
+        } else { wide.push(x); x += 1 }
+    }
+    [[v[i] for i in wide] for v in p.rows]
+}
+/// Lays a drawing with its top left at `x`, `y`: a blank leaves the cell, `?` is there or not, letters that are no kinds become marks.
+fn Level.lay(mut l: Level, r: Rules, rows: [Vec<u8>], maybe: u8, x: i32, y: i32, room: i32, floor: u8, mut d: seed.Dice, mut marks: Vec<Mark>) {
+    for j in 0..rows.len() { for i in 0..rows[j].len() {
+        let (c, cx, cy) = (rows[j][i], x + i.to_i32(), y + j.to_i32())
+        if c == ' ' || !l.has(cx, cy) { continue }
+        if c == '?' { c = if d.chance(0.5) { maybe } else { floor } }
+        if r.kind(c) is .None { if !(r.side && (c == '<' || c == '>')) { marks.push(Mark { letter: c, x: cx, y: cy, room }) }; c = floor }
+        l.put(cx, cy, c)
+    } }
+}
+/// A room that the program draws. In rock it is dug out in one of the forms; on open ground its cells are only cleared.
+fn Level.dig(mut l: Level, g: Ground, x: i32, y: i32, w: i32, h: i32, form: Form, floor: u8, s: seed.Seed) {
+    let (keep, mid) = (l.cells.clone(), (x + w / 2, y + h / 2))
+    for j in 0..h { for i in 0..w {
+        let (ex, ey, k) = (std.num.min(i, w - 1 - i), std.num.min(j, h - 1 - j), ((y + j) * l.w + x + i).to_u64())
+        if g.held[k] { continue }
+        let (dx, dy) = ((2 * i + 1 - w) * 256 / w, (2 * j + 1 - h) * 256 / h)
+        let solid = match form {
+            .Plain => false
+            .Cut => w >= 5 && h >= 5 && ex + ey < std.num.min(w, h) / 4
+            .Round => dx * dx + dy * dy > 72000
+            .Pillars => w >= 6 && h >= 5 && (ex == 1 || w >= 9 && ex == 4) && ey == 1
+            .Cave => dx * dx + dy * dy > 26000 + noise(s, i, j, 4) * 3 / 4 + noise(s.of("fine", 0), i, j, 2) / 5
+        }
+        if solid && g.closed { continue }
+        if floor != 0 || l.means(l.cells[k]) != 0 { l.cells[k] = if floor != 0 { floor } else { g.floor } }
+    } }
+    if form is .Cave {
+        // Only what hangs together with the middle stays hollow.
+        for (a, b) in [mid, (mid.0 - 1, mid.1), (mid.0, mid.1 - 1)] { if a >= x && b >= y { l.put(a, b, g.floor) } }
+        let own: Vec<bool> = Vec.filled((w * h).to_u64(), false)
+        let list: Vec<(i32, i32)> = [mid]
+        own[((mid.1 - y) * w + mid.0 - x).to_u64()] = true
+        while (try list.pop()).ok() is .Some(c) { for q in SIDES {
+            let (i, j) = (c.0 + q.1 - x, c.1 + q.2 - y)
+            if i < 0 || j < 0 || i >= w || j >= h || own[(j * w + i).to_u64()] || !l.open(i + x, j + y) { continue }
+            own[(j * w + i).to_u64()] = true
+            list.push((i + x, j + y))
+        } }
+        for j in 0..h { for i in 0..w { if !own[(j * w + i).to_u64()] { let k = ((y + j) * l.w + x + i).to_u64(); if !g.held[k] { l.cells[k] = keep[k] } } } }
+    }
+}
+/// Where a way may leave a room: the cell of the door, or the first of the way where there is none.
+fn Level.exits(l: Level, g: Ground, n: Node) -> Vec<i32> {
+    let (out, open): (Vec<i32>, Vec<i32>) = ([], [])
+    for j in n.y..n.y + n.h { for i in n.x..n.x + n.w {
+        let edge = i == n.x || j == n.y || i == n.x + n.w - 1 || j == n.y + n.h - 1
+        if !edge && !(n.piece < 0 && n.keep < 0) || !l.open(i, j) { continue }
+        let door = l.means(l.at(i, j)) & DOOR != 0
+        for s in SIDES {
+            let (x, y) = (i + s.1, j + s.2)
+            if x < n.x || y < n.y || x >= n.x + n.w || y >= n.y + n.h {
+                if x < 1 || y < 1 || x >= l.w - 1 || y >= l.h - 1 { continue }
+                let k = y * l.w + x
+                if g.way[k.to_u64()] && door { continue }
+                if door { out.push(k) } else { open.push(k) }
+            } else if n.piece < 0 && n.keep < 0 && g.closed && !l.open(x, y) && !g.held[(y * l.w + x).to_u64()] {
+                // A bay in a cave or a cut corner: a way may begin there too.
+                if (i == n.x + 1 || j == n.y + 1 || i == n.x + n.w - 2 || j == n.y + n.h - 2) && x > 0 && y > 0 && x < l.w - 1 && y < l.h - 1 { open.push(y * l.w + x) }
+            }
+        }
+    } }
+    if n.doors < 99 { return out }
+    if open.is_empty() { for j in n.y - 1..=n.y + n.h { for i in n.x - 1..=n.x + n.w { if (i < n.x || j < n.y || i >= n.x + n.w || j >= n.y + n.h) && i > 0 && j > 0 && i < l.w - 1 && j < l.h - 1 { open.push(j * l.w + i) } } } }
+    open
+}
+/// Lays the way of one link. False when none can be found.
+fn Level.lead(mut l: Level, r: Rules, mut g: Ground, nodes: [Node], k: Link, s: seed.Seed) -> bool {
+    let (a, b, d) = (nodes[k.a].clone(), nodes[k.b].clone(), s.dice())
+    let locked = !k.key.is_empty() || k.out
+    let (from, to) = (l.exits(g, a), l.exits(g, b))
+    if from.is_empty() || to.is_empty() { return false }
+    // Neighbours are joined within a box round both, so that a large map costs no more than a small one; if that fails, over the whole map.
+    let begin_at: u32 = if k.near { 0 } else { 1 }
+    for turn in begin_at..2u32 {
+        let (x0, y0, x1, y1) = if turn == 0 { (std.num.max(std.num.min(a.x, b.x) - 5, 0), std.num.max(std.num.min(a.y, b.y) - 5, 0), std.num.min(std.num.max(a.x + a.w, b.x + b.w) + 5, l.w), std.num.min(std.num.max(a.y + a.h, b.y + b.h) + 5, l.h)) } else { (0i32, 0i32, l.w, l.h) }
+        let w = x1 - x0
+        let price: Vec<u8> = Vec.with_capacity((w * (y1 - y0)).to_u64())
+        for y in y0..y1 { for x in x0..x1 {
+            let i = (y * l.w + x).to_u64()
+            let open = l.means(l.cells[i]) & (SOLID | HURTS) == 0
+            let p: i32 = if g.held[i] { if open { 1 } else { 0 } } else if x == 0 || y == 0 || x == l.w - 1 || y == l.h - 1 { if g.closed { 0 } else { 60 } } else if g.room[i] { if g.closed { 0 } else if open { 25 } else { 0 } } else if g.way[i] { if locked || g.closed && r.join.doors > 0 && r.join.how is .Corridor { 0 } else { 1 } } else if g.closed { 3 } else if open { 3 } else { 16 }
+            // Not along the walls of rooms and of other ways, where two would become one.
+            if p == 3 && g.closed { for q in SIDES { let o = ((y + q.2) * l.w + x + q.1).to_u64(); if g.room[o] || g.way[o] { p += if locked { 30 } else { 9 } } } }
+            if p > 1 && p < 200 && r.join.wobble > 0 { p += noise(s, x, y, 5) / 2048 * r.join.wobble / ALL }
+            price.push(std.num.min(p, 255).to_u8())
+        } }
+        let goal: Vec<bool> = Vec.filled(price.len(), false)
+        let begin: Vec<i32> = []
+        for c in from { let (x, y) = (c % l.w, c / l.w); if x >= x0 && y >= y0 && x < x1 && y < y1 { let o = (y - y0) * w + x - x0; if price[o.to_u64()] > 0 && !(g.way[c.to_u64()] && g.closed) { begin.push(o) } } }
+        for c in to { let (x, y) = (c % l.w, c / l.w); if x >= x0 && y >= y0 && x < x1 && y < y1 && price[((y - y0) * w + x - x0).to_u64()] > 0 && !(g.way[c.to_u64()] && g.closed) { goal[((y - y0) * w + x - x0).to_u64()] = true } }
+        let way = cheapest(price, w, begin, goal)
+        if way.is_empty() { continue }
+        let kind = if r.join.kind != 0 { r.join.kind } else { g.floor }
+        let cells = [((c / w + y0) * l.w + c % w + x0).to_u64() for c in way]
+        let wide = r.join.width.draw(mut d)
+        for i in 0..cells.len() {
+            let c = cells[i]
+            let (x, y) = (c.to_i32() % l.w, c.to_i32() / l.w)
+            if !g.held[c] && !(l.open(x, y) && g.room[c]) && l.means(l.cells[c]) & DOOR == 0 { l.cells[c] = kind }
+            g.way[c] = true
+            if i == 0 || i + 1 == cells.len() { continue }
+            if r.join.how is .Tunnel { wide = std.num.clamp(wide + d.between(-1, 1), r.join.width.lo, r.join.width.hi) }
+            for v in 0..wide { for u in 0..wide {
+                let (ex, ey) = (x + u - (wide - 1) / 2, y + v - (wide - 1) / 2)
+                if ex < 1 || ey < 1 || ex >= l.w - 1 || ey >= l.h - 1 { continue }
+                let e = (ey * l.w + ex).to_u64()
+                if g.held[e] || g.room[e] || l.means(l.cells[e]) & DOOR != 0 { continue }
+                let near = false
+                for q in SIDES { near = near || g.room[((ey + q.2) * l.w + ex + q.1).to_u64()] }
+                if g.closed && near { continue }
+                l.cells[e] = kind
+                g.way[e] = true
+            } }
+        }
+        // A door drawn into a piece lies before the way; where none is drawn it takes the first cell.
+        let (first, last) = (l.gate(a, cells[0]), l.gate(b, cells[cells.len() - 1]))
+        let out = if k.out { l.facing(b, last) } else { 0 }
+        if locked { l.shut(g, last, k.key, out, k.spent) } else if r.join.doors > 0 {
+            // Two doors in a row would be one too many.
+            let both = cells.len() > 3
+            for c in [first, last] { if (both || c == first) && d.chance(r.join.doors.to_f32() / 131072.0) && l.framed(c) { l.shut(g, c, "", 0, false) } }
+        }
+        return true
+    }
+    false
+}
+/// The cell of a drawn door next to the first cell of a way, else that cell.
+fn Level.gate(l: Level, n: Node, c: u64) -> u64 {
+    if n.doors == 99 { return c }
+    let (x, y) = (c.to_i32() % l.w, c.to_i32() / l.w)
+    for s in SIDES { let (i, j) = (x + s.1, y + s.2); if i >= n.x && j >= n.y && i < n.x + n.w && j < n.y + n.h && l.means(l.at(i, j)) & DOOR != 0 { return (j * l.w + i).to_u64() } }
+    c
+}
+/// The side towards which one leaves a room through a door, 1 to 4.
+fn Level.facing(l: Level, n: Node, c: u64) -> u8 {
+    let (x, y) = (c.to_i32() % l.w, c.to_i32() / l.w)
+    if n.doors < 99 { if y == n.y { return 1 }; if x == n.x + n.w - 1 { return 2 }; if y == n.y + n.h - 1 { return 3 }; return 4 }
+    for k in 0..4u64 { if l.open(x - SIDES[k].1, y - SIDES[k].2) && x - SIDES[k].1 >= n.x && y - SIDES[k].2 >= n.y && x - SIDES[k].1 < n.x + n.w && y - SIDES[k].2 < n.y + n.h { return k.to_u8() + 1 } }
+    0
+}
+/// Whether a cell has a wall on two sides and is open on the other two, as a door wants it.
+fn Level.framed(l: Level, c: u64) -> bool {
+    let (x, y) = (c.to_i32() % l.w, c.to_i32() / l.w)
+    let (n, e, s, w) = (l.open(x, y - 1), l.open(x + 1, y), l.open(x, y + 1), l.open(x - 1, y))
+    n && s && !e && !w || e && w && !n && !s
+}
+fn Level.shut(mut l: Level, g: Ground, c: u64, key: str, way: u8, spent: bool) {
+    let (x, y) = (c.to_i32() % l.w, c.to_i32() / l.w)
+    if g.door != 0 { l.cells[c] = g.door }
+    l.doors = [d.clone() for d in l.doors if d.x != x || d.y != y]
+    l.doors.push(Door { x, y, key: key.clone(), way, spent })
+}
+/// Where a room is looked for and what stands in its middle: a mark in it, else the open cell nearest to the middle.
+fn Level.middle(l: Level, x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
+    let (best, low) = ((x + w / 2, y + h / 2), std.i32.MAX)
+    for j in y..y + h { for i in x..x + w {
+        let far = (2 * i + 1 - 2 * x - w).abs() + (2 * j + 1 - 2 * y - h).abs()
+        if far < low && l.open(i, j) && l.means(l.at(i, j)) & DOOR == 0 { low = far; best = (i, j) }
+    } }
+    best
+}

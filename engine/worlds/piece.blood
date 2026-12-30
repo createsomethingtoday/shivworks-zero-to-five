@@ -1,0 +1,60 @@
+/// A piece of the land without an end as a `Chart`, for makers that know nothing of tiles: `town`, or a game that looks for a place for something of its own.
+namespace worlds
+
+/// Ground, water, places and roads of the square with its middle at (x, z), `across` metres wide, at most 2000. Everybody who asks for the same square gets the same chart.
+/// Places are claimed under their names, with a number when there are several; roads hold their points and bridges, and count as made. What is claimed or built on the chart is
+/// known to the chart alone: the land itself changes only by its rules, `dig` and `fell`.
+pub fn Endless.chart(mut w: Endless, x: f32, z: f32, across: f32) -> Chart {
+    let n = ((across.clamp(16.0, 2000.0) / 4.0).ceil().to_u32() + 1)
+    let wide = (n - 1).to_f32() * 4.0
+    let (x0, z0) = (((x - wide * 0.5) / 4.0).round() * 4.0, ((z - wide * 0.5) / 4.0).round() * 4.0)
+    let g = geo.Heights { n, cell: 4.0, origin_x: x0, origin_z: z0, h: Vec.with_capacity(n.to_u64() * n.to_u64()) }
+    // Strips, so that no question looks through the roads of the whole square.
+    let near: Vec<Near> = []
+    for k in 0..=(n - 1) / 32 { near.push(w.land.near(w.rules, w.log, x0 + k.to_f32() * 128.0, z0, x0 + (k + 1).to_f32() * 128.0, z0 + wide)) }
+    for j in 0..n { for i in 0..n { g.h.push(near[(i / 32).to_u64()].spot(w.rules, w.land.seeds, x0 + i.to_f32() * 4.0, z0 + j.to_f32() * 4.0).y) } }
+    let c = Chart.over(g, 0.0, 4.0)
+    let (i0, j0, i1, j1) = cells_of(x0, z0, x0 + wide, z0 + wide)
+    let names: Map<str, u32> = Map.new()
+    for j in j0..=j1 { for i in i0..=i1 {
+        let p = w.land.site(w.rules, i, j)
+        if !p.empty() && p.at.x > x0 && p.at.z > z0 && p.at.x < x0 + wide && p.at.z < z0 + wide {
+            let name = w.name_of(p)
+            let k = (names.lookup(name) ?? 0) + 1
+            names.insert(name.clone(), k)
+            c.enter(if k == 1 { name } else { "$name $k" }, town.Plot { x: p.at.x, z: p.at.z, hx: p.radius, hz: p.radius }, true)
+        }
+        for way in 0i32..2 { if w.land.tracks.get_view(key(i * 2 + way, j)) is .Some(t) {
+            // Only what lies on the chart, in one piece or in several.
+            let road = Road { name: "road $i $j $way", width: t.half * 2.0, points: [], made: true }
+            for k in 0..t.line.len() {
+                let q = t.line[k]
+                let inside = q.x >= x0 && q.z >= z0 && q.x <= x0 + wide && q.z <= z0 + wide
+                if inside {
+                    road.points.push(q)
+                    road.over.push(wild_at(w.rules, q.x, q.z, w.land.seeds) < DAM)
+                }
+                if (!inside || k + 1 == t.line.len()) && road.points.len() > 0 {
+                    if road.points.len() > 1 { c.roads.push(road.spanned()) }
+                    road.points.clear()
+                    road.over.clear()
+                }
+            }
+        } }
+    } }
+    c
+}
+/// The road with its bridges: from the last point on land to the next.
+fn Road.spanned(r: Road) -> Road {
+    let (out, k) = (r.clone(), 1u64)
+    while k + 1 < r.points.len() {
+        let a = k - 1
+        if !r.over[k] {
+            k += 1
+            continue
+        }
+        while k + 1 < r.points.len() && r.over[k] { k += 1 }
+        out.bridges.push(Bridge { a: r.points[a], b: r.points[k], width: r.width })
+    }
+    out
+}

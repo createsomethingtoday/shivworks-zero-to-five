@@ -1,0 +1,337 @@
+namespace ui
+
+// Text set free: turned, bent, along a way, letter by letter, with rims as thick as wanted. Nothing here runs for a game that does not call it.
+
+/// Movements for the letters of a title. For one of your own see `Canvas.letters`.
+@derive(Copy, Eq) pub enum Dance { None, Hop, Wave, Swing, Shake, Arrive }
+/// Text with everything `Canvas.text` cannot do. `style.outline` is the first rim, `rim` a second one outside it; both together go up to half
+/// the size. Lengths are in the units of the size.
+@derive(Copy) pub struct Free {
+    pub style: TextStyle = TextStyle {}
+    /// Turns the whole about its place, radians, clockwise.
+    pub turn: f32 = 0.0
+    /// Lays it on an arc that turns by so much from its first letter to its last, radians: above 0 the middle stands high, below 0 it hangs.
+    pub bend: f32 = 0.0
+    /// Spreads the letters until the text is so wide; along a way 0 to 1 is a share of the way. 0 leaves them as they are.
+    pub fit: f32 = 0.0
+    pub rim: f32 = 0.0
+    pub rim_color: Color = Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    /// How far the shadow of letters and rims falls to the right and down, and how soft its edge is. None while all three are 0.
+    pub shade_x: f32 = 0.0
+    pub shade_y: f32 = 0.0
+    pub shade_soft: f32 = 0.0
+    pub shade_color: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.5 }
+    /// The colour at the foot of the letters, `style.color` being that at their top.
+    pub fill2: Option<Color> = Option.None
+    /// Light on the upper half of the letters, 0 to 1.
+    pub gloss: f32 = 0.0
+    pub dance: Dance = Dance.None
+    /// Seconds that `dance` has gone on. In a panel it goes by itself.
+    pub time: f32 = 0.0
+}
+/// Which letter is asked for: its number, how many there are, and where it stands, 0 at the left end and 1 at the right.
+@derive(Copy) pub struct Letter { pub i: u32, pub n: u32, pub at: f32 }
+/// What happens to one letter. `x` and `y` move it, in shares of the size, down is above 0; it turns and grows about its middle.
+@derive(Copy) pub struct Hop { pub x: f32 = 0.0, pub y: f32 = 0.0, pub turn: f32 = 0.0, pub size: f32 = 1.0, pub alpha: f32 = 1.0, pub color: Option<Color> = Option.None }
+
+/// The line the letters stand on: an arc of this curvature through 0, or the points of a way with their distance from its beginning.
+priv struct Way { bend: f32 = 0.0, pts: Vec<f32> = [], far: Vec<f32> = [] }
+/// The place `s` along the way and the direction there.
+fn Way.at(w: Way, s: f32) -> (f32, f32, f32) {
+    let n = w.far.len()
+    if n < 2 {
+        let a = w.bend * s
+        if a.abs() < 0.0001 { return (s, 0.0, 0.0) }
+        return (a.sin() / w.bend, (1.0 - a.cos()) / w.bend, a)
+    }
+    // Before its beginning and behind its end the way goes straight on.
+    let (lo, hi) = (0u64, n - 2)
+    while lo < hi {
+        let m = (lo + hi + 1) / 2
+        if w.far[m] <= s { lo = m } else { hi = m - 1 }
+    }
+    let (x0, y0, x1, y1) = (w.pts[lo * 2], w.pts[lo * 2 + 1], w.pts[lo * 2 + 2], w.pts[lo * 2 + 3])
+    let k = (s - w.far[lo]) / std.f32.max(w.far[lo + 1] - w.far[lo], 0.0001)
+    (x0 + (x1 - x0) * k, y0 + (y1 - y0) * k, std.f32.atan2(y1 - y0, x1 - x0))
+}
+/// A soft line through the points, so that letters do not jump at its corners.
+fn Way.through(p: [f32]) -> Way {
+    let n = p.len() / 2
+    let w = Way {}
+    let far: f32 = 0.0
+    for i in 0..std.num.max(n, 1) - 1 {
+        let (a, d) = (if i == 0 { 0 } else { i - 1 }, std.num.min(i + 2, n - 1))
+        for k in 0..=16u32 {
+            if k == 0 && i > 0 { continue }
+            let t = k.to_f32() / 16.0
+            let q: [f32; 2] = [0.0, 0.0]
+            for c in 0..2u64 {
+                let (p0, p1, p2, p3) = (p[a * 2 + c], p[i * 2 + c], p[i * 2 + 2 + c], p[d * 2 + c])
+                q[c] = 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t * t * t)
+            }
+            let m = w.pts.len()
+            if m > 0 { far += std.f32.hypot(q[0] - w.pts[m - 2], q[1] - w.pts[m - 1]) }
+            w.pts.push(q[0])
+            w.pts.push(q[1])
+            w.far.push(far)
+        }
+    }
+    w
+}
+fn Dance.hop(d: Dance, l: Letter, t: f32) -> Hop {
+    let i = l.i.to_f32()
+    match d {
+        .None => Hop {}
+        .Hop => {
+            let up = std.f32.max((t * 3.2 - i * 0.5).sin(), 0.0)
+            Hop { y: -0.16 * up, size: 1.0 + 0.07 * up, turn: 0.05 * (t * 2.0 + i).sin() }
+        }
+        .Wave => Hop { y: 0.1 * (t * 3.0 - i * 0.6).sin() }
+        .Swing => Hop { turn: 0.13 * (t * 2.4 + i * 0.9).sin() }
+        .Shake => {
+            let k = (t * 24.0).floor() + i * 7.0
+            Hop { x: 0.03 * (k * 12.9).sin(), y: 0.03 * (k * 78.2).sin(), turn: 0.05 * (k * 37.7).sin() }
+        }
+        .Arrive => {
+            let come = (t * 3.0 - i * 0.18).clamp(0.0, 1.0)
+            Hop { size: 1.0 + 1.5 * (1.0 - come) * (1.0 - come), alpha: come }
+        }
+    }
+}
+
+/// Draws text turned, bent, with thick rims, a shadow, colours from top to foot. `x`, `y` is the middle of its height, and of its width when
+/// `style.align` is `.Center`; it starts there when that is `.Left` and ends there when it is `.Right`.
+/// `c.free("LEVEL UP", w * 0.5, 120.0, ui.Free { style: ui.TextStyle { font: c.face("comic"), size: 90.0, align: .Center, outline: 8.0 }, bend: 0.6, dance: .Hop, time: t })`
+pub fn Canvas.free(mut c: Canvas, t: str, x: f32, y: f32, f: Free) {
+    let (d, time) = (f.dance, f.time)
+    c.letters(t, x, y, f) { l => d.hop(l, time) }
+}
+/// The same with a movement of your own: `f` says for each letter what happens to it.
+/// `c.letters(t, x, y, f) { l => ui.Hop { y: -0.2 * (time * 4.0 - l.i.to_f32()).sin() } }`
+pub fn Canvas.letters(mut c: Canvas, t: str, x: f32, y: f32, f: Free, hop: |Letter| -> Hop) {
+    let l = c.loosen(t, f, f.fit)
+    let way = Way { bend: f.bend / std.f32.max(l.w, 1.0) }
+    c.flow(l, x, y, f, way, 0.0, hop)
+}
+/// Text along a way: x, y pairs that a soft line is laid through, from left to right for text that stands upright. With `.Center` it sits in
+/// the middle of the way, with `.Left` at its beginning. For names on maps give a `fit` of 0.8.
+pub fn Canvas.along(mut c: Canvas, t: str, pts: [f32], f: Free) {
+    if pts.len() < 4 { return }
+    let way = Way.through(pts)
+    let long = way.far[way.far.len() - 1]
+    let l = c.loosen(t, f, f.fit * long)
+    let (d, time) = (f.dance, f.time)
+    c.flow(l, 0.0, 0.0, f, way, if f.style.align is .Left { 0.0 } else if f.style.align is .Center { long * 0.5 } else { long }) { l => d.hop(l, time) }
+}
+/// The room that `free` takes round its place: `x` and `y` are below 0. Movements of letters are left out but for a little air.
+pub fn Canvas.free_box(mut c: Canvas, t: str, f: Free) -> Rect {
+    let l = c.loosen(t, f, f.fit)
+    let way = Way { bend: f.bend / std.f32.max(l.w, 1.0) }
+    let s = if l.size > 0.0 { l.size } else { f.style.size }
+    let (x0, y0, x1, y1) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (lean, up) = (f.turn.cos(), f.turn.sin())
+    let first = true
+    for g in l.glyphs {
+        let half = c.fonts.advance_of(g) * s * 0.5
+        let (px, py, a) = c.stand(l, g, half, f, way, 0.0)
+        let (px, py) = (px * lean - py * up, px * up + py * lean)
+        let (w, h) = (half * (a + f.turn).cos().abs() + s * 0.55 * (a + f.turn).sin().abs(), half * (a + f.turn).sin().abs() + s * 0.55 * (a + f.turn).cos().abs())
+        x0 = if first { px - w } else { std.f32.min(x0, px - w) }
+        x1 = if first { px + w } else { std.f32.max(x1, px + w) }
+        y0 = if first { py - h } else { std.f32.min(y0, py - h) }
+        y1 = if first { py + h } else { std.f32.max(y1, py + h) }
+        first = false
+    }
+    let e = f.style.outline + f.rim + (if f.dance is .Hop | .Wave { s * 0.12 } else { 0.0 })
+    let q = std.f32.max(e, f.shade_soft - std.f32.max(-f.shade_x, 0.0))
+    rect(x0 - q - std.f32.max(-f.shade_x, 0.0), y0 - q - std.f32.max(-f.shade_y, 0.0), x1 - x0 + q * 2.0 + f.shade_x.abs(), y1 - y0 + q * 2.0 + f.shade_y.abs())
+}
+/// The layout of `t`, its letters spread to `want`. Empty while `speak` has still to look at it: the next frame has it.
+fn Canvas.loosen(mut c: Canvas, t: str, f: Free, want: f32) -> Layout {
+    let (at, l) = c.take(t, f.style, 0.0)
+    if l.waits { return Layout {} }
+    let out = l.clone()
+    c.keep(at, move l)
+    if want > 0.0 && out.glyphs.len() > 1 && out.lines == 1 {
+        // The gaps grow alike, the words between them too: by the place of each letter among all, spaces counted.
+        let (last, more) = (out.glyphs.len() - 1, want - out.w)
+        let count: f32 = 0.0
+        let slots: Vec<f32> = []
+        for i in 0..=last {
+            // A space left no glyph, only room: count it as one letter.
+            if i > 0 && out.glyphs[i].x - out.glyphs[i - 1].x > (c.fonts.advance_of(out.glyphs[i - 1]) + 0.12 + f.style.spacing) * f.style.size { count += 1.0 }
+            slots.push(count)
+            count += 1.0
+        }
+        let total = std.f32.max(slots[last], 1.0)
+        for i in 0..=last { out.glyphs[i] = Glyph { x: out.glyphs[i].x + more * slots[i] / total, ..out.glyphs[i] } }
+        out.w = want
+    }
+    out
+}
+fn Fonts.advance_of(f: Fonts, g: Glyph) -> f32 {
+    let k = (g.face & 0xffff).to_u64()
+    if k < f.faces.len() { f.faces[k].advance(g.glyph) } else { 0.6 }
+}
+/// Where the middle of a letter stands before the whole is turned, and how it leans.
+fn Canvas.stand(c: Canvas, l: Layout, g: Glyph, half: f32, f: Free, way: Way, from: f32) -> (f32, f32, f32) {
+    let s = if l.size > 0.0 { l.size } else { f.style.size }
+    let left = if f.style.align is .Left { 0.0 } else if f.style.align is .Center { l.w * 0.5 } else { l.w }
+    let (px, py, a) = way.at(from + g.x + half - left)
+    // Across the way: lines above and below the middle one, and the middle of a capital on it.
+    let v = g.y - c.fonts.cap(f.style.font) * s * 0.5 - l.h * 0.5
+    (px - v * a.sin(), py + v * a.cos(), a)
+}
+fn Canvas.flow(mut c: Canvas, l: Layout, x0: f32, y0: f32, f: Free, way: Way, from: f32, hop: |Letter| -> Hop) {
+    let s = f.style
+    let m = c.form
+    let size = if l.size > 0.0 { l.size } else { s.size }
+    let (x, y) = (x0 * m.s + m.x, y0 * m.s + m.y)
+    let (lean, up) = (f.turn.cos(), f.turn.sin())
+    let n = l.glyphs.len()
+    let ordered = l.order.len() == n
+    let shade = f.shade_x != 0.0 || f.shade_y != 0.0 || f.shade_soft > 0.0
+    // From the back to the front, each for all letters: no rim may cover the letter beside it.
+    for pass in 0..5u32 {
+        if pass == 0 && !shade || pass == 1 && s.glow <= 0.0 || pass == 2 && f.rim <= 0.0 || pass == 3 && s.outline <= 0.0 { continue }
+        for i in 0..n {
+            let g = l.glyphs[i]
+            let nth = if ordered { l.order[i] } else { i.to_u32() }
+            if nth.to_u64() >= s.reveal { continue }
+            let half = c.fonts.advance_of(g) * size * 0.5
+            let h = hop(Letter { i: nth, n: n.to_u32(), at: ((g.x + half) / std.f32.max(l.w, 0.001)).clamp(0.0, 1.0) })
+            if h.alpha <= 0.0 || h.size <= 0.0 { continue }
+            let (px, py, a) = c.stand(l, g, half, f, way, from)
+            let (px, py) = (px + size * (h.x * a.cos() - h.y * a.sin()), py + size * (h.x * a.sin() + h.y * a.cos()))
+            let ink = h.color ?? g.color ?? s.color
+            let (color, foot) = if pass == 0 { (f.shade_color, f.shade_color) } else if pass == 1 { (s.glow_color, s.glow_color) } else if pass == 2 { (f.rim_color, f.rim_color) } else if pass == 3 { (s.outline_color, s.outline_color) } else { (ink, if h.color.is_none() && g.color.is_none() { f.fill2 ?? ink } else { ink }) }
+            let wide = (if pass == 0 { s.outline + f.rim } else if pass == 2 { s.outline + f.rim } else if pass == 3 { s.outline } else { 0.0 }) * m.s
+            let soft = if pass == 0 { f.shade_soft * m.s } else if pass == 1 { s.glow * size * m.s * 0.15 } else { 0.0 }
+            let (ox, oy) = if pass == 0 { (f.shade_x * m.s, f.shade_y * m.s) } else { (0.0f32, 0.0f32) }
+            let q = Stamp { x: x + (px * lean - py * up) * m.s + ox, y: y + (px * up + py * lean) * m.s + oy, px: size * m.s * h.size, turn: a + f.turn + h.turn, wide, soft, a: c.tone(color.fade(h.alpha)), b: c.tone(foot.fade(h.alpha)), gloss: if pass == 4 { f.gloss } else { 0.0 }, unlit: if pass == 4 { s.unlit } else { 0.0 } }
+            let face = g.face & 0xffff
+            if face == INKED || face != WAITING && c.fonts.faces[face.to_u64()].pictures > 0 { c.picture(g, q, s.font) } else if face != WAITING { c.stamp(g, q, s.font) }
+        }
+    }
+}
+
+/// One letter as it goes to the shader: the middle of a capital of its width, pixels to an em, how far the edge is moved outwards and how
+/// soft it is, the colours at top and foot.
+@derive(Copy) priv struct Stamp { x: f32, y: f32, px: f32, turn: f32 = 0.0, wide: f32 = 0.0, soft: f32 = 0.0, a: u32, b: u32, gloss: f32 = 0.0, unlit: f32 = 0.0 }
+/// How far beyond a letter shown at `px` pixels its usual picture in the atlas can move the edge, in pixels: to the end of its distances, less the half
+/// pixel over which an edge fades. One step further the whole picture is inside, and a box stands there instead of a rim.
+fn reach_of(px: f32) -> f32 { px * (if px <= 44.0 { 6.0 / 36.0 } else if px <= 130.0 { 9.0 / 84.0 } else { 16.0 / 200.0 }) - 0.5 }
+/// `wide`, or as much of it as a picture has room for that knows distances up to `spread` pixels.
+fn kept_within(wide: f32, soft: f32, spread: f32) -> f32 { std.f32.max(std.f32.min(wide, spread - std.f32.max(soft, 0.5)), 0.0) }
+fn Canvas.stamp(mut c: Canvas, g: Glyph, q: Stamp, main: u32) {
+    let i = (g.face & 0xffff).to_u64()
+    let (points, bars, wide) = (c.fonts.faces[i].grid > 0, c.fonts.faces[i].bars, c.fonts.advance_of(g))
+    if bars > 0 && q.unlit > 0.0 && g.glyph != bars && wide > 0.4 {
+        // The bars that are dark: the whole figure behind it, faintly.
+        let dark = faded(q.a, q.unlit)
+        c.stamp(Glyph { glyph: bars, ..g }, Stamp { a: dark, b: dark, unlit: 0.0, gloss: 0.0, ..q }, main)
+    }
+    let bold: f32 = if g.face & THICK != 0 && !points { q.px * 0.028 } else { 0.0 }
+    let far = !points && q.wide + bold + q.soft > reach_of(q.px)
+    let slot = c.fonts.slot(i.to_u32(), g.glyph, if far { FAR } else { q.px }).to_u64()
+    if slot < 2 { return }
+    c.fonts.slots[slot].seen = c.fonts.frame
+    let t = c.fonts.slots[slot]
+    let cap = c.fonts.cap(main) * 0.5 * q.px
+    let (r, dy) = q.place(t, wide, cap)
+    // A square of points stands on whole pixels while nothing turns it.
+    if points && q.turn == 0.0 { r = Rect { x: (r.x + 0.5).floor(), y: (r.y + 0.5).floor(), ..r } }
+    let kind = if points { K_FREE | 1 << 12 } else if far { K_FREE | 2 << 12 } else { K_FREE }
+    c.put(Item { r, p: math.Vec4.new(-cap - dy, cap - dy, q.gloss, 0.0), uv: math.Vec4.new(t.u, t.v, t.w, t.h), border: kept_within(q.wide + bold, q.soft, t.spread * q.px / t.em), soft: q.soft, turn: q.turn, a: q.a, b: q.b, flags: kind, g: math.Vec4.new(t.spread * q.px / t.em, 0.0, 0.0, 0.0) }, (r.w + r.h) * 0.25)
+}
+/// Where the picture `t` of a letter lies, and how far its middle is below that of the letter, which is `wide` ems wide.
+fn Stamp.place(q: Stamp, t: Slot, wide: f32, cap: f32) -> (Rect, f32) {
+    let k = q.px / t.em
+    let (w, h) = (t.w * k, t.h * k)
+    let (dx, dy) = ((t.x - wide * 0.5) * q.px + w * 0.5, t.y * q.px + h * 0.5 + cap)
+    let (cos, sin) = (q.turn.cos(), q.turn.sin())
+    (Rect { x: q.x + dx * cos - dy * sin - w * 0.5, y: q.y + dx * sin + dy * cos - h * 0.5, w, h }, dy)
+}
+/// A packed colour with `k` of its alpha.
+fn faded(c: u32, k: f32) -> u32 { c & 0xffffff | ((c >> 24).to_f32() * k + 0.5).to_u32() << 24 }
+/// The same for what no outline of a font makes: letters the browser drew, and pictures such as emoji, which have no rim.
+fn Canvas.picture(mut c: Canvas, g: Glyph, q: Stamp, main: u32) {
+    let (t, image) = (Slot {}, Option<Image>.None)
+    if g.face & 0xffff == INKED {
+        let k = g.glyph.to_u64()
+        if k >= c.fonts.chain.inks.len() { return }
+        if c.fonts.chain.inks[k].state != 1 {
+            c.fonts.revive(k)
+            return
+        }
+        c.fonts.chain.inks[k].slot.seen = c.fonts.frame
+        t = c.fonts.chain.inks[k].slot
+        image = c.fonts.chain.inks[k].image
+    } else {
+        let k = c.fonts.pict(g.face & 0xffff, g.glyph, q.px > 60.0)
+        image = c.fonts.chain.picts[k].image
+        t = Slot { w: c.fonts.chain.picts[k].w, h: c.fonts.chain.picts[k].h, x: c.fonts.chain.picts[k].x, y: c.fonts.chain.picts[k].y }
+    }
+    let cap = c.fonts.cap(main) * 0.5 * q.px
+    let (r, dy) = q.place(t, c.fonts.advance_of(g), cap)
+    if image is .Some(m) {
+        let white = q.a | 0xffffff
+        if q.wide == 0.0 && q.soft == 0.0 { c.put(Item { r, uv: math.Vec4.new(m.u, m.v, m.w, m.h), turn: q.turn, a: white, b: white, flags: K_IMAGE | m.slot << 16 }, (r.w + r.h) * 0.25) }
+    } else if t.w > 0.0 {
+        c.put(Item { r, p: math.Vec4.new(-cap - dy, cap - dy, q.gloss, 0.0), uv: math.Vec4.new(t.u, t.v, t.w, t.h), border: kept_within(q.wide, q.soft, t.spread * q.px / t.em), soft: q.soft, turn: q.turn, a: q.a, b: q.b, flags: K_FREE, g: math.Vec4.new(t.spread * q.px / t.em, 0.0, 0.0, 0.0) }, (r.w + r.h) * 0.25)
+    }
+}
+/// Says that face `n`, a font of yours, is drawn in squares, `points` of them to an em: it then stays on whole pixels and sharp at every size.
+/// `pixel5` and `pixel8` know it of themselves.
+pub fn Fonts.pointed(mut f: Fonts, n: u32, points: u32) {
+    if n.to_u64() < f.faces.len() && f.faces[n.to_u64()].grid != points {
+        f.faces[n.to_u64()].grid = std.num.min(points, 64)
+        for g in mut f.table[(n * 4).to_u64()] { g = 0 }
+    }
+}
+
+/// A title in a panel with everything `Free` has. It takes the room of its letters, rims and shadow, and its `dance` goes by itself.
+pub fn Ui.free(mut u: Ui, t: str, f: Free) {
+    let shown = u.shown(t)
+    let p = u.nodes[u.top().to_u64()].area
+    let style = if (p.align ?? .Start) is .Center && (p.dir is .Column) { TextStyle { align: .Center, ..f.style } } else { f.style }
+    if style.font == SANS && u.theme.labels { style.font = u.sign(shown, SANS) }
+    let still = u.access.reduced_motion
+    let q = Free { style, time: if still { 0.0 } else { u.time }, dance: if still { Dance.None } else { f.dance }, ..f }
+    let b = u.canvas.free_box(shown, q)
+    // Drawn now, around 0, and put in its place when the panel has one: so a game without such a title carries nothing for it.
+    let (from, form, clip) = (u.canvas.n, u.canvas.form, u.canvas.clip)
+    u.canvas.form = Xform { s: u.scale }
+    u.canvas.grain = 1.0
+    u.canvas.clip = Clip { r: rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6), radius: 0.0 }
+    u.canvas.free(shown, -b.x - b.w * 0.5, -b.y - b.h * 0.5, q)
+    u.frees.push(u.canvas.items[from * WORDS..u.canvas.n * WORDS].to_vec())
+    u.canvas.n = from
+    u.canvas.form = form
+    u.canvas.grain = u.scale
+    u.canvas.clip = clip
+    let rim = if style.outline > 0.0 { style.outline_color } else if f.rim > 0.0 { f.rim_color } else { CLEAR }
+    let _ = u.add(Node { id: 0, kind: .Free, name: t.clone(), text: shown, style, color: rim, a: (u.frees.len() - 1).to_f32(), nw: b.w, nh: b.h }, u.top())
+}
+/// Puts it in the middle of its place, smaller where that is too narrow.
+fn Ui.paint_free(mut u: Ui, i: u64) {
+    let (r, rim) = (u.nodes[i].r, u.nodes[i].color)
+    u.wrote(i, u.nodes[i].style.color, if rim.a > 0.0 { .Some(rim.alpha(1.0)) } else { .None })
+    let k = std.f32.min(r.w / std.f32.max(u.nodes[i].nw, 0.1), 1.0)
+    let m = u.canvas.map(rect(r.cx(), r.cy(), 0.0, 0.0))
+    let shapes = std.mem.take(mut u.frees[u.nodes[i].a.to_u64()])
+    for n in 0..shapes.len() / WORDS {
+        let o = u.canvas.n * WORDS
+        u.canvas.put(Item { r: u.canvas.clip.r, a: 0, b: 0, flags: 0 }, 0.0)
+        if u.canvas.n * WORDS == o { return }
+        for q in 0..WORDS {
+            let v = shapes[n * WORDS + q]
+            // The clip is that of the panel.
+            if q >= 4 && q < 8 || q == 19 { continue }
+            // Lengths, among them the ends of a gradient, the rim and the spread; the place; colours.
+            if q < 4 || q == 8 || q == 9 || q == 16 || q == 17 || q == 24 { v = (std.f32.from_bits(v) * k + (if q == 0 { m.x } else if q == 1 { m.y } else { 0.0 })).to_bits() }
+            if q == 20 || q == 21 { v = faded(v, u.canvas.form.a) }
+            u.canvas.items[o + q] = v
+        }
+    }
+}

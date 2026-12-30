@@ -1,0 +1,29 @@
+namespace shivworks
+
+test "the blind drill HUD cannot measure a hidden contact" {
+    let r = Rules {}
+    r.load_stage(6)
+    r.blind_drill = true
+    r.contacts[0].spotted = true
+    r.contacts[0].pos = r.player_pos.add(math.Vec3.new(0.0, 0.0, -6.0))
+    r.contacts[1].pos = r.player_pos.add(math.Vec3.new(1.0, 0.0, 0.0))
+    assert displayed_range(r) == 6.0
+    r.contacts[0].spotted = false
+    assert displayed_range(r) < 0.0
+}
+
+test "only completed curriculum runs can raise a saved best" {
+    let r = Rules {}
+    r.load_stage(0)
+    r.outcome = .UnjustifiedForce
+    r.metrics.unjustified = true
+    let failed = r.score_aar()
+    assert failed.total > 0
+    assert !new_best(r, failed.total, 0)
+    r.load_stage(0)
+    r.outcome = .DisengagedSafely
+    assert new_best(r, 82, 72)
+    assert !new_best(r, 72, 82)
+    r.blind_drill = true
+    assert !new_best(r, 92, 0)
+}

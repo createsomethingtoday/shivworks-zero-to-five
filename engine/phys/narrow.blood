@@ -1,0 +1,322 @@
+namespace phys
+
+/// What two bodies share where they touch: up to four points with one normal, and the pushes found last tick.
+@derive(Copy) struct Manifold {
+    a: u32
+    b: u32
+    /// From `a` to `b`.
+    n: math.Vec3
+    count: u32
+    friction: f32
+    bounce: f32
+    /// The points in each body's own space, from its centre of mass.
+    la: [math.Vec3; 4]
+    lb: [math.Vec3; 4]
+    s: [f32; 4]
+    /// As it was when the points were worked out: the levers in the world's directions, from `a`, and the gaps. `off` leads from `b` to `a`, so the levers from `b` are `at + off`.
+    /// The solver takes these levers as long as the contact is kept. If they turned with the bodies, a tall tower would lean over.
+    at: [math.Vec3; 4]
+    s0: [f32; 4]
+    off: math.Vec3
+    /// To be added to the levers from `a`, see `keep`.
+    slip: math.Vec3
+    /// Surface kind of the ground under it, or `BARE`.
+    ground: u32
+    /// Pushes along the normal, along the surface (as a world vector) and about the normal.
+    jn: [f32; 4]
+    jt: math.Vec3
+    jw: f32
+    /// Push along the normal in the whole tick, newton seconds.
+    hit: f32
+}
+const BARE: u32 = 255
+const NOTHING: Manifold = Manifold { a: 0, b: 0, n: V0, count: 0, friction: 0.0, bounce: 0.0, la: [V0; 4], lb: [V0; 4], s: [0.0; 4], at: [V0; 4], s0: [0.0; 4], off: V0, slip: V0, ground: BARE, jn: [0.0; 4], jt: V0, jw: 0.0, hit: 0.0 }
+/// How the two bodies of a pair stood when their contacts were last worked out: `d` from the first to the second, both turns, and for
+/// how much speed there was `room`. The contacts are kept until the two have moved against each other. A pair
+/// without contacts has none of it: keeping that saved a twentieth of a heap's time and made its snapshots half as large again.
+@derive(Copy) struct Stand { ok: bool, d: math.Vec3, qa: math.Quat, qb: math.Quat, room: f32, seen: math.Vec3 }
+const NOSTAND: Stand = Stand { ok: false, d: V0, qa: QI, qb: QI, room: 0.0, seen: V0 }
+/// `seen`: `d` in the directions of the first body.
+fn stand(d: math.Vec3, qa: math.Quat, qb: math.Quat, room: f32) -> Stand { Stand { ok: true, d, qa, qb, room, seen: tmv(mat(qa), d) } }
+/// The most that two bodies may slide against each other, in metres, before their contacts are worked out afresh: this share of the smaller one's inner radius, at most
+/// `KEEP`.
+const KEEP_SHARE: f32 = 0.25
+const KEEP: f32 = 0.05
+/// The square of the cosine of half the most that either may turn, 1 degree. The levers do not turn with the bodies, so what rides on something
+/// that turns is carried a little askew: at 10 degrees a crate slid off a turning deck.
+const KEEP_TURN: f32 = 0.999924
+/// The contacts of 64 neighbouring pairs. Pair k of the chunk owns `m[first[k]..first[k + 1]]`.
+struct Narrow {
+    m: Vec<Manifold> = []
+    first: Vec<u32> = []
+    touch: Vec<u8> = []
+    stand: Vec<Stand> = []
+    cands: Vec<Cand> = []
+    ids: Vec<u32> = []
+    tiles: Vec<Tile> = []
+    /// Nothing, see `Copies.apart` of `gfx`: the lengths of the lists above go up with every pair, and the chunks of all threads lie side by side.
+    apart: [u64; 16] = [0u64; 16]
+}
+const CHUNK: u64 = 64
+test "no two threads that find contacts write to one line of memory" {
+    // What a chunk needs, and a whole line of the widest kind more.
+    assert std.mem.size_of<Narrow>() >= 24 * 7 + 128
+}
+
+/// Works out the contacts of every pair.
+fn World.narrow(mut w: World) needs { std.tasks.Tasks } {
+    std.mem.swap(mut w.now, mut w.old)
+    let chunks = (w.pairs.len() + CHUNK - 1) / CHUNK
+    let now = std.mem.take(mut w.now)
+    now.truncate(chunks)
+    now.reserve(chunks - now.len())
+    while now.len() < chunks { now.push(Narrow {}) }
+    par.chunks(mut now, 1) { c, mut o => w.narrow_chunk(c, mut o[0]) }
+    w.now = now
+    if w.stale {
+        w.stale = false
+        for f in mut w.flags { f &= ~STALE }
+    }
+}
+fn World.narrow_chunk(w: World, c: u64, mut o: Narrow) {
+    o.m.clear()
+    o.first.clear()
+    o.touch.clear()
+    o.stand.clear()
+    let end = std.num.min((c + 1) * CHUNK, w.pairs.len())
+    for i in c * CHUNK..end {
+        o.first.push(o.m.len().to_u32())
+        let touch = w.touch_pair(i, mut o)
+        o.touch.push(if touch { 1 } else { 0 })
+    }
+    o.first.push(o.m.len().to_u32())
+}
+/// How pair `i` stood when its contacts of last tick were worked out.
+fn World.stood(w: World, i: u64) -> Stand {
+    let s = w.src[i]
+    if s == NONE { return NOSTAND }
+    if s & 0x80000000 != 0 { return w.s.woken.stand[(s & 0x7fffffff).to_u64()] }
+    w.old[s.to_u64() / CHUNK].stand[s.to_u64() % CHUNK]
+}
+/// The contacts pair `i` had last tick.
+fn World.before(w: World, i: u64) -> [Manifold] {
+    let s = w.src[i]
+    if s == NONE { return w.s.woken.m[0..0] }
+    if s & 0x80000000 != 0 {
+        let k = (s & 0x7fffffff).to_u64()
+        return w.s.woken.m[w.s.woken.first[k].to_u64()..w.s.woken.first[k + 1].to_u64()]
+    }
+    let q = w.old[s.to_u64() / CHUNK]
+    let k = s.to_u64() % CHUNK
+    q.m[q.first[k].to_u64()..q.first[k + 1].to_u64()]
+}
+fn World.touch_pair(w: World, i: u64, mut o: Narrow) -> bool {
+    let (ka, kb) = (w.pairs[i] >> 32, w.pairs[i] & 0xffffffff)
+    let was = w.touch[i] != 0
+    let trigger = (w.flags[ka] | w.flags[kb]) & TRIGGER != 0
+    let moving = (w.im[ka] > 0.0 && !w.asleep[ka]) || (w.im[kb] > 0.0 && !w.asleep[kb])
+    let e = if trigger { NOSTAND } else { w.stood(i) }
+    // Never kept again, but still what these contacts are read from in a snapshot.
+    if (w.flags[ka] | w.flags[kb]) & STALE != 0 { e.room = -1.0 }
+    if !moving && !trigger {
+        // Nothing here can change: keep the contacts for when it wakes.
+        for m in w.before(i) { o.m.push(m) }
+        o.stand.push(e)
+        return was
+    }
+    if !meets(w.tight[ka], w.tight[kb]) {
+        o.stand.push(NOSTAND)
+        return false
+    }
+    // The rounder side goes first; a mesh, height field or grid always goes second.
+    let first_flat = w.pool.shapes[w.shape[ka].to_u64()].kind is .Mesh | .Heights | .Grid
+    let (a, b) = if first_flat { (kb, ka) } else { (ka, kb) }
+    o.cands.clear()
+    let rush = w.vel[b].sub(w.vel[a]).length() * TICK
+    let sa = w.pool.shapes[w.shape[a].to_u64()]
+    let sb = w.pool.shapes[w.shape[b].to_u64()]
+    let inner = if sb.kind is .Mesh | .Heights | .Grid { sa.inner } else { fmin(sa.inner, sb.inner) }
+    let room = fmin(rush, 0.3 * inner)
+    if e.ok && room <= e.room + 0.01 && w.holds(e, ka, kb, fmin(KEEP, KEEP_SHARE * inner)) {
+        o.stand.push(e)
+        return w.keep(i, e, was, mut o)
+    }
+    let d0 = w.pos[kb].sub(w.pos[ka])
+    let margin = if trigger { 0.0 } else { SPECULATE + room }
+    w.collide(a, b, margin, mut o)
+    o.stand.push(if trigger || o.cands.len() == 0 { NOSTAND } else { stand(d0, w.rot[ka], w.rot[kb], room) })
+    let touch = false
+    let near_gap = if was { SPECULATE } else { 0.005 }
+    for c in o.cands { for k in 0..c.count.to_u64() { if c.s[k] < near_gap { touch = true } } }
+    if trigger { return o.cands.len() > 0 }
+    let prev = w.before(i)
+    let (ma, mb) = (w.m[a], w.m[b])
+    let d = if a == ka { d0.neg() } else { d0 }
+    for c in o.cands {
+        let m = NOTHING
+        m.a = a.to_u32()
+        m.b = b.to_u32()
+        m.n = c.n
+        m.count = c.count
+        m.s = c.s
+        m.at = c.p
+        m.s0 = c.s
+        m.off = d
+        m.ground = c.ground
+        w.rub(mut m)
+        for k in 0..c.count.to_u64() {
+            m.la[k] = tmv(ma, c.p[k])
+            m.lb[k] = tmv(mb, c.p[k].add(d))
+        }
+        inherit(mut m, prev)
+        o.m.push(m)
+    }
+    touch
+}
+/// Friction and bounce of a contact, from both bodies and the ground.
+fn World.rub(w: World, mut m: Manifold) {
+    let (a, b) = (m.a.to_u64(), m.b.to_u64())
+    m.friction = (w.friction[a] * w.friction[b]).sqrt()
+    m.bounce = fmax(w.bounce[a], w.bounce[b])
+    if m.ground != BARE && m.ground.to_u64() < w.grip.len() { m.friction *= w.grip[m.ground.to_u64()] }
+}
+/// Whether two bodies still stand to each other as in `e`, to within `far` metres.
+fn World.holds(w: World, e: Stand, a: u64, b: u64, far: f32) -> bool {
+    let (qa, qb) = (w.rot[a], w.rot[b])
+    let (ta, tb) = (qdot(qa, e.qa), qdot(qb, e.qb))
+    if !(fmin(ta * ta, tb * tb) >= KEEP_TURN) { return false }
+    let moved = tmv(w.m[a], w.pos[b].sub(w.pos[a])).sub(e.seen).length()
+    if !(moved < far) { return false }
+    // How far the turn of one against the other carries the outermost points of the smaller.
+    let r = qq(conj(qq(conj(e.qa), e.qb)), qq(conj(qa), qb))
+    let reach = fmin(if w.im[a] > 0.0 { w.pool.shapes[w.shape[a].to_u64()].reach } else { BIG }, if w.im[b] > 0.0 { w.pool.shapes[w.shape[b].to_u64()].reach } else { BIG })
+    2.0 * v3(r.x, r.y, r.z).length() * reach < far - moved
+}
+/// Takes over last tick's contacts of pair `i` and measures only their gaps anew. Returns whether they touch.
+fn World.keep(w: World, i: u64, e: Stand, was: bool, mut o: Narrow) -> bool {
+    let touch = false
+    let near_gap = if was { SPECULATE } else { 0.005 }
+    for q in w.before(i) {
+        let m = q
+        let (a, b) = (m.a.to_u64(), m.b.to_u64())
+        let d = w.pos[b].sub(w.pos[a])
+        // Both levers lead to one point again when ground moved by hand has carried the other along, or the two have turned together about the
+        // normal: things would slowly slide off a deck that turns. Leaning over together is left out, for that is how towers fall.
+        if w.im[b] == 0.0 { m.off = d.neg() } else if w.im[a] == 0.0 { m.slip = m.off.add(d) } else {
+            let turn = qq(w.rot[a], conj(if a == w.pairs[i] >> 32 { e.qa } else { e.qb }))
+            m.slip = m.off.cross(m.n).scale(2.0 * turn.w * m.n.dot(v3(turn.x, turn.y, turn.z)))
+        }
+        for z in 0..m.count.to_u64() {
+            m.s[z] = m.s0[z] + m.n.dot(d.add(mv(w.m[b], m.lb[z])).sub(mv(w.m[a], m.la[z])))
+            if m.s[z] < near_gap { touch = true }
+        }
+        w.rub(mut m)
+        m.hit = 0.0
+        o.m.push(m)
+    }
+    touch
+}
+/// Starts from last tick's pushes where a point is still the same point of either body.
+fn inherit(mut m: Manifold, prev: [Manifold]) {
+    for q in prev {
+        if q.n.dot(m.n) < 0.9 || q.a != m.a { continue }
+        let (hit, used) = (0.0f32, 0u32)
+        for k in 0..m.count.to_u64() {
+            if m.jn[k] != 0.0 { continue }
+            let (best, at) = (0.0009f32, 4u64)
+            for j in 0..q.count.to_u64() {
+                if used & (1u32 << j.to_u32()) != 0 { continue }
+                let d = fmin(m.la[k].sub(q.la[j]).length_sq(), m.lb[k].sub(q.lb[j]).length_sq())
+                if d < best {
+                    best = d
+                    at = j
+                }
+            }
+            if at < 4 {
+                used |= 1u32 << at.to_u32()
+                m.jn[k] = q.jn[at]
+                hit += 1.0
+            }
+        }
+        if hit > 0.0 {
+            let share = hit / fmax(q.count.to_f32(), 1.0)
+            m.jt = m.jt.add(q.jt.scale(share))
+            m.jw += q.jw * share
+        }
+    }
+}
+
+/// Appends contacts between bodies `a` and `b`, in world directions, from the centre of mass of `a`.
+fn World.collide(w: World, a: u64, b: u64, margin: f32, mut o: Narrow) {
+    let sa = w.pool.shapes[w.shape[a].to_u64()]
+    let sb = w.pool.shapes[w.shape[b].to_u64()]
+    let (ma, mb) = (w.m[a], w.m[b])
+    let d = w.pos[b].sub(w.pos[a])
+    let pieces = sa.pieces.len()
+    for i in 0..pieces {
+        let k = sa.pieces[i]
+        let (ra, oa) = if k.square { (ma, mv(ma, k.pos)) } else { (mm(ma, k.m), mv(ma, k.pos)) }
+        let from = o.cands.len()
+        match sb.kind {
+            .Convex | .Compound => {
+                let many = pieces * sb.pieces.len() > 1
+                let ba = if many { grow(w.pool.convex_box(k.c, oa, ra), margin) } else { NOBOX }
+                for q in sb.pieces {
+                    let (rb, ob) = if q.square { (mb, mv(mb, q.pos).add(d)) } else { (mm(mb, q.m), mv(mb, q.pos).add(d)) }
+                    if many && !meets(ba, w.pool.convex_box(q.c, ob, rb)) { continue }
+                    collide_convex(w.pool, k.c, q.c, tmm(ra, rb), tmv(ra, ob.sub(oa)), margin, mut o.cands)
+                }
+            }
+            .Mesh => {
+                let s = w.pool.meshes[sb.at.to_u64()]
+                let (m, t) = (tmm(ra, mb), tmv(ra, d.sub(oa)))
+                let q = grow(w.pool.convex_box(k.c, tmv(m, t).neg(), tmm(m, math.Mat3.IDENTITY)), margin)
+                o.ids.clear()
+                s.tree.find(q, mut o.ids)
+                o.ids.sort()
+                for id in o.ids {
+                    let v = s.tri(id).t
+                    let at = o.cands.len()
+                    collide_tri(w.pool, k.c, [mv(m, v[0]).add(t), mv(m, v[1]).add(t), mv(m, v[2]).add(t)], s.sharp[id.to_u64()], false, margin, mut o.cands)
+                    if s.ground.len() > 0 { for z in at..o.cands.len() { o.cands[z].ground = s.ground[id.to_u64()].to_u32() } }
+                }
+                merge_flat(mut o.cands, from)
+            }
+            .Grid => {
+                let g = w.pool.grids[sb.at.to_u64()]
+                let (m, t) = (tmm(ra, mb), tmv(ra, d.sub(oa)))
+                g.tiles(grow(w.pool.convex_box(k.c, tmv(m, t).neg(), tmm(m, math.Mat3.IDENTITY)), margin), mut o.tiles)
+                for e in o.tiles {
+                    collide_tri(w.pool, k.c, [mv(m, e.a[0]).add(t), mv(m, e.a[1]).add(t), mv(m, e.a[2]).add(t)], e.sharp_a, false, margin, mut o.cands)
+                    collide_tri(w.pool, k.c, [mv(m, e.b[0]).add(t), mv(m, e.b[1]).add(t), mv(m, e.b[2]).add(t)], e.sharp_b, false, margin, mut o.cands)
+                }
+                if g.ground.len() > 0 { for z in from..o.cands.len() { o.cands[z].ground = g.kind_at(tmv(m, o.cands[z].p[0].sub(t)), tmv(m, o.cands[z].n).neg()) } }
+                merge_flat(mut o.cands, from)
+            }
+            .Heights => {
+                let g = w.pool.fields[sb.at.to_u64()]
+                let (m, t) = (tmm(ra, mb), tmv(ra, d.sub(oa)))
+                let q = grow(w.pool.convex_box(k.c, tmv(m, t).neg(), tmm(m, math.Mat3.IDENTITY)), margin)
+                let (i0, j0, i1, j1) = field_cells(g, q)
+                for y in j0..j1 { for x in i0..i1 {
+                    let z = (y * g.n + x).to_u64()
+                    let n = g.n.to_u64()
+                    if fmax(fmax(g.h[z], g.h[z + 1]), fmax(g.h[z + n], g.h[z + n + 1])) < q.lo.y { continue }
+                    let at = o.cands.len()
+                    for half in 0..2u32 {
+                        let (c, sharp) = field_tri(g, x, y, half)
+                        collide_tri(w.pool, k.c, [mv(m, c.t[0]).add(t), mv(m, c.t[1]).add(t), mv(m, c.t[2]).add(t)], sharp, true, margin, mut o.cands)
+                    }
+                    if g.ground.len() > 0 { for e in at..o.cands.len() { o.cands[e].ground = g.ground[z].to_u32() } }
+                } }
+                merge_flat(mut o.cands, from)
+            }
+        }
+        for c in from..o.cands.len() {
+            let e = o.cands[c]
+            e.n = mv(ra, e.n)
+            for z in 0..e.count.to_u64() { e.p[z] = mv(ra, e.p[z]).add(oa) }
+            o.cands[c] = e
+        }
+    }
+}

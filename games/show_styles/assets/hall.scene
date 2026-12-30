@@ -1,0 +1,57 @@
+// A hall by lamplight, deep in the night.
+scene hall min=-12,-1,-12 max=12,8,12
+entity air
+  sun azimuth=300 height=-12 power=0.05 color=#8fa6e0
+  sky zenith=#0a1020 horizon=#141c30 ground=#0a0a0e roofs=0.9
+entity floor at=0,-0.2,0
+  mesh box size=20,0.2,20
+  material say="oak floor planks"
+entity wall_n at=0,0,-9
+  mesh box size=20,5,0.4
+  material say="old plaster wall"
+entity wall_w at=-9,0,0
+  mesh box size=0.4,5,18
+  material say="old plaster wall"
+entity wall_e at=9,0,0
+  mesh box size=0.4,5,18
+  material say="red brick wall"
+entity wall_s at=0,0,9
+  mesh box size=20,5,0.4
+  material say="old plaster wall"
+entity ceiling at=0,5,0
+  mesh box size=20,0.3,20 color=#5a4632
+entity beams at=-6,4.55,0
+  mesh box size=0.35,0.45,18 color=#4a3524
+  place row of 4 every 4
+entity posts at=-4,0,-4
+  mesh box size=0.4,5,0.4 color=#4a3524
+  place grid of 2x2 every 8
+entity rug at=0,0,1
+  mesh box size=4.4,0.03,6 color=#a83a32
+entity start at=0,0,4
+  spawn who=player
+entity table at=-1.5,0,-3 yaw=8
+  model file=table.txt
+entity chair_a at=-2.9,0,-2.6 yaw=95
+  model file=chair.txt
+entity chair_b at=0.2,0,-3.4 yaw=-80
+  model file=chair.txt
+entity armchair at=5.4,0,-5.4 yaw=-140
+  model file=armchair.txt
+entity shelves at=-7.8,0,-2 yaw=90
+  model file=bookshelf.txt
+  place row of 2 every 2.4
+entity barrels at=6.8,0,3
+  model file=barrel.txt
+  place row of 2 every 1
+entity lamp_a at=-1.5,2.7,-3
+  mesh sphere size=0.36,0.36,0.36 color=#ffd58a glow=2
+  light point power=36 range=13 color=#ffbf70 offset=0,-0.3,0
+entity lamp_b at=5.6,2.4,-6
+  mesh sphere size=0.3,0.3,0.3 color=#ffd58a glow=2
+  light point power=22 range=10 color=#ffa850 offset=0,-0.3,0
+entity lamp_c at=3,3,4.5
+  mesh sphere size=0.3,0.3,0.3 color=#bcd4ff glow=2
+  light point power=16 range=11 color=#9fc0ff offset=0,-0.3,0
+entity host at=1.7,0,-2.2 yaw=30
+  npc who=innkeeper-7 seed=4 does=stand say="Sit down, the ink is still wet."

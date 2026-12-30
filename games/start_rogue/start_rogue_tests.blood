@@ -1,0 +1,61 @@
+namespace start_rogue
+
+/// The text that the game ships.
+fn text() -> gen.Rules needs { std.sys.Fs } fails { gen.Bad } { gen.parse(std.text.from_utf8_lossy(std.sys.Fs.read("games/start_rogue/assets/crypt.level") ?? []))? }
+/// A whole run with the bot, floor by floor, at most four minutes each.
+fn play(rules: gen.Rules, n: u64, calm: bool) -> Run {
+    let r = Run { calm, ..Run.enter(dug(rules, n, 1), Kept { seed: n }) }
+    for _ in 0..60 * 240 * FLOORS {
+        r.step(r.bot())
+        if r.end == .Won || r.end == .Lost { return r }
+        if r.end == .Down { let floor = r.me.floor + 1; r = Run { calm, ..Run.enter(dug(rules, n, floor), Kept { floor, keys: [], gone: [], x: 0.0, y: 0.0, ..r.me.clone() }) } }
+    }
+    r
+}
+test "every floor can be made with every wish, and has what the rules know" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = text()? }
+    for n in 1..=60u64 { for floor in 1..=FLOORS {
+        let l = dug(rules, n, floor)
+        assert l.ok && l.left_out.is_empty() && l.picked("depth") == depth(floor)
+        for s in l.spots { if s.role == "foe" { assert BREEDS.any { b => b.name == s.name } } }
+        assert l.spots.any({ s => s.name == "king" }) == (floor == FLOORS)
+    } }
+}
+test "whoever follows the proof gets the crown, on every seed" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = text()? }
+    for n in 1..=12u64 { let r = play(rules, n, true); assert r.end == .Won && r.me.floor == FLOORS }
+}
+test "the same crypt played in the same way ends the same" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = text()? }
+    let (a, b) = (play(rules, 5, false), play(rules, 5, false))
+    assert a.me.ticks == b.me.ticks && a.me.gold == b.me.gold && a.me.x == b.me.x && a.me.gone == b.me.gone
+}
+test "a run that was saved goes on where it was: what is gone stays gone, open gates stay open" {
+    let rules = gen.Rules {}
+    provide { std.sys.SystemFs } { rules = text()? }
+    let r = Run { calm: true, ..Run.enter(dug(rules, 3, 1), Kept { seed: 3 }) }
+    while !r.gates.any({ g => g.open }) { r.step(r.bot()) }
+    let bytes = logic.pack(r.me, 1)
+    let me = Kept {}
+    assert logic.unpack(mut me, bytes).problem == ""
+    let again = Run.enter(dug(rules, 3, 1), me)
+    assert again.me.x == r.me.x && again.me.keys == r.me.keys && again.foes.len() == r.foes.len() && again.things.len() == r.things.filter({ t => !t.taken }).len()
+    assert again.level.hash() == r.level.hash() && again.next() == r.next()
+}
+test "a gate stays shut without its key, and a rat that is let near bites" {
+    let r = Run.enter(gen.Level.drawn([gen.Kind { letter: '#', name: "wall", flags: gen.SOLID }, gen.Kind { letter: '.', name: "floor" }, gen.Kind { letter: '+', name: "door", flags: gen.DOOR }], ["########", "#......#", "########"]), Kept { x: 1.5, y: 1.5 })
+    r.gates.push(Gate { id: "gate 0", x: 3, y: 1, key: "bone_key", way: 0 })
+    r.level.put(3, 1, '#')
+    for _ in 0..120u32 { r.step(Wish { x: 1.0 }) }
+    assert r.me.x < 3.0 && r.said.contains("Locked")
+    r.me.keys.push("bone_key")
+    for _ in 0..30u32 { r.step(Wish { x: 1.0 }) }
+    assert r.me.x > 3.0
+    r.foes.push(Foe { id: "rat", kind: 1, x: 6.5, y: 1.5, hearts: 1, luck: seed.Seed.new(1) })
+    r.end = .None
+    for _ in 0..240u32 { r.step(Wish {}) }
+    assert r.me.hearts < 4
+}

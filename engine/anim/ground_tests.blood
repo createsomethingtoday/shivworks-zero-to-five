@@ -1,0 +1,108 @@
+namespace anim
+
+/// A walk as a recording has it: of somebody larger, whose legs and back shake a little, and who begins somewhere in a step. `turn` in radians a second.
+fn recorded(r: Rig, go: Move, long: f32) -> Anim {
+    let a = bake_stride(r, "take", go)
+    record("take", r, long, false) { x, mut p =>
+        a.sample(x + 0.2, mut p)
+        for (part, k) in [(THIGH, 1.3f32), (THIGH + RIGHT, 1.7), (SHIN, 2.3), (SHIN + RIGHT, 2.9), (HIPS, 0.7)] {
+            let j = r.of(part).to_u64()
+            p[j].q = p[j].q.mul(math.Quat.from_rotation_x(0.03 * (x * k * 5.0).sin()))
+        }
+        a.travel(x + 0.2).since(a.travel(0.2))
+    }.pack(r, 0.002)
+}
+/// The fastest that what stands of a foot goes over the ground at the ticks of a game, metres a second, and the most that a knee changes its speed, degrees a second in a tick.
+fn feet_of(r: Rig, a: Anim) -> (f32, f32) {
+    let (p, w, bends, snap): (Vec<Xf>, Vec<Xf>, Vec<f32>, f32) = (r.rest.clone(), r.rest.clone(), [], 0.0)
+    for side in 0..2u64 {
+        let o = (side * 8).to_u32()
+        let (thigh, shin, foot) = (r.of(THIGH + o).to_u64(), r.of(SHIN + o).to_u64(), r.of(FOOT + o).to_u64())
+        bends.clear()
+        for i in 0..(a.duration * 60.0).to_u64() {
+            a.sample((i.to_f32() + 0.3) / 60.0, mut p)
+            to_world(r, p, mut w)
+            let c = w[shin].p.sub(w[thigh].p).normalize_or_zero().dot(w[foot].p.sub(w[shin].p).normalize_or_zero())
+            bends.push(c.clamp(-1.0, 1.0).acos() * 57.29578)
+            if i > 1 { snap = snap.max((bends[i] - 2.0 * bends[i - 1] + bends[i - 2]).abs() * 60.0) }
+        }
+    }
+    (worst_slide(r, a) * 60.0, snap)
+}
+test "the feet of a recording stay where they stand" {
+    let big = HumanDesc { height: 1.95, detail: 0 }.make().rig
+    for to in [HumanDesc { height: 1.75, detail: 0 }, HumanDesc { height: 1.3, legs: 0.85, head: 1.3, detail: 0 }] {
+        let r = to.make().rig
+        for go in [Move {}, Move { forward: 0.7 }, Move { forward: 3.4 }, Move { forward: -1.0 }, Move { forward: 1.2, turn: 0.8 }] {
+            let a = recorded(big, go, 4.0)
+            let b = a.grounded(big, r)?
+            let (slide, snap) = feet_of(r, b)
+            let (loose, before) = feet_of(r, a.retargeted(big, r)?)
+            assert slide < 0.01 && loose > 0.03
+            assert snap < 200.0 + before * 1.5
+            assert (b.speed() - a.speed() * r.hip_height / big.hip_height).abs() < 0.05
+            assert b.events.any { e => e.name == "step_l" } && b.events.any { e => e.name == "step_r" }
+        }
+    }
+}
+test "somebody who turns in a recording has turned at its end" {
+    let r = HumanDesc { detail: 0 }.make().rig
+    let a = recorded(r, Move { forward: 1.0, turn: 0.8 }, 3.0)
+    // As files have it: all in the hips.
+    let raw = a.unpack()
+    for f in 0..raw.root.len() {
+        let m = raw.root[f]
+        let to = Motion { x: m.x, z: m.z }.to_xf().inverse().mul(m.to_xf())
+        raw.root[f].yaw = 0.0
+        for j in 0..r.len() { if r.parent[j] < 0 { raw.poses[f * r.len() + j] = to.mul(raw.poses[f * r.len() + j]) } }
+    }
+    let b = raw.pack(r, 0.002).grounded(r, r)?
+    assert near(b.travel(3.0).yaw, 2.4, 0.25) && worst_slide(r, b) * 60.0 < 0.01
+}
+test "a loop is found in a recording and joins" {
+    let r = HumanDesc { detail: 0 }.make().rig
+    let a = recorded(r, Move {}, 5.0)
+    let b = a.looping(r)?
+    assert b.looped && b.duration > 1.5 && b.duration < 5.0 && near(b.speed(), 1.4, 0.1)
+    let (slide, _) = feet_of(r, b)
+    assert slide < 0.01
+    // Over the seam no joint jumps farther than it goes in a tick anyway.
+    let (p, w, was) = (r.rest.clone(), r.rest.clone(), r.rest.clone())
+    let (most, seam) = (0.0f32, 0.0f32)
+    let n = (b.duration * 60.0).to_u64()
+    for i in 0..n + 3 {
+        b.sample(i.to_f32() / 60.0, mut p)
+        to_world(r, p, mut w)
+        for j in 0..r.len() {
+            let d = w[j].p.distance(was[j].p)
+            if i > 0 && i < n - 1 { most = most.max(d) } else if i > 0 { seam = seam.max(d) }
+            was[j] = w[j]
+        }
+    }
+    assert seam < most * 1.1
+    let stands = record("up", r, 1.0, false) { x, mut p =>
+        p[0].p.y += x
+        Motion {}
+    }.pack(r, 0.002)
+    let why = try {
+        let _ = stands.looping(r)?
+        ""
+    } catch { Bad { why } => why }
+    assert why.contains("never comes back")
+}
+test "a part of a clip is that part" {
+    let r = HumanDesc { detail: 0 }.make().rig
+    let a = recorded(r, Move {}, 4.0).grounded(r, r)?
+    let b = a.part(r, 1.0, 2.5)
+    let (p, q) = (r.rest.clone(), r.rest.clone())
+    assert near(b.duration, 1.5, 0.001)
+    for i in 0..10 {
+        let x = i.to_f32() * 0.15
+        a.sample(1.0 + x, mut p)
+        b.sample(x, mut q)
+        let (m, n) = (a.travel(1.0 + x).since(a.travel(1.0)), b.travel(x))
+        assert near(m.z, n.z, 0.004) && near(m.x, n.x, 0.004)
+        for j in 0..r.len() { assert p[j].q.dot(q[j].q).abs() > 0.9995 }
+    }
+    for e in b.events { assert e.t >= 0.0 && e.t <= 1.5 && a.events.any { o => o.name == e.name && near(o.t - 1.0, e.t, 0.001) } }
+}

@@ -1,0 +1,43 @@
+namespace phys
+
+/// Gives a height field other heights, also elsewhere and of another size, in place of its own: for ground that is dug or that follows a walker. Its number
+/// stays and no memory is lost. Nobody may have it meanwhile: `remove` its body before and `add` it again after. False, and nothing happens, when a body has it.
+pub fn World.reheight(mut w: World, shape: u32, g: geo.Heights) -> bool {
+    let s = shape.to_u64()
+    if s >= w.pool.shapes.len() || w.pool.shapes[s].kind != .Heights { return false }
+    for i in 0..w.kind.len() { if w.shape[i] == shape { return false } }
+    let at = w.pool.shapes[s].at.to_u64()
+    let made = field_shape(g, at.to_u32())
+    w.pool.fields[at] = g.clone()
+    w.pool.shapes[s] = made
+    w.pool.turns += 1
+    true
+}
+/// Metres above rising ground up to which things go up with it: a stack stays one.
+const CARRIED: f32 = 3.0
+/// The same for ground that rises where somebody may stand: at most `most` metres nearer to `g` in one call, down at once. Whatever were deep inside from one tick to the
+/// next would fall through the world. So loose bodies on it go up by as much as the ground under them, and characters are pushed out by themselves when `most` is 0.3 or
+/// less. Call it once a tick until it says true.
+pub fn World.raise(mut w: World, shape: u32, g: geo.Heights, most: f32) -> bool {
+    let s = shape.to_u64()
+    if s >= w.pool.shapes.len() || w.pool.shapes[s].kind != .Heights { return false }
+    let was = w.pool.fields[w.pool.shapes[s].at.to_u64()]
+    if was.n != g.n || was.cell != g.cell || was.origin_x != g.origin_x || was.origin_z != g.origin_z { return w.reheight(shape, g) }
+    let (h, there) = (g.clone(), true)
+    for i in 0..h.h.len() { if h.h[i] > was.h[i] + most {
+        h.h[i] = was.h[i] + most
+        there = false
+    } }
+    let side = (h.n - 1).to_f32() * h.cell
+    for i in 0..w.kind.len() {
+        if w.kind[i] != K_DYNAMIC { continue }
+        let (x, z) = ((w.tight[i].lo.x + w.tight[i].hi.x) * 0.5, (w.tight[i].lo.z + w.tight[i].hi.z) * 0.5)
+        if x < h.origin_x || z < h.origin_z || x > h.origin_x + side || z > h.origin_z + side { continue }
+        let (low, up) = (was.height(x, z), h.height(x, z) - was.height(x, z))
+        if up <= 0.0 || w.tight[i].lo.y > low + CARRIED || w.tight[i].hi.y < low { continue }
+        w.wake_support(i.to_u32())
+        w.pos[i].y += up
+        w.place(i)
+    }
+    w.reheight(shape, h) && there
+}

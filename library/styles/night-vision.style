@@ -1,0 +1,16 @@
+style night-vision version=1
+about A tube that sees in the dark: green, noisy, with rings of light round lamps.
+for 3d
+needs shader
+
+ground=#8f958f paper=#ece8df ink=#1c1d1f main=#b5482f second=#3f6f8f accent=#e0b040 light=#ffffff dark=#1c1d1f
+
+# a camera over the picture of a running game; own numbers are 0 where they do nothing
+own hue=#5dff7a colour of the tube
+own noise=0.5 0 1 sparkling noise
+own halo=0.6 0 1 rings of light round lamps
+own tube=0.8 0 1 the dark round frame of the eyepiece
+own lines=0.25 0 1 rows of the picture
+own strength=1 0 1 all of it at once; 0 is the plain picture
+camera shader=night-vision expose=0.8 follow=0.9 most=9 pace=1.4 glow=0.14 lamp=26
+strength expose glow lamp noise halo tube lines

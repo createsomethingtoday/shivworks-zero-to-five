@@ -1,0 +1,797 @@
+namespace model
+
+// Pictures without a GPU: a small ray tracer with studio light, so that an agent can look at a model anywhere,
+// even inside a test, and gets the same picture every time.
+
+/// What stands behind the model: the studio's floor and wall, nothing at all, or one colour (linear light) without a floor.
+@derive(Copy) pub enum Backdrop { Studio, Clear, Plain { color: math.Vec3 } }
+/// Draws the model as ink on flat colour. Widths are in pixels of the finished picture, whatever its size.
+@derive(Copy) pub struct Ink {
+    /// Steps the light falls in: 2 is lit and shaded, 1 is flat colour; 0 keeps the studio's smooth light. With steps a place in full
+    /// light has exactly the colour of its material; bake with `Bake { flat: true, texture: 0 }`, so that nothing is mixed into it.
+    pub steps: u32 = 2
+    /// How dark the darkest step is: 0 as bright as the light one, 1 black.
+    pub shade: f32 = 0.45
+    /// Width of the contour round the silhouette; 0 draws none.
+    pub line: f32 = 2.0
+    /// Width of the lines inside: between materials, between parts, and where one place stands before another; 0 draws none.
+    pub inner: f32 = 1.0
+    /// Width of the lines along hard edges within one part, such as those of a box; 0 draws none.
+    pub crease: f32 = 0.0
+    /// The ink, in linear light.
+    pub color: math.Vec3 = math.Vec3 { x: 0.012, y: 0.012, z: 0.02 }
+    /// Pixels from one stroke to the next where shade is hatched; 0 leaves the shade plain.
+    pub hatch: f32 = 0.0
+    /// Shadows that parts throw on each other: 0 ends them sharply, 1 as softly as under a wide lamp, the softer the further apart.
+    pub soft: f32 = 0.0
+}
+/// Layers of matt paper, each with a soft shadow on the one below, and no lines. One step of light, so that a sheet keeps its colour however
+/// it is turned; a round figure wants two.
+pub const PAPER: Ink = Ink { steps: 1, shade: 0.55, line: 0.0, inner: 0.0, soft: 0.6 }
+/// Where the camera stands and what the picture shows.
+@derive(Copy) pub struct View {
+    /// Degrees around the model: 0 looks at its front (-Z side), 90 at its right side (+X), 180 at its back.
+    pub yaw: f32 = 30.0
+    /// Degrees above the horizon; 90 looks straight down.
+    pub pitch: f32 = 15.0
+    /// 1 fits the whole model, 3 shows a third of it.
+    pub zoom: f32 = 1.0
+    /// Point in the middle of the picture, in halves of the model's size from its middle.
+    pub focus: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Draws the edges of the triangles.
+    pub wire: bool = false
+    pub floor: bool = true
+    /// `.Clear` renders a cut-out: write it with `png_clear`.
+    pub back: Backdrop = Backdrop.Studio
+    /// Rays per pixel side: 2 means 4 rays.
+    pub fine: u32 = 2
+    /// Draws the model as ink and flat colour. `.None` is the studio's picture, bit for bit.
+    pub ink: Option<Ink> = .None
+    /// One camera for the pictures of several models, see `stand`; `focus` does not count then.
+    pub stand: Option<Stand> = Option.None
+    /// Without perspective: what is upright stays a line from above, and what is high is no larger. For maps, boards, cards and sprites.
+    pub flat: bool = false
+    /// The camera itself, when it was found for more than this one scene.
+    eye: Option<Eye> = .None
+    /// What stays of a model that is cut open.
+    half: Option<Half> = .None
+}
+/// Straight down and without perspective, like a map: north, -Z, is up.
+const ABOVE: View = View { yaw: 180.0, pitch: 90.0, flat: true }
+//# Looking at a model
+/// Named views: front, right, back, left, top or above (straight down like a map: north, -Z, is up), bottom, or a yaw and pitch such as
+/// `35 20`. Those from above and below have no perspective, and a print on that side stands upright in them.
+pub fn view_named(name: str) -> Option<View> {
+    let w = [p.clone() for p in name.trim().split(" ") if !p.is_empty()]
+    if w.len() == 2 {
+        let y = std.num.parse_f64(w[0]) catch { std.Malformed { .. } => return .None }
+        let p = std.num.parse_f64(w[1]) catch { std.Malformed { .. } => return .None }
+        return .Some(View { yaw: y.to_f32(), pitch: p.to_f32() })
+    }
+    if name == "front" { .Some(View { yaw: 0.0, pitch: 0.0 }) } else if name == "right" { .Some(View { yaw: 90.0, pitch: 0.0 }) } else if name == "back" { .Some(View { yaw: 180.0, pitch: 0.0 }) } else if name == "left" { .Some(View { yaw: 270.0, pitch: 0.0 }) } else if name == "top" || name == "above" { .Some(ABOVE) } else if name == "bottom" { .Some(View { pitch: -90.0, ..ABOVE }) } else { .None }
+}
+
+/// A posed model ready for rays.
+pub struct Scene {
+    tree: Bvh
+    /// Per triangle corner.
+    nrm: Vec<math.Vec3> = []
+    uv: Vec<math.Vec2> = []
+    col: Vec<math.Vec3> = []
+    mat: Vec<u32> = []
+    looks: Vec<geo.Material> = []
+    images: Vec<geo.Image> = []
+    /// Per material: a see-through one whose texture says how much, as glass with a print on it.
+    veiled: Vec<bool> = []
+    /// From the colours of a texture to light.
+    light: Curve
+    /// From light to the bytes of a picture.
+    bytes: geo.Steps
+    lo: math.Vec3
+    hi: math.Vec3
+    /// All corner positions, for fitting the camera.
+    pos: Vec<math.Vec3> = []
+    /// Per triangle corner the vertex it came from, and per vertex the part it belongs to, as far as the mesh knows its parts, and its place
+    /// there before any pose.
+    own: Vec<u32> = []
+    from: Vec<u32> = []
+    rest: Vec<math.Vec3> = []
+    /// Its closed parts, only for a picture that is cut open.
+    cores: Vec<Core> = []
+}
+/// Poses the model at `t` seconds of a clip; an empty clip name gives the rest pose.
+pub fn Scene.new(m: geo.Model, clip: str, t: f32) -> Scene {
+    let world = pose(m, clip, t)
+    let bones = skin_matrices(m, world)
+    let pos: Vec<math.Vec3> = []
+    let nrm: Vec<math.Vec3> = []
+    let uv: Vec<math.Vec2> = []
+    let col: Vec<math.Vec3> = []
+    let mat: Vec<u32> = []
+    let own: Vec<u32> = []
+    let from: Vec<u32> = []
+    let rest: Vec<math.Vec3> = []
+    let shown: Vec<(u64, math.Mat4)> = []
+    for i in 0..m.nodes.len() { if m.nodes[i].mesh >= 0 { shown.push((m.nodes[i].mesh.to_u64(), world[i])) } }
+    if m.nodes.len() == 0 { for i in 0..m.meshes.len() { shown.push((i, math.Mat4.IDENTITY)) } }
+    let parts: u32 = 0
+    for s in shown {
+        let g = m.meshes[s.0]
+        let first = rest.len().to_u32()
+        let start = pos.len()
+        let p: Vec<math.Vec3> = []
+        let n: Vec<math.Vec3> = []
+        for i in 0..g.vertex_count() {
+            rest.push(g.at(i))
+            if g.joints.len() > 0 && bones.len() > 0 {
+                let (a, b) = (math.Vec3.ZERO, math.Vec3.ZERO)
+                for k in 0..4u64 {
+                    let w = g.weights[i * 4 + k]
+                    if w <= 0.0 { continue }
+                    let q = bones[g.joints[i * 4 + k].to_u64()]
+                    a = a.add(q.transform_point3(g.at(i)).scale(w))
+                    b = b.add(q.transform_vector3(g.normal_at(i)).scale(w))
+                }
+                p.push(a)
+                n.push(b.normalize_or_zero())
+            } else {
+                p.push(s.1.transform_point3(g.at(i)))
+                n.push(s.1.transform_vector3(g.normal_at(i)).normalize_or_zero())
+            }
+        }
+        for _i in 0..g.vertex_count() { from.push(parts) }
+        let piece: u64 = 0
+        for c in g.idx {
+            let i = c.to_u64()
+            while piece < g.pieces.len() && g.pieces[piece].from.to_u64() * 3 <= pos.len() - start {
+                piece += 1
+                parts += 1
+            }
+            from[first.to_u64() + i] = parts
+            own.push(first + c)
+            pos.push(p[i])
+            nrm.push(n[i])
+            uv.push(if g.uv.len() > 0 { v2(g.uv[i * 2], g.uv[i * 2 + 1]) } else { math.Vec2.ZERO })
+            col.push(if g.color.len() > 0 { v3(g.color[i * 4], g.color[i * 4 + 1], g.color[i * 4 + 2]) } else { math.Vec3.ONE })
+        }
+        for _t in 0..g.idx.len() / 3 { mat.push(g.material) }
+        parts += 1
+    }
+    let ids = [i.to_u32() for i in 0..pos.len()]
+    let (lo, hi) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    if pos.len() > 0 {
+        lo = pos[0]
+        hi = pos[0]
+    }
+    for p in pos {
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    let tree = Bvh.new(pos, ids)
+    let veiled = [k.alpha is .Blend && k.albedo_tex >= 0 && see_through(m.textures[k.albedo_tex.to_u64()]) for k in m.materials]
+    if veiled.len() == 0 { veiled.push(false) }
+    Scene { light: Curve.new(), bytes: geo.Steps.new { x => byte(geo.to_srgb(x)) }, tree: move tree, veiled: move veiled, nrm: move nrm, uv: move uv, col: move col, mat: move mat, looks: if m.materials.len() > 0 { m.materials.clone() } else { [geo.Material {}] }, images: m.textures.clone(), lo, hi, pos: move pos, own: move own, from: move from, rest: move rest }
+}
+
+/// `half`, `cx` and `cy` are slopes: metres on the picture plane at a distance of one. Without perspective all rays run ahead, and `flat` is
+/// the distance at which those slopes hold; else it is 0.
+@derive(Copy) struct Eye { at: math.Vec3, right: math.Vec3, up: math.Vec3, ahead: math.Vec3, half: f32, cx: f32, cy: f32, flat: f32 = 0.0 }
+/// The distance that counts for the size of something `z` metres away.
+fn Eye.depth(e: Eye, z: f32) -> f32 { if e.flat > 0.0 { e.flat } else { z } }
+/// The ray through a place of the picture, given as slopes to the right and up: where it starts and where it goes.
+fn Eye.ray(e: Eye, x: f32, y: f32) -> (math.Vec3, math.Vec3) {
+    if e.flat > 0.0 { return (e.at.plus(e.right.by(x * e.flat)).plus(e.up.by(y * e.flat)), e.ahead) }
+    (e.at, norm(e.ahead.plus(e.right.by(x)).plus(e.up.by(y))))
+}
+/// The camera's distance in halves of the model's diagonal, and how much more than the model a picture shows.
+const LENS: f32 = 5.2
+const ROOM: f32 = 1.13
+/// Right, up and ahead of a view.
+fn facing(v: View) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let (sy, cy) = deg(v.yaw).sin_cos()
+    let (sp, cp) = deg(v.pitch).sin_cos()
+    let back = v3(sy * cp, sp, -(cy * cp))
+    let ahead = back.neg()
+    let right = v3(-cy, 0.0, -sy)
+    (right, right.cross(ahead), ahead)
+}
+/// A long lens far enough away that every corner fits.
+fn Scene.eye(s: Scene, v: View, aspect: f32) -> Eye {
+    if v.eye is .Some(e) { return e }
+    let (right, up, ahead) = facing(v)
+    let back = ahead.neg()
+    if v.stand is .Some(q) { return Eye { at: s.foot().add(back.scale(q.far)), right, up, ahead, half: q.half / q.far / v.zoom, cx: q.x / q.far, cy: q.y / q.far, flat: if v.flat { q.far } else { 0.0 } } }
+    let mid = s.lo.add(s.hi).scale(0.5)
+    let size = s.hi.sub(s.lo)
+    let r = fmax(size.length() * 0.5, 0.0001)
+    let at = mid.add(back.scale(r * LENS))
+    let flat = if v.flat { r * LENS } else { 0.0 }
+    let e = Eye { at, right, up, ahead, half: 1.0, cx: 0.0, cy: 0.0, flat }
+    // Bounds on the picture plane, so that the model fills the frame from every side.
+    let (x0, x1, y0, y1) = (std.f32.MAX, -std.f32.MAX, std.f32.MAX, -std.f32.MAX)
+    for p in s.pos {
+        let d = p.sub(at)
+        let z = e.depth(d.dot(ahead))
+        let (x, y) = (d.dot(right) / z, d.dot(up) / z)
+        x0 = fmin(x0, x)
+        x1 = fmax(x1, x)
+        y0 = fmin(y0, y)
+        y1 = fmax(y1, y)
+    }
+    let half = fmax((x1 - x0) * 0.5 / aspect, (y1 - y0) * 0.5) * ROOM
+    let f = v.focus.mul(size.scale(0.5))
+    if v.zoom <= 1.001 && v.focus.length_sq() == 0.0 { return Eye { half, cx: (x0 + x1) * 0.5, cy: (y0 + y1) * 0.5, ..e } }
+    let d = mid.add(f).sub(at)
+    let z = e.depth(d.dot(ahead))
+    Eye { half: half / v.zoom, cx: d.dot(right) / z, cy: d.dot(up) / z, ..e }
+}
+/// The light of a picture and all that is the same for each of its rays, worked out once.
+@derive(Copy) struct Lamp {
+    /// To the key light, and two ways across it.
+    dir: math.Vec3
+    across: math.Vec3
+    along: math.Vec3
+    /// To the bright strip on the right, and to the soft light that fills the shade.
+    strip: math.Vec3
+    fill: math.Vec3
+    /// Half the model's size, how far a ray goes, and a length too small to see.
+    r: f32
+    far: f32
+    tiny: f32
+    /// A box so much wider than the model that a ray to the middle of the lamp from below meets it whenever one to its rim meets the model.
+    lo: math.Vec3
+    hi: math.Vec3
+    inv: math.Vec3
+}
+fn Scene.lamp(s: Scene, e: Eye) -> Lamp {
+    let dir = e.lamp()
+    let across = side(dir)
+    let far = s.hi.sub(s.lo).length() * 20.0
+    // Rays to the lamp lean by less than 0.14 off its middle, and are above the model after `long`.
+    let long = (s.hi.y - s.lo.y) / fmax(dir.y - 0.15, 0.01)
+    let wide = math.Vec3.splat(long * 0.15 + far * 0.0001)
+    Lamp { dir, across, along: dir.cross(across), strip: e.right.scale(0.86).sub(e.ahead.scale(0.35)).normalize_or_zero(), fill: e.right.scale(0.8).add(e.up.scale(0.2)).sub(e.ahead.scale(0.4)).normalize_or_zero(), r: fmax(s.hi.sub(s.lo).length() * 0.5, 0.0001), far, tiny: far * 0.0000025, lo: s.lo.sub(wide), hi: s.hi.add(wide), inv: safe_inv(dir) }
+}
+/// Where the key light comes from: above, behind the viewer's left shoulder.
+fn Eye.lamp(e: Eye) -> math.Vec3 {
+    let level = v3(e.ahead.x, 0.0, e.ahead.z)
+    // Straight down no way is ahead; the top of the picture is.
+    if level.length_sq() < 0.000001 { level = v3(e.right.z, 0.0, -e.right.x) }
+    e.right.scale(-0.55).add(math.Vec3.Y.scale(0.95)).sub(level.normalize_or_zero().scale(0.6)).normalize_or_zero()
+}
+/// Smoothly filtered, repeating texture lookup.
+fn texel(m: geo.Image, u: f32, v: f32) -> math.Vec3 {
+    let (w, h) = (m.w.to_u64(), m.h.to_u64())
+    let (x, y) = ((u - u.floor()) * m.w.to_f32() - 0.5, (v - v.floor()) * m.h.to_f32() - 0.5)
+    let (i, j) = ((x.floor() + m.w.to_f32()).to_u64(), (y.floor() + m.h.to_f32()).to_u64())
+    let (fx, fy) = (x - x.floor(), y - y.floor())
+    let o = math.Vec3.ZERO
+    for q in 0..4u64 {
+        let k = ((j + q / 2) % h * w + (i + q % 2) % w) * 4
+        let t = (if q % 2 == 1 { fx } else { 1.0 - fx }) * if q / 2 == 1 { fy } else { 1.0 - fy }
+        o = o.plus(v3(m.pixels[k].to_f32(), m.pixels[k + 1].to_f32(), m.pixels[k + 2].to_f32()).by(t / 255.0))
+    }
+    o
+}
+/// Alpha of a picture at a point, 0..1.
+fn veil(m: geo.Image, u: f32, v: f32) -> f32 {
+    let (w, h) = (m.w.to_u64(), m.h.to_u64())
+    let (x, y) = ((u - u.floor()) * m.w.to_f32() - 0.5, (v - v.floor()) * m.h.to_f32() - 0.5)
+    let (i, j) = ((x.floor() + m.w.to_f32()).to_u64(), (y.floor() + m.h.to_f32()).to_u64())
+    let (fx, fy) = (x - x.floor(), y - y.floor())
+    let o: f32 = 0.0
+    for q in 0..4u64 {
+        let t = (if q % 2 == 1 { fx } else { 1.0 - fx }) * if q / 2 == 1 { fy } else { 1.0 - fy }
+        o += m.pixels[((j + q / 2) % h * w + (i + q % 2) % w) * 4 + 3].to_f32() * t / 255.0
+    }
+    o
+}
+fn see_through(m: geo.Image) -> bool {
+    for i in 0..m.pixels.len() / 4 { if m.pixels[i * 4 + 3] < 255 { return true } }
+    false
+}
+/// The studio: a bright ceiling, a dim floor, a large lamp behind the viewer's left shoulder and a strip on the right.
+fn studio(d: math.Vec3, key: Lamp, rough: f32) -> math.Vec3 {
+    let base = if d.y > 0.0 { mix(0.42, 0.95, d.y.sqrt()) } else { mix(0.42, 0.2, unit(-d.y * 3.0)) }
+    let w = 0.06 + rough * 0.6
+    let lamp = step(0.84 - w, 0.84 + w * 0.4, d.on(key.dir)) * 2.6
+    let r = d.on(key.strip)
+    let strip = step(0.9 - w, 0.9 + w * 0.3, r) * step(-0.5, 0.0, d.y) * 1.2
+    v3(base * 0.97 + lamp + strip * 0.92, base + lamp * 0.96 + strip * 0.98, base * 1.06 + lamp * 0.88 + strip * 1.05)
+}
+const FLOOR: math.Vec3 = math.Vec3 { x: 0.42, y: 0.43, z: 0.45 }
+/// The studio behind the model for each ray named by `on`: a floor that fades into a plain wall, with the model's soft shadow.
+fn Scene.backdrop(s: Scene, mut open: Waits, e: Eye, o: [math.Vec3; 8], d: [math.Vec3; 8], on: u32, key: Lamp, v: View, jitter: [u32; 8]) -> [math.Vec3; 8] {
+    let out = [math.Vec3.ZERO; 8]
+    let (fade, up) = ([0.0f32; 8], [math.Vec3.ZERO; 8])
+    // The rays whose floor may lie in the shadow of the model, and those that may see it over them.
+    let (sun, sky) = (0u32, 0u32)
+    for i in 0..8u64 { if has(on, i) {
+        let wall = mix(0.30, 0.17, unit(d[i].on(e.up) * 2.0 + 0.5))
+        out[i] = v3(wall * 0.98, wall, wall * 1.06)
+        if !v.floor || d[i].y >= -0.02 { continue }
+        let p = o[i].plus(d[i].by((s.lo.y - o[i].y) / d[i].y))
+        let mid = s.lo.plus(s.hi).by(0.5)
+        fade[i] = 1.0 - step(1.6, 4.5, flat_length(p.x - mid.x, p.z - mid.z) / key.r)
+        if fade[i] <= 0.0 { continue }
+        up[i] = p.plus(v3(0.0, key.tiny * 8.0, 0.0))
+        // Most of the floor lies where no ray to the lamp, or none to the sky near by, can meet the model.
+        if slab(key.lo, key.hi, up[i], key.inv, key.far) >= 0.0 { sun |= bit(i) }
+        let near = high(low(up[i], s.hi), s.lo).minus(up[i])
+        if near.on(near) <= key.r * key.r * 0.73 { sky |= bit(i) }
+    } }
+    let light = [0.0f32; 8]
+    for q in 0..5u32 {
+        let some = if q < 2 { sun } else { sky }
+        let way = d
+        for i in 0..8u64 { if has(some, i) {
+            let j = (jitter[i] & 255) * 5 + q
+            let (js, jc) = (j.to_f32() * 2.3999632 + (jitter[i] >> 8).to_f32() * 0.0245).sin_cos()
+            let w = ((j.to_f32() + 0.5) / (v.fine * v.fine * 5).to_f32()).sqrt()
+            // Half the rays look for the lamp, half for the open sky.
+            way[i] = if q < 2 { norm(key.dir.plus(key.across.by(js * w * 0.14)).plus(key.along.by(jc * w * 0.14))) } else { v3(js * w, more(1.0 - w * w, 0.02).sqrt(), jc * w) }
+        } }
+        let shut = s.blocked(mut open, v.half, up, way, if q < 2 { key.far } else { key.r * 0.8 }, some)
+        for i in 0..8u64 { if !has(shut, i) { light[i] += if q < 2 { 0.275 } else { 0.15 } } }
+    }
+    for i in 0..8u64 { if has(on, i) && fade[i] > 0.0 { out[i] = out[i].mix(FLOOR.by(0.12 + 0.88 * light[i]), fade[i]) } }
+    out
+}
+/// `length` of a way along the floor, put in place.
+@inline(always) fn flat_length(x: f32, z: f32) -> f32 {
+    let (a, b) = (x.to_f64(), z.to_f64())
+    std.f64.sqrt(a * a + b * b).to_f32()
+}
+/// `normalize_or_zero` with the same sums, put in place.
+@inline(always) fn norm(a: math.Vec3) -> math.Vec3 {
+    let m = more(more(a.x.abs(), a.y.abs()), a.z.abs())
+    if !(m > 0.0 && m < std.f32.INFINITY) { return a.normalize_or_zero() }
+    let (x, y, z) = (a.x / m, a.y / m, a.z / m)
+    let d = (x * x + y * y + z * z).sqrt()
+    v3(x / d, y / d, z / d)
+}
+/// `geo.from_srgb` from a table: from each of its places to the next runs a cubic with the right heights and slopes. It is off by less than a hundredth of
+/// the last digit that an `f32` holds.
+struct Curve { at: Vec<f64>, slope: Vec<f64> }
+fn Curve.new() -> Curve {
+    // The power as `f32` has it.
+    let (n, e) = (2049u64, 2.4f32.to_f64())
+    Curve { at: [(i.to_f64() / 2048.0).pow(e) for i in 0..n], slope: [(i.to_f64() / 2048.0).pow(e - 1.0) * (e / 2048.0) for i in 0..n] }
+}
+@inline(always) fn Curve.of(c: Curve, x: f32) -> f32 {
+    if !(x > 0.04045 && x < 0.9999) { return geo.from_srgb(x) }
+    let q = ((x + 0.055) / 1.055).to_f64() * 2048.0
+    let i = q.to_u64()
+    let t = q - i.to_f64()
+    let (a, b, s, e) = (c.at[i], c.at[i + 1], c.slope[i], c.slope[i + 1])
+    let d = b - a
+    (a + t * (s + t * (3.0 * d - 2.0 * s - e + t * (s + e - 2.0 * d)))).to_f32()
+}
+/// What a ray finds where it meets the model.
+@derive(Copy) struct Met {
+    p: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// The way the surface looks, with its small bumps, and the way its triangle does; both towards the ray.
+    n: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    flat: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// The place on the round thing that the triangles stand for: from there the lamp is looked for, or each of them would end the light with an edge.
+    sun: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    col: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    glow: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    rough: f32 = 0.0
+    metal: f32 = 0.0
+    opacity: f32 = 1.0
+    mat: u32 = 0
+}
+fn Scene.place(s: Scene, o: math.Vec3, d: math.Vec3, far: f32, tri: u32) -> Met {
+    let k = tri.to_u64() * 3
+    let p = o.plus(d.by(far))
+    let (a, b, c) = (s.pos[k], s.pos[k + 1], s.pos[k + 2])
+    let g = b.minus(a).over(c.minus(a))
+    let gg = more(g.on(g), 0.00000000000000000001)
+    let w1 = p.minus(a).over(c.minus(a)).on(g) / gg
+    let w2 = b.minus(a).over(p.minus(a)).on(g) / gg
+    let w0 = 1.0 - w1 - w2
+    let mat = s.mat[tri.to_u64()]
+    let m = s.looks[mat.to_u64()]
+    let n = norm(s.nrm[k].by(w0).plus(s.nrm[k + 1].by(w1)).plus(s.nrm[k + 2].by(w2)))
+    let flat = norm(g)
+    if n.on(n) < 0.5 { n = flat }
+    let sun = p
+    for (w, q, m) in [(w0, a, s.nrm[k]), (w1, b, s.nrm[k + 1]), (w2, c, s.nrm[k + 2])] { sun = sun.minus(m.by(less(p.minus(q).on(m), 0.0) * w)) }
+    if flat.on(d) > 0.0 {
+        flat = flat.neg()
+        n = n.neg()
+        // Behind an open sheet the round side is the other one.
+        sun = p
+    }
+    let (ua, ub, uc) = (s.uv[k], s.uv[k + 1], s.uv[k + 2])
+    let uv = v2(ua.x * w0 + ub.x * w1 + uc.x * w2, ua.y * w0 + ub.y * w1 + uc.y * w2)
+    let col = s.col[k].by(w0).plus(s.col[k + 1].by(w1)).plus(s.col[k + 2].by(w2)).mul(m.albedo)
+    let rough = m.rough
+    if m.albedo_tex >= 0 {
+        let t = texel(s.images[m.albedo_tex.to_u64()], uv.x, uv.y)
+        col = col.mul(v3(s.light.of(t.x), s.light.of(t.y), s.light.of(t.z)))
+    }
+    let opacity = if s.veiled[mat.to_u64()] { m.opacity * veil(s.images[m.albedo_tex.to_u64()], uv.x, uv.y) } else { m.opacity }
+    let metal = m.metal
+    let glow = m.emissive
+    if m.orm_tex >= 0 {
+        let t = texel(s.images[m.orm_tex.to_u64()], uv.x, uv.y)
+        rough *= t.y
+        metal *= t.z
+    }
+    if m.emissive_tex >= 0 {
+        let t = texel(s.images[m.emissive_tex.to_u64()], uv.x, uv.y)
+        glow = glow.mul(v3(s.light.of(t.x), s.light.of(t.y), s.light.of(t.z)))
+    }
+    if m.normal_tex >= 0 {
+        let t = texel(s.images[m.normal_tex.to_u64()], uv.x, uv.y)
+        let (e1, e2) = (b.minus(a), c.minus(a))
+        let (d1, d2) = (v2(ub.x - ua.x, ub.y - ua.y), v2(uc.x - ua.x, uc.y - ua.y))
+        let det = d1.x * d2.y - d1.y * d2.x
+        if det.abs() > 0.0000000001 {
+            let tu = norm(e1.by(d2.y).minus(e2.by(d1.y)).by(1.0 / det))
+            let tv = norm(e2.by(d1.x).minus(e1.by(d2.x)).by(1.0 / det))
+            n = norm(n.plus(tu.by((t.x - 0.5) * 1.6)).plus(tv.by((t.y - 0.5) * 1.6)))
+        }
+    }
+    Met { p, n, flat, sun, col, glow, rough, metal, opacity, mat }
+}
+/// The light that a place sends back along the ray, and how much of what lies behind it hides. `seen` is what a shiny thing mirrors and how much of
+/// that the model covers, `lit` how much of the lamp it sees.
+fn Scene.shine(s: Scene, h: Met, d: math.Vec3, e: Eye, key: Lamp, seen: Option<(math.Vec3, f32)>, lit: f32) -> (math.Vec3, f32) {
+    let m = s.looks[h.mat.to_u64()]
+    let (n, col, rough, metal) = (h.n, h.col, h.rough, h.metal)
+    let view = d.neg()
+    let nv = more(n.on(view), 0.02)
+    let f0 = v3(mix(0.04, col.x, metal), mix(0.04, col.y, metal), mix(0.04, col.z, metal))
+    let graze = fifth(1.0 - nv)
+    let fr = graze * (1.0 - rough * 0.7)
+    let r = d.minus(n.by(2.0 * d.on(n)))
+    let mirror = studio(r, key, rough)
+    // Shiny things show their surroundings.
+    if seen is .Some(q) { mirror = mirror.mix(q.0, q.1 * (1.0 - rough)) }
+    let nl = n.on(key.dir)
+    let sky = n.y * 0.5 + 0.5
+    let amb = v3(mix(0.24, 0.66, sky), mix(0.24, 0.69, sky), mix(0.25, 0.76, sky))
+    let fill = more(n.on(key.fill), 0.0) * 0.35
+    let sun = more(nl, 0.0) * lit * 2.1 + m.translucency * more(-nl, 0.0) * 0.5
+    let kd = (1.0 - metal) * (1.0 - fr * 0.5)
+    let diffuse = v3(col.x * (amb.x + fill + sun), col.y * (amb.y + fill + sun * 0.97), col.z * (amb.z + fill * 1.05 + sun * 0.9)).by(kd)
+    // Highlight of the key lamp on rough surfaces; shiny ones already mirror it.
+    let hv = norm(key.dir.plus(view))
+    let a2 = more(rough * rough, 0.01) * more(rough * rough, 0.01)
+    let nh = more(n.on(hv), 0.0)
+    let dd = nh * nh * (a2 - 1.0) + 1.0
+    let spec = lit * more(nl, 0.0) * less(a2 / (3.14159 * dd * dd), 40.0) * 0.55 * step(0.12, 0.4, rough)
+    let dark = 0.35 + 0.65 * lit
+    let shine = v3((f0.x + (1.0 - f0.x) * fr) * (mirror.x * dark + spec), (f0.y + (1.0 - f0.y) * fr) * (mirror.y * dark + spec), (f0.z + (1.0 - f0.z) * fr) * (mirror.z * dark + spec))
+    let c = diffuse.plus(shine).plus(h.glow)
+    if m.sheen != 0.0 { c = c.plus(col.by(m.sheen * (1.0 - nv).pow(3.0) * 0.6)) }
+    if m.clearcoat > 0.0 {
+        let fc = m.clearcoat * (0.04 + 0.96 * graze)
+        let coat = if rough < 0.3 { mirror } else { studio(r, key, 0.05) }
+        c = c.by(1.0 - fc).plus(coat.by(fc))
+    }
+    (c, if m.alpha is .Blend { less(h.opacity + fr, 1.0) } else { 1.0 })
+}
+/// The fifth power of a number up to 1, rounded once.
+@inline fn fifth(x: f32) -> f32 {
+    let q = x.to_f64()
+    let two = q * q
+    (two * two * q).to_f32()
+}
+/// The edges of the triangles instead of the light.
+fn Scene.wires(s: Scene, h: Met, tri: u32, far: f32, key: Lamp, px: f32) -> math.Vec3 {
+    let k = tri.to_u64() * 3
+    let (a, b, c) = (s.pos[k], s.pos[k + 1], s.pos[k + 2])
+    let g = b.minus(a).over(c.minus(a))
+    let gg = more(g.on(g), 0.00000000000000000001)
+    let w1 = h.p.minus(a).over(c.minus(a)).on(g) / gg
+    let w2 = b.minus(a).over(h.p.minus(a)).on(g) / gg
+    let w0 = 1.0 - w1 - w2
+    let dist = far * px * 0.75
+    let (l0, l1, l2) = (c.minus(b).length(), c.minus(a).length(), b.minus(a).length())
+    let area = gg.sqrt()
+    let near = less(w0 * area / more(l0, 0.0000001), less(w1 * area / more(l1, 0.0000001), w2 * area / more(l2, 0.0000001)))
+    if near < dist { v3(0.02, 0.05, 0.12) } else { v3(0.62, 0.68, 0.76).by(0.35 + 0.65 * more(h.n.on(key.dir), 0.0)) }
+}
+/// Light arriving along up to eight rays, those named by the bits of `given`, and how much of the pixel the model covers. They go through every step
+/// together, and what each brings home does not depend on the others.
+fn Scene.trace(s: Scene, mut open: Waits, e: Eye, o0: [math.Vec3; 8], d: [math.Vec3; 8], given: u32, key: Lamp, v: View, px: f32, jitter: [u32; 8], depth: u32) -> ([math.Vec3; 8], [f32; 8]) {
+    let (light, through, covered) = ([math.Vec3.ZERO; 8], [1.0f32; 8], [0.0f32; 8])
+    let o = o0
+    let (far, tiny) = (key.far, key.tiny)
+    // Those still on their way, and those of which nothing is left.
+    let (on, done) = (given, 0u32)
+    if depth == 0 { if v.half is .Some(q) { for i in 0..8u64 { if has(on, i) { if s.face_of_cut(q, e, o0[i], d[i]) is .Some(c) {
+        light[i] = c
+        covered[i] = 1.0
+        done |= bit(i)
+    } } } } }
+    on &= ~done
+    for _layer in 0..6 {
+        if on == 0 { break }
+        let (reach, tri) = s.nearest(mut open, v.half, o, d, far, on)
+        let at = [Met {}; 8]
+        let (shiny, sunny) = (0u32, 0u32)
+        for i in 0..8u64 { if has(on, i) {
+            if reach[i] < 0.0 {
+                on &= ~bit(i)
+                continue
+            }
+            at[i] = s.place(o[i], d[i], reach[i], tri[i])
+            if depth < 1 && (at[i].rough < 0.3 || s.looks[at[i].mat.to_u64()].clearcoat > 0.4) && !v.wire { shiny |= bit(i) }
+            if at[i].n.on(key.dir) > 0.0 && (at[i].flat.on(key.dir) > 0.0 || at[i].sun != at[i].p) && !v.wire { sunny |= bit(i) }
+        } }
+        if on == 0 { break }
+        let off = o
+        for i in 0..8u64 { off[i] = at[i].p.plus(at[i].flat.by(tiny * 4.0)) }
+        let seen: ([math.Vec3; 8], [f32; 8]) = ([math.Vec3.ZERO; 8], [0.0f32; 8])
+        if shiny != 0 {
+            let way = d
+            for i in 0..8u64 { way[i] = d[i].minus(at[i].n.by(2.0 * d[i].on(at[i].n))) }
+            seen = s.trace(mut open, e, off, way, shiny, key, View { floor: v.floor, fine: v.fine, wire: false, half: v.half }, px, jitter, depth + 1)
+        }
+        let lit = [0.0f32; 8]
+        // Two shadow rays each, on a disc turned per pixel; the rays of one pixel share the disc evenly.
+        let high = off
+        for i in 0..8u64 { if at[i].sun != at[i].p { high[i] = at[i].sun.plus(at[i].n.by(tiny * 4.0)) } }
+        if sunny != 0 { for q in 0..2u32 {
+            let way = d
+            let all = (v.fine * v.fine * 2).to_f32()
+            for i in 0..8u64 { if has(sunny, i) {
+                let j = (jitter[i] & 255).to_f32() * 2.0 + q.to_f32()
+                let (js, jc) = (j * 2.3999632 + (jitter[i] >> 8).to_f32() * 0.0245).sin_cos()
+                let out = 0.075 * ((j + 0.5) / all).sqrt()
+                way[i] = norm(key.dir.plus(key.across.by(js * out)).plus(key.along.by(jc * out)))
+            } }
+            let shut = s.blocked(mut open, v.half, high, way, far, sunny)
+            for i in 0..8u64 { if has(sunny & ~shut, i) { lit[i] += 0.5 } }
+        } }
+        for i in 0..8u64 { if has(on, i) {
+            let (c, alpha) = if v.wire { (s.wires(at[i], tri[i], reach[i], key, px), 1.0f32) } else { s.shine(at[i], d[i], e, key, if has(shiny, i) { .Some((seen.0[i], seen.1[i])) } else { .None }, lit[i]) }
+            light[i] = light[i].plus(c.by(through[i] * alpha))
+            covered[i] += through[i] * alpha
+            through[i] *= 1.0 - alpha
+            if through[i] < 0.01 { done |= bit(i) }
+            o[i] = at[i].p.plus(d[i].by(tiny * 4.0))
+        } }
+        on &= ~done
+    }
+    let rest = given & ~done
+    if rest == 0 { return (light, covered) }
+    if depth > 0 { for i in 0..8u64 { if has(rest, i) { light[i] = light[i].plus(studio(d[i], key, 0.1).by(through[i])) } } } else if v.back is .Studio {
+        let back = s.backdrop(mut open, e, o0, d, rest, key, v, jitter)
+        for i in 0..8u64 { if has(rest, i) { light[i] = light[i].plus(back[i].by(through[i])) } }
+    }
+    (light, covered)
+}
+/// One ray of a picture by itself.
+fn Scene.trace_one(s: Scene, mut open: Waits, e: Eye, o: math.Vec3, d: math.Vec3, key: Lamp, v: View, px: f32, jitter: u32) -> (math.Vec3, f32) {
+    let (light, covered) = s.trace(mut open, e, [o; 8], [d; 8], 1, key, v, px, [jitter; 8], 0)
+    (light[0], covered[0])
+}
+/// A picture that is ready to be drawn, row by row.
+struct Shot { v: View, e: Eye, key: Lamp, px: f32, w: u32, h: u32 }
+fn Scene.shot(s: Scene, v: View, w: u32, h: u32) -> Shot {
+    let e = s.eye(v, w.to_f32() / h.to_f32())
+    Shot { v, e, key: s.lamp(e), px: e.half * 2.0 / h.to_f32(), w, h }
+}
+/// Row `y` of a picture, eight rays at a time.
+fn Scene.row(s: Scene, q: Shot, y: u32, mut row: [u8]) {
+    let (v, e, w, h) = (q.v, q.e, q.w, q.h)
+    let aspect = w.to_f32() / h.to_f32()
+    let n = std.num.max(v.fine, 1u32)
+    let each = n * n
+    let open = Waits {}
+    let sum: Vec<math.Vec3> = Vec.filled(w.to_u64(), math.Vec3.ZERO)
+    let cover: Vec<f32> = Vec.filled(w.to_u64(), 0.0f32)
+    let first: u32 = 0
+    while first < w * each {
+        let (o, d, jitter, given) = ([math.Vec3.ZERO; 8], [math.Vec3.ZERO; 8], [0u32; 8], 0u32)
+        for i in 0..std.num.min(w * each - first, 8) {
+            let (x, k) = ((first + i) / each, (first + i) % each)
+            let sx = (x.to_f32() + ((k % n).to_f32() + 0.5) / n.to_f32()) / w.to_f32() * 2.0 - 1.0
+            let sy = 1.0 - (y.to_f32() + ((k / n).to_f32() + 0.5) / n.to_f32()) / h.to_f32() * 2.0
+            let ray = e.ray(e.cx + sx * e.half * aspect, e.cy + sy * e.half)
+            o[i.to_u64()] = ray.0
+            d[i.to_u64()] = ray.1
+            jitter[i.to_u64()] = ((hash64(pair(x, y)) & 0xff).to_u32() << 8) + k
+            given |= bit(i.to_u64())
+        }
+        let (light, covered) = s.trace(mut open, e, o, d, given, q.key, v, q.px, jitter, 0)
+        for i in 0..8u64 { if has(given, i) {
+            let x = ((first + i.to_u32()) / each).to_u64()
+            let (c, part) = (light[i], covered[i])
+            // Tone each ray by itself: bright lamps then have smooth edges.
+            if v.back is .Studio { sum[x] = sum[x].plus(v3(tone(c.x), tone(c.y), tone(c.z))) } else if part > 0.0 {
+                // Light of the model alone, as strong as if it covered the whole ray, and then its share.
+                let l = c.by(1.0 / part)
+                sum[x] = sum[x].plus(v3(tone(l.x), tone(l.y), tone(l.z)).by(part))
+            }
+            cover[x] += part
+        } }
+        first += 8
+    }
+    let z = 1.0 / each.to_f32()
+    for x in 0..w.to_u64() {
+        let c = sum[x]
+        if v.back is .Plain { color } { c = c.plus(color.by(more(each.to_f32() - cover[x], 0.0))) } else if v.back is .Clear { c = c.by(each.to_f32() / more(cover[x], 0.0001)) }
+        row[x * 4] = s.bytes.of(c.x * z)
+        row[x * 4 + 1] = s.bytes.of(c.y * z)
+        row[x * 4 + 2] = s.bytes.of(c.z * z)
+        row[x * 4 + 3] = byte(cover[x] * z)
+    }
+}
+/// Renders one picture. The alpha channel holds how much of each pixel the model covers. With the backdrop `.Clear` the colour is
+/// the model's alone, not multiplied with alpha; else it is the finished picture, backdrop included.
+pub fn Scene.render(s: Scene, v: View, w: u32, h: u32) -> geo.Image needs { std.tasks.Tasks } {
+    let img = geo.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8) }
+    if s.pos.len() == 0 { return img }
+    if v.ink is .Some(k) { if !v.wire && v.half is .None { return s.drawn(v, k, w, h) } }
+    let q = s.shot(v, w, h)
+    par.chunks(mut img.pixels, w.to_u64() * 4) { y, mut row => s.row(q, y.to_u32(), mut row) }
+    if v.back is .Clear { spread_edge(mut img) }
+    img
+}
+/// Several pictures of one size, shared out together: the last rows of one do not keep the next one waiting. Each view with the scene it looks at.
+fn render_all(scenes: [Scene], views: [(u64, View)], w: u32, h: u32) -> Vec<geo.Image> needs { std.tasks.Tasks } {
+    let inked = views.any({ q => q.1.ink.is_some() && !q.1.wire && q.1.half is .None })
+    if inked || scenes.any({ s => s.pos.len() == 0 }) { return [scenes[q.0].render(q.1, w, h) for q in views] }
+    let shots = [scenes[q.0].shot(q.1, w, h) for q in views]
+    let one = w.to_u64() * h.to_u64() * 4
+    let all: Vec<u8> = Vec.filled(one * views.len(), 0u8)
+    par.chunks(mut all, w.to_u64() * 4) { y, mut row =>
+        let i = y / h.to_u64()
+        scenes[views[i].0].row(shots[i], (y % h.to_u64()).to_u32(), mut row)
+    }
+    let out: Vec<geo.Image> = []
+    for i in 0..views.len() {
+        let img = geo.Image { w, h, pixels: all[i * one..(i + 1) * one].to_vec() }
+        if views[i].1.back is .Clear { spread_edge(mut img) }
+        out.push(move img)
+    }
+    out
+}
+/// Gives the empty pixels round a cut-out the colour of their neighbours, two pixels far. They stay invisible, but programs that
+/// blur or shrink the picture mix them in, and black ones would draw a dark seam.
+fn spread_edge(mut m: geo.Image) {
+    let (w, h) = (m.w.to_u64(), m.h.to_u64())
+    let full = [m.pixels[i * 4 + 3] > 0 for i in 0..w * h]
+    for _ring in 0..2 {
+        let next = full.clone()
+        for y in 0..h { for x in 0..w {
+            let i = y * w + x
+            if full[i] { continue }
+            let (sum, n): ([u32; 3], u32) = ([0u32; 3], 0)
+            for b in (if y > 0 { y - 1 } else { 0 })..std.num.min(y + 2, h) { for a in (if x > 0 { x - 1 } else { 0 })..std.num.min(x + 2, w) {
+                let j = b * w + a
+                if !full[j] { continue }
+                for k in 0..3u64 { sum[k] += m.pixels[j * 4 + k].to_u32() }
+                n += 1
+            } }
+            if n == 0 { continue }
+            for k in 0..3u64 { m.pixels[i * 4 + k] = (sum[k] / n).to_u8() }
+            next[i] = true
+        } }
+        full = move next
+    }
+}
+fn tone(x0: f32) -> f32 {
+    let x = fmax(x0, 0.0) * 0.62
+    unit(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14))
+}
+
+fn paste(mut to: geo.Image, m: geo.Image, x0: u32, y0: u32, clear: bool) {
+    for y in 0..m.h.to_u64() { for x in 0..m.w.to_u64() {
+        let (i, j) = (((y + y0.to_u64()) * to.w.to_u64() + x + x0.to_u64()) * 4, (y * m.w.to_u64() + x) * 4)
+        for k in 0..3u64 { to.pixels[i + k] = m.pixels[j + k] }
+        to.pixels[i + 3] = if clear { m.pixels[j + 3] } else { 255 }
+    } }
+}
+/// Writes capitals, digits and signs into a picture; `size` is the letter height in pixels. Returns the width used.
+pub fn write_text(mut m: geo.Image, text: str, x0: f32, y0: f32, size: f32, color: math.Vec3) -> f32 {
+    let k = size / 6.0
+    let x = x0
+    for ch in text.chars() {
+        let c0: u32 = ch
+        let c: u32 = if c0 >= 97 && c0 <= 122 { c0 - 32 } else { c0 }
+        let far: f32 = if c == 32 { 2.0 } else { 0.0 }
+        if c != 32 { for line in GLYPHS.lines() {
+            let me = std.text.from_scalar(c)
+            if !line.starts_with(me) { continue }
+            let strokes = parse_path(line[me.len()..line.len()], 4) ?? []
+            for s in strokes { for i in 0..s.pts.len() - 1 {
+                far = fmax(far, fmax(s.pts[i].x, s.pts[i + 1].x))
+                let (a, b) = (v2(x + s.pts[i].x * k, y0 + size - s.pts[i].y * k), v2(x + s.pts[i + 1].x * k, y0 + size - s.pts[i + 1].y * k))
+                let (lo, hi) = (a.min(b), a.max(b))
+                for y in fmax(lo.y - 2.0, 0.0).to_u32()..std.num.min(fmax(hi.y + 3.0, 0.0).to_u32(), m.h) { for px in fmax(lo.x - 2.0, 0.0).to_u32()..std.num.min(fmax(hi.x + 3.0, 0.0).to_u32(), m.w) {
+                    let d = seg_dist2(v2(px.to_f32() + 0.5, y.to_f32() + 0.5), a, b).sqrt()
+                    let t = unit(size * 0.075 + 0.5 - d)
+                    if t <= 0.0 { continue }
+                    let o = (y.to_u64() * m.w.to_u64() + px.to_u64()) * 4
+                    for q in 0..3u32 { m.pixels[o + q.to_u64()] = byte(mix(m.pixels[o + q.to_u64()].to_f32() / 255.0, axis_of(color, q), t)) }
+                } }
+            } }
+            break
+        } }
+        x += (far + 1.7) * k
+    }
+    x - x0
+}
+/// The picture an agent looks at: eight sides, two close-ups, the wireframe, and the first clip half way through (or a
+/// third close-up), four by three cells of `cell` pixels, with names and a line of facts below.
+pub fn turntable(m: geo.Model, cell: u32) -> geo.Image needs { std.tasks.Tasks } { turntable_inked(m, cell, false, .None) }
+/// The same twelve cells as cut-outs, for `png_clear`: no backdrop, no names, no line of facts, so that every cell can be used as it is.
+pub fn turntable_clear(m: geo.Model, cell: u32) -> geo.Image needs { std.tasks.Tasks } { turntable_inked(m, cell, true, .None) }
+/// The same, on nothing when `clear`, drawn with `ink` when there is some.
+pub fn turntable_inked(m: geo.Model, cell: u32, clear: bool, ink: Option<Ink>) -> geo.Image needs { std.tasks.Tasks } { turntable_fine(m, cell, clear, ink, (View {}).fine) }
+/// The same with `fine` rays per pixel side: 1 is a draft in a quarter of the time.
+pub fn turntable_fine(m: geo.Model, cell: u32, clear: bool, ink: Option<Ink>, fine: u32) -> geo.Image needs { std.tasks.Tasks } { turntable_seen(m, cell, clear, ink, fine, Sight {}) }
+/// The same at a moment of a clip, or twelve moments of one, or cut open.
+pub fn turntable_seen(m: geo.Model, cell: u32, clear: bool, ink: Option<Ink>, fine: u32, sight: Sight) -> geo.Image needs { std.tasks.Tasks } {
+    let foot = if clear { 0 } else { cell / 10 }
+    let out = geo.Image { w: cell * 4, h: cell * 3 + foot, pixels: Vec.filled((cell * 4).to_u64() * (cell * 3 + foot).to_u64() * 4, if clear { 0u8 } else { 24u8 }) }
+    if !clear { for i in 0..out.pixels.len() / 4 { out.pixels[i * 4 + 3] = 255 } }
+    let s = sight.scene(m)
+    let back = if clear { Backdrop.Clear } else { Backdrop.Studio }
+    let views: Vec<(str, View)> = [
+        ("front right", View { yaw: 35.0, pitch: 18.0 }),
+        ("front", View { yaw: 0.0, pitch: 4.0 }),
+        ("right", View { yaw: 90.0, pitch: 4.0 }),
+        ("back left", View { yaw: 215.0, pitch: 22.0 }),
+        ("front left", View { yaw: -40.0, pitch: 10.0 }),
+        ("back", View { yaw: 180.0, pitch: 4.0 }),
+        ("left", View { yaw: 270.0, pitch: 4.0 }),
+        ("top", ABOVE),
+        ("close up", View { yaw: 30.0, pitch: 14.0, zoom: 2.4, focus: v3(0.1, 0.45, -0.1) }),
+        ("close low", View { yaw: -30.0, pitch: 16.0, zoom: 2.4, focus: v3(-0.1, -0.4, -0.1) }),
+        ("wires", View { yaw: 35.0, pitch: 18.0, wire: true }),
+        ("close side", View { yaw: 100.0, pitch: 12.0, zoom: 2.4, focus: v3(0.2, 0.0, 0.3) }),
+    ]
+    let (names, scenes, shown): (Vec<str>, Vec<Scene>, Vec<(u64, View)>) = ([v.0.clone() for v in views], [], [])
+    let size = s.hi.sub(s.lo)
+    if sight.strip(m, views[0].1) is .Some(q) {
+        names = q.names.clone()
+        for i in 0..views.len() { shown.push((i, View { back, ink, fine, half: sight.half(q.view), ..q.view })) }
+        scenes = q.scenes
+    } else {
+        for v in views { shown.push((0, View { back, fine, ink: if v.1.wire { .None } else { ink }, half: sight.half(v.1), ..v.1 })) }
+        scenes.push(move s)
+        if m.clips.len() > 0 && sight.clip.is_empty() {
+            names[11] = "clip ${m.clips[0].name}"
+            let v = View { yaw: 35.0, pitch: 18.0, back, ink, fine }
+            shown[11] = (1, View { half: sight.half(v), ..v })
+            scenes.push(Sight { clip: m.clips[0].name.clone(), time: .Some(m.clips[0].duration * 0.6), cut: sight.cut }.scene(m))
+        }
+    }
+    let pics = render_all(scenes, shown, cell - 2, cell - 2)
+    for i in 0..views.len() {
+        let (x, y) = ((i % 4).to_u32() * cell, (i / 4).to_u32() * cell)
+        paste(mut out, pics[i], x + 1, y + 1, clear)
+        if clear { continue }
+        for d in [1.0f32, 2.0] { let _ = write_text(mut out, names[i], x.to_f32() + 10.0 + d, y.to_f32() + 10.0 + d, fmax(cell.to_f32() * 0.03, 8.0), v3(0.02, 0.02, 0.03)) }
+        let _ = write_text(mut out, names[i], x.to_f32() + 10.0, y.to_f32() + 10.0, fmax(cell.to_f32() * 0.03, 8.0), v3(0.85, 0.87, 0.9))
+    }
+    if clear { return out }
+    let tris: u64 = 0
+    for g in m.meshes { tris += g.triangle_count() }
+    let d = size
+    let _ = write_text(mut out, "${m.name}  ${round2(d.x)} x ${round2(d.y)} x ${round2(d.z)} m  ${tris} triangles  ${m.materials.len()} materials  ${m.nodes.len()} nodes", 12.0, (cell * 3).to_f32() + foot.to_f32() * 0.28, foot.to_f32() * 0.4, v3(0.8, 0.82, 0.86))
+    out
+}
+/// A number with two digits after the point (three below 0.1).
+fn round2(x: f32) -> str {
+    let k: f32 = if x.abs() < 0.1 { 1000.0 } else { 100.0 }
+    digits((x * k + if x < 0.0 { -0.5 } else { 0.5 }).trunc() / k)
+}
+/// PNG bytes of a finished picture; every pixel is solid.
+pub fn png(m: geo.Image) -> Vec<u8> {
+    let c = m.pixels.clone()
+    for i in 0..c.len() / 4 { c[i * 4 + 3] = 255 }
+    image.png_encode(image.Image { w: m.w, h: m.h, pixels: move c }) ?? []
+}
+/// PNG bytes of a cut-out, rendered with the backdrop `.Clear`: RGBA, the colour not multiplied with alpha ("straight"), as PNG
+/// wants it. Lay it on a ground in linear light, as the engine does, and its edges are those of a picture taken there.
+pub fn png_clear(m: geo.Image) -> Vec<u8> { image.png_encode(image.Image { w: m.w, h: m.h, pixels: m.pixels.clone() }) ?? [] }

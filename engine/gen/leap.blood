@@ -1,0 +1,298 @@
+/// The proof from the side. It plays the level with the game's own hero, so what it finds is a row of presses that leads to the goal, not a guess from counting cells.
+namespace gen
+
+/// Presses of one tick, added up: what `Hero.step` gets and `Proof.presses` holds.
+pub const LEFT: u8 = 1
+pub const RIGHT: u8 = 2
+/// The tick in which the button goes down, and each in which it stays down.
+pub const JUMP: u8 = 4
+pub const HOLD: u8 = 8
+/// Drops through a plank, together with `JUMP`.
+pub const DOWN: u8 = 16
+
+/// Where the hero is, in cells: `x`, `y` is the middle of its feet, `w`, `h` its size. `run` is its speed sideways in cells a second.
+@derive(Copy) pub struct Pose { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub run: f32 = 0.0, pub ground: bool = false }
+/// A hero that a level from the side is made for and proved with: whatever moves it in the game moves it here. `sprite.Jumper` is one for `sprite.Walker`.
+pub trait Hero {
+    /// A new level: `SOLID` kinds are ground, `TOP` kinds hold from above.
+    fn enter(mut h: Self, l: Level)
+    /// At rest in a cell, feet on its lower edge.
+    fn stand(mut h: Self, x: i32, y: i32)
+    /// One tick, 1/60 s.
+    fn step(mut h: Self, press: u8)
+    fn pose(h: Self) -> Pose
+    /// Remembers how it is now, to the last bit, under the number that comes next: 0, 1, 2 … since `enter`; and is again as it was.
+    fn keep(mut h: Self)
+    fn back(mut h: Self, n: u64)
+    /// Whether it jumps, in levels from the side. It is known when the game is built, so a game holds the code of the views it uses only.
+    fn jumps(h: Self) -> bool { true }
+}
+/// The hero of levels seen from above. It walks from cell to cell, so there is nothing to play.
+@derive(Copy) pub struct Feet {}
+impl Hero for Feet {
+    fn enter(mut h: Self, l: Level) {}
+    fn stand(mut h: Self, x: i32, y: i32) {}
+    fn step(mut h: Self, press: u8) {}
+    fn pose(h: Self) -> Pose { Pose { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    fn keep(mut h: Self) {}
+    fn back(mut h: Self, n: u64) {}
+    fn jumps(h: Self) -> bool { false }
+}
+
+/// What a hero can do, measured by letting it jump.
+pub struct Reach {
+    /// Cells of nothing that it clears onto ground `i - 4` cells lower, with a quarter of a cell to spare.
+    pub gaps: Vec<i32> = []
+    /// The highest step it gets up, in cells, and ticks to the top of a jump.
+    pub high: i32 = 0, pub rise: u32 = 20
+    /// It can jump once more in the air.
+    pub double: bool = false
+}
+/// The widest gap to ground `up` cells higher, or lower when below 0.
+pub fn Reach.gap(r: Reach, up: i32) -> i32 { if up > r.high || r.gaps.len() < 11 { 0 } else { r.gaps[(4 - std.num.clamp(up, -6, 4)).to_u64()] } }
+/// Lets the hero run and jump off an edge, and up. It has no level afterwards: `enter` one.
+pub fn Reach.measure<H: Hero>(mut h: H) -> Reach {
+    let l = Level.blank([Kind { letter: '.', name: "air" }, Kind { letter: '#', name: "ground", flags: SOLID }], 80, 60)
+    for x in 0..20i32 { l.put(x, 30, '#') }
+    h.enter(l)
+    let r = Reach { gaps: Vec.filled(11, 0i32) }
+    let top: [f32; 2] = [30.0; 2]
+    // Straight up, once with a second press at the top.
+    for turn in 0..2u64 {
+        h.stand(5, 29)
+        for _ in 0..4u32 { h.step(0) }
+        let (last, fell) = (h.pose().y, false)
+        for t in 0..240u32 {
+            let again = turn == 1 && t == r.rise
+            h.step((if t == 0 || again { JUMP } else { 0 }) | HOLD)
+            let y = h.pose().y
+            if turn == 0 && !fell && y > last - 0.0001 && t > 1 { r.rise = t; fell = true }
+            last = y
+            top[turn] = std.f32.min(top[turn], y)
+            if t > 4 && h.pose().ground { break }
+        }
+    }
+    r.high = (30.0 - top[0] - 0.12).floor().to_i32()
+    r.double = top[1] < top[0] - 0.5
+    h.stand(2, 29)
+    let flying = false
+    for _ in 0..900u32 {
+        let was = h.pose()
+        let jump = !flying && was.x > 19.75
+        flying = flying || jump
+        h.step(RIGHT | HOLD | (if jump { JUMP } else { 0 }))
+        let p = h.pose()
+        // The toes must be on it, with something to spare: nobody presses at the last possible moment.
+        for i in 0..11u64 { let y = 26.0 + i.to_f32(); if flying && was.y <= y && p.y > y { r.gaps[i] = std.num.max((p.x - 20.12).floor().to_i32(), 0) } }
+        if p.y > 40.0 || p.x > 78.0 { break }
+    }
+    r
+}
+
+/// Whether the hero touches what hurts, or falls out of the level.
+pub fn Level.hurt(l: Level, p: Pose) -> bool {
+    if p.y > l.h.to_f32() - 0.05 { return true }
+    let (x0, x1, y0, y1) = ((p.x - p.w * 0.3).floor().to_i32(), (p.x + p.w * 0.3).floor().to_i32(), (p.y - p.h * 0.8).floor().to_i32(), (p.y - 0.2).floor().to_i32())
+    for y in y0..=y1 { for x in x0..=x1 { if l.has(x, y) && l.means(l.at(x, y)) & HURTS != 0 { return true } } }
+    false
+}
+fn Level.at_goal(l: Level, p: Pose) -> bool { (p.x - l.goal.0.to_f32() - 0.5).abs() < 0.5 && (p.y - l.goal.1.to_f32() - 1.0).abs() < 0.75 }
+
+/// One thing a player does: which way, how long the button is held (0: no jump), when the stick is let go, and a second press in the air.
+@derive(Copy) struct Act { dir: u8 = 0, hold: u32 = 0, steer: u32 = 999, ticks: u32 = LONG, again: u32 = 0, down: bool = false }
+fn Act.press(a: Act, t: u32) -> u8 {
+    let p: u8 = if t < a.steer { a.dir } else { 0 }
+    if (a.hold > 0 || a.down) && t == 0 || a.again > 0 && t == a.again { p |= JUMP }
+    if t < a.hold || a.again > 0 && t >= a.again { p |= HOLD }
+    if a.down && t == 0 { p |= DOWN }
+    p
+}
+/// Whether it ends with this tick: a jump or a fall where the feet stand again, anything else when its time is up. Nothing ends in the air.
+fn Act.over(a: Act, t: u32, air: bool, ground: bool) -> bool { ground && (air && t > 2 || t + 1 >= a.ticks) }
+/// The longest that one of them may take.
+const LONG: u32 = 120
+fn Reach.acts(r: Reach) -> Vec<Act> {
+    let out: Vec<Act> = []
+    let full = r.rise + 3
+    for dir in [RIGHT, LEFT] {
+        for a in [Act { ticks: 9 }, Act { hold: full }, Act { hold: 5 }, Act { hold: full, steer: r.rise * 2 / 3 }, Act { hold: full, steer: r.rise * 6 / 5 }] { out.push(Act { dir, ..a }) }
+        if r.double { out.push(Act { dir, hold: full, again: full }); out.push(Act { dir, hold: full, again: full, steer: full + r.rise }) }
+    }
+    out.push(Act { ticks: 6 })
+    out.push(Act { ticks: 40, down: true })
+    out
+}
+/// How far one steps down without a thought, in cells.
+const STEP: f32 = 1.6
+@derive(Copy) struct Stand { x: f32, y: f32, from: i32, act: u8 }
+/// The search through a level, a few standing places at a time.
+pub struct Climb {
+    acts: Vec<Act>, whole: bool, stands: Vec<Stand> = []
+    /// For each half cell and way of running: the place that stands there, -1 for none.
+    seen: Vec<i32>
+    /// Places that wait, by how far they are from the goal: `id * 2` for running towards it, one more for everything else. A hero that gets on by running is nearer
+    /// at once, so its jumps come last, from the edge where it cannot go on: the way that is found runs where one can run, as a player does.
+    ranks: Vec<Vec<i32>>, low: u64 = 0, waiting: u64 = 0, found: i32 = -1
+    /// From which place one gets to which.
+    leads: Vec<(i32, i32)> = [], touched: Vec<bool>
+    /// The farthest place on the way, for the words of a failure.
+    pub near: (i32, i32)
+}
+/// Begins the search. `whole` looks at everything that can be reached instead of going straight for the goal: about twenty times the work, and then `traps` and `reached` are known.
+pub fn Climb.new<H: Hero>(l: Level, r: Reach, mut h: H, whole: bool) -> Climb {
+    h.enter(l)
+    h.stand(l.start.0, l.start.1)
+    let c = Climb { acts: r.acts(), whole, seen: Vec.filled(l.cells.len() * 6, -1i32), ranks: [[] for _ in 0..1024u64], touched: Vec.filled(l.cells.len(), false), near: l.start }
+    // It falls to the ground first, if it does not stand yet.
+    for _ in 0..240u32 { if h.pose().ground { break }; h.step(0) }
+    if !l.hurt(h.pose()) && h.pose().ground { let _ = c.join(l, mut h, -1, 0) }
+    c
+}
+/// Takes a standing place into the search, once, and says which it is.
+fn Climb.join<H: Hero>(mut c: Climb, l: Level, mut h: H, from: i32, act: u8) -> i32 {
+    let p = h.pose()
+    let (x, y) = ((p.x * 2.0).floor().to_i32(), (p.y - 0.06).floor().to_i32())
+    if x < 0 || y < 0 || x >= l.w * 2 || y >= l.h { return -1 }
+    let run = if p.run > 2.5 { 2 } else if p.run < -2.5 { 0 } else { 1 }
+    let k = ((y * l.w * 2 + x) * 3 + run).to_u64()
+    if c.seen[k] >= 0 { return c.seen[k] }
+    let id = c.stands.len().to_i32()
+    c.seen[k] = id
+    c.stands.push(Stand { x: p.x, y: p.y, from, act })
+    h.keep()
+    let away = l.away(p.x, p.y)
+    if id == 0 || (c.near.0 - l.goal.0).abs() + (c.near.1 - l.goal.1).abs() / 2 > away.to_i32() { c.near = (x / 2, y) }
+    c.waits(away, id * 2)
+    id
+}
+fn Level.away(l: Level, x: f32, y: f32) -> f32 { (l.goal.0.to_f32() + 0.5 - x).abs() + (l.goal.1.to_f32() + 1.0 - y).abs() * 0.5 }
+fn Climb.waits(mut c: Climb, away: f32, what: i32) {
+    let r = std.num.min((away * 2.0).to_u64(), 1023)
+    c.ranks[r].push(what)
+    c.waiting += 1
+    if r < c.low { c.low = r }
+}
+/// Goes on by `most` standing places, each a few hundredths of a millisecond. False when the search is over.
+pub fn Climb.step<H: Hero>(mut c: Climb, l: Level, mut h: H, most: u32) -> bool {
+    for _ in 0..most {
+        if c.waiting == 0 { return false }
+        while c.ranks[c.low].is_empty() { c.low += 1 }
+        let what = c.ranks[c.low].pop() ?? 0
+        c.waiting -= 1
+        let (id, run) = (what / 2, what % 2 == 0)
+        let at = c.stands[id.to_u64()]
+        let on = if at.x < l.goal.0.to_f32() + 0.5 { RIGHT } else { LEFT }
+        if run { c.waits(l.away(at.x, at.y), what + 1) }
+        for a in 0..c.acts.len() {
+            let act = c.acts[a]
+            let runs = act.dir == on && act.hold == 0
+            if run && !runs { continue }
+            h.back(id.to_u64())
+            let (good, air) = (true, false)
+            for t in 0..LONG {
+                h.step(act.press(t))
+                let p = h.pose()
+                if l.hurt(p) { good = false; break }
+                if c.whole { c.touch(l, p) }
+                if c.found < 0 && l.at_goal(p) {
+                    // The last act ends here: `presses` stops when the hero is there.
+                    c.found = c.stands.len().to_i32()
+                    c.stands.push(Stand { x: p.x, y: p.y, from: id, act: a.to_u8() })
+                    h.keep()
+                    c.leads.push((id, c.found))
+                    if !c.whole { return false }
+                }
+                air = air || !p.ground
+                if act.over(t, air, p.ground) { break }
+            }
+            // Down a step is still on foot; over an edge it goes with the jumps, for most would jump there.
+            let deep = h.pose().y - at.y > STEP
+            if !good || !h.pose().ground || runs && run == deep { continue }
+            let to = c.join(l, mut h, id, a.to_u8())
+            if c.whole && to >= 0 { c.leads.push((id, to)) }
+        }
+    }
+    c.waiting > 0
+}
+fn Climb.touch(mut c: Climb, l: Level, p: Pose) {
+    let x = p.x.floor().to_i32()
+    for y in (p.y - p.h * 0.8).floor().to_i32()..=(p.y - 0.1).floor().to_i32() { if l.has(x, y) { c.touched[(y * l.w + x).to_u64()] = true } }
+}
+pub fn Climb.won(c: Climb) -> bool { c.found >= 0 }
+/// The presses that lead to the goal, one byte a tick. Playing them from the start, once the hero stands on the ground there, gets to the goal to the bit.
+pub fn Climb.presses<H: Hero>(c: Climb, l: Level, mut h: H) -> Vec<u8> {
+    let (line, n): (Vec<i32>, i32) = ([], c.found)
+    while n > 0 { line.push(n); n = c.stands[n.to_u64()].from }
+    line.reverse()
+    let out: Vec<u8> = []
+    for i in line {
+        let s = c.stands[i.to_u64()]
+        let act = c.acts[s.act.to_u64()]
+        h.back(s.from.to_u64())
+        let air = false
+        for t in 0..LONG {
+            let press = act.press(t)
+            h.step(press)
+            out.push(press)
+            if i == c.found && l.at_goal(h.pose()) { break }
+            air = air || !h.pose().ground
+            if act.over(t, air, h.pose().ground) { break }
+        }
+    }
+    out
+}
+/// After a search of everything: cells to stand on from which the goal can no longer be reached. Whoever gets there is stuck for good.
+pub fn Climb.traps(c: Climb, l: Level) -> Vec<(i32, i32)> {
+    if c.found < 0 { return [] }
+    let n = c.stands.len()
+    let (into, good, work): (Vec<Vec<i32>>, Vec<bool>, Vec<i32>) = ([[] for _ in 0..n], Vec.filled(n, false), [c.found])
+    for e in c.leads { into[e.1.to_u64()].push(e.0) }
+    good[c.found.to_u64()] = true
+    while (try work.pop()).ok() is .Some(k) { for a in into[k.to_u64()] { if !good[a.to_u64()] { good[a.to_u64()] = true; work.push(a) } } }
+    // One good spot in a cell is enough: a step to the side and the hero gets on.
+    let (out, free): (Vec<(i32, i32)>, Vec<bool>) = ([], Vec.filled(l.cells.len(), false))
+    for turn in 0..2u32 { for i in 0..n {
+        let at = (c.stands[i].x.floor().to_i32(), (c.stands[i].y - 0.5).floor().to_i32())
+        if !l.has(at.0, at.1) { continue }
+        let k = (at.1 * l.w + at.0).to_u64()
+        if turn == 0 { free[k] = free[k] || good[i] } else if !free[k] && !out.contains(at) { out.push(at) }
+    } }
+    out
+}
+/// What the search has to say, once it is over.
+fn Climb.proof<H: Hero>(c: Climb, l: Level, mut h: H) -> Proof {
+    let p = Proof { reached: c.touched.clone() }
+    if !c.won() {
+        p.faults.push(if c.stands.is_empty() { "the hero cannot stand at the start, ${cell(l.start.0, l.start.1)}" } else { "no way found to the goal at ${cell(l.goal.0, l.goal.1)}: the hero gets as far as ${cell(c.near.0, c.near.1)}" })
+        return p
+    }
+    p.presses = c.presses(l, mut h)
+    if c.whole {
+        p.stuck = c.traps(l)
+        for k in 0..std.num.min(p.stuck.len(), 5) { p.notes.push("whoever stands at ${cell(p.stuck[k].0, p.stuck[k].1)} never gets away: a pit") }
+        for s in l.spots { if s.role != "foe" && s.role != "light" && l.has(s.x, s.y) && !c.touched[(s.y * l.w + s.x).to_u64()] { p.notes.push("${s.name} at ${cell(s.x, s.y)} cannot be reached") } }
+    }
+    for s in l.spots { if s.role == "foe" {
+        let free = 0i32
+        while free < 4 && l.has(s.x, s.y - free) && l.means(l.at(s.x, s.y - free)) & SOLID == 0 { free += 1 }
+        if free < 3 { p.notes.push("${s.name} at ${cell(s.x, s.y)} stands in a passage $free cells high: it has to be beaten there, one cannot jump over it") }
+    } }
+    p.ok = true
+    p
+}
+/// Plays a level seen from the side from its start to its goal. Works for levels drawn by hand as well. With `whole` it also looks for pits without a way out and for things out of reach.
+/// "No way found" means: not with the dozen moves that the search knows. It never calls a level possible that is not.
+pub fn Level.play<H: Hero>(l: Level, mut h: H, whole: bool) -> Proof {
+    let r = Reach.measure(mut h)
+    let c = Climb.new(l, r, mut h, whole)
+    while c.step(l, mut h, 64) {}
+    c.proof(l, mut h)
+}
+/// Plays presses and says whether they lead to the goal unhurt.
+pub fn Level.replay<H: Hero>(l: Level, mut h: H, presses: [u8]) -> bool {
+    h.enter(l)
+    h.stand(l.start.0, l.start.1)
+    for _ in 0..240u32 { if h.pose().ground { break }; h.step(0) }
+    for p in presses { h.step(p); if l.hurt(h.pose()) { return false }; if l.at_goal(h.pose()) { return true } }
+    false
+}

@@ -1,0 +1,257 @@
+namespace ui
+
+// Frames, buttons, lines and bars of what a theme is made of. All are boxes and lines of the one list of shapes: none costs a pass or a picture.
+
+/// How much darker and lighter than its colour the grain of a stuff gets, for the contrast check.
+fn Stuff.swing(s: Stuff) -> (f32, f32) { match s { .Plain => (0.0, 0.0), .Paper => (0.12, 0.02), .Wood => (0.24, 0.1), .Enamel => (0.1, 0.12), .Neon => (0.04, 0.05), .Chalk => (0.0, 0.07), .Toy => (0.04, 0.04), .Comic => (0.1, 0.0), .Sky => (0.18, 0.12), .Points => (0.09, 0.0) } }
+/// Notes a ground with grain: the worse of its shades counts for black and for white behind it alike.
+fn Ui.laid_on(mut u: Ui, i: u64, ink: Color, paper: Color) {
+    let (lo, hi) = u.theme.stuff.swing()
+    let (d, l) = (paper.darker(lo), paper.lighter(hi))
+    u.wrote(i, ink, .None)
+    u.nodes[i].paper0 = d.over(u.nodes[i].paper0)
+    u.nodes[i].paper1 = l.over(u.nodes[i].paper1)
+}
+/// How opaque `dark` has to be over white, so that `ink` reads on it with this contrast.
+pub fn veil(ink: Color, dark: Color, want: f32) -> f32 {
+    let (lo, hi) = (0.0f32, 1.0f32)
+    for _ in 0..12u32 {
+        let m = (lo + hi) * 0.5
+        if contrast(ink.alpha(1.0), dark.alpha(m).over(WHITE)) < want { lo = m } else { hi = m }
+    }
+    hi
+}
+fn Ui.dot(mut u: Ui, x: f32, y: f32, r: f32, c: Color) { u.canvas.circle(x, y, r, Paint { fill: c }) }
+fn Ui.diamond(mut u: Ui, x: f32, y: f32, w: f32, h: f32, c: Color) { u.canvas.polygon([x, y - h, x + w, y, x, y + h, x - w, y], Paint { fill: c }) }
+/// A star with four points.
+fn Ui.spark(mut u: Ui, x: f32, y: f32, r: f32, c: Color) {
+    let q = r * 0.2
+    u.canvas.polygon([x, y - r, x + q, y - q, x + r, y, x + q, y + q, x, y + r, x - q, y + q, x - r, y, x - q, y - q], Paint { fill: c })
+}
+/// The head of a nail or rivet, lit from above.
+fn Ui.nail(mut u: Ui, x: f32, y: f32, r: f32, c: Color) {
+    u.dot(x, y + r * 0.35, r * 1.15, BLACK.alpha(0.45))
+    u.canvas.circle(x, y, r, Paint { fill: c.lighter(0.35), fill2: .Some(c.darker(0.45)) })
+}
+/// A panel and its frame.
+fn Ui.made_panel(mut u: Ui, i: u64) {
+    let t = u.theme.clone()
+    let r = u.nodes[i].r
+    let k = (std.f32.min(r.w, r.h) / 120.0).clamp(0.35, 1.0)
+    let whole = k >= 0.9
+    let q = std.f32.min(t.radius * (if whole { 1.0 } else { 0.7 }), std.f32.min(r.w, r.h) * 0.5)
+    let seed = r.w * 0.013
+    let body = Paint { fill: t.surface, radius: q, cut: t.cut, stuff: t.stuff, rough: t.rough, seed, border: t.border_width, border_color: t.border }
+    if t.shadow.a > 0.0 && t.shadow_blur > 0.0 { u.canvas.shadow(r.shift(0.0, t.shadow_drop * k), q, t.shadow_blur * k, t.shadow) }
+    match t.stuff {
+        .Plain => {}
+        .Paper => {
+            u.canvas.rect(r, Paint { border: 0.0, ..body })
+            if whole {
+                u.canvas.rect(r.inset(8.0), Paint { fill: CLEAR, stuff: .Paper, rough: 0.8, seed, border: 1.6, border_color: t.border, radius: 2.0 })
+                u.canvas.rect(r.inset(12.0), Paint { fill: CLEAR, stuff: .Paper, rough: 0.8, seed, border: 1.0, border_color: t.border.fade(0.6), radius: 2.0 })
+                for c in 0..4u32 {
+                    let (x, y) = (if c % 2 == 0 { r.x + 10.0 } else { r.right() - 10.0 }, if c < 2 { r.y + 10.0 } else { r.bottom() - 10.0 })
+                    u.diamond(x, y, 7.0, 7.0, t.surface.alpha(1.0))
+                    u.diamond(x, y, 4.5, 4.5, t.accent)
+                }
+            } else { u.canvas.rect(r.inset(3.0), Paint { fill: CLEAR, stuff: .Paper, rough: 0.6, seed, border: 1.2, border_color: t.border, radius: 2.0 }) }
+        }
+        .Wood => {
+            u.canvas.rect(r, body)
+            let d: f32 = if whole { 13.0 } else { 7.0 }
+            for c in 0..4u32 { u.nail(if c % 2 == 0 { r.x + d } else { r.right() - d }, if c < 2 { r.y + d } else { r.bottom() - d }, if whole { 4.0 } else { 2.2 }, rgb(0x9a8f80)) }
+        }
+        .Enamel => {
+            let w: f32 = if whole { 5.0 } else { 3.0 }
+            u.canvas.rect(r, Paint { fill: t.border.lighter(0.35), fill2: .Some(t.border.darker(0.4)), radius: q })
+            u.canvas.rect(r.inset(w), Paint { border: 1.5, border_color: BLACK.alpha(0.5), radius: q - w, ..body })
+            if whole { for c in 0..4u32 { u.nail(if c % 2 == 0 { r.x + 17.0 } else { r.right() - 17.0 }, if c < 2 { r.y + 17.0 } else { r.bottom() - 17.0 }, 3.4, t.border) } }
+        }
+        .Neon => {
+            u.canvas.rect(r, body)
+            u.canvas.rect(r.inset(0.6), Paint { fill: CLEAR, radius: q, border: 0.9, border_color: WHITE.alpha(0.85) })
+            if whole { u.canvas.rect(r.inset(7.0), Paint { fill: CLEAR, radius: std.f32.max(q - 7.0, 0.0), border: 1.2, border_color: t.accent2.alpha(0.55) }) }
+        }
+        .Chalk => {
+            if whole {
+                u.canvas.rect(r.inset(-9.0), Paint { fill: rgb(0x7d5532), stuff: .Wood, radius: 5.0, border: 2.0, border_color: rgb(0x2c1a0d), seed })
+                u.canvas.rect(r, Paint { rough: 0.0, radius: 2.0, border: 1.5, border_color: BLACK.alpha(0.5), stuff: .Chalk, ..body })
+            } else { u.canvas.rect(r, body) }
+        }
+        .Toy => {
+            u.studs(r, t.surface.darker(0.08), if whole { 11.0 } else { 6.0 })
+            u.canvas.rect(r.shift(0.0, 5.0 * k), Paint { fill: t.surface.darker(0.3), radius: q })
+            u.canvas.rect(r, body)
+        }
+        .Comic => {
+            u.canvas.rect(r.shift(t.shadow_drop * k * 0.8, t.shadow_drop * k), Paint { fill: t.edge, radius: q })
+            u.canvas.rect(r, body)
+        }
+        .Sky => {
+            u.canvas.rect(r, body)
+            if whole {
+                u.canvas.rect(r.inset(6.0), Paint { fill: CLEAR, radius: std.f32.max(q - 5.0, 0.0), border: 1.0, border_color: t.border.fade(0.5) })
+                // A moon in the middle of the upper edge.
+                u.canvas.circle(r.cx(), r.y, 13.0, Paint { fill: t.surface.alpha(1.0), border: 1.2, border_color: t.border })
+                u.dot(r.cx(), r.y, 7.5, t.accent)
+                u.dot(r.cx() + 3.4, r.y - 1.6, 6.4, t.surface.alpha(1.0))
+                for c in 0..4u32 { u.spark(if c % 2 == 0 { r.x + 6.0 } else { r.right() - 6.0 }, if c < 2 { r.y + 6.0 } else { r.bottom() - 6.0 }, 7.0, t.accent) }
+            }
+        }
+        .Points => {
+            u.canvas.rect(r.shift(0.0, t.shadow_drop * k), Paint { fill: t.shadow, radius: q, cut: true, stuff: .Points })
+            u.canvas.rect(r, body)
+            if whole { u.canvas.rect(r.inset(6.0), Paint { fill: CLEAR, radius: q, cut: true, stuff: .Points, border: 3.0, border_color: t.border.alpha(0.22) }) }
+        }
+    }
+    u.laid_on(i, CLEAR, t.surface)
+}
+/// Knobs along the upper edge, as toy bricks have them.
+fn Ui.studs(mut u: Ui, r: Rect, c: Color, tall: f32) {
+    let w = tall * 2.3
+    let n = std.num.clamp(((r.w - 12.0) / (w * 1.75)).to_u32(), 1, 24)
+    let step = r.w / n.to_f32()
+    for k in 0..n { u.canvas.rect(rect(r.x + step * (k.to_f32() + 0.5) - w * 0.5, r.y - tall * 0.62, w, tall), Paint { fill: c.lighter(0.18), fill2: .Some(c.darker(0.06)), radius: tall * 0.28 }) }
+}
+/// The body of a button: draws it and answers where its words go, their colour and what they lie on.
+fn Ui.made_button(mut u: Ui, i: u64) -> (Rect, Color, Color) {
+    let t = u.theme.clone()
+    let (r, tone, off) = (u.nodes[i].r, u.nodes[i].tone, u.nodes[i].off)
+    let s = u.states[u.nodes[i].state]
+    let hot = std.f32.max(s.hover, s.focus * 0.7)
+    let (a, _, ink, _) = button_colors(t, tone)
+    let normal = tone is .Normal
+    let fade: f32 = if off { 0.45 } else { 1.0 }
+    let q = std.f32.min(t.radius * 0.8, r.h * 0.5)
+    let seed = u.nodes[i].id.to_f32() % 97.0
+    if normal && u.nodes[i].paper0 == t.raised { a = a.mix(t.text, 0.1) }
+    let face = r.shift(0.0, s.press * 2.0)
+    let paper = a
+    let fill = a.lighter(hot * 0.1).fade(fade)
+    let body = Paint { fill, radius: q, cut: t.cut, stuff: t.stuff, rough: t.rough * 0.7, seed }
+    match t.stuff {
+        .Plain => {}
+        .Paper => {
+            if !off { u.canvas.shadow(face.shift(0.0, 2.0), 3.0, 6.0, t.shadow.fade(0.7)) }
+            u.canvas.rect(face, Paint { fill: if normal { a.mix(t.accent, hot * 0.14).fade(fade) } else { fill }, ..body })
+            u.canvas.rect(face.inset(3.5), Paint { fill: CLEAR, stuff: .Paper, rough: 0.7, seed, radius: 2.0, border: 1.3, border_color: (if normal { t.border } else { ink.alpha(0.7) }).fade(fade) })
+        }
+        .Wood => {
+            if !off { u.canvas.shadow(face.shift(0.0, 3.0), q, 7.0, t.shadow) }
+            u.canvas.rect(face, Paint { border: 2.0, border_color: t.border.fade(fade), ..body })
+            // The cap of a key lies where the right nail would be.
+            if face.w > 110.0 { for x in [face.x + 11.0, face.right() - 11.0] { if x < face.cx() || u.nodes[i].more.is_empty() { u.nail(x, face.cy(), 2.6, rgb(0x9a8f80)) } } }
+        }
+        .Enamel => {
+            if !off { u.canvas.shadow(face.shift(0.0, 3.0), q, 8.0, t.shadow.fade(0.7)) }
+            let brass = t.border.lighter(hot * 0.25)
+            u.canvas.rect(face, Paint { fill: brass.lighter(0.4).fade(fade), fill2: .Some(brass.darker(0.42).fade(fade)), radius: q })
+            u.canvas.rect(face.inset(2.6), Paint { radius: q - 2.6, border: 1.0, border_color: BLACK.alpha(0.35 * fade), ..body })
+        }
+        .Neon => {
+            // A tube of the colour round dark glass: the words light up, too.
+            let glow = if normal { t.accent2 } else { a }
+            paper = glow.alpha(if normal { 0.1 } else { 0.24 }).over(t.well)
+            ink = t.text
+            if !off { u.canvas.shadow(face, q, 9.0 + hot * 9.0, glow.alpha(0.34 + hot * 0.4)) }
+            u.canvas.rect(face, Paint { fill: paper.fade(fade), border: 2.4, border_color: glow.fade(fade), ..body })
+            u.canvas.rect(face.inset(0.7), Paint { fill: CLEAR, radius: q, border: 0.9, border_color: WHITE.alpha((0.6 + hot * 0.4) * fade) })
+        }
+        .Chalk => {
+            u.canvas.rect(face, Paint { fill: if normal { a.mix(t.text, hot * 0.12).fade(fade) } else { fill }, border: 2.2, border_color: (if normal { t.border } else { a.lighter(0.3) }).fade(fade), ..body })
+        }
+        .Toy => {
+            let top = Rect { y: r.y + 5.0 + s.press * 4.0, h: r.h - 10.0, ..r }
+            u.studs(top, a.fade(fade), 8.0)
+            u.canvas.rect(Rect { y: r.y + 10.0, h: r.h - 10.0, ..r }, Paint { fill: a.darker(0.32).fade(fade), radius: 6.0 })
+            u.canvas.rect(top, Paint { radius: 6.0, ..body })
+            face = top
+        }
+        .Comic => {
+            let down = 1.0 - s.press
+            face = Rect { w: r.w - 4.0, h: r.h - 5.0, ..r }.shift(4.0 * s.press, 5.0 * s.press)
+            if down > 0.05 && !off { u.canvas.rect(Rect { w: r.w - 4.0, h: r.h - 5.0, ..r }.shift(4.0, 5.0), Paint { fill: t.edge, radius: q }) }
+            u.canvas.rect(face, Paint { fill: a.lighter(hot * 0.2).fade(fade), border: 3.0, border_color: t.edge.fade(fade), ..body })
+        }
+        .Sky => {
+            let line = (if normal { t.border.alpha(0.55 + hot * 0.45) } else { a.lighter(0.4) }).fade(fade)
+            if !normal && !off { u.canvas.shadow(face, q, 14.0 + hot * 8.0, a.alpha(0.2 + hot * 0.25)) }
+            u.canvas.rect(face, Paint { fill: if normal { a.mix(t.accent, hot * 0.16).fade(fade) } else { fill }, stuff: if normal { Stuff.Sky } else { Stuff.Enamel }, border: 1.3, border_color: line, ..body })
+            if face.w > 110.0 { for x in [face.x, face.right()] { u.spark(x, face.cy(), 6.0 + hot * 3.0, t.accent.fade(fade)) } }
+        }
+        .Points => {
+            u.canvas.rect(face, Paint { border: 3.0, border_color: (if normal { t.border.mix(a, 0.35 - hot * 0.35) } else { a.darker(0.5) }).fade(fade), ..body })
+            u.canvas.rect(rect(face.x + 9.0, face.y + 3.0, face.w - 18.0, 3.0), Paint { fill: WHITE.alpha(0.35 * fade) })
+            u.canvas.rect(rect(face.x + 9.0, face.bottom() - 6.0, face.w - 18.0, 3.0), Paint { fill: BLACK.alpha(0.3 * fade) })
+        }
+    }
+    (face, ink, paper)
+}
+/// A dividing line in the middle of `r`.
+fn Ui.made_rule(mut u: Ui, r: Rect) {
+    let t = u.theme.clone()
+    let (y, x0, x1, m) = (r.cy(), r.x, r.right(), r.cx())
+    let line = t.border.alpha(std.f32.max(t.border.a, 0.6))
+    match t.stuff {
+        .Plain => {}
+        .Paper => {
+            u.canvas.rect(rect(x0, y - 0.8, m - x0 - 12.0, 1.6), Paint { fill: line, rough: 0.5 })
+            u.canvas.rect(rect(m + 12.0, y - 0.8, x1 - m - 12.0, 1.6), Paint { fill: line, rough: 0.5 })
+            u.diamond(m, y, 6.0, 4.5, t.accent)
+        }
+        .Wood => {
+            u.canvas.rect(rect(x0, y - 2.0, r.w, 3.0), Paint { fill: BLACK.alpha(0.5), radius: 1.5, rough: 0.6 })
+            u.canvas.rect(rect(x0, y + 1.0, r.w, 1.2), Paint { fill: t.text.alpha(0.25), rough: 0.6 })
+        }
+        .Enamel => {
+            u.canvas.rect(rect(x0, y - 1.0, r.w * 0.5, 2.0), Paint { fill: t.border.alpha(0.0), fill2: .Some(t.border), angle: 0.0 })
+            u.canvas.rect(rect(m, y - 1.0, r.w * 0.5, 2.0), Paint { fill: t.border, fill2: .Some(t.border.alpha(0.0)), angle: 0.0 })
+            u.nail(m, y, 4.0, t.border)
+        }
+        .Neon => {
+            u.canvas.shadow(rect(x0 + 6.0, y - 1.0, r.w - 12.0, 2.0), 1.0, 7.0, t.accent2.alpha(0.6))
+            u.canvas.line(x0 + 6.0, y, x1 - 6.0, y, 1.8, t.accent2.lighter(0.5), t.accent2.lighter(0.5))
+        }
+        .Chalk => { u.canvas.rect(rect(x0, y - 1.4, r.w, 2.8), Paint { fill: CLEAR, stuff: .Chalk, rough: 1.2, border: 2.8, border_color: line }) }
+        .Toy => {
+            let c: [Color; 4] = [t.accent, t.raised, t.good, t.bg]
+            let n = std.num.clamp((r.w / 26.0).to_u32(), 3, 40)
+            for k in 0..n { u.dot(x0 + r.w * (k.to_f32() + 0.5) / n.to_f32(), y, 3.4, c[(k % 4).to_u64()]) }
+        }
+        .Comic => { u.canvas.polygon([x0, y - 2.5, x1, y - 0.6, x1, y + 0.6, x0, y + 2.5], Paint { fill: t.edge }) }
+        .Sky => {
+            u.canvas.rect(rect(x0, y - 0.5, m - x0 - 13.0, 1.0), Paint { fill: line.alpha(0.0), fill2: .Some(line), angle: 0.0 })
+            u.canvas.rect(rect(m + 13.0, y - 0.5, x1 - m - 13.0, 1.0), Paint { fill: line, fill2: .Some(line.alpha(0.0)), angle: 0.0 })
+            u.spark(m, y, 8.0, t.accent)
+        }
+        .Points => {
+            let n = std.num.clamp((r.w / 12.0).to_u32(), 2, 90)
+            for k in 0..n { u.canvas.rect(rect(x0 + r.w * k.to_f32() / n.to_f32(), y - 1.5, 6.0, 3.0), Paint { fill: line.alpha(0.5) }) }
+        }
+    }
+}
+/// A short rain for a round that was won, of what the theme is made of: leaves of colour, sparks, squares or bits of chalk.
+fn Ui.paint_rain(mut u: Ui, i: u64) {
+    let t = u.theme.clone()
+    let (r, age) = (u.nodes[i].r, u.nodes[i].a)
+    let c: [Color; 4] = [t.accent, t.mark, t.good.lighter(0.25), t.warn.lighter(0.2)]
+    for k in 0..46u32 {
+        let n = k.to_f32()
+        let (a, b) = (std.f32.rem_euclid(n * 0.61803, 1.0), std.f32.rem_euclid(n * 0.75488 + 0.3, 1.0))
+        let life = age - b * 1.3
+        if life < 0.0 { continue }
+        let y = r.y - 20.0 + life * (120.0 + 110.0 * a) + 26.0 * life * life
+        let fade = ((r.bottom() - y) / (r.h * 0.4)).clamp(0.0, 1.0) * ((4.5 - age) / 0.8).clamp(0.0, 1.0)
+        if fade <= 0.0 { continue }
+        let x = r.x + a * r.w + (life * (1.6 + b) + n).sin() * 22.0
+        let (w, turn) = (5.0 + 5.0 * b, life * (2.0 + 3.0 * a) + n)
+        let q = c[(k % 4).to_u64()].alpha(fade)
+        match t.stuff {
+            .Sky | .Neon | .Enamel => u.spark(x, y, w * 1.1, q)
+            .Points => u.canvas.rect(rect((x / 3.0).floor() * 3.0, (y / 3.0).floor() * 3.0, 6.0, 6.0), Paint { fill: q })
+            .Toy => u.canvas.rect(rect(x, y, w * 1.5, w * 1.2), Paint { fill: q, radius: 2.0, turn })
+            _ => u.canvas.rect(rect(x, y, w * 1.4, w * (0.3 + 0.7 * turn.cos().abs())), Paint { fill: q, turn: turn * 0.4 })
+        }
+    }
+}

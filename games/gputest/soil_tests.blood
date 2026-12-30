@@ -1,0 +1,133 @@
+/// What stands on the ground of a new game without a word, and whether somebody can be seen on it at night.
+namespace gputest
+
+/// The scene of an empty game of `bones new --kind third`, with other weather if asked for, as a folder that the kit can open.
+fn fresh(name: str, sky: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let on = true
+    let out = ""
+    let text = std.text.from_utf8(std.sys.Fs.read("tools/agent/empty/hero.scene") ?? []) ?? ""
+    for line in text.lines() {
+        if line.starts_with("//?") {
+            let of: Vec<str> = line[3..].trim().split(" ")
+            on = line.trim() == "//?" || of.any { w => w == "third" }
+            continue
+        }
+        if on { out = "$out${if line.trim().starts_with("sky look=") { "  $sky" } else { line }}\n" }
+    }
+    assert out.contains(sky) && !out.contains("//?")
+    written(name, out)?
+}
+/// What a program writes that has only read what a `terrain` is.
+fn plain_land(name: str, more: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    written(name, "scene world min=-60,-20,-60 max=60,40,60\n\nentity air\n  sky look=fair\nentity land\n  terrain size=110 relief=0 color=#5c8a48\n$more\nentity start at=0,0.1,6\n  spawn who=player\nentity house at=-9,0,-14\n  goal\n")?
+}
+fn written(name: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "build/soil_test/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text("$dir/world.scene", text)?
+    dir
+}
+/// The picture behind the hero's back, and the same without the hero.
+fn on_foot(assets: str, look: str) -> (Vec<u8>, Vec<u8>) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let k = kit.Kit.open(kit.KitDesc { title: "t", assets: assets.clone(), look: look.clone(), camera: "orbit distance 5.2 height 1.5 pitch -14 recenter 2.5", pause_away: false })
+    k.menu = .Play
+    let l = kit.Level.open(k, "world")
+    let hero = kit.Hero.new(mut k, mut l.world, anim.HumanDesc {}, math.Vec3.ZERO, 0.0)
+    let (with, without): (Vec<u8>, Vec<u8>) = ([], [])
+    let n: u32 = 0
+    while without.is_empty() {
+        assert k.begin()
+        if l.follow(mut k) {
+            hero.spawn(mut l, "player")
+            k.rig.face(hero.yaw, -0.1)
+        }
+        if l.ready { n += 1 }
+        hero.film(mut k, l.world)
+        if !k.drawing() { continue }
+        l.draw(mut k)
+        if n < 40 { hero.draw(mut k) }
+        k.show()
+        if n == 39 { with = rhi.read_pixels(rhi.SCREEN, k.app.w, k.app.h, true) }
+        // Smoothing over time has forgotten the hero by then.
+        if n == 80 { without = rhi.read_pixels(rhi.SCREEN, k.app.w, k.app.h, true) }
+    }
+    assert rhi.take_error() == ""
+    (with, without)
+}
+fn light_at(p: [u8], i: u64) -> f32 { p[i * 4].to_f32() * 0.2126 + p[i * 4 + 1].to_f32() * 0.7152 + p[i * 4 + 2].to_f32() * 0.0722 }
+/// How much the means of tiles of ground differ within one row, in steps of 255: across the lower part of a picture, away from its middle, each tile as wide as some paces.
+/// Rows are not compared, for light and air change with distance on a single colour too.
+fn tones(p: [u8]) -> f32 {
+    let off = 0.0f32
+    for ty in 0..4u64 {
+        let row: Vec<f32> = []
+        for tx in 0..16u64 {
+            if tx > 5 && tx < 10 { continue }
+            let sum = 0.0f32
+            for y in 0..70u64 { for x in 0..80u64 { sum += light_at(p, ((430 + ty * 70 + y) * 1280) + tx * 80 + x) } }
+            row.push(sum / 5600.0)
+        }
+        let mean = 0.0f32
+        for a in row { mean += a / row.len().to_f32() }
+        for a in row { off += (a - mean) * (a - mean) / (row.len() * 4).to_f32() }
+    }
+    off.sqrt()
+}
+/// How much neighbouring points differ: the grain of what lies there.
+fn grain(p: [u8]) -> f32 {
+    let (sum, n) = (0.0f32, 0u32)
+    for y in 480..700u64 { for x in 60..420u64 {
+        sum += (light_at(p, y * 1280 + x) - light_at(p, y * 1280 + x + 3)).abs()
+        n += 1
+    } }
+    sum / n.to_f32()
+}
+/// In the middle, where the hero stands on a path without grass that moves. How far the hero stands out from what is round them: (their mean, that of the ground beside them), of 255.
+fn stands_out(with: [u8], without: [u8]) -> (f32, f32, u32) {
+    let (own, near, a) = (0.0f32, 0.0f32, 0u32)
+    for y in 190..560u64 { for x in 590..690u64 {
+        let i = y * 1280 + x
+        let d = (light_at(with, i) - light_at(without, i)).abs()
+        let hue = 0.0f32
+        for c in 0..3u64 { hue = hue.max((with[i * 4 + c].to_f32() - without[i * 4 + c].to_f32()).abs()) }
+        if hue.max(d) > 14.0 {
+            own += light_at(with, i)
+            near += light_at(without, i)
+            a += 1
+        }
+    } }
+    let n = (a + 1).to_f32()
+    (own / n, near / n, a)
+}
+test "the ground of a new game has more than one tone, and so has a `terrain` with nothing but a colour; `cover none` lies bare" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks, std.sys.Host } {
+        let (new, _) = on_foot(fresh("new", "sky look=fair")?, "")
+        let (word, _) = on_foot(plain_land("plain", "")?, "")
+        let (none, _) = on_foot(plain_land("none", "  cover none")?, "")
+        app.log("soil: tones ${tones(new)} new, ${tones(word)} plain, ${tones(none)} none; grain ${grain(new)}, ${grain(word)}, ${grain(none)}")
+        assert tones(new) > 4.0 && tones(word) > 4.0
+        assert grain(new) > 4.0 && grain(word) > 4.0
+        // Its two colours drift too, but nothing lies on it.
+        assert grain(none) < grain(word) * 0.2
+    }
+}
+test "at night the hero stands out from the ground, which is dark but not black; `dark_night` is black" {
+    provide { rhi.Host, plat.Plat, std.tasks.PoolTasks, std.sys.Host } {
+        for look in ["moonlit", "night", "misty_night", "blue_hour", "golden_hour"] {
+            let (with, without) = on_foot(fresh("at_$look", "sky look=$look")?, "")
+            let (own, near, n) = stands_out(with, without)
+            app.log("soil: $look hero $own, ground $near, over $n points")
+            assert n > 6000
+            assert near > 16.0 && (own - near).abs() > 9.0
+        }
+        let (_, black) = on_foot(fresh("at_dark", "sky look=dark_night")?, "")
+        let (_, moon) = on_foot(fresh("at_moon", "sky look=moonlit")?, "")
+        app.log("soil: dark ${mean_of(black)}, moonlit ${mean_of(moon)}")
+        assert mean_of(black) < mean_of(moon) * 0.6
+    }
+}
+fn mean_of(p: [u8]) -> f32 {
+    let sum = 0.0f32
+    for y in 430..700u64 { for x in 0..1280u64 { sum += light_at(p, y * 1280 + x) / 345600.0 } }
+    sum
+}

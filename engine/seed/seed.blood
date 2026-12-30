@@ -1,0 +1,45 @@
+/// One seed for a whole game, and below it a tree: each part of the game takes a branch by its name. Whole numbers only, so every machine gets the same bits.
+namespace seed
+
+/// 64 bits that decide everything made from them. A plain value: copy it, save `n`, send it to others.
+@derive(Copy, Eq, Hash) pub struct Seed { pub n: u64 }
+
+// The last step of SplitMix64 (Steele, Lea, Flood 2014): each bit of the result depends on each bit that goes in.
+@overflow(wrap) fn stir(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31)
+}
+@overflow(wrap) fn join(a: u64, b: u64) -> u64 { stir(stir(a + 0x9E3779B97F4A7C15u64) ^ (b * 0xD6E8FEB86659FD93u64 + 0xA0761D6478BD642Fu64)) }
+@overflow(wrap) fn sum(name: str, alike: bool) -> u64 {
+    // FNV-1a. `alike`: large letters count as small ones.
+    let h = 0xCBF29CE484222325u64
+    for k in 0..name.len() {
+        let c = name.byte(k)
+        h = (h ^ (if alike && c >= 'A' && c <= 'Z' { c + 32 } else { c }).to_u64()) * 0x100000001B3u64
+    }
+    h
+}
+
+pub fn Seed.new(n: u64) -> Seed { Seed { n } }
+/// What a player typed. A number is that number; words are a seed of their own, and it does not matter whether a letter (a to z) is large or how many spaces stand between them.
+pub fn Seed.from_words(s: str) -> Seed {
+    let t = s.trim()
+    let typed: Option<u64> = try std.num.parse_u64(t)
+    if typed is .Some(n) { return Seed { n } }
+    let words: str = ""
+    for w in t.split(" ") {
+        if w.is_empty() { continue }
+        if !words.is_empty() { words.push(" ") }
+        words.push(w)
+    }
+    Seed { n: stir(sum(words, true)) }
+}
+/// A branch of the tree: `s.of("floor", 3)`. The same name and number give the same seed whatever else was asked before, so a new name changes no other.
+pub fn Seed.of(s: Seed, name: str, n: u64) -> Seed { Seed { n: join(join(s.n, sum(name, false)), n) } }
+/// A seed for a cell of a map without end, in any order: `s.of("trees", 0).at(x, y)`.
+pub fn Seed.at(s: Seed, x: i64, y: i64) -> Seed { Seed { n: join(join(s.n ^ 0x5851F42D4C957F2Du64, std.i64.cast_unsigned(x)), std.i64.cast_unsigned(y)) } }
+/// 1 to 3,999,999,999, for the packages whose recipes take a `u32`: `terrain`, `town`, `dungeon`, `voxel`, `foliage`, `cast`, `mixer`.
+pub fn Seed.small(s: Seed) -> u32 { (((stir(s.n) >> 32) * 3999999999) >> 32).to_u32() + 1 }
+/// Numbers one after the other. Each purpose takes dice from a branch of its own, then drawing more in one place changes nothing in another.
+pub fn Seed.dice(s: Seed) -> Dice { Dice { s: s.n } }

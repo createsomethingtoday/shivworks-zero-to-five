@@ -1,0 +1,547 @@
+/// One small scene per recipe.
+namespace recipes
+
+/// Somebody standing about.
+fn somebody(mut s: Stage, d: anim.HumanDesc, pos: math.Vec3, yaw: f32) -> Hiker needs { rhi.Host } {
+    let h = Hiker.new(mut s.batch, d)
+    h.walker.at = pos
+    h.walker.yaw = yaw
+    h.tick(app.Input.new(), geo.Heights.flat(3, 40.0))
+    h
+}
+fn show_door(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let d = Door.new(mut s.batch, math.Vec3.ZERO)
+    let h = somebody(mut s, anim.HumanDesc {}, v3(0.0, 0.0, 5.0), 0.0)
+    let i = app.Input.new()
+    i.apply(app.Event { kind: 1, code: app.KEY_W })
+    let flat = geo.Heights.flat(3, 40.0)
+    while s.begin() {
+        s.push_floor()
+        if h.walker.at.z > 0.9 { h.tick(i, flat) }
+        let _ = d.tick(h.walker.at)
+        d.draw(mut s.batch)
+        h.draw(mut s.batch)
+        for x in [-2.0f32, 2.0f32] { s.batch.push(s.crate, at(x, 1.3, 0.0).mul(math.Mat4.from_scale(v3(3.0, 2.6, 0.2)))) }
+        s.batch.push(s.crate, at(0.0, 2.35, 0.0).mul(math.Mat4.from_scale(v3(1.0, 0.5, 0.2))))
+        s.plain()
+    }
+}
+fn show_rain(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let r = Rain.new(mut s.fx)
+    r.wet = 0.7
+    let h = somebody(mut s, anim.HumanDesc {}, v3(0.0, 0.0, 1.0), 2.6)
+    s.fx.set_floor(0.0)
+    s.cam = view(v3(2.4, 1.7, 6.5), v3(0.0, 0.9, 0.0))
+    while s.begin() {
+        s.push_floor()
+        s.env = gfx.Environment {}
+        r.tick(mut s.fx, s.cam.eye, true, mut s.env)
+        h.draw(mut s.batch)
+        for p in [v3(-2.0, 0.5, -1.0), v3(2.2, 0.5, -2.0), v3(2.4, 1.5, -2.1)] { s.batch.push(s.crate, math.Mat4.from_translation(p)) }
+        s.lights = [gfx.Light { pos: v3(-1.5, 3.0, 0.5), color: v3(30.0, 18.0, 8.0) }]
+        s.plain()
+    }
+}
+fn show_car(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let land = hills()
+    let ground = s.batch.add_mesh(land.mesh(), geo.Material { albedo: v3(0.18, 0.26, 0.09), rough: 0.95 })
+    let r = Ride.new(mut s.batch, v3(0.0, land.height(0.0, 20.0), 20.0))
+    let auto = app.Input.new()
+    auto.apply(app.Event { kind: 1, code: app.KEY_W })
+    while s.begin() {
+        r.tick(if s.app.headless { auto } else { s.app.input }, land)
+        r.draw(mut s.batch)
+        s.batch.push(ground, math.Mat4.IDENTITY)
+        s.cam = view(r.body.pos.add(v3(4.0, 2.2, 5.5)), r.body.pos)
+        s.plain()
+    }
+}
+fn show_lamp(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let h = somebody(mut s, anim.HumanDesc {}, v3(0.6, 0.0, 0.0), 2.8)
+    s.env = gfx.Environment { sun_color: v3(0.02, 0.03, 0.05), zenith: v3(0.004, 0.006, 0.015), horizon: v3(0.008, 0.010, 0.02) }
+    s.cam = view(v3(1.5, 2.6, 7.0), v3(0.0, 1.0, 0.0))
+    while s.begin() {
+        s.push_floor()
+        h.draw(mut s.batch)
+        s.batch.push(s.crate, at(-1.8, 0.5, 0.8))
+        s.batch.push(s.crate, at(0.0, 2.0, -3.0).mul(math.Mat4.from_scale(v3(12.0, 4.0, 0.2))))
+        s.lights = [flicker_lamp(v3(-0.4, 2.9, 1.9), s.app.time, 0.0)]
+        s.plain()
+    }
+}
+fn show_words(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let what = app.env("RECIPE") ?? ""
+    let h = somebody(mut s, anim.HumanDesc { hair_style: .Ponytail, shirt: v3(0.1, 0.3, 0.35) }, math.Vec3.ZERO, 2.9)
+    let hp = logic.Health { grace: 0.0 }
+    let _ = hp.hurt(36.0)
+    let p = ui.Pause { on: what == "pause" }
+    if what == "tongues" {
+        learn(mut s.ui)
+        if app.env("LANG_CODE") is .Some(l) { let _ = s.ui.strings.use_language(l) }
+    }
+    let c = Chat {}
+    let f = logic.Facts {}
+    f.set("gold", 5.0)
+    c.start(mut f)
+    s.cam = view(v3(0.8, 1.7, 3.2), v3(0.0, 1.2, 0.0))
+    let hands = Hands.new()
+    while s.begin() {
+        s.push_floor()
+        h.draw(mut s.batch)
+        if what == "talk" { c.show(mut s.ui, mut f) } else if what == "pad" {
+            // The right stick goes round her, and Space shakes the gamepad.
+            hands.step(if s.app.input.hit(app.KEY_SPACE) { 1.0 } else { 0.0 }, false, s.app.dt)
+            let (sin, cos) = (hands.turn.sin(), hands.turn.cos())
+            s.cam = view(v3(0.8 * cos + 3.2 * sin, 1.7, 3.2 * cos - 0.8 * sin), v3(0.0, 1.2, 0.0))
+            s.ui.pad = true
+            s.ui.family = .PlayStation
+            s.ui.scene_text(jump_words(s.ui), 26.0)
+        } else if what == "tongues" { greet(mut s.ui, "Lina", 3) } else { health_bar(mut s.ui, hp) }
+        if what == "pause" && pause_menu(mut p, mut s.ui) == .Quit { return }
+        if what == "tongues" {
+            s.ui.finish()
+            s.ui.canvas.speak()
+        }
+        s.plain()
+    }
+}
+fn show_chimney(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let land = geo.Heights.flat(129, 1.0)
+    let v = Village.new(mut s.batch, mut land, "small timber village, 4 houses")
+    let top = v3(0.0, 8.0, 0.0)
+    let mouths: Vec<math.Vec3> = [p.pos for p in v.town.places if p.kind == "chimney"]
+    let _ = smoke_from(mut s.fx, mouths)
+    for m in mouths { top = m }
+    s.cam = view(top.add(v3(3.0, 5.0, 15.0)), top.add(v3(1.0, 1.0, 0.0)))
+    while s.begin() {
+        s.push_floor()
+        v.draw(mut s.batch)
+        s.plain()
+    }
+}
+fn show_net(mut s: Stage) needs { rhi.Host, plat.Plat, plat.Net } {
+    let o = duel_room()
+    let d = Duel {}
+    let auto = app.Input.new()
+    auto.apply(app.Event { kind: 1, code: if app.env("BONES_NET") == .Some("host") { app.KEY_W } else { app.KEY_D } })
+    s.cam = view(v3(0.0, 7.0, 9.0), math.Vec3.ZERO)
+    while s.begin() {
+        s.push_floor()
+        d.frame(mut o, if s.app.headless { auto } else { s.app.input })
+        for e in std.mem.take(mut o.room.events) { match e {
+            .Started(_) => app.log("the match begins")
+            .Desync { .. } => app.log("the machines disagree")
+            _ => {}
+        } }
+        if o.room.roll.tick == 60 { app.log("tick 60: ${d.at[0].x} ${d.at[0].z} ${d.at[1].x} ${d.at[1].z}") }
+        for p in d.at { s.batch.push(s.ball, math.Mat4.from_translation(p.add(v3(0.0, 1.0, 0.0)))) }
+        s.plain()
+    }
+}
+fn show_hills(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let land = hills()
+    let ground = s.batch.add_mesh(land.mesh(), geo.Material { albedo: v3(0.18, 0.26, 0.09), rough: 0.95 })
+    let h = Hiker.new(mut s.batch, anim.HumanDesc {})
+    h.walker.at = v3(8.0, 0.0, 4.0)
+    let auto = app.Input.new()
+    auto.apply(app.Event { kind: 1, code: app.KEY_W })
+    while s.begin() {
+        h.tick(if s.app.headless { auto } else { s.app.input }, land)
+        h.draw(mut s.batch)
+        s.batch.push(ground, math.Mat4.IDENTITY)
+        s.cam = view(h.walker.at.add(v3(3.6, 1.4, 1.2)), h.walker.at.add(v3(0.0, 0.9, 0.0)))
+        s.plain()
+    }
+}
+fn show_cutscene(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let cast = [seq.Subject { name: "hero", pos: v3(-0.7, 0.0, 0.0), yaw: -1.57 }, seq.Subject { name: "friend", pos: v3(0.7, 0.0, 0.0), yaw: 1.57 }]
+    let a = somebody(mut s, anim.HumanDesc {}, cast[0].pos, cast[0].yaw)
+    let b = somebody(mut s, anim.HumanDesc { hair_style: .Ponytail, shirt: v3(0.1, 0.3, 0.35) }, cast[1].pos, cast[1].yaw)
+    let flat = geo.Heights.flat(3, 40.0)
+    let c = match Cutscene.new(cast) {
+        .Ok(c) => c
+        .Err(why) => {
+            app.log(why)
+            return
+        }
+    }
+    while s.begin() {
+        s.push_floor()
+        a.draw(mut s.batch)
+        b.draw(mut s.batch)
+        if c.camera(s.app.dt, cast, flat) is .Some(v) { s.cam = v }
+        s.plain()
+    }
+}
+fn show_day(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let land = hills()
+    let ground = s.batch.add_mesh(land.mesh(), geo.Material { albedo: v3(0.18, 0.26, 0.09), rough: 0.95 })
+    let d = Day.new(mut s.frame)
+    if app.env("HOUR") is .Some(h) { d.hour = try { std.num.parse_f64(h)? } catch { std.Malformed { .. } => 8.0 } }
+    s.cam = view(v3(0.0, 6.0, 20.0), v3(20.0, 9.0, -10.0))
+    while s.begin() {
+        s.env = d.light(s.app, s.cam.eye)
+        s.batch.push(ground, math.Mat4.IDENTITY)
+        for k in 0..6u32 { s.batch.push(s.crate, at(k.to_f32() * 3.0 - 2.0, land.height(k.to_f32() * 3.0 - 2.0, 4.0) + 0.5, 4.0)) }
+        s.end { f, c, p => match p {
+            .After => d.sky.compute(f, mut c)
+            .Opaque => d.sky.draw(mut c)
+            .Late => d.sky.draw_late(mut c)
+            _ => {}
+        } }
+    }
+}
+fn show_crates(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let y = Yard.new()
+    s.cam = view(v3(3.0, 2.6, 8.0), v3(0.0, 1.6, 0.0))
+    while s.begin() {
+        s.push_floor()
+        if s.app.frame == 20 || s.app.input.button_pressed[1] { y.throw(s.cam.eye, v3(-0.4, 3.6, 0.0).sub(s.cam.eye).normalize_or_zero()) }
+        y.tick()
+        for id in y.crates { s.batch.push(s.crate, y.world.transform(id)) }
+        for id in y.balls { s.batch.push(s.ball, y.world.transform(id).mul(math.Mat4.from_scale(math.Vec3.splat(0.25)))) }
+        s.plain()
+    }
+}
+fn show_wreck(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let h = Wreck.new(mut s.batch, v3(-2.5, 0.0, -2.0)) catch { ruin.Bad { line, what } => {
+        app.log("line $line: $what")
+        return
+    } }
+    let plan = breakable(geo.sphere(1.0, 24), .Stone, 60)
+    for q in mut plan.pieces { q.fixed = q.at.y < -0.6 }
+    let id = h.ruins.add(mut h.world, plan, v3(4.6, 1.0, 1.5), math.Quat.IDENTITY) catch { ruin.Bad { .. } => return }
+    let shown = ruin.View.new([plan], id, [])
+    let ball = s.batch.add(shown.model())
+    s.cam = view(v3(5.0, 3.0, 9.0), v3(0.5, 1.4, 0.0))
+    while s.begin() {
+        s.push_floor()
+        for t in [(20u32, v3(-0.4, 1.4, 0.0)), (40, v3(2.5, 1.2, 0.5)), (60, v3(4.6, 1.2, 1.5))] { if s.app.frame == t.0 { h.shoot(s.cam.eye, t.1.sub(s.cam.eye).normalize_or_zero()) } }
+        h.tick()
+        h.draw(mut s.batch)
+        for f in shown.update(h.ruins) { s.batch.remesh(ball, f.mesh, shown.rubble[f.look], f.from, f.from_idx) }
+        s.batch.push_skinned(ball, math.Mat4.IDENTITY, shown.joints(h.ruins, h.world, 1.0))
+        s.plain()
+    }
+}
+fn show_explosion(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let y = Yard.new()
+    let m = mixer.Mixer.new()
+    let b = Bang.new(mut s.fx, mut m)
+    s.cam = view(v3(5.0, 3.0, 12.0), v3(0.0, 2.0, 0.0))
+    while s.begin() {
+        s.push_floor()
+        if s.app.frame % 300 == 20 { let _ = b.go(v3(-1.5, 0.3, 1.5), s.cam.eye, mut s.fx, mut y.world, mut m) }
+        y.tick()
+        m.pump(s.app.dt)
+        for id in y.crates { s.batch.push(s.crate, y.world.transform(id)) }
+        s.plain()
+    }
+}
+fn show_boat(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let sea = water.Water.new(s.frame, water.WaterDesc { weather: water.Weather.breeze() })
+    let b = Sail.new(mut s.batch)
+    let auto = app.Input.new()
+    auto.apply(app.Event { kind: 1, code: app.KEY_W })
+    while s.begin() {
+        b.tick(mut sea, if s.app.headless { auto } else { s.app.input })
+        b.draw(mut s.batch)
+        s.cam = view(b.body.pos.add(v3(6.0, 3.0, 9.0)), b.body.pos)
+        sea.upload(s.cam, s.app.w, s.app.h)
+        s.end { _f, c, p => match p {
+            .Before => sea.compute(mut c)
+            .Late => sea.draw_late(mut c)
+            _ => {}
+        } }
+    }
+}
+fn show_forest(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let land = hills()
+    let ground = s.batch.add_mesh(land.mesh(), geo.Material { albedo: v3(0.10, 0.13, 0.05), rough: 0.95 })
+    let (forest, scatter) = plant_forest(s.frame, land, 3)
+    s.cam = view(v3(0.0, land.height(0.0, 8.0) + 1.7, 8.0), v3(0.0, 3.0, -8.0))
+    while s.begin() {
+        s.batch.push(ground, math.Mat4.IDENTITY)
+        // `sync` reads the camera of the last `Frame.begin`: one frame late does not show here.
+        forest.sync(mut scatter)
+        s.end { f, c, p => match p {
+            .Before => forest.compute(f, mut c)
+            .Shadow(k) => forest.cast(mut c, k)
+            .Opaque => forest.draw(mut c)
+            _ => {}
+        } }
+    }
+}
+fn show_village(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let land = geo.Heights.from_fn(257, 1.0) { x, z => (x * 0.03).sin() * (z * 0.025).cos() * 3.0 }
+    let v = Village.new(mut s.batch, mut land, "timber village with an inn, 12 houses")
+    let ground = s.batch.add_mesh(land.mesh(), geo.Material { albedo: v3(0.16, 0.22, 0.08), rough: 0.95 })
+    s.cam = view(v3(30.0, 24.0, 48.0), v3(0.0, 2.0, 0.0))
+    while s.begin() {
+        v.tick(s.cam.eye)
+        v.draw(mut s.batch)
+        s.batch.push(ground, math.Mat4.IDENTITY)
+        s.plain()
+    }
+}
+fn show_mountains(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let (map, v) = try { make_land(s.frame, "alpine valley with snowy peaks")? } catch { terrain.Bad { why } => {
+        app.log(why)
+        return
+    } }
+    let eye = on_ground(map, 0.0, 900.0).add(v3(0.0, 120.0, 0.0))
+    s.cam = view(eye, eye.add(v3(0.3, -0.15, -1.0)))
+    while s.begin() {
+        s.frame.begin(s.app.w, s.app.h, s.app.time, s.cam, s.env, [])
+        v.update(mut map, s.frame)
+        let c = rhi.Cmd.new()
+        v.compute(mut c, 0)
+        for k in s.frame.shadows() {
+            s.frame.begin_shadow(mut c, k)
+            v.cast(mut c, k)
+            c.end()
+        }
+        s.frame.begin_opaque(mut c)
+        v.draw(mut c)
+        c.end()
+        s.frame.begin_late(mut c)
+        c.end()
+        s.frame.finish(mut c)
+        let _ = c.submit()
+        s.app.end()
+    }
+}
+fn show_coins(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let c = Coins.new(mut s.batch, [v3(k.to_f32() * 1.2 - 3.0, 0.0, 0.0) for k in 0..6u32])
+    let me = v3(-4.0, 0.0, 0.0)
+    while s.begin() {
+        s.push_floor()
+        if s.app.headless { me.x += s.app.dt * 2.0 } else { me = me.add(v3(s.app.input.axis(app.KEY_A, app.KEY_D), 0.0, s.app.input.axis(app.KEY_W, app.KEY_S)).scale(s.app.dt * 5.0)) }
+        let _ = c.tick(me)
+        c.draw(mut s.batch, s.app.time)
+        s.batch.push(s.ball, math.Mat4.from_translation(me.add(v3(0.0, 0.4, 0.0))).mul(math.Mat4.from_scale(math.Vec3.splat(0.4))))
+        s.ui.open("score", ui.Area { anchor: .TopRight, dx: 24.0, dy: 24.0 })
+        s.ui.heading("${c.score.points}")
+        s.ui.close()
+        s.plain()
+    }
+}
+fn show_pixels(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let (c, paint) = (Cave.new(), sprite.Painter.new())
+    paint.set_field(sprite.Field.new(c.map, true))
+    while s.begin() {
+        if s.app.headless { s.app.input.apply(app.Event { kind: 1, code: app.KEY_D }) }
+        c.tick(s.app.input)
+        let cmd = rhi.Cmd.new()
+        c.draw(mut paint, s.app.w, s.app.h, mut cmd)
+        let _ = cmd.submit()
+        s.app.end()
+    }
+}
+fn show_painted(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let (g, paint) = (Grove.new(), sprite.Painter.new())
+    while s.begin() {
+        g.show(if s.app.headless { 1.0 } else { s.app.input.axis(app.KEY_A, app.KEY_D) }, 1.0 / 60.0, s.app.w, s.app.h)
+        let cmd = rhi.Cmd.new()
+        paint.draw(mut g.batch, sprite.Sky { exact: true }, mut cmd)
+        let _ = cmd.submit()
+        s.app.end()
+    }
+}
+fn show_watch() needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let k = kit.Kit.open(kit.KitDesc { title: "Watch", camera: "fixed" })
+    k.menu = .Play
+    let w = Watch.new(mut k)
+    let floor = k.batch.add_mesh(geo.box(v3(60.0, 0.2, 60.0)), geo.Material { albedo: v3(0.25, 0.32, 0.16), rough: 1.0 })
+    k.ready()
+    while !k.app.quit {
+        if !k.begin() { continue }
+        while k.tick() {}
+        if !k.drawing() { continue }
+        k.view = seq.View.look(v3(2.0, 4.6, 12.0), v3(0.0, 1.0, 0.0), 0.8)
+        k.batch.push(floor, at(0.0, -0.1, 0.0))
+        w.draw(mut k)
+        k.show()
+    }
+}
+fn show_figure(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let (b, paint) = (sprite.Batch.new(), sprite.Painter.new())
+    let k = Keeper.new(mut b.sheet) catch { puppet.Bad { why } => { app.log("$why"); return } }
+    let two = k.me.clone()
+    k.me.x = -110.0
+    two.x = 45.0
+    let _ = two.wear(k.kind, "guard")
+    let eye = sprite.Camera { x: 0.0, y: -52.0, min_h: 170.0, pixel: false }
+    while s.begin() {
+        let w = if s.app.headless { 0.7 } else { s.app.input.axis(app.KEY_A, app.KEY_D) }
+        k.tick(w, s.app.input.hit(app.KEY_SPACE))
+        let _ = two.go(k.kind, 0.1)
+        two.tick(k.kind, 1.0 / 60.0)
+        b.begin(eye.view(s.app.w, s.app.h))
+        b.rect(ui.rect(-400.0, -400.0, 800.0, 400.0), ui.rgb(0x9fb8c4), -1, 1.0)
+        b.rect(ui.rect(-400.0, 0.0, 800.0, 200.0), ui.rgb(0x6f8a58), -1, 1.0)
+        k.me.draw(k.kind, mut b)
+        two.draw(k.kind, mut b)
+        let cmd = rhi.Cmd.new()
+        paint.draw(mut b, sprite.Sky {}, mut cmd)
+        let _ = cmd.submit()
+        s.app.end()
+    }
+}
+/// Cloth in two colours on a pole.
+fn pennant() -> sprite.Art {
+    let a = sprite.Art.new(100, 120)
+    a.rect(4, 4, 5, 114, ui.rgb(0x6b4a2f))
+    a.disc(6.5, 5.0, 4.5, 4.5, ui.rgb(0xe8c060))
+    for y in 10i32..58 { for x in 9i32..98 { if (y - 34).abs() * 3 + x < 128 { a.set(x, y, ui.rgb(if (x / 15) % 2 == 0 { 0xb8323c } else { 0xf0e6d0 })) } } }
+    a
+}
+fn show_bent(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let (b, paint) = (sprite.Batch.new(), sprite.Painter.new())
+    let f = Pennant.new(mut b.sheet, pennant()) catch { puppet.Bad { why } => { app.log("$why"); return } }
+    let two = f.me.clone()
+    f.me.x = -95.0
+    two.x = 15.0
+    let eye = sprite.Camera { x: 0.0, y: -52.0, min_h: 130.0, pixel: false }
+    while s.begin() {
+        f.tick(.None)
+        two.put(f.kind, "tip", 70.0, -20.0, 1.0)
+        two.tick(f.kind, 1.0 / 60.0)
+        b.begin(eye.view(s.app.w, s.app.h))
+        b.rect(ui.rect(-400.0, -400.0, 800.0, 400.0), ui.rgb(0x9fb8c4), -1, 1.0)
+        b.rect(ui.rect(-400.0, 0.0, 800.0, 200.0), ui.rgb(0x6f8a58), -1, 1.0)
+        f.me.draw(f.kind, mut b)
+        two.draw(f.kind, mut b)
+        let cmd = rhi.Cmd.new()
+        paint.draw(mut b, sprite.Sky {}, mut cmd)
+        let _ = cmd.submit()
+        s.app.end()
+    }
+}
+fn show_ownart(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let (w, paint) = (Walk.new("games/show_sprites/assets/"), sprite.Painter.new())
+    while s.begin() {
+        if s.app.headless { s.app.input.apply(app.Event { kind: 1, code: app.KEY_D }) }
+        for c in w.tick(s.app.input) { app.log("event $c") }
+        let cmd = rhi.Cmd.new()
+        w.draw(mut paint, s.app.w, s.app.h, mut cmd)
+        let _ = cmd.submit()
+        s.app.end()
+    }
+}
+fn show_flag(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let f = Flag.new(s.frame, v3(-1.0, 4.0, 0.0))
+    s.cam = view(v3(1.0, 2.4, 6.0), v3(0.2, 2.8, 0.0))
+    while s.begin() {
+        s.push_floor()
+        s.batch.push(s.crate, at(-1.03, 2.0, 0.0).mul(math.Mat4.from_scale(v3(0.06, 4.1, 0.06))))
+        f.tick()
+        f.upload(s.cam.eye)
+        s.end { _f, c, p => match p {
+            .Shadow(_) => f.drape.cast(mut c)
+            .Opaque => f.drape.draw(mut c)
+            _ => {}
+        } }
+    }
+}
+fn show_chase(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let walls = [(v3(0.0, 1.0, 0.0), v3(10.0, 2.0, 0.5)), (v3(-4.75, 1.0, 3.0), v3(0.5, 2.0, 6.0))]
+    let starts: Vec<math.Vec3> = [v3(x.to_f32() * 1.5 - 2.0, 0.0, 6.0) for x in 0..4u32]
+    let p = Pack.new(geo.Heights.flat(41, 1.0), walls, starts)
+    s.cam = view(v3(0.0, 13.0, 13.0), v3(0.0, 0.0, 0.5))
+    while s.begin() {
+        s.push_floor()
+        p.tick(v3(-1.0, 0.0, -5.0))
+        for w in walls { s.batch.push(s.crate, math.Mat4.from_translation(w.0).mul(math.Mat4.from_scale(w.1))) }
+        for id in p.ids {
+            s.batch.push(s.ball, math.Mat4.from_translation(p.crowd.pos(id).add(v3(0.0, 0.5, 0.0))).mul(math.Mat4.from_scale(math.Vec3.splat(0.4))))
+            for q in p.crowd.path(id) { s.batch.push(s.ball, math.Mat4.from_translation(q).mul(math.Mat4.from_scale(math.Vec3.splat(0.09)))) }
+        }
+        s.batch.push_tinted(s.crate, at(-1.0, 0.5, -5.0), math.Vec4.new(4.0, 0.4, 0.4, 1.0))
+        s.plain()
+    }
+}
+fn show_jump(mut s: Stage) needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let y = Yard.new()
+    let me = Hero.new(mut y.world, v3(0.0, 0.0, 6.0))
+    let h = somebody(mut s, anim.HumanDesc {}, math.Vec3.ZERO, 0.0)
+    let eye = Follow.new()
+    let auto = app.Input.new()
+    auto.apply(app.Event { kind: 1, code: app.KEY_W })
+    while s.begin() {
+        s.push_floor()
+        me.tick(if s.app.headless { auto } else { s.app.input }, s.app.frame % 60 == 50 && s.app.headless || s.app.input.hit(app.KEY_SPACE), eye.rig.heading(), mut y.world)
+        y.tick()
+        s.cam = eye.camera(s.app, me.body.pos, me.body.vel, y.world)
+        s.batch.push_skinned(h.model, me.place(), h.skin)
+        for id in y.crates { s.batch.push(s.crate, y.world.transform(id)) }
+        s.plain()
+    }
+}
+/// A knight whose shield and sword hang on his hands and whose colours lie in a picture beside him; a second one is tinted and holds a ball.
+fn show_fbx_figure(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let files = asset.Store.new(asset.StoreDesc { pack: "" })
+    let name = "games/recipes/knight.fbx"
+    let (f, two) = (Figure { name: name.clone(), file: files.load(name) }, Figure { name, file: files.load(name) })
+    s.cam = view(v3(1.7, 1.7, -3.4), v3(0.0, 0.95, 0.0))
+    while s.begin() {
+        let _ = files.tick()
+        s.push_floor()
+        let (one, other) = (f.ready(files, mut s.batch), two.ready(files, mut s.batch))
+        let here = one && other
+        let t = s.app.time.to_f32()
+        if here && f.moves.len() > 1 {
+            f.push(0, t, at(-0.75, 0.0, 0.0), math.Vec4.splat(1.0), mut s.batch)
+            let place = at(0.85, 0.0, 0.0)
+            two.push(1, t, place, math.Vec4 { x: 0.45, y: 0.7, z: 1.5, w: 1.0 }, mut s.batch)
+            s.batch.push(s.ball, two.hold("head", place).mul(math.Mat4.from_translation(v3(0.0, 0.55, 0.0))).mul(math.Mat4.from_scale(math.Vec3.splat(0.09))))
+        }
+        s.plain()
+    }
+}
+fn show_marks(mut s: Stage) needs { rhi.Host, plat.Plat } {
+    let m = try { Marks.new(mut s.frame)? } catch { mat.Bad { .. } => { return } }
+    s.cam = view(v3(2.5, 2.6, 6.0), v3(0.0, 0.8, 0.0))
+    for (x, y, size) in [(-1.6f32, 1.5f32, 1.0f32), (0.3, 2.0, 0.7), (1.9, 0.9, 1.2)] { m.leave(mut s.frame, v3(x, y, -0.9), math.Vec3.Z, size) }
+    for (x, z) in [(-1.8f32, 1.4f32), (0.9, 1.0), (2.2, 2.4)] { m.leave(mut s.frame, v3(x, 0.0, z), math.Vec3.Y, 1.2) }
+    while s.begin() {
+        s.push_floor()
+        s.batch.push(s.crate, at(0.0, 1.5, -1.0).mul(math.Mat4.from_scale(v3(7.0, 3.0, 0.2))))
+        s.batch.push(s.crate, at(-1.6, 0.3, 1.2).mul(math.Mat4.from_scale(math.Vec3.splat(0.6))))
+        s.plain()
+    }
+}
+fn show_blocks() needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let d = Digging.new("green hills with a lake", 4)
+    let ahead = v3(0.3, -0.35, -1.0).normalize_or_zero()
+    while !d.k.app.quit {
+        if !d.k.begin() { continue }
+        if !d.k.playing() { d.k.start() }
+        while d.k.tick() {
+            if d.k.ticks % 20 == 5 && d.k.ticks < 100 { d.dig(ahead, 3.0) }
+            d.tick()
+        }
+        d.k.view = seq.View { eye: d.eye, rot: math.Quat.from_rotation_y(-0.29).mul(math.Quat.from_rotation_x(-0.33)), fov: 1.05 }
+        if d.k.drawing() { d.draw() }
+    }
+}
+fn show_street() needs { rhi.Host, plat.Plat, std.tasks.Tasks } {
+    let s = Street.new(["house", "shop", "cottage"], "timber") catch { ruin.Bad { line, what } => {
+        app.log("line $line: $what")
+        return
+    } }
+    let floor = s.k.batch.add_mesh(geo.box(v3(200.0, 1.0, 200.0)), geo.Material { albedo: v3(0.20, 0.19, 0.17), rough: 0.9 })
+    while !s.k.app.quit {
+        if !s.k.begin() { continue }
+        if !s.k.playing() { s.k.start() }
+        while s.k.tick() {
+            if s.k.ticks == 20 { s.blast(v3(13.0, 1.0, 3.0)) }
+            s.tick()
+        }
+        s.k.view = seq.View { eye: v3(10.0, 4.0, 24.0), rot: math.Quat.IDENTITY, fov: 1.05 }
+        if !s.k.drawing() { continue }
+        s.k.batch.push(floor, at(0.0, -0.5, 0.0))
+        s.draw()
+        s.k.show()
+    }
+}

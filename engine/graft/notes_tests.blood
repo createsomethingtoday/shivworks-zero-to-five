@@ -1,0 +1,81 @@
+namespace graft
+
+/// What a graft.toml says, as one text, or how it is refused.
+fn told(v: Value) -> str { match v { .Text { v } => "t${in_quotes(v)}", .Number { v } => "n$v", .List { items } => "l${std.text.join([in_quotes(i) for i in items], ",")}" } }
+fn ours(text: str) -> Result<str, str> { try { .Ok(std.text.join(["${in_quotes(e.key)}=${told(e.value)}" for e in entries(text)?], "\n")) } catch { asset.Error { message } => .Err(message) } }
+/// The same by the library; a value of a kind that a graft.toml has no use for is `?`.
+fn theirs(text: str) -> Option<str> {
+    let v = toml.parse(text) catch { _ => return .None }
+    let toml.Value.Table { entries: all } = v else { return .None }
+    .Some(std.text.join(["${toml.format_toml_string(e.key)}=${match e.value {
+        .Str { v } => "t${toml.format_toml_string(v)}"
+        .Int { v } => "n$v"
+        .Array { items } => "l${std.text.join([if i is .Str { v } { toml.format_toml_string(v) } else { "?" } for i in items], ",")}"
+        _ => "?"
+    }}" for e in all], "\n"))
+}
+/// `read` when it is read as the library reads it, `refused` when it is refused with a line and a reason, and else what is wrong.
+fn verdict(text: str) -> str {
+    match ours(text) {
+        .Ok(a) => if theirs(text) is .Some(b) && a == b { "read" } else { "read otherwise than by the library: ${in_quotes(text)}" }
+        .Err(why) => if why.starts_with("line ") && why.contains(": ") && why.len() > 20 { "refused" } else { "$why for ${in_quotes(text)}" }
+    }
+}
+/// `text` too, so that a test that fails shows which.
+fn both(text: str) -> (str, str) { (verdict(text), text.clone()) }
+const GOOD: [str; 34] = ["", "\n\n", "# only a word", "a = \"b\"", "a=\"b\"", "\ta\t=\t\"b\"\t# c", "a = \"b\"\r\nb = 'c'\r\n", "a = 'C:\\n\\q \"x\"'", "a = \"\"", "a = ''", "a = \"\" # c", "a = \"x # y\" # z", "\"a b\" = \"c\"", "'a\"b' = \"c\"", "\"\" = \"c\"", "1-_ = \"c\"",
+    "a = \"\\b\\t\\n\\f\\r\\e\\\"\\\\\"", "a = \"\\u00e9 \\U0001F600 \\x41 \\u0000 \\uFFFF\"", "a = \"é 😀 漢\"", "a = []", "a = [ ]", "a = [\n]", "a = [\"x\", 'y', \"z\"]", "a = [\"x\",]", "a = [ # one\r\n  \"x\" # two\n\n  , \"y\", # three\n  # four\n]", "a = [\"]\", \"#\", \",\"] # d", "a = 0", "a = 64", "a = +7", "a = -3", "a = -0", "a = \"\ttab\"", "a = 2 # MB", "a = \"b\"\nc = [\"d\"]\ne = 5\n"]
+const BAD: [str; 62] = ["a", "a =", "a = \n", "= \"b\"", "a \"b\"", "a = b", "a = \"b", "a = \"b\n\"", "a = 'b", "a = \"b\" c", "a = \"b\" c = \"d\"", "a = \"b\"\r", "a = \"b\"\rc = \"d\"", "# a\rb", "# a\u{1}b", "# \u{7f}", "a = \"b\u{1}\"", "a = \"\u{7f}\"", "a = '\u{0}'", "a = \"b\"\na = \"c\"", "a = \"b\"\n\"a\" = \"c\"", "a = \"b\"\n\"\\u0061\" = 1", "a = \"\\q\"", "a = \"\\", "a = \"\\\"", "a = \"\\u12\"", "a = \"\\u12g4\"", "a = \"\\uD800\"", "a = \"\\uDFFF\"", "a = \"\\U00110000\"", "a = \"\\UFFFFFFFF\"", "a = \"\\x4\"", "a = [", "a = [\"b\"", "a = [\"b\" \"c\"]", "a = [,]", "a = [\"b\",,]", "a = [\"b\"]]", "a = \"\"\"b\"\"\"", "a = \"\"\"\nb\n\"\"\"", "a = '''b'''", "a = \"\"\"\"", "a = 01", "a = 1_000", "a = 0x10", "a = 1.0", "a = 1e3", "a = 99999999999999999999", "a = -", "a = +", "a = 1979-05-27", "a = 07:32:00", "a = true", "a = inf", "a = { b = \"c\" }", "a = [1]", "a = [[\"b\"]]", "[a]\nb = \"c\"", "[[a]]\nb = \"c\"", "a.b = \"c\"", "\u{feff}a = \"b\"", "é = \"b\""]
+test "a graft.toml is read as the library reads it, or refused with its line" {
+    for t in GOOD { assert both(t) == ("read", t.clone()) }
+    for t in BAD { assert both(t) == ("refused", t.clone()) }
+    assert ours("a = \"b\"\r\n\r\nc = [\r\n  \"d\"\r\n  \"e\"]") is .Err(why) && why.starts_with("line 5: a comma")
+    assert ours("a = \"b\"\n[c]") is .Err(why) && why.starts_with("line 2: ")
+}
+const REAL: str = "# A wolf.\nname = \"ghost_wolf\"        # small letters\ngame = \"start_top\"\nabout = \"A wolf \\\"comes\\\" with every wave, é.\"\nversion = '1.0'\nauthor = \"Bones\"\nasks = [\"kind\", \"place\",\n  \"say\", # words\n  'spawn',\n]\nafter = []\nmemory = 2\n"
+@overflow(wrap) fn dice(mut s: u64, n: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    (s >> 33) % n
+}
+test "a damaged graft.toml is never read otherwise than by the library" {
+    assert verdict(REAL) == "read"
+    let odd = ["\"", "'", "\\", "\n", "\r", "\r\n", "#", "=", "[", "]", ",", ".", "\"\"\"", "'''", "\\u0041", "\\x", "\\\n", "0", "_", "-", "+", "\t", " ", "\u{0}", "\u{7f}", "é", "{", "}", "name", "a = 1\n", "[a]\n", "true", "\"x\""]
+    let s = 7u64
+    let read = 0u32
+    for n in 0..6000u64 {
+        let b = std.bytes.of_str(REAL)
+        for _ in 0..1 + dice(mut s, 3) {
+            let at = dice(mut s, b.len())
+            let end = at + std.num.min(b.len() - at, [0u64, 0, 1, 2, 9][dice(mut s, 5)])
+            let new = b[0..at].to_vec()
+            for c in std.bytes.of_str(odd[dice(mut s, odd.len())]) { new.push(c) }
+            for c in b[end..] { new.push(c) }
+            b = new
+        }
+        let v = verdict(std.text.from_utf8_lossy(b))
+        if v == "read" { read += 1 } else { assert v == "refused" }
+    }
+    // Both ways are tried often.
+    assert read > 600 && read < 5400
+    for n in 0..REAL.len() { assert !verdict(std.text.from_utf8_lossy(std.bytes.of_str(REAL)[0..n])).contains(" ") }
+}
+test "a very long graft.toml ends soon" {
+    for t in ["a = \"${"x".repeat(100_000)}\"", "a = [${"\"x\", ".repeat(20_000)}]", "${"# x\n".repeat(25_000)}a = 1", "a = ${"1".repeat(100_000)}", "a = ${"[".repeat(100_000)}", "${"k".repeat(100_000)}", "a = \"${"\\\\".repeat(50_000)}\"", "${" ".repeat(100_000)}a = 1"] { assert !verdict(t).contains(" ") }
+    for t in ["a = \"${"x".repeat(100_000)}", "a = [${"\"x\", ".repeat(20_000)}"] { assert verdict(t) == "refused" }
+}
+test "a text is quoted as the library quotes it, for the print of a graft is made of that" {
+    for c in 0..128u8 {
+        let x = std.text.from_utf8_lossy([c])
+        for t in [x.clone(), "a long text with $x in the middle"] { assert in_quotes(t) == toml.format_toml_string(t) }
+    }
+    for t in ["", "a", "\"\\\"", "漢字 😀", "twenty-one bytes long!", "\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"] { assert in_quotes(t) == toml.format_toml_string(t) }
+}
+test "the grafts of this repository are read as the library reads them" {
+    provide { std.sys.Host } {
+        for f in ["grafts/ghost_wolf", "grafts/moon_harvest", "grafts/frost_garden", "grafts/gusty_night", "grafts/frost_night", "grafts/sky_whales", "games/graft_bad"] {
+            let text = std.sys.Fs.read_text("$f/graft.toml")?
+            assert (verdict(text), f.clone()) == ("read", f.clone())
+            assert Manifest.parse(Manifest.parse(text, f)?.text(), f)? == Manifest.parse(text, f)?
+        }
+    }
+}

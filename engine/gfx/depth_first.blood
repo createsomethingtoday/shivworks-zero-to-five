@@ -1,0 +1,63 @@
+namespace gfx
+
+/// Draws something of the opaque pass twice: first only how far away it is, then, with its whole shader, only what stays in sight. For a shader of your own that is dear, a level lit by many
+/// lamps, where one wall lies behind another: every pixel then pays once, however many walls it has. The picture is the same. It costs the corners a second time, so leave it for
+/// what has few of them, or whose shader is quick.
+///
+///     let walls = gfx.DepthFirst.new(rhi.PipelineDesc { … })    // as for any pipeline of the opaque pass
+///     let from = walls.begin(mut c)                             // in the pass, in the place of `c.pipeline(…)`
+///     …                                                         // groups, vertices and draws, no other pipeline
+///     walls.end(mut c, from)
+///
+/// The vertex stage marks its position `@invariant`, or the two differ in the last bit on some cards and leave holes. The fragment stage does not `discard`, sets no depth and needs no
+/// `alpha_to_coverage`: draw what has holes with a pipeline of its own. `gfx.twin(mut c, walls.light)` comes right after `begin`.
+@derive(Copy) pub struct DepthFirst {
+    /// Writes the depth and nothing else.
+    depth: rhi.Pipeline = rhi.Pipeline {}
+    /// The whole shader, where the depth is the one that stands.
+    pub light: rhi.Pipeline = rhi.Pipeline {}
+}
+pub fn DepthFirst.new(d: rhi.PipelineDesc) -> DepthFirst needs { rhi.Host } {
+    let nothing = rhi.shader("@fragment fn fs() {}")
+    let depth = rhi.pipeline(rhi.PipelineDesc { fs: nothing, targets: [rhi.Target { mask: 0, blend: .None, ..t } for t in d.targets], ..same_shape(d) })
+    rhi.destroy_shader(nothing)
+    DepthFirst { depth, light: rhi.pipeline(rhi.PipelineDesc { fs: d.fs, fs_entry: d.fs_entry.clone(), targets: d.targets.clone(), depth_write: false, depth_cmp: .Equal, ..same_shape(d) }) }
+}
+/// What both have: the same corners at the same places.
+fn same_shape(d: rhi.PipelineDesc) -> rhi.PipelineDesc {
+    let buffers = [rhi.VertexBuffer { stride: b.stride, instance: b.instance, attrs: b.attrs.clone() } for b in d.buffers]
+    rhi.PipelineDesc { vs: d.vs, vs_entry: d.vs_entry.clone(), layouts: d.layouts.clone(), topology: d.topology, cull: d.cull, depth_format: d.depth_format, depth_cmp: d.depth_cmp, depth_bias: d.depth_bias, depth_slope: d.depth_slope, samples: d.samples, buffers }
+}
+/// From here to `end` every draw counts twice. Hand what this gives to `end`.
+pub fn DepthFirst.begin(d: DepthFirst, mut c: rhi.Cmd) -> u64 {
+    c.pipeline(d.depth)
+    c.words.len() - 2
+}
+/// Repeats what was drawn since `begin`, with light.
+pub fn DepthFirst.end(d: DepthFirst, mut c: rhi.Cmd, from: u64) {
+    let to = c.words.len()
+    c.pipeline(d.light)
+    for i in from + 2..to {
+        let w = c.words[i]
+        c.words.push(w)
+    }
+    // Whoever draws the pass again, for labels, wants each surface once, and from the draws that can be told apart by their pipeline.
+    for i in 0..c.notes.len() { if c.notes[i].at >= from { c.notes[i].at += to - from } }
+}
+pub fn DepthFirst.destroy(d: DepthFirst) needs { rhi.Host } {
+    rhi.destroy_pipeline(d.depth)
+    rhi.destroy_pipeline(d.light)
+}
+
+test "what is drawn depth first is recorded twice, and its notes tell of the second time" {
+    let d = DepthFirst { depth: rhi.Pipeline { id: 7 }, light: rhi.Pipeline { id: 9 } }
+    let c = rhi.Cmd.new()
+    c.noting = true
+    c.draw(3, 1)
+    let from = d.begin(mut c)
+    twin(mut c, d.light) { rhi.Twin { wgsl: "", desc: rhi.PipelineDesc { vs: rhi.Shader {} } } }
+    c.draw(6, 2)
+    d.end(mut c, from)
+    assert c.words == [8, 3, 1, 0, 0, 2, 7, 8, 6, 2, 0, 0, 2, 9, 8, 6, 2, 0, 0]
+    assert c.notes.len() == 1 && c.notes[0].at == 12 && c.words[13] == c.notes[0].pipe
+}

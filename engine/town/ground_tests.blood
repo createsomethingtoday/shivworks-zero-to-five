@@ -1,0 +1,43 @@
+namespace town
+
+/// A plain of 300 m with a river from north to south, a lake in the south-west and somebody's yard in the north-east.
+priv fn lowland() -> geo.Heights { geo.Heights.from_fn(301, 1.0) { x, z => 5.0 - 3.0 * (1.0 - std.f32.smoothstep(4.0, 9.0, (x - 14.0).abs())) + 0.01 * z } }
+priv fn taken_land() -> Ground {
+    let g = Ground { n: 101, cell: 3.0, origin_x: -150.0, origin_z: -150.0, has: Vec.filled(101u64 * 101, FREE) }
+    for j in 0..101u32 { for i in 0..101u32 {
+        let (x, z) = (i.to_f32() * 3.0 - 150.0, j.to_f32() * 3.0 - 150.0)
+        if (x + 50.0).hypot(z - 40.0) < 24.0 { g.has[(j * 101 + i).to_u64()] = WATER }
+        if x > 30.0 && x < 80.0 && z < -20.0 && z > -60.0 { g.has[(j * 101 + i).to_u64()] = TAKEN }
+    } }
+    g.rivers.push(Water { points: [v3(14.0, 3.6 + 0.01 * (k.to_f32() * 10.0 - 150.0), k.to_f32() * 10.0 - 150.0) for k in 0..31u32], width: 9.0 })
+    g
+}
+test "a village on given ground stands on none of what is not free, and bridges the river" {
+    let (g, h) = (taken_land(), lowland())
+    for seed in 1..=4u32 {
+        let r = Recipe { houses: 18, seed, river: true }
+        let t = r.build_on(h, g)
+        assert t.plots.len() + t.left_out.len() == 18 && t.plots.len() >= 9
+        for p in t.plots { assert g.under(p) == FREE && (p.x - 14.0).abs() > 5.5 }
+        let bridges: u32 = 0
+        for s in t.roads { if s.kind == .Bridge { bridges += 1 } else { for p in s.points { assert g.at(p.x, p.z) == FREE || (p.x + 50.0).hypot(p.z - 40.0) > 20.0 } } }
+        let g2 = lowland()
+        t.terrace(mut g2)
+        let said = t.check(.Some(g2))
+        if said.len() > 0 { dbg(std.text.join(said, "; ")) }
+        assert said.len() == 0
+        // Its own river it does not dig.
+        for e in t.edits { if e is .Bed { points, half: _, blend: _ } { for p in points { assert p.y > h.height(p.x, p.z) - 2.5 } } }
+        if seed == 1 { assert bridges > 0 }
+    }
+}
+test "without a ground it is the old village, and a ground of the wrong size says so" {
+    let (h, r) = (lowland(), Recipe { houses: 8, seed: 3 })
+    let (a, b) = (r.build(h), r.build_on(h, Ground {}))
+    assert a.placed.len() == b.placed.len() && a.triangles() == b.triangles() && a.plots.len() == 8 - a.left_out.len()
+    assert r.build_on(h, Ground { n: 5, has: [FREE] }).name.contains("5 a side need 25")
+    let all = taken_land()
+    for k in 0..all.has.len() { all.has[k] = TAKEN }
+    let none = r.build_on(h, all)
+    assert none.plots.len() == 0 && none.left_out[0].why.contains("somebody else's")
+}

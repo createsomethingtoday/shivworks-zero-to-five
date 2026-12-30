@@ -1,0 +1,845 @@
+namespace model
+
+// Wrong lines put right. An error of the reader or the builder says what is wrong; here a line is looked for that says the same and is right, and
+// each one is tried before anybody sees it: the recipe is built with it, up to that line. Nothing is changed in the file. Only tools call this, so a
+// game that builds recipes carries none of it.
+
+/// Most tries for one answer: a wrong line shall not cost more than some builds.
+const TRIES: u32 = 60
+/// Words of other programs and of habit, each with ours behind it. Where one has several, the one that works on the line wins.
+const FOREIGN_KEYS: str = "radius r rad r height h height depth length h len h tall h h depth thickness depth thickness thick thick depth depth h amount depth rotate rot rotation rot angle rot orientation rot euler rot translate at translation at pos at position at location at offset at origin at center at centre at xyz at move at material mat texture mat finish mat colour color fillet round rounded round rounding round corner round corners round corner_radius round radius round r round chamfer bevel chamfered bevel bevelled bevel beveled bevel edge bevel bevel_width bevel segments sides major_segments sides $$fn sides fn sides segs sides resolution sides vertices sides facets sides roughness rough metallic metal metalness metal emissive glow emission glow alpha opacity scaling scale hollow shell major r major_radius r minor_segments ring tube_sides ring tube_segments ring tubular_segments sides radial_segments ring minor tube minor_radius tube tube_radius tube r1 bottom r2 top radius1 bottom radius2 top bottom_radius bottom top_radius top radius_bottom bottom radius_top top inner_radius inner r_inner inner hole bore hole inner profile points polygon points outline points shape points subdivisions subdiv subdivide subdiv parent in attach on hinge pivot spline smooth"
+const FOREIGN_SHAPES: str = "cuboid box rect box rectangle box roundedbox box rounded_box box block box brick box plank box board box slab box beam box panel box plate box globe ball orb ball icosphere ball uvsphere ball uv_sphere ball rod cylinder pole cylinder stick cylinder post cylinder pillar cylinder column cylinder bar cylinder donut torus doughnut torus toroid torus cog gear cogwheel gear sprocket gear stone rock boulder rock label text letters text polyline pipe path pipe curve pipe wire pipe cable pipe rope pipe spline pipe linear_extrude extrude polygon extrude rotate_extrude lathe spin lathe hexagon prism pill capsule ramp wedge frustum cone polyhedron mesh convex_hull hull convexhull hull"
+const FOREIGN_VERBS: str = "difference cut subtract cut minus cut carve cut hole cut union join add join merge join fuse join intersection common intersect common modify edit change edit loop repeat times repeat def shape function shape module shape define shape component shape var let const let set let folder group node group object group assembly group animate anim animation anim radial ring polar ring circular ring array repeat"
+const FOREIGN_MATS: str = "wood oak wooden oak timber oak metal steel metallic steel silver chrome tin iron titanium steel cement concrete cloth fabric textile fabric cotton fabric tile ceramic tiles ceramic porcelain ceramic clay terracotta grass moss foliage leaf leaves leaf straw thatch emissive glow neon glow lamp glow diamond gem jewel gem granite stone cobble stone wicker rope asphalt darkstone tarmac darkstone parchment paper cardboard paper"
+const FOREIGN_COLOURS: str = "dark black light white bright white silver lightgrey charcoal darkgrey turquoise teal aqua cyan maroon darkred crimson darkred scarlet red amber orange khaki tan sand beige rose pink lilac violet indigo navy mint green"
+const FOREIGN_SIDES: str = "up top above top upper top down bottom below bottom under bottom lower bottom base bottom rear back behind back forward front centre center"
+const FOREIGN_CALLS: str = "random rand rnd rand uniform rand power pow mix lerp avg lerp ceiling ceil length len"
+/// Settings of parts, for the nearest one to a slip of the pen.
+const KEYS: str = "at rot scale on in sink aim pivot from to mat color tint rough metal glow opacity wear bevel round sides smooth points path depth axis shell panel taper twist bend noise subdiv mirror array thick inner bore top bottom"
+
+/// What a mistake says about a line: its file, empty for the recipe itself, its number and the reason.
+struct Said { file: str, no: u32, why: str }
+fn read_said(l: str) -> Option<Said> {
+    let at: u64 = 0
+    while (l.find_from("line ", at) ?? l.len()) < l.len() {
+        let i = l.find_from("line ", at) ?? 0
+        let j = i + 5
+        while j < l.len() && digit(l.byte(j)) { j += 1 }
+        if j > i + 5 && j + 1 < l.len() && l.byte(j) == ':' && (i == 0 || l.byte(i - 1) == ' ') {
+            return .Some(Said { file: l[0..i].trim().clone(), no: (std.num.parse_u64(l[i + 5..j]) ?? 0).to_u32(), why: l[j + 1..l.len()].trim().clone() })
+        }
+        at = j
+    }
+    .None
+}
+/// A recipe on the bench. Each row is a line of the file as it was; one that got two lines instead holds both, and one that is spoken for is empty.
+struct Bench { name: str, files: Vec<File>, settings: str, choice: style.Choice, rows: Vec<str> = [], file: u64 = 0, tries: u32 = 0, others: Vec<(u64, Vec<str>)> = [] }
+fn Bench.open(mut w: Bench, file: str) -> bool {
+    let want = if file.is_empty() { w.name.clone() } else { file.clone() }
+    for i in 0..w.files.len() { if w.files[i].name == want {
+        if !w.rows.is_empty() && w.file == i { return true }
+        if !w.rows.is_empty() { w.others.push((w.file, w.rows.clone())) }
+        w.file = i
+        w.rows = (w.files[i].text() ?? "").lines()
+        for q in w.others { if q.0 == i { w.rows = q.1.clone() } }
+        return true
+    } }
+    false
+}
+fn Bench.keep(mut w: Bench) { w.files[w.file] = File.of(w.files[w.file].name, std.text.join(w.rows, "\n")) }
+/// The row in which a line of the text as it is now lies.
+fn Bench.row(w: Bench, no: u32) -> u64 {
+    let at: u32 = 0
+    for i in 0..w.rows.len() {
+        at += w.rows[i].split("\n").len().to_u32()
+        if at >= no { return i }
+    }
+    w.rows.len()
+}
+/// What the recipe says with this text in place of the open file: nothing when it is sound.
+fn Bench.fails(mut w: Bench, text: str) -> str needs { std.tasks.Tasks } {
+    w.tries += 1
+    let files = w.files.clone()
+    files[w.file] = File.of(files[w.file].name, text)
+    let said = ""
+    let _ = build_files(w.name, move files, w.settings, w.choice) catch { Bad { text: t } => {
+        said = t.clone()
+        Kit {}
+    } }
+    said
+}
+fn indent_of(s: str) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == ' ' { n += 1 }
+    n
+}
+fn first_word(s: str) -> str {
+    let t = s.trim()
+    let n: u64 = 0
+    while n < t.len() && (letter(t.byte(n)) || digit(t.byte(n))) { n += 1 }
+    t[0..n].clone()
+}
+/// The rows of a block: the one that opens it, and those further in below it.
+fn Bench.block_end(w: Bench, k: u64) -> u64 {
+    let e = k + 1
+    while e < w.rows.len() && (w.rows[e].trim().is_empty() || indent_of(w.rows[e]) > indent_of(w.rows[k])) { e += 1 }
+    e
+}
+/// Why a line in row k is still wrong, or nothing when the recipe builds past it.
+fn Bench.still(mut w: Bench, k: u64, text: str) -> str needs { std.tasks.Tasks } {
+    let pad = " ".repeat(indent_of(w.rows[k]))
+    let mine = std.text.join(["${pad}$l" for l in text.split("\n")], "\n")
+    if w.file + 1 != w.files.len() && w.files[w.file].name != w.name {
+        // In a used file the lines after it are asked for by others: only the whole will do.
+        let all = w.rows.clone()
+        all[k] = mine
+        return w.fails(std.text.join(all, "\n"))
+    }
+    let head = w.rows[0..k].to_vec()
+    let from: u32 = 1
+    for r in head { from += r.split("\n").len().to_u32() }
+    let upto = from + mine.split("\n").len().to_u32()
+    head.push(mine)
+    let lines = text.split("\n")
+    if among(Words {}.blocks, first_word(lines[lines.len() - 1])) { head.push("${pad}  zz_: box 0.1") }
+    // The body of a shape is built where it is used.
+    let up = k
+    while up > 0 && (indent_of(w.rows[up]) > 0 || w.rows[up].trim().is_empty()) { up -= 1 }
+    if up < k && first_word(w.rows[up]) == "shape" { head.push("zz_: ${first_word(w.rows[up].trim()[5..w.rows[up].trim().len()])}") }
+    // A recipe needs a part.
+    head.push("zz_: box 0.1")
+    let tail: Vec<str> = []
+    let i = w.block_end(k)
+    while i < w.rows.len() {
+        let e = w.block_end(i)
+        if indent_of(w.rows[i]) == 0 && among("param shape use", first_word(w.rows[i])) { for q in w.rows[i..e] { tail.push(q.clone()) } }
+        i = e
+    }
+    let said = w.fails(std.text.join(head, "\n"))
+    if !said.is_empty() && !tail.is_empty() {
+        for q in tail { head.push(q.clone()) }
+        said = w.fails(std.text.join(head, "\n"))
+    }
+    if said.is_empty() { return "" }
+    for l in said.lines() { if read_said(l) is .Some(q) { if q.no >= from && q.no < upto { return q.why.clone() } } }
+    said
+}
+/// A line instead of the one in row k, and how to say it.
+struct Mend { text: str, say: str }
+fn Bench.mend(mut w: Bench, k: u64, why: str) -> Option<Mend> needs { std.tasks.Tasks } {
+    // The whole statement: brackets may run over several lines.
+    let (e, open) = (k + 1, unclosed(strip_comment(w.rows[k])).len())
+    let one = strip_comment(w.rows[k]).trim().clone()
+    while open > 0 && e < w.rows.len() {
+        one.push(" ${strip_comment(w.rows[e]).trim()}")
+        e += 1
+        open = unclosed(one).len()
+    }
+    if open > 0 {
+        e = k + 1
+        one = strip_comment(w.rows[k]).trim().clone()
+    }
+    // A bracket that closed a block, the end of a block, the fence around a text.
+    if one == "end" || one == "```" || only_signs(one) {
+        if !w.still(k, "").is_empty() { return .None }
+        w.rows[k] = ""
+        return .Some(Mend { text: "", say: "leave this line away: ${if one == "```" { "a recipe has no fence" } else { "blocks end where the lines are no longer indented" }}" })
+    }
+    if among("difference union intersection", first_word(one)) && one.contains("{") {
+        let depth = braces(one)
+        while depth > 0 && e < w.rows.len() {
+            let more = w.rows[e].trim().clone()
+            more = more[0..more.find("//") ?? more.len()].clone()
+            depth += braces(more)
+            one.push(" $more")
+            e += 1
+        }
+    }
+    let queue: Vec<(str, str)> = [(one.clone(), why.clone())]
+    let seen: Vec<str> = [one.clone()]
+    let at: u64 = 0
+    while at < queue.len() && w.tries < TRIES {
+        let (line, reason) = queue[at].clone()
+        at += 1
+        for c in w.offers(k, line, reason) {
+            if seen.contains(c) || c.trim().is_empty() || w.tries >= TRIES { continue }
+            seen.push(c.clone())
+            let left = w.still(k, c)
+            if left.is_empty() {
+                let pad = " ".repeat(indent_of(w.rows[k]))
+                w.rows[k] = std.text.join(["${pad}$l" for l in c.split("\n")], "\n")
+                for i in k + 1..e { w.rows[i] = "" }
+                return .Some(Mend { text: c.clone(), say: "write${if e - k > 1 { " in place of lines ${k + 1} to $e" } else { "" }}: ${c.replace("\n", "\n         ")}" })
+            }
+            if left != reason { queue.push((c.clone(), left)) }
+        }
+    }
+    w.later(k, one, why)
+}
+/// Nothing but brackets and semicolons.
+fn only_signs(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '{' && c != '}' && c != '(' && c != ')' && c != ']' && c != ';' && c != ',' && c != ' ' && c != '`' { return false }
+    }
+    true
+}
+fn braces(s: str) -> i32 {
+    let n: i32 = 0
+    for i in 0..s.len() { n += if s.byte(i) == '{' { 1 } else if s.byte(i) == '}' { -1 } else { 0 } }
+    n
+}
+/// A line that uses what is made further down: that goes first.
+fn Bench.later(mut w: Bench, k: u64, line: str, why: str) -> Option<Mend> needs { std.tasks.Tasks } {
+    let name = quoted(why)
+    if name.is_empty() || indent_of(w.rows[k]) > 0 { return .None }
+    for m in k + 1..w.rows.len() {
+        let t = w.rows[m].trim()
+        let first = first_word(t)
+        let made = if among("group blob stack blocks let", first) { first_word(t[first.len()..t.len()]) } else if t[first.len()..t.len()].trim().starts_with(":") { first.clone() } else { "" }
+        if made != name || indent_of(w.rows[m]) > 0 { continue }
+        let e = w.block_end(m)
+        let block = std.text.join(w.rows[m..e].to_vec(), "\n").trim().clone()
+        if !w.still(k, "$block\n$line").is_empty() { return .None }
+        let no: u32 = 1
+        for i in 0..m { no += w.rows[i].split("\n").len().to_u32() }
+        w.rows[k] = "$block\n$line"
+        for i in m..e { w.rows[i] = "" }
+        return .Some(Mend { text: "", say: "`$name` is made in line $no, further down: move ${if e - m > 1 { "lines $no to ${no + (e - m).to_u32() - 1}" } else { "that line" }} above this one" })
+    }
+    .None
+}
+/// The mistakes of a recipe, as `build_files` told them, each with a line below it that was tried and works, where one is found. When all are put
+/// right, the next mistakes are looked for in the same way, so that one answer names them all.
+pub fn mended(name: str, files: Vec<File>, settings: str, choice: style.Choice, said: str) -> str needs { std.tasks.Tasks } {
+    let w = Bench { name: name.clone(), files: files.clone(), settings: settings.clone(), choice: choice.clone() }
+    w.all(said)
+}
+/// The same on the bench, which holds the mended text afterwards.
+fn Bench.all(mut w: Bench, said: str) -> str needs { std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let now = said.clone()
+    let done: Vec<str> = []
+    for round in 0..8 {
+        let whole = true
+        let left: Vec<str> = []
+        // The numbers count the lines as they are now; the first mended line may move the others.
+        let found = [read_said(l) for l in now.lines()]
+        let at: Vec<u64> = []
+        for f in found { at.push(if f is .Some(q) { if w.open(q.file) { w.row(q.no) } else { w.rows.len() } } else { 0 }) }
+        let given = now.lines()
+        for i in 0..given.len() {
+            let .Some(q) = found[i].clone() else {
+                left.push(given[i].clone())
+                whole = false
+                continue
+            }
+            let k = at[i]
+            let known = w.open(q.file)
+            // Part of a statement that is put right already.
+            if known && k < w.rows.len() && w.rows[k].trim().is_empty() { continue }
+            if !known || k >= w.rows.len() || done.contains("${q.file} $k") { return if out.is_empty() { said.clone() } else { std.text.join(out, "\n") } }
+            done.push("${q.file} $k")
+            // As the maker counts, not as the mended text does.
+            let place = "${if q.file.is_empty() { "" } else { "${q.file} " }}line ${k + 1}"
+            let m = w.mend(k, q.why)
+            if m is .Some(f) {
+                left.push("$place: ${plainly(q.why, f.text)}\n  ${f.say}")
+            } else {
+                left.push("$place: ${q.why}")
+                whole = false
+                w.rows[k] = ""
+            }
+            w.keep()
+        }
+        // Later mistakes may only follow from one that stays: say them only when all others are put right.
+        for l in left { out.push(l.clone()) }
+        if !whole || w.tries >= TRIES { break }
+        let all = std.text.join(w.rows, "\n")
+        now = w.fails(all)
+        if now.is_empty() { break }
+    }
+    std.text.join(out, "\n")
+}
+/// The reason without a guess that the line below it does not follow.
+fn plainly(why: str, text: str) -> str {
+    let i = why.find("; did you mean `") ?? why.find("; it can be ") ?? why.len()
+    if i == why.len() { return why.clone() }
+    let word = quoted(why[i..why.len()])
+    if why[i..why.len()].starts_with("; did") && spots(text, word).len() > 0 { why.clone() } else { why[0..i].clone() }
+}
+/// The first word between back quotes.
+fn quoted(t: str) -> str {
+    let a = t.find("`") ?? t.len()
+    if a == t.len() { return "" }
+    let b = t.find_from("`", a + 1) ?? a
+    if b == a { "" } else { t[a + 1..b].clone() }
+}
+//# What to offer
+fn in_word(c: u8) -> bool { letter(c) || digit(c) || c == '$' }
+/// Where a word stands in a line, outside of quotes.
+fn spots(s: str, word: str) -> Vec<u64> {
+    let o: Vec<u64> = []
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == 39 { quote = c } else if in_word(c) {
+            let j = i
+            while j < s.len() && in_word(s.byte(j)) { j += 1 }
+            if s[i..j] == word { o.push(i) }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    o
+}
+/// Whether the word at i, n long, is the name of a setting.
+fn is_key(s: str, i: u64, n: u64) -> bool {
+    let j = i + n
+    while j < s.len() && s.byte(j) == ' ' { j += 1 }
+    j < s.len() && s.byte(j) == '=' && (j + 1 == s.len() || s.byte(j + 1) != '=')
+}
+/// The line with a word changed where it is a setting, or where it is none.
+fn swapped(s: str, word: str, with: str, key: bool) -> str {
+    let o = ""
+    let from: u64 = 0
+    for i in spots(s, word) { if is_key(s, i, word.len()) == key {
+        o.push(s[from..i])
+        o.push(with)
+        from = i + word.len()
+    } }
+    o.push(s[from..s.len()])
+    o
+}
+fn meanings(table: str, word: str) -> Vec<str> {
+    let w = table.split(" ")
+    let low = std.text.ascii_lower_str(word)
+    [w[i * 2 + 1].clone() for i in 0..w.len() / 2 if w[i * 2] == low]
+}
+/// The nearest of some words, when it is near and no other is as near.
+fn nearest_word(word: str, known: [str]) -> Vec<str> {
+    let far: u64 = if word.len() < 4 { 1 } else { 2 }
+    let best: Vec<str> = []
+    let least = far + 1
+    for k in known {
+        let d = std.text.damerau_levenshtein(word, k, far) ?? 99
+        if d < least {
+            least = d
+            best = []
+        }
+        if d == least && d <= far && !best.contains(k) { best.push(k.clone()) }
+    }
+    if best.len() == 1 { best } else { [] }
+}
+/// The nearest of our words and of those that others use, in our words.
+fn nearest_of(word: str, ours: [str], theirs: str) -> Vec<str> {
+    let w = theirs.split(" ")
+    let known = [w[i * 2].clone() for i in 0..w.len() / 2]
+    for q in ours { known.push(q.clone()) }
+    let near = nearest_word(std.text.ascii_lower_str(word), known)
+    if near.is_empty() || ours.any({ q => q == near[0] }) { near } else { meanings(theirs, near[0]) }
+}
+/// The brackets and the quote that a line leaves open, each as what closes it, innermost first.
+fn unclosed(s: str) -> str {
+    let o: Vec<str> = []
+    let quote: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == 39 { quote = c } else if c == '(' { o.push(")") } else if c == '[' { o.push("]") } else if c == ')' || c == ']' { let _ = o.try_pop() }
+    }
+    let t = if quote == '"' { "\"" } else if quote != 0 { "'" } else { "" }
+    for i in 0..o.len() { t.push(o[o.len() - 1 - i]) }
+    t
+}
+/// The line cut at a sign that stands outside of brackets and quotes.
+fn cut_at(s: str, sign: u8) -> Vec<str> {
+    let o: Vec<str> = []
+    let from: u64 = 0
+    let quote: u8 = 0
+    let open: i32 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == 39 { quote = c } else if c == '(' || c == '[' || c == '{' { open += 1 } else if c == ')' || c == ']' || c == '}' { open -= 1 } else if c == sign && open == 0 {
+            o.push(s[from..i].clone())
+            from = i + 1
+        }
+    }
+    o.push(s[from..s.len()].clone())
+    o
+}
+/// Lines that may be meant, the likeliest first. They need not be right: each is tried.
+fn Bench.offers(w: Bench, k: u64, s: str, why: str) -> Vec<str> {
+    let o: Vec<str> = []
+    // Another language altogether.
+    for t in foreign(s, w.free_name(k, s)) { o.push(t.clone()) }
+    for t in loops(s) { o.push(t.clone()) }
+    // Signs that writing programs put in, and that other languages end lines with.
+    let t = s.replace("\u{201c}", "\"").replace("\u{201d}", "\"").replace("\u{2019}", "'").replace("\u{2212}", "-").replace("\u{2013}", "-").replace("\u{d7}", "*").replace("\u{b0}", "")
+    while t.ends_with(";") || t.ends_with(",") || t.ends_with("{") || t.ends_with("}") || t.ends_with(" ") { t = t[0..t.len() - 1].clone() }
+    for lead in ["- ", "* ", "part ", "new "] { if t.starts_with(lead) { t = t[lead.len()..t.len()].trim().clone() } }
+    for note in [" //", " #", " /*"] { if (t.find(note) ?? t.len()) < t.len() && !why.contains("no colour") { t = t[0..t.find(note) ?? t.len()].trim().clone() } }
+    if t != s { o.push(t.clone()) }
+    let rest = unclosed(s)
+    if !rest.is_empty() { o.push("$s$rest") }
+    let word = quoted(why)
+    let first = first_word(s)
+    let names = [n.clone() for n in Words {}.taken.split(" ")]
+    for r in w.rows { if first_word(r) == "shape" { names.push(first_word(r.trim()[5..r.trim().len()])) } }
+    let after = s[first.len()..s.len()].trim().clone()
+    let second = first_word(after)
+    // Steps in one line, each made of the last: `a: box 1 | cut ball 0.3`.
+    let steps = cut_at(s, '|')
+    if steps.len() > 1 && !steps.any({ q => q.trim().is_empty() }) {
+        let all: Vec<str> = [steps[0].trim().clone()]
+        for q in steps[1..steps.len()] {
+            let does = first_word(q)
+            let what = inner_of(q.trim()[does.len()..q.trim().len()])
+            let verb = if among("cut join common", does) { does.clone() } else { one_of(meanings(FOREIGN_VERBS, does)) }
+            all.push(if verb.is_empty() { "edit $first: $does=$what" } else { "$verb $first: $what" })
+        }
+        o.push(std.text.join(all, "\n"))
+    }
+    // The start of the line.
+    let shape = names.contains(std.text.ascii_lower_str(second)) || !meanings(FOREIGN_SHAPES, second).is_empty()
+    let is_verb = among(Words {}.verbs, first)
+    if is_verb && s.contains(":") { o.push(std.text.join([q.trim().clone() for q in cut_at(s, ':')], "=")) }
+    if !is_verb && shape && !after.starts_with(":") && !after.starts_with("=") { o.push("$first: $after") }
+    if (names.contains(first) || !meanings(FOREIGN_SHAPES, first).is_empty()) && !after.starts_with(":") && !after.starts_with("=") { o.push("${w.free_name(k, s)}: $s") }
+    for v in meanings(FOREIGN_VERBS, first) { if !after.starts_with(":") && !after.starts_with("=") { o.push("$v ${if v == "shape" { std.text.join([q.trim().clone() for q in cut_at(after.replace("(", " ").replace(")", " ").replace(":", ""), ',')], " ").trim().clone() } else { after.clone() }}") } }
+    if among("cut join common", first) {
+        for link in [" from ", " to ", " with ", " into "] { if (after.find(link) ?? after.len()) < after.len() {
+            let i = after.find(link) ?? 0
+            o.push("$first ${after[i + link.len()..after.len()].trim()}: ${after[0..i].trim()}")
+        } }
+    }
+    if (first == "let" || first == "param") && !second.is_empty() {
+        let v = after[second.len()..after.len()].trim().clone()
+        if v.starts_with(":") || v.starts_with("=") { v = v[1..v.len()].trim().clone() }
+        o.push(if first == "let" { "let $second = $v" } else { "param $second=$v" })
+    }
+    if !is_verb && (after.starts_with(":") || after.starts_with("=")) && after.len() > 1 {
+        let v = after[1..after.len()].trim().clone()
+        if num_of(v).is_some() || v.starts_with("(") || v.starts_with("[") || v.starts_with("#") { o.push("let $first = $v") }
+    }
+    if first == "style" && num_of(value_of(s, "bevel")) is .Some(b) && b == 0.0 { o.push(swapped(s, "bevel", "soft", true)) }
+    // Words of a text without their quotes.
+    if spots(s, "text").len() > 0 && !word.is_empty() && spots(s, word).len() == 1 { o.push(swapped(s, word, "\"$word\"", false)) }
+    // Settings.
+    let colon = s.find(":") ?? s.len()
+    if colon < s.len() && cut_at(s, ':').len() > 2 { o.push("${s[0..colon + 1]} ${std.text.join([q.trim().clone() for q in cut_at(s[colon + 1..s.len()], ':')], "=")}") }
+    if colon < s.len() {
+        let what = s[colon + 1..s.len()].trim().clone()
+        let made = first_word(what)
+        if what[made.len()..what.len()].trim().starts_with("(") && what.ends_with(")") {
+            let all = [q.trim().clone() for q in cut_at(inner_of(what[made.len()..what.len()]), ',')]
+            o.push("${s[0..colon + 1]} $made ${std.text.join(all, " ")}")
+        }
+    }
+    for t in measures(s) { o.push(t.clone()) }
+    if why.contains("has no setting") {
+        for m in meanings(FOREIGN_KEYS, word) { if m != word { o.push(swapped(s, word, m, true)) } }
+        let v = value_of(s, word)
+        if among("d dia diameter", word) && !v.is_empty() { o.push(set_value(s, word, "r", if num_of(v) is .Some(x) { neat(x * 0.5) } else { "($v)/2" })) }
+        for m in nearest_of(word, KEYS.split(" "), FOREIGN_KEYS) { o.push(swapped(s, word, m, true)) }
+    }
+    if why.contains("no shape") {
+        for m in meanings(FOREIGN_SHAPES, word) { o.push(swapped(s, word, m, false)) }
+        o.push(swapped(s, word, std.text.ascii_lower_str(word), false))
+        for m in nearest_of(word, names, FOREIGN_SHAPES) { o.push(swapped(s, word, m, false)) }
+    }
+    if why.contains("no material") || why.contains("no colour") || why.contains("is a colour that") || why.contains("the word `") {
+        for m in meanings(FOREIGN_MATS, word) { o.push(swapped(s, word, m, false)) }
+        for m in meanings(FOREIGN_COLOURS, word) { o.push(swapped(s.replace("mat=$word", "color=$word"), word, m, false)) }
+        if colour(word) is .Some(_) { o.push(s.replace("mat=$word", "color=$word")) }
+        for m in nearest_of(word, finish_names(), FOREIGN_MATS) { o.push(swapped(s, word, m, false)) }
+        if why.contains("did you mean `") && finish(quoted(why[why.find("did you mean `") ?? 0..why.len()])) is .Some(_) { o.push(swapped(s, word, quoted(why[why.find("did you mean `") ?? 0..why.len()]), false)) }
+        for m in nearest_word(word, colour_words()) { o.push(swapped(s.replace("mat=$word", "color=$word"), word, m, false)) }
+    }
+    for m in meanings(FOREIGN_SIDES, word) { o.push(swapped(s, word, m, false)) }
+    if why.contains("no function") { for m in meanings(FOREIGN_CALLS, word) { o.push(swapped(s, word, m, false)) } }
+    if std.text.ascii_lower_str(word) == "pi" { o.push(swapped(s, word, "3.14159", false)) }
+    if spots(s, "math").len() + spots(s, "Math").len() > 0 { o.push(s.replace("math.", "").replace("Math.", "")) }
+    // `at (0,1,0)`, `at 0 1 0`, `at=0,1,0`.
+    for key in KEYS.split(" ") { for i in spots(s, key) {
+        if i <= colon && colon < s.len() { continue }
+        let v = s[i + key.len()..s.len()].trim().clone()
+        let set = v.starts_with("=")
+        if set { v = v[1..v.len()].trim().clone() }
+        let n = leading(v)
+        if n.0.len() == 3 && !v.starts_with("(") && !v.starts_with("[") { o.push("${s[0..i]}$key=(${std.text.join(n.0, ",")})${v[n.1..v.len()]}") } else if !set && !v.is_empty() && (v.starts_with("(") || v.starts_with("[") || n.0.len() > 0) { o.push("${s[0..i]}$key=$v") }
+    } }
+    // Sums with spaces: outside of brackets a space ends the value.
+    if [" + ", " * ", " / ", " - "].any({ q => s.contains(q) }) { o.push(s.replace(" + ", "+").replace(" * ", "*").replace(" / ", "/").replace(" - ", "-")) }
+    // Names of parts, above this line.
+    if why.contains("no part") || why.contains("no bone") {
+        let made: Vec<str> = []
+        for r in w.rows[0..k] { for l in r.split("\n") {
+            let f = first_word(l)
+            let n = if among("group blob stack blocks bone", f) { first_word(l.trim()[f.len()..l.trim().len()]) } else if among(Words {}.verbs, f) { "" } else { f.clone() }
+            if !n.is_empty() { made.push(n) }
+        } }
+        for m in nearest_word(word, made) { o.push(swapped(s, word, m, false)) }
+    }
+    // What the message itself guesses.
+    let guess = why.find("did you mean `") ?? why.len()
+    if guess < why.len() {
+        let g = quoted(why[guess..why.len()])
+        o.push(swapped(s, word, g, why.contains("has no setting")))
+    }
+    o
+}
+/// A name for a part that has none.
+fn Bench.free_name(w: Bench, k: u64, s: str) -> str {
+    let n: u64 = 1
+    let all = std.text.join(w.rows, "\n")
+    while spots(all, "part$n").len() > 0 || spots(s, "part$n").len() > 0 { n += 1 }
+    "part$n"
+}
+/// What stands in the brackets around a text, or the text.
+fn inner_of(t: str) -> str {
+    let s = t.trim()
+    if s.starts_with("(") && s.ends_with(")") { s[1..s.len() - 1].trim().clone() } else { s.clone() }
+}
+/// The numbers that a text begins with, with spaces or commas between them, and where they end.
+fn leading(v: str) -> (Vec<str>, u64) {
+    let o: Vec<str> = []
+    let i: u64 = 0
+    let end: u64 = 0
+    while i < v.len() {
+        let j = i
+        while j < v.len() && (digit(v.byte(j)) || v.byte(j) == '.' || v.byte(j) == '-') { j += 1 }
+        if j == i || num_of(v[i..j]) is .None || j < v.len() && in_word(v.byte(j)) { break }
+        o.push(v[i..j].clone())
+        end = j
+        while j < v.len() && (v.byte(j) == ' ' || v.byte(j) == ',') { j += 1 }
+        i = j
+    }
+    (o, end)
+}
+fn one_of(v: [str]) -> str { if v.is_empty() { "" } else { v[0].clone() } }
+fn num_of(t: str) -> Option<f32> {
+    let v = std.num.parse_f64(t.trim()) ?? std.f64.NAN
+    if v.is_finite() { .Some(v.to_f32()) } else { .None }
+}
+/// A number without the dust of a calculation.
+fn neat(v: f32) -> str {
+    let q = (v * 100000.0).round() / 100000.0
+    digits(if q == 0.0 { 0.0 } else { q })
+}
+fn neat3(v: math.Vec3) -> str { "(${neat(v.x)},${neat(v.y)},${neat(v.z)})" }
+/// Where the value of a setting begins and ends in a line.
+fn value_span(s: str, key: str) -> Option<(u64, u64, u64)> {
+    for i in spots(s, key) { if is_key(s, i, key.len()) {
+        let a = i + key.len()
+        while s.byte(a) != '=' { a += 1 }
+        a += 1
+        while a < s.len() && s.byte(a) == ' ' { a += 1 }
+        return .Some((i, a, a + cut_at(s[a..s.len()], ' ')[0].len()))
+    } }
+    .None
+}
+fn value_of(s: str, key: str) -> str { if value_span(s, key) is .Some(q) { s[q.1..q.2].clone() } else { "" } }
+/// The line with a setting under another name and with another value; without it when the name is empty.
+fn set_value(s: str, key: str, name: str, v: str) -> str {
+    let .Some(q) = value_span(s, key) else { return s.clone() }
+    if name.is_empty() { "${s[0..q.0].trim()} ${s[q.2..s.len()].trim()}".trim().clone() } else { "${s[0..q.0]}$name=$v${s[q.2..s.len()]}" }
+}
+/// Measures of a box by name, and places and turns by axis, as one value: `width=1 height=2 depth=3`, `x=1 y=2`, `rx=90`.
+fn measures(s: str) -> Vec<str> {
+    let o: Vec<str> = []
+    for g in [("width height depth", "size", "1"), ("w h d", "size", "1"), ("x y z", "at", "0"), ("rx ry rz", "rot", "0"), ("rotx roty rotz", "rot", "0"), ("rot_x rot_y rot_z", "rot", "0"), ("rotate_x rotate_y rotate_z", "rot", "0")] {
+        let n = g.0.split(" ")
+        let v = [value_of(s, q) for q in n]
+        if v.all({ q => q.is_empty() }) || g.1 == "size" && v.any({ q => q.is_empty() }) { continue }
+        let t = s.clone()
+        for q in n { t = set_value(t, q, "", "") }
+        o.push("$t ${g.1}=(${std.text.join([if q.is_empty() { g.2.clone() } else { q.clone() } for q in v], ",")})")
+    }
+    o
+}
+/// `for` lines of Python, JavaScript and OpenSCAD.
+fn loops(s: str) -> Vec<str> {
+    let f = first_word(s)
+    if !among("for loop repeat", f) { return [] }
+    let t = s[f.len()..s.len()].trim().clone()
+    while t.ends_with("{") || t.ends_with(":") || t.ends_with(" ") { t = t[0..t.len() - 1].clone() }
+    if num_of(t) is .Some(_) { return ["repeat i $t"] }
+    if t.starts_with("(") && t.ends_with(")") { t = inner_of(t) }
+    for w in ["let ", "var ", "int "] { if t.starts_with(w) { t = t[w.len()..t.len()].trim().clone() } }
+    let i = first_word(t)
+    let r = t[i.len()..t.len()].trim().clone()
+    if r.starts_with("in ") {
+        let v = r[3..r.len()].trim().clone()
+        if v.starts_with("range(") && v.ends_with(")") {
+            let a = [q.trim().clone() for q in cut_at(v[6..v.len() - 1], ',')]
+            return if a.len() == 1 { ["repeat $i ${a[0]}"] } else if a.len() == 2 { ["repeat $i ${a[0]}..${a[1]}"] } else { [] }
+        }
+    }
+    if !r.starts_with("=") { return [] }
+    let v = r[1..r.len()].trim().clone()
+    if v.starts_with("[") && v.ends_with("]") {
+        // OpenSCAD counts to the last one.
+        let a = cut_at(v[1..v.len() - 1], ':')
+        if a.len() == 2 { if num_of(a[0]) is .Some(p) { if num_of(a[1]) is .Some(q) { return [if p == 0.0 { "repeat $i ${neat(q + 1.0)}" } else { "repeat $i ${neat(p)}..${neat(q + 1.0)}" }] } } }
+        return []
+    }
+    let a = cut_at(v, ';')
+    if a.len() == 3 && (a[2].contains("++") || a[2].contains("+=1") || a[2].contains("+= 1")) {
+        let u = a[1].trim()
+        if u.starts_with("$i") && u[i.len()..u.len()].trim().starts_with("<") {
+            let m = u[i.len()..u.len()].trim()[1..u[i.len()..u.len()].trim().len()].trim().clone()
+            if m.starts_with("=") { return [] }
+            return [if a[0].trim() == "0" { "repeat $i $m" } else { "repeat $i ${a[0].trim()}..$m" }]
+        }
+    }
+    []
+}
+//# Other languages
+/// A call: its last name and what stands in its brackets, by name or place.
+struct Called { name: str, args: Vec<(str, str)> }
+/// The value of an argument by its name, or by its place when it has none.
+fn Called.arg(c: Called, name: str, place: u64 = 99) -> str {
+    if !name.is_empty() { for a in c.args { if a.0 == name { return a.1.clone() } } }
+    let n: u64 = 0
+    for a in c.args { if a.0.is_empty() {
+        if n == place { return a.1.clone() }
+        n += 1
+    } }
+    ""
+}
+/// Whether a call has only arguments that are understood.
+fn Called.only(c: Called, names: str, places: u64) -> bool {
+    let n: u64 = 0
+    for a in c.args { if a.0.is_empty() { n += 1 } else if !among(names, a.0) { return false } }
+    n <= places
+}
+/// A line that is nothing but calls, one after the other, and the name it gives to the result.
+fn calls(s: str) -> Option<(str, Vec<Called>)> {
+    let t = s.trim().clone()
+    let name = first_word(t)
+    let r = t[name.len()..t.len()].trim()
+    if !name.is_empty() && (r.starts_with("=") || r.starts_with(":")) { t = r[1..r.len()].trim().clone() } else { name = "" }
+    let o: Vec<Called> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ' ' || c == '.' || c == ';' {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < t.len() && (in_word(t.byte(j)) || t.byte(j) == '.') { j += 1 }
+        let words = t[i..j].clone().split(".")
+        if t[i..j] == "new" {
+            i = j
+            continue
+        }
+        while j < t.len() && t.byte(j) == ' ' { j += 1 }
+        if j == i || j >= t.len() || t.byte(j) != '(' { return .None }
+        let e = j + 1
+        let open: i32 = 1
+        while e < t.len() && open > 0 {
+            open += if t.byte(e) == '(' || t.byte(e) == '[' { 1 } else if t.byte(e) == ')' || t.byte(e) == ']' { -1 } else { 0 }
+            e += 1
+        }
+        if open > 0 { return .None }
+        let args: Vec<(str, str)> = []
+        for a in cut_at(t[j + 1..e - 1], ',') {
+            if a.trim().is_empty() { continue }
+            let p = cut_at(a, '=')
+            args.push(if p.len() == 2 { (p[0].trim().clone(), p[1].trim().clone()) } else { ("", a.trim().clone()) })
+        }
+        o.push(Called { name: words[words.len() - 1].clone(), args })
+        i = e
+    }
+    if o.is_empty() { .None } else { .Some((name, o)) }
+}
+/// One or more plain numbers, in any brackets.
+fn plain_numbers(t: str) -> Vec<f32> {
+    let s = t.trim().clone()
+    if s.len() > 1 && (s.starts_with("[") || s.starts_with("(")) { s = s[1..s.len() - 1].clone() }
+    let o: Vec<f32> = []
+    for q in cut_at(s, ',') {
+        let .Some(v) = num_of(q) else { return [] }
+        o.push(v)
+    }
+    o
+}
+fn three(t: str) -> Option<math.Vec3> {
+    let v = plain_numbers(t)
+    if v.len() == 3 { .Some(v3(v[0], v[1], v[2])) } else { .None }
+}
+/// Where a thing stands in a world with Z up, and its turn about one of the axes.
+struct Posed { at: math.Vec3 = math.Vec3.ZERO, axis: u32 = 0, angle: f32 = 0.0 }
+fn Posed.turned(p: Posed, v: math.Vec3) -> math.Vec3 { if p.angle == 0.0 { v } else { math.Transform.from_quat(math.Quat.from_axis_angle(axis_unit(p.axis), deg(p.angle))).transform_point3(v) } }
+/// Turns about one axis only; false for a turn that takes two.
+fn Posed.turn(mut p: Posed, v: math.Vec3) -> bool {
+    let a = [v.x, v.y, v.z]
+    for i in 0..3u64 { if a[i] != 0.0 {
+        if p.angle != 0.0 && p.axis != i.to_u32() { return false }
+        p.axis = i.to_u32()
+        p.angle += a[i]
+    } }
+    true
+}
+/// The same in our world, with Y up and the front at -Z, for a thing whose middle lies at `middle` from its origin.
+fn Posed.ours(p: Posed, middle: math.Vec3) -> str {
+    let q = p.at.add(p.turned(middle))
+    let at = neat3(v3(q.x, q.z, -q.y))
+    let turn = if p.axis == 0 { v3(p.angle, 0.0, 0.0) } else if p.axis == 1 { v3(0.0, 0.0, -p.angle) } else { v3(0.0, p.angle, 0.0) }
+    "${if at == "(0,0,0)" { "" } else { " at=$at" }}${if p.angle == 0.0 { "" } else { " rot=${neat3(turn)}" }}"
+}
+/// A line of OpenSCAD, CadQuery, Blender or three.js in our words, when it is one that has the same meaning here. Their numbers stay as they are.
+fn foreign(s: str, free: str) -> Vec<str> {
+    let t = s.trim().clone()
+    for w in ["const ", "let ", "var "] { if t.starts_with(w) && t.contains("(") { t = t[w.len()..t.len()].trim().clone() } }
+    let whole = first_word(t)
+    if among("difference union intersection", whole) && t.contains("{") && t.ends_with("}") {
+        // The first body, and what is taken from it or put to it.
+        let o: Vec<str> = []
+        for q in cut_at(t[(t.find("{") ?? 0) + 1..t.len() - 1], ';') {
+            if q.trim().is_empty() { continue }
+            let .Some((_, list)) = calls(q) else { return [] }
+            let l = openscad(free, list)
+            if l.is_empty() { return [] }
+            o.push(if o.is_empty() { l } else { "${if whole == "difference" { "cut" } else if whole == "union" { "join" } else { "common" }} $l" })
+        }
+        return if o.is_empty() { [] } else { [std.text.join(o, "\n")] }
+    }
+    let .Some((name, list)) = calls(t) else { return [] }
+    let me = if name.is_empty() { free.clone() } else { name.clone() }
+    let first = list[0].name.clone()
+    let found = if first == "Workplane" { cadquery(me, list) } else if first.starts_with("primitive_") { if list.len() == 1 { blender(me, list[0]) } else { "" } } else if first.ends_with("Geometry") { if list.len() == 1 { three_js(me, list[0]) } else { "" } } else if name.is_empty() { openscad(me, list) } else { "" }
+    if found.is_empty() { [] } else { [found] }
+}
+/// A number by name, or what is usual without it.
+fn Called.or(c: Called, n: str, usual: f32) -> f32 { if c.arg(n).is_empty() { usual } else { num_of(c.arg(n)) ?? 0.0 } }
+fn yes(t: str) -> bool { t == "true" || t == "True" }
+/// A radius given as such or as a diameter; below 0 when neither is there.
+fn round_of(c: Called, r: str, d: str, place: u64 = 99) -> f32 {
+    if num_of(c.arg(r, place)) is .Some(v) { return v }
+    if num_of(c.arg(d)) is .Some(v) { return v * 0.5 }
+    -1.0
+}
+fn openscad(me: str, list: [Called]) -> str {
+    let p = Posed {}
+    let look = ""
+    let high: f32 = 0.0
+    let mid = false
+    let spin = false
+    let wide: f32 = 0.0
+    for i in 0..list.len() {
+        let c = list[i]
+        let last = i + 1 == list.len()
+        if c.name == "translate" && c.only("v", 1) {
+            let .Some(v) = three(c.arg("v", 0)) else { return "" }
+            if spin { wide = v.x } else { p.at = p.at.add(p.turned(v)) }
+        } else if c.name == "rotate" && c.only("a", 1) {
+            let v = three(c.arg("a", 0)) ?? if num_of(c.arg("a", 0)) is .Some(z) { v3(0.0, 0.0, z) } else { return "" }
+            if high > 0.0 || spin || !p.turn(v) { return "" }
+        } else if c.name == "color" && c.only("c", 1) {
+            let v = c.arg("c", 0).replace("\"", "")
+            let n = plain_numbers(v)
+            look = if n.len() == 3 { " color=(${neat(n[0])},${neat(n[1])},${neat(n[2])})" } else if colour(v) is .Some(_) { " color=$v" } else { return "" }
+        } else if c.name == "linear_extrude" && c.only("height h center", 1) {
+            high = num_of(if c.arg("h").is_empty() { c.arg("height", 0) } else { c.arg("h") }) ?? return ""
+            mid = yes(c.arg("center"))
+        } else if c.name == "rotate_extrude" && c.only("$$fn", 0) { spin = true } else if !last { return "" } else if c.name == "cube" && c.only("size center", 2) {
+            let n = plain_numbers(c.arg("size", 0))
+            let v = if n.len() == 1 { v3(n[0], n[0], n[0]) } else if n.len() == 3 { v3(n[0], n[1], n[2]) } else { return "" }
+            return "$me: box ${neat3(v3(v.x, v.z, v.y))}${p.ours(if yes(c.arg("center", 1)) { math.Vec3.ZERO } else { v.scale(0.5) })}$look"
+        } else if c.name == "sphere" && c.only("r d $$fn", 1) {
+            let r = round_of(c, "r", "d", 0)
+            if r <= 0.0 { return "" }
+            return "$me: ball ${neat(r)}${p.ours(math.Vec3.ZERO)}$look"
+        } else if c.name == "cylinder" && c.only("h r r1 r2 d d1 d2 center $$fn", 1) {
+            let h = num_of(c.arg("h", 0)) ?? return ""
+            let (low, top) = (fmax(round_of(c, "r", "d"), round_of(c, "r1", "d1")), fmax(round_of(c, "r", "d"), round_of(c, "r2", "d2")))
+            if low < 0.0 || top < 0.0 { return "" }
+            let n = c.arg("$$fn")
+            return "$me: cylinder ${neat(low)} ${neat(h)}${if top != low { " top=${neat(top)}" } else { "" }}${if n.is_empty() { "" } else { " sides=$n" }}${p.ours(if yes(c.arg("center")) { math.Vec3.ZERO } else { v3(0.0, 0.0, h * 0.5) })}$look"
+        } else if spin {
+            if c.name == "circle" && c.only("r d $$fn", 1) && wide > 0.0 { return "$me: torus ${neat(wide)} ${neat(round_of(c, "r", "d", 0))}${p.ours(math.Vec3.ZERO)}$look" }
+            if c.name == "polygon" && c.only("points", 1) && wide == 0.0 { return "$me: lathe ${c.arg("points", 0).replace(" ", "")} closed=1${p.ours(math.Vec3.ZERO)}$look" }
+            return ""
+        } else if high > 0.0 {
+            let lift = v3(0.0, 0.0, if mid { 0.0 } else { high * 0.5 })
+            if c.name == "circle" && c.only("r d $$fn", 1) && round_of(c, "r", "d", 0) > 0.0 { return "$me: cylinder ${neat(round_of(c, "r", "d", 0))} ${neat(high)}${p.ours(lift)}$look" }
+            if c.name == "square" && c.only("size center", 2) {
+                let n = plain_numbers(c.arg("size", 0))
+                if n.is_empty() || n.len() > 2 { return "" }
+                let (x, y) = (n[0], n[n.len() - 1])
+                return "$me: box ${neat3(v3(x, high, y))}${p.ours(if yes(c.arg("center", 1)) { lift } else { lift.add(v3(x * 0.5, y * 0.5, 0.0)) })}$look"
+            }
+            if c.name == "polygon" && c.only("points", 1) { return "$me: extrude points=${c.arg("points", 0).replace(" ", "")} ${neat(high)} axis=y${p.ours(lift)}$look" }
+            return ""
+        } else { return "" }
+    }
+    ""
+}
+fn cadquery(me: str, list: [Called]) -> str {
+    if !list[0].only("", 1) || !among("XY", list[0].arg("", 0).replace("\"", "").replace("'", "")) { return "" }
+    let p = Posed {}
+    let made = ""
+    let mid = math.Vec3.ZERO
+    let high: f32 = 0.0
+    let flat = ""
+    let edges = ""
+    let more = ""
+    let face = false
+    let every = true
+    for c in list[1..list.len()] {
+        if c.name == "box" && c.only("", 3) && made.is_empty() {
+            let v = v3(num_of(c.arg("", 0)) ?? return "", num_of(c.arg("", 1)) ?? return "", num_of(c.arg("", 2)) ?? return "")
+            made = "box ${neat3(v3(v.x, v.z, v.y))}"
+            high = v.z
+        } else if c.name == "sphere" && c.only("radius", 1) && made.is_empty() { made = "ball ${neat(num_of(c.arg("radius", 0)) ?? return "")}" } else if c.name == "cylinder" && c.only("height radius", 2) && made.is_empty() {
+            high = num_of(c.arg("height", 0)) ?? return ""
+            made = "cylinder ${neat(num_of(c.arg("radius", 1)) ?? return "")} ${neat(high)}"
+        } else if c.name == "circle" && c.only("radius", 1) && made.is_empty() { flat = "cylinder ${neat(num_of(c.arg("radius", 0)) ?? return "")} " } else if c.name == "rect" && c.only("", 2) && made.is_empty() { flat = "box (${neat(num_of(c.arg("", 0)) ?? return "")},|,${neat(num_of(c.arg("", 1)) ?? return "")})" } else if c.name == "extrude" && c.only("until", 1) && !flat.is_empty() {
+            high = num_of(c.arg("until", 0)) ?? return ""
+            made = if flat.contains("|") { flat.replace("|", neat(high)) } else { "$flat${neat(high)}" }
+            mid = v3(0.0, 0.0, high * 0.5)
+            flat = ""
+        } else if made.is_empty() { return "" } else if c.name == "translate" && c.only("", 1) { p.at = p.at.add(three(c.arg("", 0)) ?? return "") } else if c.name == "edges" { every = c.args.is_empty() } else if (c.name == "fillet" || c.name == "chamfer") && c.only("", 1) && every && !face && more.is_empty() { edges = " ${if c.name == "fillet" { "round" } else { "bevel" }}=${c.arg("", 0)}" } else if c.name == "faces" && c.only("", 1) && (c.arg("", 0).contains(">Z") || c.arg("", 0).contains("<Z")) { face = true } else if c.name == "workplane" && c.args.is_empty() { } else if c.name == "hole" && c.only("diameter", 1) && face && high > 0.0 {
+            more = "\ncut $me: cylinder ${neat((num_of(c.arg("diameter", 0)) ?? return "") * 0.5)} ${neat(high * 1.2)}"
+        } else { return "" }
+    }
+    if made.is_empty() { return "" }
+    let at = p.ours(mid)
+    "$me: $made$at$edges${if more.is_empty() { "" } else { "$more$at" }}"
+}
+fn blender(me: str, c: Called) -> str {
+    if !c.only("size location rotation scale radius depth radius1 radius2 major_radius minor_radius vertices align enter_editmode segments ring_count rings major_segments minor_segments", 0) { return "" }
+    let p = Posed {}
+    if !c.arg("location").is_empty() { p.at = three(c.arg("location")) ?? return "" }
+    if !c.arg("rotation").is_empty() { if !p.turn((three(c.arg("rotation").replace("math.pi/2", "1.5707964").replace("math.pi / 2", "1.5707964").replace("math.pi", "3.1415927")) ?? return "").scale(180.0 / std.f32.PI)) { return "" } }
+    // Turns are given in radians with a few digits.
+    p.angle = (p.angle * 100.0).round() / 100.0
+    let s = if c.arg("scale").is_empty() { math.Vec3.ONE } else { three(c.arg("scale")) ?? return "" }
+    let at = p.ours(math.Vec3.ZERO)
+    let even = s.x == 1.0 && s.y == 1.0 && s.z == 1.0
+    let sides = if c.arg("vertices").is_empty() { "" } else { " sides=${c.arg("vertices")}" }
+    if c.name == "primitive_cube_add" { return "$me: box ${neat3(v3(s.x, s.z, s.y).scale(c.or("size", 2.0)))}$at" }
+    if c.name == "primitive_uv_sphere_add" || c.name == "primitive_ico_sphere_add" { return if even { "$me: ball ${neat(c.or("radius", 1.0))}$at" } else { "$me: ball ${neat3(v3(s.x, s.z, s.y).scale(c.or("radius", 1.0)))}$at" } }
+    if !even { return "" }
+    if c.name == "primitive_cylinder_add" { return "$me: cylinder ${neat(c.or("radius", 1.0))} ${neat(c.or("depth", 2.0))}$sides$at" }
+    if c.name == "primitive_cone_add" { return "$me: cylinder ${neat(c.or("radius1", 1.0))} ${neat(c.or("depth", 2.0))} top=${neat(c.or("radius2", 0.0))}$sides$at" }
+    if c.name == "primitive_torus_add" { return "$me: torus ${neat(c.or("major_radius", 1.0))} ${neat(c.or("minor_radius", 0.25))}$at" }
+    ""
+}
+/// Its world is ours: Y up, all shapes about their middle.
+fn three_js(me: str, c: Called) -> str {
+    let v: Vec<f32> = []
+    for a in c.args { v.push(num_of(a.1) ?? return "") }
+    if c.name == "BoxGeometry" && v.len() == 3 { return "$me: box ${neat3(v3(v[0], v[1], v[2]))}" }
+    if c.name == "SphereGeometry" && v.len() > 0 { return "$me: ball ${neat(v[0])}" }
+    if c.name == "CylinderGeometry" && v.len() > 2 { return "$me: cylinder ${neat(v[1])} ${neat(v[2])}${if v[0] != v[1] { " top=${neat(v[0])}" } else { "" }}" }
+    if c.name == "ConeGeometry" && v.len() > 1 { return "$me: cone ${neat(v[0])} ${neat(v[1])}" }
+    if c.name == "TorusGeometry" && v.len() > 1 { return "$me: torus ${neat(v[0])} ${neat(v[1])} rot=(90,0,0)" }
+    ""
+}

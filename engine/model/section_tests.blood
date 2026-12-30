@@ -1,0 +1,64 @@
+namespace model
+
+fn opened(text: str, clip: str, words: str) -> (Scene, Plane) needs { std.tasks.Tasks } {
+    let m = found_in(text).0.finish(Bake { ao_rays: 0, texture: 0 })
+    let c = cut_of(m, words) catch { Bad { text: t } => {
+        dbg(t)
+        assert false
+        Plane { axis: 0, at: 0.0 }
+    } }
+    (Sight { clip: clip.clone(), cut: .Some(c) }.scene(m), c)
+}
+/// The share of a square metre of the plane, seen straight from the front, that is closed as the inside of something.
+fn closed_share(s: Scene, c: Plane) -> f32 {
+    let v = View { yaw: 0.0, pitch: 0.0, flat: true }
+    let e = s.eye(v, 1.0)
+    let .Some(h) = c.half(v) else { return -1.0 }
+    let n: u32 = 0
+    for y in 0..100 { for x in 0..100 { if s.face_of_cut(h, e, v3(x.to_f32() * 0.01 - 0.495, y.to_f32() * 0.01 + 0.005, -9.0), math.Vec3.Z) is .Some(_) { n += 1 } } }
+    n.to_f32() / 10000.0
+}
+test "a cut goes through what is full and shows how thick the walls of a hollow thing are" {
+    provide { std.tasks.PoolTasks } {
+        let (full, c) = opened("a: box 1 bevel=0 at=(0,0.5,0)", "", "z")
+        assert closed_share(full, c) == 1.0
+        let (hollow, d) = opened("a: box 1 bevel=0 at=(0,0.5,0)\ncut a: box 0.8 bevel=0 at=(0,0.5,0)", "", "z=0.1")
+        assert (closed_share(hollow, d) - 0.36).abs() < 0.001
+        // Below the hole it is full; a part in two colours is one part; what is not closed has no inside.
+        assert closed_share(hollow, Plane { axis: 2, at: 0.45 }) == 1.0
+        let (two, f) = opened("a: box 1 bevel=0 at=(0,0.5,0) panel=(front,0.1,-0.1,red)", "", "z")
+        assert closed_share(two, f) == 1.0
+        let (open_, g) = opened("a: mesh points=[(-0.5,0,-0.5),(0.5,0,-0.5),(0.5,1,-0.5),(-0.5,1,-0.5),(-0.5,0,0.5),(0.5,0,0.5)] faces=[(0,1,2),(0,2,3),(0,4,5),(0,5,1)]", "", "z")
+        assert closed_share(open_, g) == 0.0
+        // At a moment of a clip the plane stays and the parts move: a full turn of 45 degrees leaves more of the box in it.
+        let (turned, t) = opened("a: box (0.5,0.5,0.5) bevel=0 at=(0,0.5,0)\nanim go a ry=[45,45]", "go", "z")
+        assert closed_share(turned, t) > 0.34 && closed_share(turned, t) < 0.36
+    }
+}
+/// The nearest hit, or whether there is any.
+fn shot(s: Scene, h: Option<Half>, o: math.Vec3, d: math.Vec3, far: f32, any: bool) -> (f32, u32) {
+    let open = Waits {}
+    if any { return (if s.blocked(mut open, h, [o; 8], [d; 8], far, 1) == 1 { 1.0 } else { -1.0 }, 0) }
+    let r = s.nearest(mut open, h, [o; 8], [d; 8], far, 5)
+    assert r.0[0] == r.0[2] && r.1[0] == r.1[2]
+    (r.0[0], r.1[0])
+}
+test "the half towards the camera is away for every ray, and a view along the plane leaves the model whole" {
+    provide { std.tasks.PoolTasks } {
+        let (s, c) = opened("a: box (1,1,0.2) bevel=0 at=(0,0.5,-0.4)\nb: box (1,1,0.2) bevel=0 at=(0,0.5,0.4)", "", "z")
+        let front = c.half(View { yaw: 0.0, pitch: 0.0 })
+        // From the front it is the back one that is seen, from the back the front one.
+        assert (shot(s, front, v3(0.1, 0.5, -3.0), math.Vec3.Z, 9.0, false).0 - 3.3).abs() < 0.0001 && (shot(s, .None, v3(0.1, 0.5, -3.0), math.Vec3.Z, 9.0, false).0 - 2.5).abs() < 0.0001
+        assert (shot(s, c.half(View { yaw: 180.0, pitch: 0.0 }), v3(0.1, 0.5, 3.0), math.Vec3.NEG_Z, 9.0, false).0 - 3.3).abs() < 0.0001
+        // The missing half throws no shadow on what stays.
+        assert shot(s, front, v3(0.1, 0.5, 0.2), math.Vec3.NEG_Z, 9.0, true).0 < 0.0
+        assert c.half(View { yaw: 90.0, pitch: 4.0 }) is .None && !c.shows(ABOVE) && c.shows(View { yaw: 35.0, pitch: 18.0 })
+        let m = geo.Model { meshes: [found_in("a: box 1 at=(0,0.5,0)").0.solid().to_mesh("a", 45.0)] }
+        for (words, says) in [("w", "write the axis"), ("x=wide", "`wide` is no place on the axis; write metres, such as --cut x=0"), ("y=1.5", "a cut at y=1.5 misses the model, which reaches from 0 to 1 there")] {
+            assert (try { cut_of(m, words)? } catch { Bad { text } => {
+                assert text.starts_with(says)
+                continue
+            } }).at > 99.0
+        }
+    }
+}

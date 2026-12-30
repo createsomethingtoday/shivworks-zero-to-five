@@ -1,0 +1,117 @@
+/// The solver: each cell has the tiles that the plan allows there; one is taken by chance and what cannot stand beside it is struck off all round, with a
+/// trail to go back on. Wave function collapse after Maxim Gumin (MIT), over cells of any shape; the code is our own. It dresses what the plan decided.
+namespace pieces
+
+/// Where nothing was left: a cell, the neighbour that struck off the last (0 to 3, 4 above, 5 below), and what the two could have been.
+@derive(Copy) pub struct Clash { pub cell: u32 = 0, pub side: u8 = 0, pub was: Mask = Mask {}, pub by: Mask = Mask {} }
+struct Wave {
+    n: u64
+    left: Vec<Mask>
+    /// What was struck off, to put it back: cell and its mask before.
+    trail: Vec<(u32, Mask)> = []
+    /// Choices: how long the trail was, the place in the list of cells, the tile.
+    chosen: Vec<(u64, u32, u8)> = []
+    work: Vec<u32> = []
+    clash: Clash = Clash {}
+}
+fn Wave.set(mut w: Wave, c: u64, m: Mask, by: Mask, side: u8) -> bool {
+    let old = w.left[c]
+    let now = old.both(m)
+    if now == old { return true }
+    w.trail.push((c.to_u32(), old))
+    w.left[c] = now
+    if now.empty() {
+        w.clash = Clash { cell: c.to_u32(), side, was: old, by }
+        w.work.clear()
+        return false
+    }
+    w.work.push(c.to_u32())
+    true
+}
+/// Strikes off what fits no more, from the cells in `work` outwards. False when a cell has nothing left.
+fn Wave.spread(mut w: Wave, g: Grid, s: Set) -> bool {
+    let words = s.sides.len()
+    while w.work.len() > 0 {
+        let at = (w.work.pop() ?? 0).to_u64()
+        let m = w.left[at]
+        let (q, l) = (at % w.n, at / w.n)
+        // Most cells are decided: then no word has to be looked for.
+        let one = if m.count() == 1 { m.list()[0].to_i32() } else { -1 }
+        for k in 0..4u64 {
+            let (o, j) = g.next[q][k]
+            if o < 0 { continue }
+            let ok = Mask {}
+            if one >= 0 { ok = s.rules.meets[j.to_u64() * words + s.tiles[one.to_u64()].sides[k].to_u64()] } else { for x in 0..words { if m.meets(s.rules.has[k * words + x]) { ok = ok.join(s.rules.meets[j.to_u64() * words + x]) } } }
+            if !w.set(l * w.n + o.to_u64(), ok, m, j) { return false }
+        }
+        if at + w.n < w.left.len() {
+            let ok = Mask {}
+            if one >= 0 { ok = s.rules.over[one.to_u64()] } else { for i in m.list() { ok = ok.join(s.rules.over[i.to_u64()]) } }
+            if !w.set(at + w.n, ok, m, 5) { return false }
+        }
+        if l > 0 {
+            let ok = Mask {}
+            if one >= 0 { ok = s.rules.under[one.to_u64()] } else { for i in m.list() { ok = ok.join(s.rules.under[i.to_u64()]) } }
+            if !w.set(at - w.n, ok, m, 4) { return false }
+        }
+    }
+    true
+}
+/// Takes choices back until one is left whose tile can be struck off without a contradiction: its place in the list, or nothing.
+fn Wave.back(mut w: Wave, g: Grid, s: Set, cells: [u32]) -> Option<u64> {
+    while w.chosen.len() > 0 {
+        let (long, i, v) = w.chosen.pop() ?? (0u64, 0u32, 0u8)
+        while w.trail.len() > long {
+            let (c, m) = w.trail.pop() ?? (0u32, Mask {})
+            w.left[c.to_u64()] = m
+        }
+        let c = cells[i.to_u64()].to_u64()
+        if w.set(c, w.left[c].but(Mask {}.with(v.to_u64())), Mask {}, 6) && w.spread(g, s) { return .Some(i.to_u64()) }
+    }
+    .None
+}
+/// Decides the cells in `cells`, given what each may be; all others have one tile already. `most`: how often it may take choices back.
+fn solve(s: Set, g: Grid, move left: Vec<Mask>, cells: [u32], chance: seed.Seed, most: u32) -> Result<Vec<u8>, Clash> {
+    let w = Wave { n: g.quads.len(), left: move left }
+    for c in cells {
+        let at = c.to_u64()
+        for k in 0..4u64 { if g.next[at % w.n][k].0 < 0 { if !w.set(at, s.rules.meets[k * s.sides.len()], Mask {}.with(0), k.to_u8()) { return .Err(w.clash) } } }
+        if at < w.n { if !w.set(at, s.rules.low, Mask {}, 5) { return .Err(w.clash) } }
+        if at + w.n >= w.left.len() { if !w.set(at, s.rules.bare, Mask {}, 4) { return .Err(w.clash) } }
+    }
+    w.work.clear()
+    for c in cells { w.work.push(c) }
+    if !w.spread(g, s) { return .Err(w.clash) }
+    w.trail.clear()
+    let (i, backs) = (0u64, 0u32)
+    while i < cells.len() {
+        let c = cells[i].to_u64()
+        let m = w.left[c]
+        if m.count() < 2 {
+            i += 1
+            continue
+        }
+        let list = m.list()
+        let sum: u32 = 0
+        for t in list { sum += s.weight(t) }
+        let d = (chance.at((c % w.n).to_i64(), (c / w.n).to_i64()).n % std.num.max(sum, 1).to_u64()).to_u32()
+        let take = list[list.len() - 1]
+        for t in list {
+            if d < s.weight(t) {
+                take = t
+                break
+            }
+            d -= s.weight(t)
+        }
+        w.chosen.push((w.trail.len(), i.to_u32(), take))
+        if w.set(c, Mask {}.with(take.to_u64()), Mask {}, 6) && w.spread(g, s) { i += 1 } else {
+            let first = w.clash
+            backs += 1
+            if backs > most { return .Err(first) }
+            let .Some(j) = w.back(g, s, cells) else { return .Err(first) }
+            i = j
+        }
+    }
+    .Ok([m.list()[0] for m in w.left])
+}
+fn Set.weight(s: Set, t: u8) -> u32 { if t == 0 { 10 } else { s.pieces[s.tiles[t.to_u64()].piece.to_u64()].weight } }

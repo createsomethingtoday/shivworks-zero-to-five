@@ -1,0 +1,144 @@
+namespace kit
+
+/// Blocks this package adds to `scene.Schemas.standard()`, and those it widens.
+pub const BLOCKS: str = """
+block model role=shape doc="A model: a recipe (.txt, see engine/model) or a file of another program (.glb, .gltf, .fbx, .obj, .stl, .ply)."
+  field file asset required=yes
+  field with text doc="Recipe parameters in quotes: size=2 planks=5."
+  field skin text doc="Which materials of a file of another program are living skin, by name with commas between; auto finds skin, hair and eyes by the usual names, none is none. Giving one of skin, hair and eyes leaves the others to auto."
+  field hair text doc="The same for hair, brows and lashes."
+  field eyes text doc="The same for eyes, without the clear shell in front of them."
+  field size vec3 unit=m default=1,1,1 doc="Used until the file is measured."
+  field offset vec3 unit=m default=0,0,0
+  field rot vec3 unit=deg default=0,0,0
+block material doc="What the solids or the terrain of this entity are made of, by engine/mat."
+  field say text doc="A library name or words: old mossy brick, wet."
+  field file asset doc="A .mat recipe instead of words."
+  field size number unit=m range=0..100 default=0 doc="Metres a tile; 0 is what the recipe says."
+  field grain int range=32..1024 default=128 doc="Pixels a side. More looks finer and loads slower."
+block cover doc="What covers the terrain of this entity: grass that moves in the wind, flowers, ferns, fallen leaves, small stones, in the ground's own colours. Without it the colour or material of the terrain decides: green is a meadow, yellow is sand, white snow, grey stones, brown earth. Nothing grows on paths, under things, in water or where it is steep."
+  field kind choice of=meadow,grass,lawn,dry,forest,leaves,earth,sand,snow,stones,none default=meadow doc="none: bare ground in the terrain's two colours."
+  field tones number range=0..2 default=1 doc="How much the ground changes over tens of metres: lush and damp here, pale and dry there."
+  field ways bool default=yes doc="Worn ways between start, people, doors and goals, in a scene without paths of its own."
+  field thick number range=0..2 default=1 doc="Times what the kind sows."
+  field height number unit=m range=0..1 default=0 doc="Of the blades; 0 is what the kind says."
+  field tips color doc="What the blades turn to at the top. Left out, the kind says."
+  field flowers number range=0..4 default=1 doc="Times what the kind has."
+  field stones number range=0..8 default=1 doc="Times what the kind has."
+  field reach number unit=m range=10..120 default=60 doc="From the eye to the last blade."
+block plants doc="Trees, bushes and flowers of engine/foliage, which move in the wind and cast shadows. With the terrain in its entity they grow all over the land, in any other round its place. Several may stand in a scene. Nothing grows on paths, in water, under roofs, where things stand or where somebody starts."
+  field kinds text doc="Names with how often each comes: oak 2, birch, fern 0.5. There are oak, birch, pine, spruce, palm, willow, cherry, dead_tree, bush, fern, reeds, flowers, maple, acacia, baobab, cypress, kapok, banana, bamboo, cactus, agave, tussock, heather and mushroom."
+  field say text doc="Or a whole wood with its undergrowth from words: autumn birch forest, sparse pines, savanna."
+  field spacing number unit=m range=0.3..100 default=5 doc="Between two of kinds, at least."
+  field thick number range=0..1 default=1 doc="Share of the places that are taken."
+  field bare number range=0..1 default=0.2 doc="Share of the land that stays free in patches."
+  field size number range=0.2..2 default=1 doc="Times their own size."
+  field season choice of=spring,summer,autumn,winter default=summer doc="For kinds. Without it that of the look: `sky look=` autumn, winter, snowfall and spring bring theirs."
+  field slope number unit=deg range=5..80 default=35 doc="The steepest ground that kinds stand on."
+  field shore bool default=no doc="yes: kinds stand along water only, as reeds and willows do."
+  field solid bool default=yes doc="no: one walks and drives through the trunks."
+  field reach number unit=m range=1..1000 default=15 doc="Round the entity, when it has no terrain."
+  field clear number unit=m range=0..1000 default=0 doc="Round the entity no plant stands, for the place where one plays."
+  field seed int range=0..100000 default=1
+block path role=path doc="A line to walk or to place things along. It is trodden into the terrain unless it carries the tag plan."
+  field points points unit=m required=yes doc="x,z or x,y,z points, relative to the entity, separated by ;"
+  field width number unit=m range=0..100 default=1
+  field closed bool default=no
+  field of choice of=earth,stones,cobbles,planks default=earth doc="What it is laid with."
+  field color color doc="Of the stones or planks. Left out, what they usually have."
+block style open=yes doc="Draws the whole game in an art style: style art=pencil line=3 main=#c04020. bones style list names them; what follows the name are settings of the style (engine/style). Cameras such as tape stand in lines of their own below it."
+  field art text required=yes doc="A style of library/styles/, or styles/NAME.style among the game's files."
+block vary doc="Copies of a model differ a little, so that one tree many times looks like many trees. Beside the terrain it counts for the whole scene, on another entity for its own models."
+  field how choice of=all,tint,none default=all doc="all: plants and rocks differ in size, turn and colour, other models in colour only, because a fence has to fit. tint: only colour."
+  field size number range=0..0.5 default=0.2 doc="0.2 is a fifth smaller to a fifth larger."
+  field tint number range=0..0.5 default=0.12
+block decal doc="A picture laid onto what is there: a crack, a puddle, a poster. bones assets search decal lists ready ones."
+  field file asset doc="A recipe (.mat, see library/decals) or a picture (.png)."
+  field with text doc="Fields of the recipe in quotes: digit=3 worn=0.6."
+  field name text doc="The game knows it by this name, or the file's: k.mark(name, ...), hero.track(k, name)."
+  field lay bool default=yes doc="no: the game only learns it."
+  field lies choice of=floor,front default=floor doc="floor: flat on the ground, its top to the entity's -z. front: upright, looking where the entity looks, as a poster does."
+  field size number unit=m range=0..100 default=0 doc="Its width; 0 is what the recipe says."
+  field turn number unit=deg range=-360..360 default=0
+  field offset vec3 unit=m default=0,0,0
+  field color color default=#ffffff doc="Times its own colours."
+  field strength number range=0..1 default=1
+  field deep number unit=m range=0..20 default=0 doc="How far it reaches before and behind; 0 is what the recipe says."
+  field order int range=-1000..1000 default=0 doc="Higher ones lie on top."
+  field grain int range=32..1024 default=512 doc="Pixels a side."
+block building role=place doc="A house from engine/town, with rooms and doors that open."
+  field kind text default=house doc="house, inn, smithy, chapel, tower, castle ... see town.KINDS_OF_HOUSE."
+  field style text default=timber doc="timber, stone, alpine, mediterranean, temple, adobe, sky, nordic, colonial, brick."
+  field seed int range=0..1000000 default=1
+  field name text
+  field storeys int range=0..4 default=0 doc="0 is what the kind usually has."
+  field ruined number range=0..1 default=0 doc="Up to 0.3 abandoned: tiles, panes and doors missing. Beyond, roofs and walls come down."
+  field breaks choice of=no,yes,open default=no doc="yes: it comes down in pieces when cars, falling things, shots or Level.blast hit it, and burns; doors to the outside are shut until something breaks them in. open: the same, with free doorways. Rooms are empty, ruined and worn do nothing."
+  field worn number range=0..1 default=0 doc="Dirt, moss, cracks and posters on its walls. Needs dirt.mat, moss.mat, crack.mat, water_stain.mat and poster.mat among the assets: bones assets use dirt GAME."
+block effect doc="Particles: a preset of engine/vfx, words, or both."
+  field name text required=yes doc="A preset such as fire, or a name for the words in say."
+  field say text doc="Everyday words: thin grey smoke, slow."
+  field file asset doc="A .vfx recipe instead of words."
+  field scale number range=0.01..100 default=1
+  field play bool default=yes doc="no: the game learns it as name and plays it with k.burst."
+block sound doc="A sound that loops here: a preset of engine/mixer, words, or a .sfx, .wav or .qoa file."
+  field say text doc="A preset or words: crackling camp fire."
+  field file asset
+  field name text doc="With loop=no the game learns it by this name (or the file's) and plays it with k.hear."
+  field gain number range=0..4 default=1
+  field range number unit=m range=0.1..500 default=20
+  field loop bool default=yes
+block vehicle doc="A car of engine/vehicle, parked until somebody drives it."
+  field name text required=yes doc="city car, sports car, rally car, truck, off-road, bus, motorcycle."
+  field color color default=#c23a2a
+  field glass number range=0..1 default=0 doc="How clear the windows are: 0 dark, 0.3 tinted, 1 clear, with seats and dashboard behind them. Not for truck, bus and motorcycle."
+  field gloss number range=0..1 default=0 doc="1 is deep gloss, 0 paint with a little haze in it."
+block npc role=spawn doc="A person who lives here."
+  field who text doc="A character of engine/cast: ranger, explorer, knight, witch, robot, fox, giant, keeper; low-poly: wayfarer, wanderer, rambler; townspeople by trade and number: baker-1, smith-7, child-3, folk-20. Left out, the seed chooses."
+  field color color doc="Their main colour. Left out, the recipe's own or one the seed chooses."
+  field seed int range=0..1000000 default=1 doc="Another number, another person."
+  field does choice of=stand,wander default=stand
+  field reach number unit=m range=1..200 default=8 doc="How far they wander."
+  field speed number unit=m/s range=0.3..5 default=1.3
+  field say text doc="What they tell a player who comes near."
+block standee doc="A figure of pixel art in the 3D scene: hard points, turned to the eye about its feet, seen from the side it shows, lit, with a shadow. Hundreds are cheap. Entities whose words are the same share their pictures."
+  field name text doc="A figure the game gave a name with k.name_standee; the fields for its look then do nothing."
+  field file asset doc="A .png instead of a doll: its pictures side by side, as many as frames says. It looks to the right and is mirrored."
+  field frames int range=1..64 default=1
+  field clip text default=idle doc="idle, walk, run, jump, strike, hurt, fall or creep."
+  field sides choice of=8,4,1,0 default=8 doc="How many sides it is drawn from; 1 is a profile, 0 never turns round."
+  field high number unit=m range=0.1..20 default=1.8 doc="From the feet to the top of the head."
+  field tall int range=14..80 default=32 doc="The same in points of the art."
+  field quick number range=0..4 default=1 doc="Times the speed of the clip."
+  field glow number range=0..4 default=0 doc="0 is lit by the scene, 1 shows its own colours in the dark too."
+  field coat color doc="Each colour gives a ramp from shadow to light."
+  field skin color
+  field eye color doc="Eyes of this colour, which shine in the dark."
+  field line color doc="A closed line around the figure, which parts it from a busy place. Small ones have a dark one by themselves."
+  field hair color
+  field legs color
+  field boots color
+  field hat color doc="A cap with a brim; with hood=yes the hood."
+  field brim number range=0..2 default=0 doc="Makes the cap a hat with a brim all round; 1 is wide."
+  field peak number range=0..2 default=0 doc="How high such a hat is: 0.4 a traveller's, 1 a wizard's."
+  field scarf color
+  field hood bool default=no
+  field beard bool default=no
+  field cape color
+  field tool color doc="Something long in the right hand."
+  field reach number range=0.1..1 default=0.4 doc="How long the tool is, against the figure."
+  field hem number range=0..1 default=0.15 doc="How far the coat hangs down: 1 is a robe."
+  field broad number range=0.6..1.8 default=1.15
+block pickup doc="Something to collect: it turns, bobs, and is gone when taken."
+  field what text default=coin
+  field worth int range=0..100000 default=1
+block script open=yes doc="Named behaviour: bob, sway, spin, flicker (lamps), lift to=x,y,z period=s (a platform that goes there and back), slide to=x,y,z (a gate or bridge the game moves with Level.slide)."
+  field name text required=yes
+"""
+/// The standard blocks and those of this package.
+pub fn schemas() -> scene.Schemas {
+    let s = scene.Schemas.standard()
+    let bad = s.add_text(BLOCKS)
+    assert bad.is_empty()
+    s
+}

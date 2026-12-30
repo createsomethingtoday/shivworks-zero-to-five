@@ -1,0 +1,163 @@
+/// The rules of the ridge: no graphics, no clocks, so that tests can play whole stages. Places are in pixels, y down.
+/// What a stage is made of is said in `assets/ridge.level`; how the goat moves and what foes do is said here.
+namespace start_platform
+
+pub const STAGES: u32 = 4
+/// Pixels of a cell.
+pub const CELL: f32 = 24.0
+/// How the goat runs and jumps. Levels are laid out for these numbers and proved with them; the line `// hero:` in the text says them to `tools/bones level`.
+pub const FEEL: sprite.Feel = sprite.Feel { speed: 176.0, start: 0.1, stop: 0.07, air: 0.17, jump: 82.0, rise: 0.38 }
+pub const BODY: sprite.Walker = sprite.Walker { x: 0.0, y: 0.0, w: 16.0, h: 20.0 }
+const TICK: f32 = kit.TICK
+/// Ticks from a fall to the next try.
+const BACK: u32 = 34
+
+/// `place foe NAME` of the level text: a beetle walks to and fro, a wasp hovers up and down. Both are beaten by a jump on their backs.
+pub const BREEDS: [str; 2] = ["beetle", "wasp"]
+pub struct Foe { id: str, pub kind: u64, pub x: f32, pub y: f32, home: (f32, f32), way: f32 = -1.0, age: u32 = 0 }
+/// Something to take: clover, an apple; or a bell, which rings when one passes it and is where falls bring back to.
+pub struct Thing { id: str, pub name: str, pub x: f32, pub y: f32, pub taken: bool = false }
+@derive(Copy) struct Mote { x: f32, y: f32, vx: f32, vy: f32, life: f32, color: u32 }
+@derive(Copy, Eq) pub enum End { None, Up, Won }
+
+/// Everything that a save holds. The stage itself is made again from the seed; `gone` has the ids of what was taken, beaten or rung there.
+@derive(logic.State) pub struct Kept {
+    pub seed: u64 = 1, pub stage: u32 = 1, pub ticks: u32 = 0, pub falls: u32 = 0
+    pub clover: u32 = 0, pub apples: u32 = 0
+    /// All the clover and apples there were so far.
+    pub of_clover: u32 = 0, pub of_apples: u32 = 0
+    pub gone: Vec<str> = []
+    /// Where a fall brings back to; 0, 0 at the beginning of a stage.
+    pub x: f32 = 0.0, pub y: f32 = 0.0
+}
+pub struct Run {
+    pub level: gen.Level, pub map: sprite.Tiles, pub me: Kept, pub goat: sprite.Walker
+    pub foes: Vec<Foe> = [], pub things: Vec<Thing> = [], motes: Vec<Mote> = []
+    /// Which way it looks, how far it ran, and ticks since the fall that brings it back.
+    look: f32 = 1.0, run: f32 = 0.0, fell: u32 = 0
+    pub end: End = End.None, pub after: u32 = 0, pub tick: u32 = 0
+    /// Foes do nothing: for the autopilot, which plays the proof of the level and knows of none.
+    pub calm: bool = false
+    cues: Vec<str> = []
+}
+/// What the text of the levels calls a stage.
+pub const LANDS: [str; 4] = ["meadow", "wood", "cliff", "summit"]
+/// The maker of a stage. It works in slices: `while b.step() {}`, then `b.finish()`.
+pub fn climbing(rules: gen.Rules, ridge: u64, stage: u32) -> gen.Builder<sprite.Jumper> {
+    let r = rules.clone()
+    let _ = r.choose("land", LANDS[(stage - 1).to_u64() % 4])
+    r.builder_for(seed.Seed.new(ridge).of("stage", stage.to_u64()), sprite.Jumper.new(CELL, CELL, FEEL, BODY))
+}
+/// The middle of the ground under a cell.
+fn foot(x: i32, y: i32) -> (f32, f32) { ((x.to_f32() + 0.5) * CELL, (y.to_f32() + 1.0) * CELL) }
+
+/// Walks into a stage, or back into one that was saved.
+pub fn Run.enter(move level: gen.Level, move me: Kept) -> Run {
+    let r = Run { map: sprite.Tiles.solids_of(level, CELL, CELL), level, me, goat: BODY }
+    let begins = r.me.x == 0.0
+    if begins {
+        let (x, y) = foot(r.level.start.0, r.level.start.1)
+        r.me.x = x
+        r.me.y = y
+    }
+    for s in r.level.spots {
+        if begins && s.name == "clover" { r.me.of_clover += 1 }
+        if begins && s.name == "apple" { r.me.of_apples += 1 }
+        let (x, y) = foot(s.x, s.y)
+        let gone = r.me.gone.contains(s.id)
+        if s.role == "foe" { for k in 0..BREEDS.len() { if BREEDS[k] == s.name && !gone { r.foes.push(Foe { id: s.id.clone(), kind: k, x, y, home: (x, y), age: s.seed.small() % 200 }) } } } else if s.role != "decor" { r.things.push(Thing { id: s.id.clone(), name: s.name.clone(), x, y: y - CELL * 0.5, taken: gone }) }
+    }
+    r.goat.x = r.me.x
+    r.goat.y = r.me.y
+    // Its feet find the ground first: from there the presses of the proof count.
+    for _ in 0..240u32 { if r.goat.ground { break }; r.goat.step(r.map, [], FEEL, sprite.Wish {}, TICK) }
+    r
+}
+fn Run.puff(mut r: Run, x: f32, y: f32, count: i32, color: u32) {
+    for i in 0..count {
+        let n = [sprite.noise(i, r.tick.to_i32(), k) for k in 0..3u32]
+        let (a, v) = (n[0] * std.f32.TAU, 20.0 + n[1] * 70.0)
+        r.motes.push(Mote { x, y, vx: a.cos() * v, vy: a.sin() * v - 30.0, life: 0.3 + n[2] * 0.4, color })
+    }
+}
+fn Run.fall(mut r: Run) {
+    if r.fell > 0 { return }
+    r.fell = 1
+    r.me.falls += 1
+    r.cues.push("ouch")
+    r.puff(r.goat.x, r.goat.y - 10.0, 18, 0xffffff)
+}
+
+/// One sixtieth of a second.
+pub fn Run.step(mut r: Run, w: sprite.Wish) {
+    r.cues.clear()
+    r.tick += 1
+    for m in mut r.motes { m.life -= TICK; m.x += m.vx * TICK; m.y += m.vy * TICK; m.vy += 160.0 * TICK }
+    r.motes.retain { m => m.life > 0.0 }
+    if r.end != .None { r.after += 1; r.goat.step(r.map, [], FEEL, sprite.Wish {}, TICK); return }
+    r.me.ticks += 1
+    if r.fell > 0 {
+        r.fell += 1
+        if r.fell > BACK { r.goat = sprite.Walker { x: r.me.x, y: r.me.y, ..BODY }; r.fell = 0; r.cues.push("back") }
+        return
+    }
+    r.goat.step(r.map, [], FEEL, w, TICK)
+    let g = r.goat
+    if w.move_x != 0.0 { r.look = if w.move_x < 0.0 { -1.0 } else { 1.0 } }
+    let before = (r.run * 5.0).floor()
+    r.run = if g.ground && g.vx.abs() > 5.0 { r.run + TICK * g.vx.abs() / FEEL.speed } else if g.ground { 0.0 } else { r.run }
+    if g.ground && (r.run * 5.0).floor() != before { r.cues.push("step") }
+    if g.jumped { r.cues.push("jump"); r.puff(g.x, g.y, 4, 0xe8e0d0) }
+    if g.landed > 180.0 { r.cues.push("land"); r.puff(g.x, g.y, 5, 0xe8e0d0) }
+    if r.level.hurt(gen.Pose { x: g.x / CELL, y: g.y / CELL, w: g.w / CELL, h: g.h / CELL }) { r.fall(); return }
+    r.take()
+    for i in 0..r.foes.len() { r.think(i) }
+    let gone = r.me.gone.clone()
+    r.foes.retain { f => !gone.contains(f.id) }
+    let (gx, gy) = foot(r.level.goal.0, r.level.goal.1)
+    if (g.x - gx).abs() < CELL * 0.7 && (g.y - gy).abs() < CELL * 1.5 {
+        r.end = if r.me.stage >= STAGES { .Won } else { .Up }
+        r.cues.push(if r.end == .Won { "win" } else { "stage" })
+        r.puff(gx, gy - 40.0, 40, 0xffd24a)
+    }
+}
+fn Run.take(mut r: Run) {
+    let (x, y) = (r.goat.x, r.goat.y - 10.0)
+    for i in 0..r.things.len() {
+        let t = r.things[i].clone()
+        let bell = t.name == "bell"
+        if t.taken || (t.x - x).abs() > (if bell { 14.0 } else { 19.0 }) || (t.y - y).abs() > (if bell { 60.0 } else { 21.0 }) { continue }
+        r.things[i].taken = true
+        r.me.gone.push(t.id.clone())
+        r.cues.push(t.name.clone())
+        match t.name {
+            "clover" => { r.me.clover += 1; r.puff(t.x, t.y, 7, 0x9be86a) }
+            "apple" => { r.me.apples += 1; r.puff(t.x, t.y, 22, 0xffd24a) }
+            _ => { r.me.x = t.x; r.me.y = t.y + CELL * 0.5; r.puff(t.x, t.y - 20.0, 12, 0xffe27a) }
+        }
+    }
+}
+fn Run.think(mut r: Run, i: u64) {
+    let f = r.foes[i].clone()
+    f.age += 1
+    if f.kind == 0 {
+        // To the edge of what it stands on, or to a wall, and back.
+        let (cx, cy) = (((f.x + f.way * 13.0) / CELL).floor().to_i32(), (f.y / CELL).floor().to_i32())
+        if r.map.solid(cx, cy) is .None || !(r.map.solid(cx, cy - 1) is .None) || r.level.means(r.level.at(cx, cy)) & gen.HURTS != 0 { f.way = -f.way } else { f.x += f.way * 30.0 * TICK }
+    } else {
+        f.y = f.home.1 - 34.0 - 30.0 * (f.age.to_f32() * 0.035).sin()
+        f.way = if r.goat.x < f.x { -1.0 } else { 1.0 }
+    }
+    let (g, top) = (r.goat, f.y - (if f.kind == 0 { 15.0 } else { 20.0 }))
+    if !r.calm && (g.x - f.x).abs() < 17.0 && g.y > top && g.y - g.h < f.y {
+        // From above it is a jump on its back, from anywhere else a sting.
+        if g.vy > 0.0 && g.y < top + 14.0 {
+            r.goat.vy = -FEEL.jump_speed() * 0.8
+            r.goat.ground = false
+            r.me.gone.push(f.id.clone())
+            r.cues.push("stomp")
+            r.puff(f.x, f.y - 8.0, 16, if f.kind == 0 { 0xe0604a } else { 0xffd24a })
+        } else { r.foes[i] = f; r.fall(); return }
+    }
+    r.foes[i] = f
+}

@@ -1,0 +1,120 @@
+namespace model
+
+/// Doubled area of all triangles, and of those that are turned round.
+fn covered(q: [math.Vec2], t: [u32]) -> (f64, f64) {
+    let (sum, wrong) = (0.0f64, 0.0f64)
+    for k in 0..t.len() / 3 {
+        let a = turn(p2(q[t[k * 3].to_u64()]), p2(q[t[k * 3 + 1].to_u64()]), p2(q[t[k * 3 + 2].to_u64()]))
+        sum += a
+        if a < 0.0 { wrong += a }
+    }
+    (sum, wrong)
+}
+fn wanted(q: [math.Vec2], ends: [u32]) -> f64 {
+    let (sum, from) = (0.0f64, 0u32)
+    for e in ends {
+        for i in from..e { sum += turn(p2(q[from.to_u64()]), p2(q[i.to_u64()]), p2(q[(if i + 1 == e { from } else { i + 1 }).to_u64()])) }
+        from = e
+    }
+    sum
+}
+/// Every edge of the loops is in one triangle, every other edge in two.
+fn joined(q: [math.Vec2], ends: [u32], t: [u32]) -> bool {
+    let s = Solid { p: [v3(p.x, p.y, 0.0) for p in q] }
+    for k in 0..t.len() / 3 { s.tri(t[k * 3], t[k * 3 + 1], t[k * 3 + 2], 0) }
+    let rims = s.rims()
+    let from: u32 = 0
+    let good = true
+    for e in ends {
+        for i in from..e { if !rims.any({ r => r.0 == i && r.1 == (if i + 1 == e { from } else { i + 1 }) }) { good = false } }
+        from = e
+    }
+    good && rims.len() == q.len()
+}
+fn right(q: [math.Vec2], ends: [u32]) -> bool {
+    let t = facets([p2(v) for v in q], ends)
+    let (sum, wrong) = covered(q, t)
+    let want = wanted(q, ends)
+    (sum - want).abs() <= want * 0.000001 && wrong == 0.0 && t.len() / 3 == q.len() + ends.len() * 2 - 4 && (q.len() > 500 || joined(q, ends, t))
+}
+/// A coast: a ring with bays at several scales.
+fn coast(n: u32, seed: u32) -> Vec<math.Vec2> {
+    let q: Vec<math.Vec2> = []
+    for i in 0..n {
+        let a = i.to_f32() / n.to_f32() * std.f32.TAU
+        let (s, c) = a.sin_cos()
+        let r = 5.0 + fractal(v3(c * 3.0, s * 3.0, seed.to_f32()), seed) * 3.0 + if i % 2 == 0 { 0.6 / n.to_f32() } else { 0.0 }
+        q.push(v2(c * r, s * r))
+    }
+    q
+}
+/// A plate with `n` by `n` round holes, or square ones that lie on a grid with the rim.
+fn pierced(n: u32, sides: u32, square: bool) -> (Vec<math.Vec2>, Vec<u32>) {
+    let w = n.to_f32()
+    let q: Vec<math.Vec2> = []
+    for i in 0..n { q.push(v2(i.to_f32(), 0.0)) }
+    for i in 0..n { q.push(v2(w, i.to_f32())) }
+    for i in 0..n { q.push(v2(w - i.to_f32(), w)) }
+    for i in 0..n { q.push(v2(0.0, w - i.to_f32())) }
+    let ends: Vec<u32> = [n * 4]
+    for i in 0..n { for k in 0..n {
+        if square { for c in [v2(0.25, 0.25), v2(0.25, 0.75), v2(0.75, 0.75), v2(0.75, 0.25)] { q.push(c.add(v2(i.to_f32(), k.to_f32()))) } } else { for j in 0..sides {
+            let (s, c) = (j.to_f32() / sides.to_f32() * std.f32.TAU).sin_cos()
+            q.push(v2(i.to_f32() + 0.5 + c * 0.3, k.to_f32() + 0.5 - s * 0.3))
+        } }
+        ends.push(q.len().to_u32())
+    } }
+    (q, ends)
+}
+test "flat faces of any outline are covered once" {
+    for n in [5u32, 7, 12, 40, 100, 400, 1600, 6400] { for seed in 1..4u32 { assert right(coast(n, seed), [n]) } }
+    for n in [1u32, 2, 5, 10] {
+        let (q, ends) = pierced(n, 32, false)
+        assert right(q, ends)
+        let (g, rims) = pierced(n, 4, true)
+        assert right(g, rims)
+    }
+    // Corners in the middle of straight edges.
+    let bar = [v2(0.0, 0.0), v2(1.0, 0.0), v2(2.0, 0.0), v2(3.0, 0.0), v2(3.0, 1.0), v2(2.0, 1.0), v2(1.0, 1.0), v2(0.0, 1.0), v2(0.0, 0.5)]
+    assert right(bar, [9])
+    // A comb, a spiral, and a hole that touches the outline in a corner.
+    let comb: Vec<math.Vec2> = [v2(60.0, -2.0), v2(0.0, -2.0)]
+    for i in 0..60u32 {
+        comb.push(v2(i.to_f32(), -1.0 - 0.001 * (i % 2).to_f32()))
+        comb.push(v2(i.to_f32() + 0.1, 10.0))
+        comb.push(v2(i.to_f32() + 0.2, -0.5))
+    }
+    comb.reverse()
+    assert right(comb, [comb.len().to_u32()])
+    let coil: Vec<math.Vec2> = []
+    for i in 0..200u32 {
+        let (s, c) = (i.to_f32() * 0.15).sin_cos()
+        coil.push(v2(c, s).scale(1.0 + i.to_f32() * 0.02))
+    }
+    for i in 0..200u32 {
+        let (s, c) = ((199 - i).to_f32() * 0.15).sin_cos()
+        coil.push(v2(c, s).scale(1.4 + (199 - i).to_f32() * 0.02))
+    }
+    if wanted(coil, [400]) < 0.0 { coil.reverse() }
+    assert right(coil, [400])
+    let kiss = [v2(0.0, 0.0), v2(4.0, 0.0), v2(4.0, 4.0), v2(0.0, 4.0), v2(0.0, 2.0), v2(0.0, 2.0), v2(1.0, 3.0), v2(1.0, 1.0)]
+    let t = facets([p2(v) for v in kiss], [5, 8])
+    assert covered(kiss, t).1 == 0.0 && (covered(kiss, t).0 - wanted(kiss, [5, 8])).abs() < 0.0001
+}
+test "an outline that crosses itself still gives closed triangles" {
+    let q = [v2(0.0, 0.0), v2(2.0, 2.0), v2(2.0, 0.0), v2(0.0, 2.0), v2(-1.0, 1.0), v2(1.5, 1.0)]
+    assert facets([p2(v) for v in q], [6]).len() == 12 && joined(q, [6], facets([p2(v) for v in q], [6]))
+    let line = [v2(0.0, 0.0), v2(1.0, 0.0), v2(2.0, 0.0), v2(1.5, 0.0)]
+    assert joined(line, [4], facets([p2(v) for v in line], [4]))
+}
+test "no triangle of a pierced plate is thinner than it has to be" {
+    let (q, ends) = pierced(6, 24, false)
+    let t = facets([p2(v) for v in q], ends)
+    let thin: u64 = 0
+    for k in 0..t.len() / 3 {
+        let (a, b, c) = (q[t[k * 3].to_u64()], q[t[k * 3 + 1].to_u64()], q[t[k * 3 + 2].to_u64()])
+        let long = fmax(a.distance(b), fmax(b.distance(c), c.distance(a)))
+        if cross2(a, b, c) < long * long * 0.03 { thin += 1 }
+    }
+    assert thin == 0
+}

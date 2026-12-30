@@ -1,0 +1,28 @@
+namespace sprite
+
+/// The hero of a platform game for `gen`: levels are measured, made and proved with the very `Walker` that plays them.
+/// `cw`, `ch` is the size of a cell in world units; `body` has the size of the hero, as in the game.
+pub struct Jumper { feel: Feel, body: Walker, tiles: Tiles, now: Walker, kept: Vec<Walker> = [] }
+pub fn Jumper.new(cw: f32, ch: f32, feel: Feel, body: Walker) -> Jumper { Jumper { feel, body, tiles: Tiles.new(1, 1, .Square, cw, ch), now: body } }
+/// What a press of `gen` means here: play `made.proof.presses` with it, a byte a tick, once the hero stands on the ground at the start (give it empty wishes until `ground`): one tick more in the air, and a jump comes too late somewhere.
+pub fn Wish.of_press(p: u8) -> Wish {
+    Wish { move_x: if p & gen.RIGHT != 0 { 1.0 } else if p & gen.LEFT != 0 { -1.0 } else { 0.0 }, jump: p & gen.JUMP != 0, hold: p & gen.HOLD != 0, down: p & gen.DOWN != 0 }
+}
+/// The ground of a level as tiles without pictures: solid kinds hold from all sides, `top` kinds from above.
+pub fn Tiles.solids_of(l: gen.Level, cw: f32, ch: f32) -> Tiles {
+    let t = Tiles.new(l.w, l.h, .Square, cw, ch)
+    let (full, top) = (t.add(Kind { solid: .Full, opaque: true }), t.add(Kind { solid: .Top }))
+    for y in 0..l.h { for x in 0..l.w { let m = l.means(l.at(x, y)); if m & gen.SOLID != 0 { t.set(x, y, full) } else if m & gen.TOP != 0 { t.set(x, y, top) } } }
+    t
+}
+impl gen.Hero for Jumper {
+    fn enter(mut h: Self, l: gen.Level) {
+        h.tiles = Tiles.solids_of(l, h.tiles.cw, h.tiles.ch)
+        h.kept.clear()
+    }
+    fn stand(mut h: Self, x: i32, y: i32) { h.now = Walker { x: (x.to_f32() + 0.5) * h.tiles.cw, y: (y.to_f32() + 1.0) * h.tiles.ch, ..h.body } }
+    fn step(mut h: Self, press: u8) { h.now.step(h.tiles, [], h.feel, Wish.of_press(press), 1.0 / 60.0) }
+    fn pose(h: Self) -> gen.Pose { gen.Pose { x: h.now.x / h.tiles.cw, y: h.now.y / h.tiles.ch, w: h.now.w / h.tiles.cw, h: h.now.h / h.tiles.ch, run: h.now.vx / h.tiles.cw, ground: h.now.ground } }
+    fn keep(mut h: Self) { h.kept.push(h.now) }
+    fn back(mut h: Self, n: u64) { h.now = h.kept[n] }
+}

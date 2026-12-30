@@ -1,0 +1,323 @@
+namespace model
+
+const TOPICS: str = "recipes use shapes changes place materials prints blobs rig drawing quality example variants ink export promises"
+/// Short focused help for agents: without a topic the one page to begin with, else a topic or several, as in `shapes,changes`.
+pub fn guide(topic: str) -> str {
+    let list = [t.clone() for t in topic.replace(",", " ").split(" ") if !t.is_empty()]
+    if list.is_empty() { return GUIDE_CARD.trim() }
+    std.text.join([about(t) for t in list], "\n\n")
+}
+fn about(t: str) -> str {
+    if t == "recipes" { GUIDE_RECIPES.trim() } else if t == "use" { GUIDE_USE.trim() } else if t == "shapes" { GUIDE_SHAPES.trim() } else if t == "changes" { GUIDE_CHANGES.trim() } else if t == "place" { GUIDE_PLACE.trim() } else if t == "prints" { GUIDE_PRINTS.trim() } else if t == "blobs" { GUIDE_BLOBS.trim() } else if t == "rig" { GUIDE_RIG.trim() } else if t == "drawing" { GUIDE_DRAWING.trim() } else if t == "quality" { GUIDE_QUALITY.trim() } else if t == "example" { GUIDE_EXAMPLE.trim() } else if t == "variants" { GUIDE_VARIANTS.trim() } else if t == "ink" { GUIDE_INK.trim() } else if t == "export" { GUIDE_EXPORT.trim() } else if t == "promises" { GUIDE_PROMISES.trim() } else if t == "materials" {
+        "${GUIDE_MATERIALS.trim()}\nMaterials: ${std.text.join(finish_names(), " ")}\nColour words: ${std.text.join(colour_words(), " ")}"
+    } else { "no topic `${t}`${meant(t, TOPICS.split(" "))}\nTopics: ${TOPICS}. Without a topic: the one page to begin with." }
+}
+fn colour_words() -> Vec<str> {
+    let w = COLOURS.split(" ")
+    [w[i * 2].clone() for i in 0..w.len() / 2]
+}
+/// What an agent needs before its first model, on one page. The first block, up to the empty line, is enough to begin: `tools/agent/make.mjs` prints the
+/// page without building anything, and puts that block into the description of the MCP tool.
+const GUIDE_CARD: str = """
+A recipe is text, one statement a line; metres, degrees; +Y up, front -Z, right +X. `# ` starts a comment.
+  model NAME ground=yes              stands on y=0. Things look used: boards, dark rust, dirt in corners, cloth that sags
+  style mat=oak soft=1 detail=1      for all parts: material, softness of edges (0 is sharp), roundness of circles
+  style new                          as from the shop; `old` for long use. Also on one part: `lid: box 1 oak new`
+  NAME: SHAPE sizes key=value …      a part, centred on its origin
+Shapes: box (x,y,z) | ball r or (rx,ry,rz) | cylinder r h top= | cone r h | prism sides r h | pyramid r h | capsule r h | tube r inner h
+  torus r tube (lies flat) | wedge (x,y,z) | rock r | text "ABC" h depth | star points r inner depth | gear teeth r depth bore=
+  extrude points=[(x,y),…] depth, or path="M0 0 L1 0 Q1 1 0 1 Z": Q rounds a corner; axis=y a floor plan, axis=x a side view
+  lathe [(r,y),…] smooth=8 | pipe [(x,y,z),…] r= smooth=0 closed=1 flat=(w,h) | loft [(pos,w,h),…] axis=z square=2 round … 8 boxy
+  from=(x,y,z) to=(x,y,z) instead of a height: struts, legs, ropes. Rarer: sheet thick=, hull, poly, mesh, copy
+Place: at=(x,y,z) rot=(x,y,z) scale= | on=body.top (left front …; top(0.5,-1) slides in halves of the size): rests on that side
+Materials, a word alone or mat=: steel iron chrome aluminium gunmetal brass gold copper rust oak pine walnut planks bark stone darkstone
+  brick marble concrete plaster terracotta enamel paint plastic rubber glass darkglass ceramic fabric canvas leather rope paper thatch
+  wax leaf moss skin bone ice gem glow. A colour tints: color=red or #c04020, or alone: black white orange; tint=rand(0.85,1.1) varies copies
+  material trim = brass wear=1 rough=0.5  then mat=trim. Reuse them: each is a draw call
+  model stool ground=yes
+  style mat=oak
+  seat: cylinder 0.18 0.04 at=(0,0.45,0)
+  ring i 3 r=0.12
+    leg: cylinder 0.016 from=(0,0,0) to=(0,0.44,0) tint=rand(0.9,1.1)
+  hoop: torus 0.12 0.008 at=(0,0.15,0) iron
+
+Change, on a part's line: bevel=w round=w every edge | shell=(w,top) hollow, open there | taper=0.5 twist=90 bend=(y,x,45) mirror=x
+  noise=(height,size) subdiv=1 sink=w | later: edit PART: …, also bevel, round and shell after a cut
+  cut PART: SHAPE … | join PART: … | common PART: …  same coordinates as any line; make a tool longer than its hole
+Many, with indented lines: repeat i 5 | ring i 8 r=0.4 axis=y start=0 turn=360 | mirror x | along i 9 points=[…] | group NAME at=(…)
+  stack NAME, layers | if i>2 … else … | shape leg h=1, your own shape: `a: leg h=2 at=(…)`. i counts from 0
+  param size=1 | let t = size*0.05 | at([1,2,3],i) picks | if(i%2==0,a,b) | sin(30) cos sqrt abs min max. Outside brackets no spaces in a sum
+Soft bodies: blob NAME blend=0.1 mat=skin cell=0.04, with ball, limb, box … indented below: they melt together
+Moving: a group turns about its at=, a part about pivot=back.bottom
+  anim open lid rx=110 time=1 | anim roll wheel spin=(x,1) time=1 | anim idle arm swing=(z,8) time=3
+Promises for look: must seat.top < 0.5 | must leg on ground | must gap(lid,box) > 0.002 | must open clear
+Good: outline first, then trim and seams; let parts sink into each other, none wholly; two colours in one plane flicker.
+  tools/bones model look FILE  pictures from all sides, and each fault with its line and what to write
+  tools/bones model export FILE --save build/x.glb  each part a node with name and pivot
+More, when a line needs it: tools/bones model guide shapes,changes | place materials prints blobs rig drawing use promises variants ink quality export
+"""
+const GUIDE_RECIPES: str = """
+One statement per line; metres and degrees; +Y up, front is -Z, right is +X. `#` and a space start a comment.
+  NAME: SHAPE sizes key=value …        a part. Order of sizes: guide shapes
+  model NAME ground=yes / param size=1 planks=5 / let t = size*0.08     (ground: stands it on y=0)
+  style mat=oak soft=1 detail=1 seed=3     defaults: material, edge softness (0 = razor sharp), roundness of circles
+        curve=0.002                        round shapes get the sides that keep them so near (metres) to the true curve: few on a knob,
+                                           many on a dome. About a thousandth of the model's size; `look` names a value. sides= wins
+  style art=comic-ink main=#2f6fd0         an art style, with settings of your own; then color=main, color=second, … follow it:
+                                           `bones style guide`, or --style NAME for once
+  cut PART: SHAPE …   join PART: …   common PART: …    boolean with a part, same coordinates as any line
+  edit PART: bevel=0.02 color=red          change parts already made
+Blocks hold indented lines:
+  repeat i 5 | repeat i 2..8               i counts up
+  ring i 6 r=0.4 axis=y turn=360           copies around the axis, r moves them out along +X first
+  mirror x                                 the lines and their mirror image (names get _a and _b)
+  along i 12 points=[(0,0,0),(1,1,0)]      copies on a path, +X along it
+  scatter i 40 on=PART up=0.3              copies on a surface, +Y out of it
+  group NAME at=(…) scale=2                parts that move together
+  stack NAME gap=0.01 to=top               layers: every line lies on the one before; so does each round of a repeat
+  blocks NAME                              blocks that share a whole face become one body without the faces between
+  shape wheel r=0.3 w=0.1                  your own shape: later `w1: wheel r=0.4 at=(…)`
+  if planks>3 … else …
+  use parts/wheel.txt                      shapes, params, lets and materials of another recipe: guide use
+Values: 12  5cm  size/2  (1,2,3)  sin(30)  rand(0.9,1.1)  lerp(a,b,t)  if(i%2==0,a,b)  at(list,i). Outside brackets write sums
+without spaces, `size-t*2`, or put them in brackets.
+"""
+const GUIDE_USE: str = """
+One body for many recipes: a file with a shape and its params, and files that `use` it.
+  # parts/crest.txt
+  param value=1 field=navy metal=gold name="Oak"
+  let numeral = at(["I","II","III"], value-1)
+  shape crest
+    plate: box (1, 1.2, 0.06+value*0.02) color=field
+    repeat i value
+      band: box (0.8, 0.03, 0.03) on=plate.front(0,0.85-i*0.2) mat=metal
+    sign: text numeral 0.3 on=plate.front mat=metal
+    title: text name+" "+value 0.08 on=plate.front(0,-0.5) mat=metal
+
+  # lion_3.txt
+  use parts/crest.txt
+  param value=3 field=red name="Lion"
+  it: crest
+FILE counts from the recipe that uses it, .txt may be left out, .. may go up inside the project. A word alone, `use barrel`, is
+barrel.txt beside the recipe or else a model of the library. `use` stands at the start of a line, before the lines that need it.
+A param of yours sets that of the same name in the file; so does --with. Everything else stays apart: a `let` or a loop of yours
+never changes a shape of the file, and what the shape needs from you goes on its line. Its `style` is for its own shapes.
+The parts of a used file, which are not in a shape, come together as one shape with the file's name: `b: barrel h=2 at=(1,0,0)`.
+Params hold numbers, words, colours and texts: skin=oak, tone=#c04020, name="Old Tom", lid=no. `if edge==round` asks for a word, and
+text+number is a text. `bones model params FILE` lists them; `export FILE --save build/crest_{value}.glb` names the file after one.
+In a game all these files lie in its assets; a scene that names the recipe loads them with it.
+Two files must not give the same name to a shape or a material. A fault in a used file is told with its name and line.
+"""
+const GUIDE_SHAPES: str = """
+Sizes may be given in this order or by name. Shapes are centred on their origin.
+  box (x,y,z)            bevel=w or round=w softens edges (a small bevel is automatic; bevel=0 for none)
+  ball r | (rx,ry,rz)    sides=16 round its middle, in eights: 8 is coarse, 48 fine
+  cylinder r h           top= bottom= radii, sides=, round=w rim     cone r h     prism sides r h     pyramid r h
+  capsule r h            torus r tube turn=360 (lies flat)           tube r inner h
+                         torus: sides= round the ring, ring= round its tube: torus 0.3 0.05 sides=24 ring=8
+  wedge (x,y,z)          ramp, tall at the front                      poly 4|6|8|12|20 r     rock r seed=
+  text "ABC" h depth     weight=0.15 pen width as a part of h
+  extrude DRAWING depth  star points r inner depth                    gear teeth r depth tooth= bore=
+  lathe [(r,y),…]        turned around Y, bottom to top; smooth=8 for curves, round=w for soft corners, turn=, closed=1
+  pipe [(x,y,z),…] r=    smooth=0 for sharp corners, size=[1,0.5] thins it, flat=(w,h) for a strap, closed=1
+  loft [(pos,w,h,lift,square),…] axis=z    hulls, bodies, blades; square 2 round … 8 boxy; top= bottom= for each half; smooth=0 straight
+  sheet [[p,p,…],[p,p,…]] thick= smooth=4  sails, wings, cloth, leaves
+  hull [p,p,…]           mesh points=[…] faces=[(0,1,2),…]            copy PART
+Most take from=(x,y,z) to=(x,y,z) instead of a height: struts, limbs, ropes.
+"""
+const GUIDE_CHANGES: str = """
+Written on a part's line (or `edit PART: …`), run from left to right:
+  bevel=w | (w,steps)     round=w | (w,steps)     edges that bend more than 28 degrees
+  round=(w,6,upright)     only edges that go up, as at a table top or a phone; top or bottom: the rim of that side
+  shell=w | (w,top)       hollow, open at that side        panel=(front,rim,-depth,glass)  sunk or raised faces
+  taper=0.5 | (z,1,0.8,0) sizes from the low to the high end along an axis (y unless named)
+  twist=90 | (x,90)       bend=(y,x,45)  bends the y axis towards x      noise=(height,bump size,seed)
+  subdiv=1 | (2,40)       rounder; edges sharper than 40 degrees stay    relax=5    decimate=0.5    remesh=0.05
+  mirror=x                array=(5, 0.2,0,0)      lattice=[8 moves]     flip=1
+  slices=(y,8)            cuts across, so that a bend, twist or taper behind it runs smoothly; it changes no shape. Coarser or rounder: sides=
+  smooth=30               shading: edges sharper than this look hard (45 unless given)
+  keep                    thin trim, rims, inlays: coarser levels of detail leave this part's shape whole. keep=0.5: at least half of its
+                          triangles stay. Also on a group or a shape of your own, for all its parts, and in `edit PART: keep`
+"""
+const GUIDE_PLACE: str = """
+  at=(x,y,z) rot=(x,y,z) scale=1.5 | (1,2,1)      aim=(0,0,-1) points the shape's +Y that way
+      rot turns around z first, then x, then y, all of them the axes of the group: rot=(90,45,0) lays a part down, then turns it on the floor
+  on=body.top             rests on that side: top bottom left right front back; the part's +Y points outwards, it follows body
+  on=body.top.front       on the top, at its front edge            on=body.top(0.5,-1)  slid in halves of the size
+  on=body.surface(1,0.5,0)   where a ray from the middle in that direction leaves body
+  in=body                 body's own coordinates                    sink=0.01 pushes it in
+On a wall x runs right and -z up for someone facing it; extrude, star, gear and text then lie flat on it.
+A part follows the part it is on or in. Inside loops, a name means this round's part.
+"""
+const GUIDE_MATERIALS: str = """
+mat=oak, or just the word: `box 1 oak`. A colour alone, `red` or `#c04020`, tints the current material (paint unless style says);
+`#c0402080` is half see-through, as with opacity=0.5.
+mat=paint color=teal rough=0.2 wear=0.8 opacity=0.4 glow=5 tint=0.9 (brighter or darker) grain=x uv=cylinder
+uv=cylinder winds the pattern round the part, as on a barrel, a ring or a cone; its long way goes along the axis, which grain=y names.
+mat=glow is for the paper, glass or bulb round a lamp: it shines and casts no shadow, so the light inside gets out.
+material trim = brass color=#ccaa33 wear=1        then mat=trim
+Reuse materials: each one is a draw call. Give planks and bricks tint=rand(0.85,1.1).
+Things look used by themselves: wood wider than 0.3 m is cut into boards along grain=, no two alike, with knots and end grain; iron is forged, rust dark and patchy,
+colour words are washed out, corners hold dirt, feet have splashes. A word sets how much, on a part or on `style`: new (or clean), used, old. Codes such as
+#c04020 stay exact. Thin cloth (fabric canvas wool) hangs between what holds it: sag=0 keeps it flat, up to sag=4.
+  roof: box (2,0.01,2) canvas at=(0,2,0) sag=2
+`model NAME materials=1` has the look of a recipe that named no edition before 0.8. One with materials=2 looks as it did.
+Plaster, concrete, stone, darkstone and sandstone are laid in patches as large as the part asks for, so that cracks stay the size of cracks on a whole wall
+and none stands beside its like. For those walls: cracks=0..1 how many patches have one (0 none, 1 as many as can be without two alike close by), scale_tex=0.6 the metres of a patch.
+  material wall = plaster color=#d8c8a8 cracks=0.1
+"""
+const GUIDE_PRINTS: str = """
+Your own picture on a side of a part: cards, boards, signs, labels, screens, book covers.
+  card: box (0.063,0.001,0.088) mat=ivory print=king.png face=top print=back.png face=bottom
+  board: box (0.9,0.03,0.6) mat=oak print=map.png face=top          longer side along x, like the picture
+  tile: box 0.05 print=tiles.json#grass face=top                    one picture of a sheet
+Paths count from the folder of the recipe and stay inside the project; quote names with spaces: print="my card.png".
+face=…   the top of the picture points   its right side points      (at=, rot= and what carries the part turn both)
+  front    up, +Y                          -X
+  back     up, +Y                          +X
+  left     up, +Y                          +Z
+  right    up, +Y                          -Z
+  top      north, -Z                       east, +X
+  bottom   south, +Z                       east, +X
+So a picture is never mirrored for whoever faces its side. A standing card is upright on front and back. A lying card is upright on
+both sides when it is rolled over away from you, rot=(180,0,0); to turn it like a page, rot=(0,0,180), give the bottom turn=180.
+Each print= has settings of its own, written after it:
+  turn=90            0, 90, 180 or 270 degrees clockwise            flip=x swaps left and right, flip=y top and bottom
+  uv=(0,0,0.5,1)     the piece to show, left top right bottom, from 0 to 1; (-1,-1,2,2) makes the picture small, in the middle
+  uv=whole           the picture keeps its shape and is all there, with a bare rim where the side is longer; uv=fill covers the whole
+                     side and cuts off what is too much
+Else the picture is stretched to the side, unless both have the same shape. It lies flat, so on a ball or a cylinder
+it covers what looks that way, and does not wrap round. Clear places show the material of the part.
+Cuts, copies, mirrors and levels of detail leave a print where it is. `edit PART: print=new.png face=top` changes it later.
+`param art=king.png`, then `print=art`: one recipe for a whole deck, with --with "art=queen.png" or a list (guide variants) of lines
+such as `queen art=cards.json#queen`. Look at it with --view above
+(north is up), front, back. A .glb file carries prints, an .obj file does not. In Blood: model.read_recipe and model.build_files.
+"""
+const GUIDE_BLOBS: str = """
+Soft bodies, creatures, clouds, rock: lumps that melt together.
+  blob body blend=0.08 mat=skin cell=0.04
+    chest: ball (0.3,0.4,0.25) at=(0,1,0)
+    mirror x
+      leg: limb points=[(0.1,0.7,0),(0.14,0.35,-0.05),(0.12,0,0)] r=[0.12,0.08,0.05]
+    belly: ball 0.2 at=(0,0.9,-0.12) color=cream       colours melt too
+    cut mouth: box (0.2,0.02,0.2) at=(0,1.5,-0.2) blend=0.01
+Lumps: ball limb box cylinder torus; blend= is the width of the seam. cell is the detail in metres; bumps=(0.01,0.05) roughens.
+For rock write chips=0.3 on the blob: flat broken faces instead of dough, up to 0.3 of half its width deep; chips=(0.3,20) for more of them than 12.
+Add eyes, teeth, claws and horns as ordinary parts: on=body.surface(…) or at=.
+"""
+const GUIDE_RIG: str = """
+Parts that turn need a pivot: pivot=back.bottom, or a point in the part's own coordinates.
+  anim open lid rx=110 time=1 ease=1              from rest to there; rx ry rz degrees, x y z metres, scale
+  anim roll wheel spin=(x,1) time=1               full turns, for wheels and propellers
+  anim idle arm swing=(z,8) phase=0.25 time=3     there and back; rx=[0,20,0] lists keys evenly over the time
+Lines with the same clip name play together. Mirrored parts move as reflections.
+Skeleton for a blob made with skin=yes:
+  bone hips from=(0,0.8,0) to=(0,1.1,0) / bone spine to=(0,1.5,0) in=hips     starts where its parent ends
+  anim walk spine swing=(y,5)      eye: ball 0.03 at=(…) bone=head
+check runs every clip: what goes into what. See a moment: look FILE --clip "open 0.8"; without seconds twelve of them.
+"""
+const GUIDE_DRAWING: str = """
+extrude takes points=[(x,y),…] or path="M0 0 L1 0 Q1.2 0.5 1 1 Z" (SVG letters M L H V C S Q T A Z, but y points up).
+A second loop inside the first is a hole. half=1 mirrors a half drawing across x=0; smooth=6 rounds through the points.
+Free drawings face front/back (thickness along z); axis=x draws a side view with forward to the right, axis=y a floor plan.
+bevel=(w,3) gives soft rims, far=0.5 narrows the far end, spin=90 twists.
+"""
+const GUIDE_QUALITY: str = """
+1 Big shapes first: get the outline right from front and side before any detail. Exaggerate what makes the thing itself.
+2 Break up long plain faces with trim, seams, bolts, panels; a third large, a third middle, a tenth small detail.
+3 Two or three main colours, one accent. Vary tint a little between planks, stones, scales.
+4 Let parts sink into each other (sink=, overlap) instead of touching; nothing should float. Two colours in one plane flicker: check() says where.
+5 Curves need sides, silhouettes need a bend: taper, bend and rand() keep things from looking like boxes.
+6 What is inside: look FILE --cut x (y, z, or a place in metres, y=0.4) leaves the half towards you away and stripes what it cuts through.
+7 Read check(): lines with ! must go. `add (0,-0.1,0) to its at=` can be written as it stands: at=(0,-0.1,0)+(…). Then look at the close-ups and wires, not only at the front.
+`bones model look` and `view` with --transparent give the model alone, as RGBA for icons, pages and sprites.
+"""
+const GUIDE_EXAMPLE: str = """
+model crate
+param size=1 planks=5
+style mat=pine
+let t = size*0.07
+core: box size*0.9 at=(0,size/2,0) mat=walnut
+repeat side 4
+  group face rot=(0,side*90,0)
+    repeat i planks
+      plank: box (size/planks*0.94, size*0.9, t) at=((i-(planks-1)/2)*size/planks, size/2, -size*0.46) tint=rand(0.85,1.1)
+    mirror x
+      post: box (t*1.6,size,t*1.6) at=(size/2-t*0.6,size/2,-size/2+t*0.4)
+    brace: box (t*1.5,size*1.15,t*0.8) at=(0,size/2,-size*0.49) rot=(0,0,45)
+lid: box (size*1.02,t,size*1.02) on=core.top
+"""
+const GUIDE_INK: str = """
+`bones model view FILE --ink "…"` draws lines and flat colour. All widths are in pixels of the finished picture (--size), so choose them for it.
+  --ink ""                              two steps of light, contour 2, inner lines 1
+  --ink "steps=3 line=3 inner=1.5"      light in three steps, a bolder contour
+  --ink "line=1 inner=0.5" --size 38    a figure on a board
+  --ink "paper"                         sheets of paper: no lines, soft shadows; for `stack NAME to=front gap=0.01`
+steps=0 keeps the smooth light, 1 is flat colour, 2 to 16 are steps; "steps=1 line=0 inner=0" is colour alone, close to
+                      what was written but not the same: pure white comes out as #e5e5e4
+        shade=0.45  how dark the darkest step is
+line=2    contour round the figure, outside of it, also with --transparent
+inner=1   between parts and colours, and where one place stands before another      crease=1  also along hard edges of one part
+color=#201820  the ink; dark lines vanish on dark armour, so make one of the two lighter      hatch=6  strokes in the shade, so many pixels apart
+soft=0.6  soft shadows of parts on each other
+Lines lie on what is behind and take at most a third of a gap: a spear keeps its colour, and the space beside an arm stays open.
+Blocks fused by `blocks` have no line between them. The lines are in the picture only: a .glb holds none.
+Layers: thin boxes or extrudes, 0.005 thick for a model of 1 m, bevel=0, a gap of 0.01 to 0.02. check knows that the gap is meant; a sheet
+that lies over nothing is still told as floating.
+"""
+const GUIDE_VARIANTS: str = """
+One recipe in many versions: a text file with one variant a line, its name first. For `model view`, `export` and `check`.
+  # name      what differs from the recipe
+  red-king    body=#c02030 height=1.4
+  red-side    body=#c02030 view="90 5"      a view of its own: degrees around and above, or front, back, left, right, top (north up)
+  blue-king   body=blue crown=cone          # and a remark
+Keys are the parameters of the recipe (`param height=1`) and its materials (`material body = paint`), which take a colour.
+No spaces around =. A value with spaces stands in quotes or brackets. Each name is there once; it is made of a-z 0-9 - _ .
+  bones model view king.txt --variants kings.txt --size 200x260 --save games/NAME/assets/kings.png
+      one picture each, in one static sheet with kings.json beside it: in a game every name is a still;
+      --transparent leaves ground and backdrop out
+      all have one scale and one ground line, so a tall one is taller; --fit each fits every picture to its own model
+      --view "35 11; map=35 54" gives several of each, from one build: red-king-35-11, red-king-map
+      --base 38 makes the widest base 38 pixels wide, as on a board; --out FILE.png shows all on light and dark ground
+  bones model check king.txt --variants kings.txt
+      builds each shape once; names the sound ones, and what is wrong with the others and their settings
+  bones model export king.txt --variants kings.txt --save games/NAME/assets/kings
+      kings/red-king.glb and so on
+A wrong line stops all: nothing is written. The pivot of each picture is the middle of the model's base (with --fit each: below the middle).
+"""
+const GUIDE_PROMISES: str = """
+`must` says what has to be so. look and check measure it on the finished model and tell each promise that is broken: what is, what was wanted, by
+how much. The model itself is the same with and without, also in a game. Write down what you were asked for; it holds when somebody changes the recipe later.
+  must model.height < 2                    metres, on the model as it stands at the end; the line may stand anywhere
+  must 0.42 < seat.top < 0.48              < > <= >= == !=, with sums and params: must seat.top == h+0.02. == lets 1 mm or a thousandth pass
+  must model.triangles < 3000              the shape's; an exported file keeps to a number with --most 3000
+  must gap(lid,body) > 0.002               the shortest way between two parts; below 0 it is how deep they are in each other
+  must leg on ground | must lamp on table  they touch, on whatever side
+  must open clear                          the clip `open` runs into nothing, not even as little as check lets pass
+  must gap(leaf,wall) > 0.01 in open       at every moment of a clip; also must model.width < 2 in open
+Measures: PART.width height depth length (the longest side) top bottom left right front back (places on the axes: front is the lowest z)
+  triangles parts materials. PART is a part, a group, `door.leaf` in a group, or `model` for all.
+Every copy of a name must hold it. Inside repeat, ring, mirror or a shape of your own a name means the part of this round.
+"""
+const GUIDE_EXPORT: str = """
+A model as a file for other programs, or for a game that moves its parts by name.
+  bones model export FILE --save build/gate.glb       every part and group is a node, with its name from the recipe
+  bones model export FILE --list                      nodes, pivots, triangles and materials; writes nothing without --save
+  bones model export build/gate.glb --list            the same for a file that is there
+A number stands behind a name only where two would be the same: bolt, bolt_2. mirror adds _a and _b, repeat and ring _0, _1 …
+Groups are nodes with their parts below them. So a door with its handle is one group, and turning that node opens it:
+  group door at=(-0.5,1,0)                            the hinge: a group turns about its at=
+    leaf: box (1,2,0.05) at=(0.5,0,0) mat=oak
+A single part turns about its pivot=, such as pivot=left; without one about its middle or the origin of its shape, a pipe about its first point.
+Materials are called as you name them: material trim brass gives trim, mat=paint color=red gives paint_red. A name that no part
+uses is not in the file, and one that differs from another in nothing goes by the first of the two.
+Files face +Z and recipes -Z, so x and z change their sign in the file; --list shows the file.
+  --joined    one mesh for each material instead, names only of what a clip moves: fewer meshes to draw, for a model nobody takes apart
+  --parts lid,handle   as --joined, but these parts and groups are nodes, each one mesh for each of its materials with all that rides on it
+  --light     the same with few bytes, for a file that a game ships     --lods 1,0.4,0.1     --atlas
+Baked shade cuts flat faces where it changes within them, so a file has more triangles than `look` says; the export tells how many.
+  --most 20000      never more than so many: shade gets what the shape leaves of them, and a shape that has more by itself is refused
+  --shade corners   cuts none: a box with bevel=0 has its 12 triangles     --shade none   no baked shade, for a program with its own
+  --unturned        the top node is turned by 180 degrees around Y, because files face +Z; this leaves it, so places are those of the recipe and
+                    the model faces -Z. Not for files that Bones loads: it turns every one back
+"""

@@ -1,0 +1,212 @@
+namespace gputest
+
+test "a sky of your own fills the background and lights the scene" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        f.set_sky(gfx.Sky { wgsl: "fn sky(d: vec3f) -> vec3f { return vec3f(0.0, 0.6, 0.0); }" })
+        let ball = b.add_mesh(geo.sphere(0.5, 24), geo.Material { albedo: math.Vec3.ONE, rough: 0.9 })
+        b.push(ball, math.Mat4.IDENTITY)
+        let px = shoot(mut f, mut b, dim(), [])
+        let back = pixel(px, 6, 6)
+        assert back.g > back.r + 60
+        let lit = middle(px)
+        assert lit.g > lit.r + 60
+    }
+}
+/// A glossy ball and a rough one under this sky, no sun.
+fn under(mut f: gfx.Frame, mut b: gfx.Batch, balls: [u32], sky: str) -> Vec<u8> needs { rhi.Host } {
+    f.set_sky(gfx.Sky { wgsl: sky.clone() })
+    let out: Vec<u8> = []
+    for i in 0..3u32 {
+        for k in 0..2u64 { b.push(balls[k], math.Mat4.from_translation(math.Vec3.new(k.to_f32() * 1.2 - 0.6, 0.0, 0.0))) }
+        b.upload()
+        f.begin(SIDE, SIDE, i.to_f64() / 60.0, gfx.Camera { eye: math.Vec3.new(0.0, 0.0, 4.0) }, gfx.Environment { sun_dir: math.Vec3.NEG_Y }, [])
+        let c = rhi.Cmd.new()
+        f.begin_opaque(mut c)
+        b.draw(mut c)
+        c.end()
+        f.skip_late(mut c)
+        f.finish(mut c)
+        assert c.submit()
+    }
+    rhi.read_pixels(rhi.SCREEN, SIDE, SIDE, true)
+}
+test "a sky that is the same everywhere lights a scene as if it had been captured" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        // The second of each two names its direction, so it is captured and filtered like any other.
+        // Only for a real card: SwiftShader loses light at the edges of a cube that a shader wrote, 6 % of it in the first level, so there the captured one is too dark.
+        for color in ["0", "0.2, 0.6, 0.1"] {
+            let shots: Vec<Vec<u8>> = []
+            for more in ["", " + d * 0.0"] {
+                let f = gfx.Frame.new()
+                f.post = gfx.Post.STILL
+                let b = gfx.Batch.new(f)
+                let balls = [b.add_mesh(geo.sphere(0.5, 24), geo.Material { albedo: math.Vec3.ONE, rough: 0.1, metal: 1.0 }), b.add_mesh(geo.sphere(0.5, 24), geo.Material { albedo: math.Vec3.ONE, rough: 0.9 })]
+                shots.push(under(mut f, mut b, balls, "fn sky(d: vec3f) -> vec3f { return vec3f($color)$more; }"))
+                // Coming from another sky it is the same picture: nothing of the old one is left.
+                let _ = under(mut f, mut b, balls, "fn sky(d: vec3f) -> vec3f { return abs(d); }")
+                shots.push(under(mut f, mut b, balls, "fn sky(d: vec3f) -> vec3f { return vec3f($color)$more; }"))
+            }
+            assert rhi.take_error() == ""
+            for s in shots {
+                let most: i32 = 0
+                for i in 0..s.len() { most = std.num.max(most, (s[i].to_i32() - shots[3][i].to_i32()).abs()) }
+                assert most <= 1
+            }
+        }
+    }
+}
+test "effects run, switch off, and report their errors" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let paint = f.add_effect("fn effect(uv: vec2f, color: vec3f) -> vec3f { return mix(color, vec3f(1, 0, 1), params.x); }", false)
+        let warm = f.add_effect("fn effect(uv: vec2f, color: vec3f) -> vec3f { return color; }", true)
+        f.set_effect(paint, true, math.Vec4.new(1.0, 0.0, 0.0, 0.0))
+        f.set_effect(warm, true, math.Vec4.splat(0.0))
+        let a = middle(shoot(mut f, mut b, dim(), []))
+        assert a.r > 240 && a.g < 15 && a.b > 240
+        f.set_effect(paint, false, math.Vec4.splat(0.0))
+        let c = middle(shoot(mut f, mut b, dim(), []))
+        assert c.r < 200
+        let bad = f.add_effect("fn effect(uv: vec2f, color: vec3f) -> vec3f { return nothing; }", false)
+        assert rhi.take_error() != ""
+        f.set_effect(bad, true, math.Vec4.splat(0.0))
+        // An effect has its own time where the card tells times at all.
+        f.time_effect(warm, 5)
+        for _i in 0..4u32 { let _ = shoot(mut f, mut b, dim(), []) }
+        assert rhi.timing(gfx.TIMER_TONE) == 0.0 || rhi.timing(5) > 0.0
+    }
+}
+test "a spot light casts a shadow" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let grey = geo.Material { rough: 0.9 }
+        let wall = b.add_mesh(geo.box(math.Vec3.new(6.0, 6.0, 0.1)), grey)
+        let block = b.add_mesh(geo.box(math.Vec3.splat(0.4)), grey)
+        b.push(wall, math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -1.0)))
+        // From the upper left: the shadow of the block falls to its lower right on the wall.
+        let from = math.Vec3.new(-2.0, 0.0, 2.0)
+        let lamp = gfx.Light { pos: from, range: 12.0, color: math.Vec3.splat(40.0), spot: true, dir: math.Vec3.new(2.0, 0.0, -2.0), angle: 0.7 }
+        b.push(block, math.Mat4.from_translation(math.Vec3.new(-0.2, 0.0, 0.2)))
+        let shade = pixel(shoot(mut f, mut b, dim(), [lamp]), SIDE / 2 + 17, SIDE / 2)
+        lamp.shadow = false
+        let open = pixel(shoot(mut f, mut b, dim(), [lamp]), SIDE / 2 + 17, SIDE / 2)
+        assert open.g > shade.g + 40
+    }
+}
+test "a lamp shines out of a shade that casts no shadow" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let wall = b.add_mesh(geo.box(math.Vec3.new(6.0, 6.0, 0.1)), geo.Material { rough: 0.9 })
+        let shades = [b.add_mesh(geo.box(math.Vec3.splat(0.4)), geo.Material { casts: c }) for c in [true, false]]
+        let lamp = gfx.Light { pos: math.Vec3.new(-0.8, 0.0, 0.2), range: 12.0, color: math.Vec3.splat(20.0), spot: true, dir: math.Vec3.new(0.6, 0.0, -1.0), angle: 0.7 }
+        let seen: Vec<i32> = []
+        for s in shades {
+            b.clear()
+            b.push(wall, math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -1.0)))
+            b.push(s, math.Mat4.from_translation(lamp.pos))
+            seen.push(pixel(shoot(mut f, mut b, dim(), [lamp]), SIDE / 2, SIDE / 2).g)
+        }
+        assert seen[1] > seen[0] + 40
+    }
+}
+test "a lamp kept in a room lights nothing outside it" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let wall = b.add_mesh(geo.box(math.Vec3.new(6.0, 6.0, 0.1)), geo.Material { rough: 0.9 })
+        b.push(wall, math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, -1.0)))
+        let lamp = gfx.Light { pos: math.Vec3.new(-0.4, 0.0, 0.0), range: 12.0, color: math.Vec3.splat(8.0), shadow: false }
+        let open = shoot(mut f, mut b, dim(), [lamp])
+        // The right wall of a room that is a little turned stands just right of the middle of the picture.
+        lamp.room = gfx.Room { centre: math.Vec3.new(-1.8, 0.0, 0.0), half: math.Vec3.new(2.0, 2.0, 2.0), yaw: 0.05 }
+        let kept = shoot(mut f, mut b, dim(), [lamp])
+        let (left, right) = (SIDE / 2 - 14, SIDE / 2 + 20)
+        assert (pixel(kept, left, SIDE / 2).g - pixel(open, left, SIDE / 2).g).abs() < 3
+        assert pixel(open, right, SIDE / 2).g > pixel(kept, right, SIDE / 2).g + 40
+    }
+}
+test "every part of the post chain runs at a reduced scale" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        f.post = gfx.Post { scale: 0.5, aperture: 0.05, focus: 4.0, motion_blur: 1.0, grain: 0.5 }
+        let ball = b.add_mesh(geo.sphere(0.5, 24), geo.Material { albedo: math.Vec3.new(0.9, 0.1, 0.1) })
+        b.push(ball, math.Mat4.IDENTITY)
+        let c = middle(shoot(mut f, mut b, gfx.Environment { sun_dir: math.Vec3.new(0.2, 0.3, 1.0) }, []))
+        assert f.w == SIDE / 2 && f.h == SIDE / 2
+        assert c.r > c.g + 30
+    }
+}
+test "thousands of lights of every kind draw without errors" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let wall = b.add_mesh(geo.box(math.Vec3.new(6.0, 6.0, 0.1)), geo.Material {})
+        b.push(wall, math.Mat4.IDENTITY)
+        let many: Vec<gfx.Light> = []
+        for i in 0..5000u32 { many.push(gfx.Light { pos: math.Vec3.new((i % 70).to_f32() * 0.1 - 3.5, (i / 70).to_f32() * 0.1 - 3.5, 0.4), range: 0.5, color: math.Vec3.new(0.0, 0.0, 0.5), spot: i % 2 == 0, dir: math.Vec3.new(0.0, 0.0, -1.0) }) }
+        let c = middle(shoot(mut f, mut b, dim(), many))
+        assert c.b > c.r + 40
+    }
+}
+test "shadow maps of another size reach the group that skies read" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", SIDE, SIDE, 1) == 0
+        let f = plain()
+        let b = gfx.Batch.new(f)
+        let out = rhi.layout([rhi.Slot.storage(0, rhi.COMPUTE)])
+        let sizes = rhi.buffer(16, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+        let bind = rhi.group(out, [rhi.Bind.buffer(0, sizes)])
+        let look = rhi.compute(rhi.shader("${gfx.PRELUDE}@group(1) @binding(0) var<storage, read_write> wide: vec4u; @compute @workgroup_size(1) fn look() { wide.x = textureDimensions(bones_shadow_map).x; }"), "look", [f.lean_layout, out])
+        let _ = shoot(mut f, mut b, dim(), [])
+        f.set_shadow_size(512)
+        f.set_lamp_size(256)
+        let _ = shoot(mut f, mut b, dim(), [])
+        let c = rhi.Cmd.new()
+        c.compute(0)
+        c.group(0, f.lean_group())
+        c.group(1, bind)
+        c.pipeline(look)
+        c.dispatch(1, 1, 1)
+        c.end()
+        assert c.submit()
+        assert rhi.take_error() == ""
+    }
+}
+
+test "what others hold of the scene stays while its size does" {
+    provide { rhi.Host, plat.Plat } {
+        assert plat.Plat.open("test", 64, 64, 1) == 0
+        let f = gfx.Frame.new()
+        let held: u32 = 0
+        // Occlusion in larger steps, as the quality sets it; `taa` on and off; at last another size.
+        for i in 0..5 {
+            f.post.ao_step = if i == 1 { 4 } else { 2 }
+            f.post.taa = i == 2
+            f.begin(if i == 4 { 48 } else { 64 }, 64, i.to_f64() / 60.0, gfx.Camera {}, gfx.Environment {}, [])
+            let c = rhi.Cmd.new()
+            f.begin_opaque(mut c)
+            c.end()
+            f.begin_late(mut c)
+            c.end()
+            f.finish(mut c)
+            assert c.submit()
+            assert rhi.take_error() == ""
+            if i == 0 { held = f.scene_depth.id }
+            assert (f.scene_depth.id == held) == (i < 4)
+        }
+    }
+}

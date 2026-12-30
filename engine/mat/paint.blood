@@ -1,0 +1,707 @@
+namespace mat
+
+@derive(Copy, Eq) enum State { Waiting, Ready, Broken }
+/// Author code on its way through the GPU's compiler. Until it is ready, and whenever it is refused, others stand in.
+struct Shader {
+    name: str
+    source: str
+    path: str = ""
+    checked: Checked
+    state: State = State.Waiting
+    /// What is wrong, in the author's lines; empty when all is well.
+    problem: str = ""
+    draw_text: Wrapped
+    cast_text: Wrapped
+    draw_mod: rhi.Shader = rhi.Shader {}
+    cast_mod: rhi.Shader = rhi.Shader {}
+    solid: rhi.Pipeline = rhi.Pipeline {}
+    /// The same without the far sides of triangles.
+    front: rhi.Pipeline = rhi.Pipeline {}
+    clear: rhi.Pipeline = rhi.Pipeline {}
+    cast: rhi.Pipeline = rhi.Pipeline {}
+}
+/// `ours` is for the engine's own code: a mistake there is an engine bug and must reach `rhi.take_error`, not hide.
+fn Shader.load(name: str, mut book: Book, source: str, ours: bool) -> Shader needs { rhi.Host } { Shader.load_as(name, mut book, source, ours, false) }
+/// `flat`: for a picture without a frame, see `Screen.flat`.
+fn Shader.load_as(name: str, mut book: Book, source: str, ours: bool, flat: bool) -> Shader needs { rhi.Host } {
+    let kind = book.kind
+    let c = book.check(source)
+    let none = Wrapped { text: "", first: 0 }
+    if c.problems.len() > 0 {
+        let p = c.report()
+        return Shader { name: name.clone(), source: source.clone(), checked: c, state: .Broken, problem: p, draw_text: none, cast_text: Wrapped { text: "", first: 0 } }
+    }
+    let d = if flat { c.wrap_flat() } else { c.wrap(.Draw) }
+    let k = if kind == Kind.Surface { c.wrap(.Cast) } else { none }
+    // Surfaces of the engine wait for the first thing that is drawn with them (`Shader.modules`): a painter brings three, and many a game shows none of these.
+    let dm = if !ours { rhi.try_shader(d.text) } else if kind == Kind.Surface { rhi.Shader {} } else { rhi.shader(d.text) }
+    let km = if kind == Kind.Surface && !ours { rhi.try_shader(k.text) } else { rhi.Shader {} }
+    Shader { name: name.clone(), source: source.clone(), checked: c, draw_text: d, cast_text: k, draw_mod: dm, cast_mod: km }
+}
+fn Shader.modules(mut s: Shader) needs { rhi.Host } {
+    if s.draw_mod.id != 0 { return }
+    s.draw_mod = rhi.shader(s.draw_text.text)
+    s.cast_mod = rhi.shader(s.cast_text.text)
+}
+/// True once the compiler has answered.
+fn Shader.settle(mut s: Shader) -> bool needs { rhi.Host } {
+    if s.state != State.Waiting { return true }
+    for m in [(s.draw_mod, true), (s.cast_mod, false)] {
+        if m.0.id == 0 { continue }
+        match rhi.shader_state(m.0) {
+            .Pending => return false
+            .Failed(why) => {
+                s.state = .Broken
+                s.problem = explain(why, if m.1 { s.draw_text } else { s.cast_text }, s.source).text()
+                return true
+            }
+            .Ready => {}
+        }
+    }
+    s.state = .Ready
+    true
+}
+fn Shader.free(s: Shader) needs { rhi.Host } {
+    for p in [s.solid, s.front, s.clear, s.cast] { if p.id != 0 { rhi.destroy_pipeline(p) } }
+    for m in [s.draw_mod, s.cast_mod] { if m.id != 0 { rhi.destroy_shader(m) } }
+}
+/// Writes a parameter into a uniform block. The answer is "" or what is wrong.
+fn assign(params: [Param], mut block: [f32], name: str, value: [f32]) -> str {
+    for p in params {
+        if p.name != name { continue }
+        for k in 0..slots_of(p.ty) { if value.len() > 0 { block[p.at + k] = value[std.num.min(k, value.len() - 1)].clamp(if p.color || p.lo > p.hi { std.f32.MIN } else { p.lo }, if p.color || p.lo > p.hi { std.f32.MAX } else { p.hi }) } }
+        return ""
+    }
+    let all: Vec<str> = [p.name.clone() for p in params]
+    if all.len() == 0 { "this shader has no parameters" } else { "no parameter `${name}`.${suggest(name, all)}" }
+}
+
+/// New code for shader `id`, waiting for the compiler.
+struct Edit { id: u64, shader: Shader }
+struct Skin { shader: u64, traits: Traits, layers: Layers, box: bool, tiles: f32, holes: bool, user: Vec<f32>, group: rhi.Group, dirty: bool, baked: Baked, sides: geo.Sides = geo.Sides.Any }
+@derive(Copy) struct Shape { vb: rhi.Buffer, ib: rhi.Buffer, count: u32 }
+/// Numbers of an item, as `MatItem` in the shader has them.
+const ITEM_WORDS: u64 = 20
+/// All things of one mesh and one material: one draw. What is pushed is compared with what was pushed at the same place the last time, and only what differs is sent.
+struct Heap {
+    mesh: u32
+    skin: u32
+    /// Its items in `Painter.data`, and on the card, begin at item `place`, and there is room for `room`.
+    place: u64 = 0
+    room: u64 = 0
+    /// Numbers of `Painter.data`: where the next item of this picture goes, and where those end that have been written.
+    next: u64 = 0
+    end: u64 = 0
+    /// Items that the card does not have yet: from `from` up to `to`, and those of `marks`.
+    from: u64 = 0
+    to: u64 = 0
+    marks: Vec<(u64, u64)> = []
+    /// One of them that is a mirror image, `NO_ITEM` when none is, or `UNKNOWN`.
+    mirror: u64 = NO_ITEM
+    /// The heap that was pushed to after this one: most likely it is so again.
+    then: u64 = 0
+    /// Put down by `place`: `clear` leaves it alone, and no push goes into it.
+    stays: bool = false
+}
+@derive(Copy) struct Over { heap: u64, v: [simd<u32, 4>; 5] }
+const NO_ITEM: u64 = std.u64.MAX
+const UNKNOWN: u64 = std.u64.MAX - 1
+/// Items that stand still between two that changed: with fewer, both go to the card in one piece. A piece costs about as much as sending so many.
+const JOIN: u64 = 32
+/// Pieces a picture at most: in a browser 4,000 take longer than 8 MB in one. With more to send, more of what stands still goes along.
+const PIECES: u64 = 2048
+@derive(Copy) struct Run { mesh: u32, skin: u32, first: u32, count: u32, front: bool = false }
+/// Bytes that the numbers of a material have on the card, a multiple of every `caps().uniform_align`.
+const SKIN_BYTES: u64 = 512
+/// Materials lie together in few buffers, for each buffer that a picture reads costs a browser time, 4,000 of them more than their draws. The first buffer holds one material, as
+/// every buffer did before, the second one more, and each next one as many as all before it, until `MOST` are held: from there on each holds `MOST`. `FOLD` is the last that is smaller.
+const MOST: u64 = 256
+const FOLD: u64 = 8
+/// Where the numbers of material `i` lie: which buffer of `Painter.pools`, and from which byte on.
+fn spot(i: u64) -> (u64, u64) {
+    if i >= MOST { return (i / MOST + FOLD, i % MOST * SKIN_BYTES) }
+    let pool: u64 = 0
+    while i >= 1 << pool { pool += 1 }
+    (pool, (if pool == 0 { 0 } else { i - (1 << (pool - 1)) }) * SKIN_BYTES)
+}
+/// How many materials buffer `pool` holds.
+fn pool_room(pool: u64) -> u64 { if pool == 0 { 1 } else if pool <= FOLD { 1 << (pool - 1) } else { MOST } }
+
+/// Draws meshes with baked materials and with your own surface shaders. See the README for a frame.
+pub struct Painter {
+    shaders: Vec<Shader> = []
+    skins: Vec<Skin> = []
+    /// The numbers of all materials, see `spot`.
+    pools: Vec<rhi.Buffer> = []
+    sent_skins: u64 = 0
+    edits: Vec<Edit> = []
+    shapes: Vec<Shape> = []
+    heaps: Vec<Heap> = []
+    /// Finds a heap by its mesh and its material: 0 or one more than its place in `heaps`, a power of two long. Then the heap of the last push, and all in the order in which they are drawn.
+    slots: Vec<u32> = []
+    latest: u64 = 0
+    order: Vec<u64> = []
+    /// What the card has, or gets with the next `upload`: `ITEM_WORDS` for each item, heap by heap.
+    data: Vec<u32> = []
+    /// Items of this picture for which their heap has no room yet, in the order of their pushes.
+    over: Vec<Over> = []
+    rows: Vec<Row> = []
+    sent: u64 = 0
+    runs: Vec<Run> = []
+    item_buf: rhi.Buffer = rhi.Buffer {}
+    item_cap: u64 = 0
+    item_group: rhi.Group = rhi.Group {}
+    scene: rhi.Layout
+    cast_scene: rhi.Layout
+    skin_layout: rhi.Layout
+    item_layout: rhi.Layout
+    sampler: rhi.Sampler
+    plain: Baked
+    book: Book
+    frame: u64 = 0
+    /// Pipelines were asked for before anything was there to draw, see `early`.
+    asked: bool = false
+}
+const S_SAFE: u64 = 0
+const S_STANDARD: u64 = 1
+const S_HOLES: u64 = 2
+
+fn flat_texture(rgba: [u8; 4]) -> rhi.Texture needs { rhi.Host } {
+    let t = rhi.texture(rhi.TextureDesc { w: 1, h: 1, format: rhi.Format.RGBA8, usage: rhi.TEX_BIND | rhi.TEX_COPY_DST })
+    rhi.write_texture(t, rhi.Region { w: 1, h: 1 }, 4, rgba)
+    t
+}
+pub fn Painter.new(f: gfx.Frame) -> Painter needs { rhi.Host } {
+    let vf = rhi.VERTEX | rhi.FRAGMENT
+    let p = Painter {
+        scene: f.layout
+        cast_scene: f.cast_layout
+        skin_layout: rhi.layout([rhi.Slot.uniform(0, vf), rhi.Slot.texture(1, vf, .D2), rhi.Slot.texture(2, vf, .D2), rhi.Slot.texture(3, vf, .D2), rhi.Slot.texture(4, vf, .D2), rhi.Slot.sampler(5, vf)])
+        item_layout: rhi.layout([rhi.Slot.read(0, vf)])
+        sampler: rhi.sampler(rhi.SamplerDesc { wrap: .Repeat, aniso: 8 })
+        plain: Baked { albedo: flat_texture([204, 204, 204, 255]), normal: flat_texture([128, 128, 255, 255]), orm: flat_texture([255, 128, 0, 255]), relief: flat_texture([128, 0, 128, 255]), n: 1, traits: Traits {}, bytes: 16 }
+        book: Book.new(.Surface)
+    }
+    for s in [("safe", SAFE.clone()), ("standard", STANDARD.clone()), ("standard with holes", "${STANDARD}${HOLES}")] {
+        let k = Shader.load(s.0, mut p.book, s.1, true)
+        p.shaders.push(move k)
+    }
+    p
+}
+fn mesh_vertices() -> Vec<rhi.VertexBuffer> { [rhi.VertexBuffer { stride: 40, attrs: [rhi.Attr { format: rhi.VF_F32X3, offset: 0, location: 0 }, rhi.Attr { format: rhi.VF_F32X3, offset: 12, location: 1 }, rhi.Attr { format: rhi.VF_F32X2, offset: 24, location: 2 }, rhi.Attr { format: rhi.VF_F16X4, offset: 32, location: 3 }] }] }
+/// Makes the pipelines of an accepted shader that are missing. Compiling takes tens of milliseconds, so the late one waits
+/// until a clear material asks for it.
+fn Painter.build(mut p: Painter, i: u64, late: bool, front: bool) needs { rhi.Host } {
+    // Asked for every run in every picture, so what is there already must cost nothing.
+    if (if late { p.shaders[i].clear } else if front { p.shaders[i].front } else { p.shaders[i].solid }).id != 0 { return }
+    p.shaders[i].modules()
+    let s = p.shaders[i].draw_mod
+    let k = p.shaders[i].cast_mod
+    let cuts = p.shaders[i].checked.cuts
+    let buffers = mesh_vertices()
+    let layouts: Vec<rhi.Layout> = [p.scene, p.skin_layout, p.item_layout]
+    if late {
+        p.shaders[i].clear = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, vs_entry: "mat_vs", fs_entry: "mat_late", layouts, cull: .Back, depth_format: gfx.DEPTH, depth_write: false, samples: gfx.SAMPLES, targets: [rhi.Target { format: gfx.HDR, blend: .Premul }], buffers })
+        return
+    }
+    // Of the two only what somebody asks for: each is a pipeline to wait for.
+    let q = rhi.pipeline(rhi.PipelineDesc { vs: s, fs: s, vs_entry: "mat_vs", fs_entry: "mat_opaque", layouts, cull: if front { .Back } else { .None }, until: if front { p.shaders[i].solid } else { p.shaders[i].front }, depth_format: gfx.DEPTH, samples: gfx.SAMPLES, targets: [rhi.Target { format: gfx.HDR }], buffers: buffers.clone() })
+    if front { p.shaders[i].front = q } else { p.shaders[i].solid = q }
+    if p.shaders[i].cast.id != 0 { return }
+    p.shaders[i].cast = rhi.pipeline(rhi.PipelineDesc { vs: k, fs: if cuts { k } else { rhi.Shader {} }, vs_entry: "mat_vs", fs_entry: "mat_cut", layouts: [p.cast_scene, p.skin_layout, p.item_layout], cull: .None, depth_format: gfx.DEPTH, depth_cmp: .Less, depth_bias: 2, depth_slope: 2.0, buffers })
+}
+/// Compiles a surface shader and returns its id. Mistakes never stop the game: the shader draws a loud checker until it
+/// is right, and `problem(id)` says what to change. `name` is for messages.
+pub fn Painter.shader(mut p: Painter, name: str, source: str) -> u32 needs { rhi.Host } {
+    let s = Shader.load(name, mut p.book, source, surface_source(name) == source)
+    p.shaders.push(move s)
+    (p.shaders.len() - 1).to_u32()
+}
+/// Like `shader`, from a file that is read again whenever it changes. Natively; browsers load it once through `source`.
+pub fn Painter.shader_file(mut p: Painter, path: str) -> u32 needs { rhi.Host, plat.Plat } {
+    let id = p.shader(path, read_file(path) ?? "// cannot read this file: ${path}\n")
+    p.shaders[id.to_u64()].path = path.clone()
+    id
+}
+fn read_file(path: str) -> Option<str> needs { plat.Plat } {
+    let t = plat.Plat.file_open(path)
+    let n = plat.Plat.file_size(t)
+    let v: Vec<u8> = Vec.filled(if n > 0 { n.to_u64() } else { 0 }, 0u8)
+    if n == -1 { return .None }
+    let _ = plat.Plat.file_read(t, mut v)
+    if n < 0 { return .None }
+    .Some(std.text.from_utf8(v) ?? "")
+}
+/// Replaces a shader's code. The last good version stays on screen until the new one is accepted, or for good when it is
+/// refused; `problem(id)` then says why.
+pub fn Painter.edit(mut p: Painter, id: u32, source: str) needs { rhi.Host } {
+    let i = id.to_u64()
+    let s = Shader.load(p.shaders[i].name, mut p.book, source, false)
+    s.path = p.shaders[i].path.clone()
+    p.shaders[i].source = source.clone()
+    p.edits.push(Edit { id: i, shader: s })
+    p.settle_edits()
+}
+/// Takes over the edits the compiler has answered: at once natively, a frame or two later in browsers.
+fn Painter.settle_edits(mut p: Painter) needs { rhi.Host } {
+    let wait: Vec<Edit> = []
+    let all = std.mem.take(mut p.edits)
+    all.reverse()
+    while all.len() > 0 {
+        let e = all.pop() catch { std.NotFound { .. } => { return } }
+        let i = e.id
+        if !e.shader.settle() {
+            wait.push(move e)
+            continue
+        }
+        if e.shader.state == State.Broken {
+            p.shaders[i].problem = e.shader.problem.clone()
+            e.shader.free()
+            continue
+        }
+        let old = std.mem.replace(mut p.shaders[i], move e.shader)
+        old.free()
+        for k in 0..p.skins.len() {
+            if p.skins[k].shader != i { continue }
+            let user = starting(p.shaders[i].checked)
+            // Values the player or a script has set survive an edit when the parameter still exists.
+            for a in old.checked.params { let _ = assign(p.shaders[i].checked.params, mut user, a.name, p.skins[k].user[a.at..a.at + slots_of(a.ty)]) }
+            p.skins[k].user = user
+            p.skins[k].dirty = true
+        }
+    }
+    p.edits = wait
+}
+/// Rereads shader files that changed. Call it every frame; it looks twice a second. Returns the ids it reloaded.
+pub fn Painter.reload(mut p: Painter) -> Vec<u32> needs { rhi.Host, plat.Plat } {
+    let out: Vec<u32> = []
+    if plat.Plat.is_web() != 0 || p.frame % 30 != 0 { return out }
+    for i in 0..p.shaders.len() {
+        if p.shaders[i].path.is_empty() { continue }
+        if read_file(p.shaders[i].path) is .Some(s) {
+            if s != p.shaders[i].source {
+                p.edit(i.to_u32(), s)
+                out.push(i.to_u32())
+            }
+        }
+    }
+    out
+}
+/// What is wrong with a shader, by line, or "".
+pub fn Painter.problem(p: Painter, id: u32) -> str { p.shaders[id.to_u64()].problem.clone() }
+pub fn Painter.cost(p: Painter, id: u32) -> Cost { p.shaders[id.to_u64()].checked.cost }
+/// The dials of a shader, for tools and interfaces.
+pub fn Painter.params(p: Painter, id: u32) -> Vec<Param> { p.shaders[id.to_u64()].checked.params.clone() }
+
+fn starting(c: Checked) -> Vec<f32> {
+    let u: Vec<f32> = Vec.filled(64, 0.0f32)
+    for p in c.params { for k in 0..slots_of(p.ty) { u[p.at + k] = p.value[k] } }
+    u
+}
+fn Painter.skin(mut p: Painter, shader: u64, b: Baked, holes: bool) -> u32 needs { rhi.Host } {
+    let (pool, at) = spot(p.skins.len())
+    if pool == p.pools.len() { p.pools.push(rhi.buffer(pool_room(pool) * SKIN_BYTES, rhi.BUF_UNIFORM | rhi.BUF_COPY_DST)) }
+    let group = rhi.group(p.skin_layout, [rhi.Bind.range(0, p.pools[pool], at, SKIN_BYTES), rhi.Bind.texture(1, b.albedo), rhi.Bind.texture(2, b.normal), rhi.Bind.texture(3, b.orm), rhi.Bind.texture(4, b.relief), rhi.Bind.sampler(5, p.sampler)])
+    p.skins.push(Skin { shader, traits: b.traits, layers: Layers {}, box: false, tiles: 1.0, holes, user: starting(p.shaders[shader].checked), group, dirty: true, baked: b })
+    (p.skins.len() - 1).to_u32()
+}
+/// A material from baked textures. Texture coordinates count tiles; see `map_box` for meshes without them.
+pub fn Painter.material(mut p: Painter, b: Baked, holes: bool) -> u32 needs { rhi.Host } { p.skin(if holes { S_HOLES } else { S_STANDARD }, b, holes) }
+/// A material drawn by your shader. `base(uv)` in it reads the textures of `b`.
+pub fn Painter.custom(mut p: Painter, shader: u32, b: Option<Baked>) -> u32 needs { rhi.Host } { p.skin(shader.to_u64(), b ?? p.plain, false) }
+/// Projects the material along the object's axes at its true size in metres.
+pub fn Painter.map_box(mut p: Painter, material: u32, on: bool) {
+    p.skins[material.to_u64()].box = on
+    p.skins[material.to_u64()].dirty = true
+}
+/// `Front`: things of this material show only the sides from which the corners of a triangle go round against the clock, as nearly every closed mesh is made. That is up to half
+/// the work of drawing them. A thing whose matrix makes a mirror image is drawn from both sides all the same, and so is all that is drawn together with it.
+pub fn Painter.set_sides(mut p: Painter, material: u32, s: geo.Sides) { p.skins[material.to_u64()].sides = s }
+pub fn Painter.layers(p: Painter, material: u32) -> Layers { p.skins[material.to_u64()].layers }
+/// Weather and wear; cheap enough to change every frame.
+pub fn Painter.set_layers(mut p: Painter, material: u32, l: Layers) {
+    p.skins[material.to_u64()].layers = l
+    p.skins[material.to_u64()].dirty = true
+}
+pub fn Painter.set_traits(mut p: Painter, material: u32, t: Traits) {
+    p.skins[material.to_u64()].traits = t
+    p.skins[material.to_u64()].dirty = true
+}
+/// Changes a shader parameter by name, kept inside its range. The answer is "" or what is wrong.
+pub fn Painter.set(mut p: Painter, material: u32, name: str, value: [f32]) -> str {
+    let i = material.to_u64()
+    p.skins[i].dirty = true
+    let s = p.skins[i].shader
+    assign(p.shaders[s].checked.params, mut p.skins[i].user, name, value)
+}
+/// Two half floats in the place of one float.
+fn halves(a: f32, b: f32) -> f32 { std.f32.from_bits(a.to_f16().to_bits().to_u32() | (b.to_f16().to_bits().to_u32() << 16)) }
+/// Uploads a mesh. Texture coordinates may be missing when every material on it is `map_box`. The colours of its vertices reach shaders in `in.tint`, and those that
+/// come with the painter multiply by it: a model of many colours is one mesh and one draw. Without colours it is white.
+pub fn Painter.mesh(mut p: Painter, m: geo.Mesh) -> u32 needs { rhi.Host } { p.shape(m, math.Vec3.ONE) }
+/// The meshes of a model, each as `mesh` has it. A model of one colour keeps that colour in its material, not in its vertices: here it reaches shaders in `in.tint`, too.
+pub fn Painter.meshes(mut p: Painter, m: geo.Model) -> Vec<u32> needs { rhi.Host } {
+    [p.shape(g, if g.material.to_u64() < m.materials.len() { m.materials[g.material.to_u64()].albedo } else { math.Vec3.ONE }) for g in m.meshes]
+}
+fn Painter.shape(mut p: Painter, m: geo.Mesh, all: math.Vec3) -> u32 needs { rhi.Host } {
+    let v: Vec<f32> = Vec.with_capacity(m.vertex_count() * 10)
+    for i in 0..m.vertex_count() {
+        for k in 0..3u64 { v.push(m.pos[i * 3 + k]) }
+        for k in 0..3u64 { v.push(m.nrm[i * 3 + k]) }
+        for k in 0..2u64 { v.push(if m.uv.len() > 0 { m.uv[i * 2 + k] } else { 0.0 }) }
+        let c = if m.color.len() > 0 { math.Vec4.new(m.color[i * 4], m.color[i * 4 + 1], m.color[i * 4 + 2], m.color[i * 4 + 3]) } else { math.Vec4.ONE }
+        v.push(halves(c.x * all.x, c.y * all.y))
+        v.push(halves(c.z * all.z, c.w))
+    }
+    p.shapes.push(Shape { vb: rhi.buffer_f32(v, rhi.BUF_VERTEX), ib: rhi.buffer_u32(m.idx, rhi.BUF_INDEX), count: m.idx.len().to_u32() })
+    (p.shapes.len() - 1).to_u32()
+}
+pub fn Painter.clear(mut p: Painter) {
+    for h in mut p.heaps { if !h.stays { h.next = h.place * ITEM_WORDS } }
+    if p.over.len() > 0 { p.over = [o for o in p.over if p.heaps[o.heap].stays] }
+}
+/// Puts things down for good, as `gfx.Batch.place` does: `clear` leaves them, and pictures in which they stand still cost nothing for them, not even a walk through the list.
+/// `draw`, `cast` and `draw_late` show them with what is pushed. `tint` may be empty. Returns a handle for `unplace`.
+pub fn Painter.place(mut p: Painter, mesh: u32, material: u32, at: [math.Mat4], tint: [math.Vec4]) -> u32 {
+    // There is always a heap for pushes, so that the first push does not find this one.
+    let _ = p.heap(mesh, material)
+    let h: u64 = 0
+    while h < p.heaps.len() && !(p.heaps[h].stays && p.heaps[h].count() == 0) { h += 1 }
+    if h == p.heaps.len() { p.heaps.push(Heap { mesh, skin: material, stays: true }) }
+    p.heaps[h].mesh = mesh
+    p.heaps[h].skin = material
+    p.order.clear()
+    // While it is the heap of the last push, pushes of its kind go into it.
+    let was = p.latest
+    p.latest = h
+    for i in 0..at.len() { p.push_with(mesh, material, at[i], 1.0, 1.0, if i < tint.len() { tint[i] } else { math.Vec4.splat(1.0) }, 0.0) }
+    p.latest = was
+    h.to_u32()
+}
+/// Takes away what `place` put down.
+pub fn Painter.unplace(mut p: Painter, handle: u32) {
+    let h = handle.to_u64()
+    if h >= p.heaps.len() || !p.heaps[h].stays { return }
+    p.heaps[h].next = p.heaps[h].place * ITEM_WORDS
+    if p.over.len() > 0 { p.over = [o for o in p.over if o.heap != h] }
+}
+pub fn Painter.push(mut p: Painter, mesh: u32, material: u32, m: math.Mat4) { p.push_with(mesh, material, m, 1.0, 1.0, math.Vec4.new(1.0, 1.0, 1.0, 1.0), 0.0) }
+/// `tiles_u`, `tiles_v` repeat the material across the mesh's 0..1 coordinates; `seed` reaches shaders as `in.seed`.
+pub fn Painter.push_with(mut p: Painter, mesh: u32, material: u32, m: math.Mat4, tiles_u: f32, tiles_v: f32, tint: math.Vec4, seed: f32) {
+    let h = p.heap(mesh, material)
+    let at = p.heaps[h].next
+    p.heaps[h].next = at + ITEM_WORDS
+    let x = four(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x)
+    let y = four(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y)
+    let z = four(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z)
+    let (t, u) = (four(tint.x, tint.y, tint.z, tint.w), four(tiles_u, tiles_v, seed, 0.0))
+    if at < p.heaps[h].end {
+        let w = p.data[at..at + ITEM_WORDS]
+        let same = (std.simd.u32x4.load_slice(w, 0) == x) & (std.simd.u32x4.load_slice(w, 4) == y) & (std.simd.u32x4.load_slice(w, 8) == z) & (std.simd.u32x4.load_slice(w, 12) == t) & (std.simd.u32x4.load_slice(w, 16) == u)
+        if same.all() { return }
+    }
+    let k = at / ITEM_WORDS - p.heaps[h].place
+    if k >= p.heaps[h].room {
+        p.over.push(Over { heap: h, v: [x, y, z, t, u] })
+        return
+    }
+    let w = p.data.items.slice_mut(at, at + ITEM_WORDS)
+    x.store_slice(mut w, 0)
+    y.store_slice(mut w, 4)
+    z.store_slice(mut w, 8)
+    t.store_slice(mut w, 12)
+    u.store_slice(mut w, 16)
+    if at >= p.heaps[h].end { p.heaps[h].end = at + ITEM_WORDS }
+    p.heaps[h].changed(k, turns_over(m))
+}
+/// The bits of four numbers.
+@inline(always) fn four(a: f32, b: f32, c: f32, d: f32) -> simd<u32, 4> { std.simd.u32x4.from_array([a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()]) }
+/// Whether a matrix makes a mirror image: then the near sides of a thing are what a card takes for the far ones.
+@inline(always) fn turns_over(m: math.Mat4) -> bool {
+    m.x_axis.x * (m.y_axis.y * m.z_axis.z - m.z_axis.y * m.y_axis.z) - m.y_axis.x * (m.x_axis.y * m.z_axis.z - m.z_axis.y * m.x_axis.z) + m.z_axis.x * (m.x_axis.y * m.y_axis.z - m.y_axis.y * m.x_axis.z) <= 0.0
+}
+/// Item `k` is another one than before.
+@inline(always) fn Heap.changed(mut h: Heap, k: u64, mirrored: bool) {
+    if mirrored { if k < h.mirror { h.mirror = k } } else if h.mirror == k { h.mirror = UNKNOWN }
+    if k >= h.from && k <= h.to + JOIN && h.to > 0 {
+        if k >= h.to { h.to = k + 1 }
+        return
+    }
+    if h.to > h.from { h.marks.push((h.from, h.to)) }
+    h.from = k
+    h.to = k + 1
+}
+/// Where things of this mesh and this material go.
+@inline(always) fn Painter.heap(mut p: Painter, mesh: u32, skin: u32) -> u64 {
+    if p.latest < p.heaps.len() {
+        if p.heaps[p.latest].mesh == mesh && p.heaps[p.latest].skin == skin { return p.latest }
+        let n = p.heaps[p.latest].then
+        if p.heaps[n].mesh == mesh && p.heaps[n].skin == skin {
+            p.latest = n
+            return n
+        }
+    }
+    p.find_heap(mesh, skin)
+}
+@inline(never) fn Painter.find_heap(mut p: Painter, mesh: u32, skin: u32) -> u64 {
+    if p.heaps.len() * 2 >= p.slots.len() {
+        p.slots = Vec.filled(std.num.max(p.slots.len() * 2, 64), 0u32)
+        for i in 0..p.heaps.len() {
+            if p.heaps[i].stays { continue }
+            let at = p.slot(p.heaps[i].mesh, p.heaps[i].skin)
+            p.slots[at] = i.to_u32() + 1
+        }
+    }
+    let at = p.slot(mesh, skin)
+    if p.slots[at] == 0 {
+        p.heaps.push(Heap { mesh, skin })
+        p.slots[at] = p.heaps.len().to_u32()
+        p.order.clear()
+    }
+    let h = p.slots[at].to_u64() - 1
+    p.heaps[p.latest].then = h
+    p.latest = h
+    h
+}
+/// The slot that names the heap, or the empty one where it belongs.
+@overflow(wrap) fn Painter.slot(p: Painter, mesh: u32, skin: u32) -> u64 {
+    let (h, last) = (mesh * 0x9E3779B1u32 + skin * 0x85EBCA77u32, p.slots.len() - 1)
+    let i = (h ^ (h >> 15)).to_u64() & last
+    while p.slots[i] != 0 {
+        let k = p.slots[i].to_u64() - 1
+        if p.heaps[k].mesh == mesh && p.heaps[k].skin == skin { return i }
+        i = (i + 1) & last
+    }
+    i
+}
+/// How many things of this picture there are.
+fn Heap.count(h: Heap) -> u64 { h.next / ITEM_WORDS - h.place }
+/// Room for all things of this picture. What comes for the first time gets just that, for most of it stays as it is. What has grown will grow again.
+fn Heap.make_room(mut h: Heap) -> u64 {
+    let (n, room) = (h.count(), h.room)
+    if n > room { h.room = if room > 0 { n * 2 } else { n } } else if n * 4 < room { h.room = n }
+    h.end = (h.place + std.num.min(n, room)) * ITEM_WORDS
+    h.marks.clear()
+    h.from = 0
+    h.to = 0
+    if h.mirror != NO_ITEM || n > room { h.mirror = UNKNOWN }
+    h.room
+}
+/// Makes room for what `over` holds, and lays all heaps down anew in the order in which they are drawn: same shader, same material, same mesh.
+fn Painter.settle_items(mut p: Painter) {
+    if p.order.len() != p.heaps.len() {
+        let all: Vec<(u64, u64)> = [((p.skins[p.heaps[i].skin.to_u64()].shader * 1048576 + p.heaps[i].skin.to_u64()) * 1048576 + p.heaps[i].mesh.to_u64(), i) for i in 0..p.heaps.len()]
+        all.sort_by({ a, b => if a < b { .Less } else if b < a { .Greater } else { .Equal } })
+        p.order = [o.1 for o in all]
+    }
+    let n: u64 = 0
+    for h in mut p.heaps { n += h.make_room() }
+    let data: Vec<u32> = Vec.with_capacity(n * ITEM_WORDS)
+    for o in p.order {
+        let (from, end) = (p.heaps[o].place * ITEM_WORDS, p.heaps[o].end)
+        p.heaps[o].place = data.len() / ITEM_WORDS
+        for w in p.data[from..end] { data.push(w) }
+        p.heaps[o].next = data.len()
+        while data.len() < (p.heaps[o].place + p.heaps[o].room) * ITEM_WORDS { data.push(0) }
+    }
+    for o in p.over {
+        let to = p.heaps[o.heap].next
+        for i in 0..5u64 { o.v[i].store_slice(mut data, to + i * 4) }
+        p.heaps[o.heap].next = to + ITEM_WORDS
+    }
+    for h in mut p.heaps { h.end = h.next }
+    p.data = data
+    p.over = []
+}
+/// Sends what changed since the last time, in few pieces.
+fn Painter.send_items(mut p: Painter) needs { rhi.Host } {
+    p.sent = 0
+    // A heap may be there without a thing: pushed, and then thought better of.
+    if p.over.len() > 0 || p.order.len() != p.heaps.len() {
+        p.settle_items()
+        let n = p.data.len() / ITEM_WORDS
+        if n > p.item_cap {
+            p.item_cap = std.num.max(n, 64)
+            if p.item_buf.id != 0 {
+                rhi.destroy_group(p.item_group)
+                rhi.destroy_buffer(p.item_buf)
+            }
+            p.item_buf = rhi.buffer(p.item_cap * ITEM_WORDS * 4, rhi.BUF_STORAGE | rhi.BUF_COPY_DST)
+            p.item_group = rhi.group(p.item_layout, [rhi.Bind.buffer(0, p.item_buf)])
+        }
+        if n > 0 { rhi.write_u32(p.item_buf, 0, p.data) }
+        p.sent = n * ITEM_WORDS * 4
+        return
+    }
+    let all: Vec<(u64, u64)> = []
+    for o in p.order {
+        if p.heaps[o].to == p.heaps[o].from { continue }
+        let at = p.heaps[o].place
+        for m in p.heaps[o].marks { all.push((at + m.0, at + m.1)) }
+        all.push((at + p.heaps[o].from, at + p.heaps[o].to))
+        p.heaps[o].marks.clear()
+        p.heaps[o].from = 0
+        p.heaps[o].to = 0
+    }
+    let gap = JOIN
+    all = joined(all, gap)
+    while all.len() > PIECES {
+        gap *= 4
+        all = joined(all, gap)
+    }
+    for m in all {
+        rhi.write_u32(p.item_buf, m.0 * ITEM_WORDS * 4, p.data[m.0 * ITEM_WORDS..m.1 * ITEM_WORDS])
+        p.sent += (m.1 - m.0) * ITEM_WORDS * 4
+    }
+}
+/// Bytes of things that the last `upload` sent to the card. What stands where it stood in the picture before is not among them.
+pub fn Painter.sent_bytes(p: Painter) -> u64 { p.sent }
+/// Bytes of materials that the last `upload` sent to the card: a material that is new or was changed sends its own numbers, the others send nothing.
+pub fn Painter.sent_material_bytes(p: Painter) -> u64 { p.sent_skins }
+/// Gives back all GPU memory of a painter: its meshes, shaders, things and the numbers of its materials. The textures of a material are the caller's: `Baked.destroy`.
+pub fn Painter.free(move p: Painter) needs { rhi.Host } {
+    for s in p.skins { rhi.destroy_group(s.group) }
+    for b in p.pools { rhi.destroy_buffer(b) }
+    for m in p.shapes { for b in [m.vb, m.ib] { rhi.destroy_buffer(b) } }
+    if p.item_buf.id != 0 {
+        rhi.destroy_group(p.item_group)
+        rhi.destroy_buffer(p.item_buf)
+    }
+    for s in p.shaders { s.free() }
+    for e in p.edits { e.shader.free() }
+    p.plain.destroy()
+    rhi.destroy_sampler(p.sampler)
+    for l in [p.skin_layout, p.item_layout] { rhi.destroy_layout(l) }
+}
+/// The same rows with those made one that have at most `gap` between them.
+fn joined(all: [(u64, u64)], gap: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for m in all {
+        let k = out.len()
+        if k > 0 && m.0 <= out[k - 1].1 + gap && m.1 + gap >= out[k - 1].0 { out[k - 1] = (std.num.min(m.0, out[k - 1].0), std.num.max(m.1, out[k - 1].1)) } else { out.push(m) }
+    }
+    out
+}
+/// What draws for shader `s`: itself, unless it was refused. A browser answers a few pictures later, and until then its pipelines are on their way already: drawn with the checker
+/// meanwhile, the first picture would wait for the checker's.
+fn Painter.shown_by(p: Painter, s: u64) -> u64 { if p.shaders[s].state == State.Broken { S_SAFE } else { s } }
+fn Painter.late(p: Painter, skin: u32) -> bool { p.skins[skin.to_u64()].traits.transmission > 0.0 || p.shaders[p.skins[skin.to_u64()].shader].checked.blend }
+
+/// Sends this frame's items and changed materials, and moves waiting shaders along. Before `Frame.begin`.
+pub fn Painter.upload(mut p: Painter) needs { rhi.Host } {
+    p.frame += 1
+    p.settle_edits()
+    for s in mut p.shaders { let _ = s.settle() }
+    p.sent_skins = 0
+    for i in 0..p.skins.len() {
+        if !p.skins[i].dirty { continue }
+        p.skins[i].dirty = false
+        let (t, l) = (p.skins[i].traits, p.skins[i].layers)
+        let u: Vec<f32> = [1.0 / t.size, t.depth, t.clearcoat, t.sheen, t.translucency, t.transmission, t.ior, t.emission, t.aniso, if p.skins[i].box { 1.0 } else { 0.0 }, t.size, 0.0, l.wet, l.dirt, l.snow, l.moss, l.wear, l.wear_metal, l.wear_rough, 0.0]
+        for c in [l.dirt_color, l.wear_color, l.moss_color] { for f in [c.x, c.y, c.z, 0.0] { u.push(f) } }
+        for f in p.skins[i].user { u.push(f) }
+        // Its own numbers and no other's: the next material begins `SKIN_BYTES` further on.
+        let (pool, at) = spot(i)
+        rhi.write_f32(p.pools[pool], at, u)
+        p.sent_skins += u.len() * 4
+    }
+    p.send_items()
+    p.early()
+    p.runs.clear()
+    for o in p.order {
+        let (mesh, skin, count) = (p.heaps[o].mesh, p.heaps[o].skin, p.heaps[o].count())
+        if count == 0 { continue }
+        let late = p.late(skin)
+        let front = !late && p.skins[skin.to_u64()].sides is .Front && !p.mirrors(o)
+        p.runs.push(Run { mesh, skin, first: p.heaps[o].place.to_u32(), count: count.to_u32(), front })
+        p.build(p.shown_by(p.skins[skin.to_u64()].shader), late, front)
+    }
+}
+/// While the first models are on their way a browser can already compile what will draw them, and it does so beside the game. Asked once, in the first picture that has materials and no
+/// things yet, and only for the first few materials: a game that has made many of them up front may never show most.
+fn Painter.early(mut p: Painter) needs { rhi.Host } {
+    if p.asked || p.skins.len() == 0 { return }
+    p.asked = true
+    if p.order.len() > 0 || !(std.os.target() is .Wasm) { return }
+    for i in 0..std.num.min(p.skins.len(), EARLY) {
+        let late = p.late(i.to_u32())
+        p.build(p.shown_by(p.skins[i].shader), late, !late && p.skins[i].sides is .Front)
+    }
+}
+const EARLY: u64 = 3
+/// Whether one of these things is a mirror image. One is remembered, so they are looked through only when it has gone.
+fn Painter.mirrors(mut p: Painter, o: u64) -> bool {
+    let (known, count, place) = (p.heaps[o].mirror, p.heaps[o].count(), p.heaps[o].place)
+    if known == NO_ITEM || known < count { return known != NO_ITEM }
+    for i in 0..count {
+        let m = p.data[(place + i) * ITEM_WORDS..(place + i) * ITEM_WORDS + 12]
+        let v = math.Mat4 { x_axis: column(m, 0), y_axis: column(m, 1), z_axis: column(m, 2) }
+        if turns_over(v) {
+            p.heaps[o].mirror = i
+            return true
+        }
+    }
+    // It may be among those of an earlier picture, which go with it.
+    p.heaps[o].end = p.heaps[o].next
+    p.heaps[o].mirror = NO_ITEM
+    false
+}
+fn column(m: [u32], k: u64) -> math.Vec4 { math.Vec4.new(std.f32.from_bits(m[k]), std.f32.from_bits(m[4 + k]), std.f32.from_bits(m[8 + k]), 0.0) }
+@derive(Copy, Eq) enum Pass { Shadow, Solid, Clear }
+fn Painter.run(p: Painter, mut c: rhi.Cmd, pass: Pass) {
+    if p.runs.len() == 0 { return }
+    c.group(2, p.item_group)
+    let (pipe, skin): (u32, u32) = (0, NONE)
+    for r in p.runs {
+        // Shadows of glass would be black; clear things cast none.
+        if p.late(r.skin) != (pass == Pass.Clear) { continue }
+        let s = p.skins[r.skin.to_u64()].shader
+        let i = p.shown_by(s)
+        let want = if pass == Pass.Shadow { p.shaders[i].cast } else if pass == Pass.Solid { if r.front { p.shaders[i].front } else { p.shaders[i].solid } } else { p.shaders[i].clear }
+        if want.id == 0 { continue }
+        if want.id != pipe {
+            c.pipeline(want)
+            if pass == Pass.Solid { gfx.twin(mut c, want) { rhi.Twin { still: true, wgsl: p.shaders[i].checked.told(), desc: rhi.PipelineDesc { vs: rhi.Shader {}, vs_entry: "mat_vs", fs_entry: "known_fs", layouts: [p.skin_layout, p.item_layout], cull: if r.front { .Back } else { .None }, buffers: mesh_vertices() } } } }
+        }
+        pipe = want.id
+        if r.skin != skin { c.group(1, p.skins[r.skin.to_u64()].group) }
+        skin = r.skin
+        let m = p.shapes[r.mesh.to_u64()]
+        c.vertices(0, m.vb, 0)
+        c.indices(m.ib)
+        c.draw_indexed(m.count, r.count, 0, 0, r.first)
+    }
+}
+/// Inside `begin_shadow`.
+pub fn Painter.cast(p: Painter, mut c: rhi.Cmd) { p.run(mut c, .Shadow) }
+/// Inside `begin_opaque`.
+pub fn Painter.draw(p: Painter, mut c: rhi.Cmd) { p.run(mut c, .Solid) }
+/// Inside `begin_late`: materials with `transmission` and shaders marked `// @blend`.
+pub fn Painter.draw_late(p: Painter, mut c: rhi.Cmd) { p.run(mut c, .Clear) }
+
+test "materials lie one after the other in buffers that begin small, and none on another" {
+    assert spot(0) == (0, 0) && spot(1) == (1, 0) && spot(2) == (2, 0) && spot(3) == (2, SKIN_BYTES) && spot(4) == (3, 0)
+    assert spot(MOST - 1) == (FOLD, (MOST / 2 - 1) * SKIN_BYTES) && spot(MOST) == (FOLD + 1, 0) && spot(4000) == (4000 / MOST + FOLD, 4000 % MOST * SKIN_BYTES)
+    let (pool, at): (u64, u64) = (0, 0)
+    for i in 0..5000u64 {
+        // The next free place of the same buffer, or the first of the next one when that is full.
+        if at == pool_room(pool) * SKIN_BYTES {
+            pool += 1
+            at = 0
+        }
+        assert spot(i) == (pool, at)
+        at += SKIN_BYTES
+    }
+    // One material has what it had when each had a buffer of its own, 4,000 have 24 buffers.
+    assert pool_room(0) * SKIN_BYTES == 512 && spot(3999).0 == 23
+    let held: u64 = 0
+    for k in 0..=FOLD { held += pool_room(k) }
+    assert held == MOST && pool_room(FOLD + 1) == MOST
+}
+test "pieces with little between them are sent as one" {
+    assert joined([(0, 2), (10, 11), (80, 90)], 8) == [(0, 11), (80, 90)]
+    assert joined([(0, 2), (10, 11), (80, 90)], 69) == [(0, 90)]
+    // A game that pushes twice before it uploads begins again at the front.
+    assert joined([(5, 9), (0, 6), (7, 20)], 0) == [(0, 20)]
+    assert joined([], 8).len() == 0
+}

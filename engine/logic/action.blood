@@ -1,0 +1,451 @@
+namespace logic
+
+// Actions: the game asks for "jump", never for a key. An action is one number: 0 or 1 for a button, -1..1 for a
+// stick. Bindings are text, so a menu, a settings file or an agent can change them:
+//
+//     let a = logic.Actions.new()
+//     a.add("move_x", "-A +D -Left +Right LX TouchLX")
+//     a.add("jump", "Space PadA TouchR")
+//     a.read(g.app.input, logic.read_pad(0), g.app.w, g.app.h)   // once per frame
+//     a.step()                                                   // once per tick; then a.pressed("jump")
+
+/// One gamepad: 6 axes (lx, ly, rx, ry, lt, rt), then 15 buttons as 0 or 1, and maybe two more for the triggers pressed, as `app.PadState.v` has them.
+pub struct Pad { pub v: Vec<f32> }
+pub fn Pad.none() -> Pad { Pad { v: Vec.filled(21, 0.0f32) } }
+pub fn read_pad(index: u32) -> Pad needs { plat.Plat } {
+    let p = Pad.none()
+    if plat.Plat.gamepad(index, mut p.v) == 0 { return Pad.none() }
+    p
+}
+
+/// Button `k`, 0 or 1; 15 and 16 are the triggers.
+fn Pad.press(p: Pad, k: u64) -> f32 { if 6 + k < p.v.len() { p.v[6 + k] } else if k > 14 && p.v[k - 11] > 0.5 { 1.0 } else { 0.0 } }
+
+@derive(Copy, Eq) enum Source { Key, Mouse, Wheel, PadButton, PadAxis, TouchX, TouchY, TouchTap }
+@derive(Copy, Eq) struct Bind { from: Source, code: u32, sign: f32 }
+
+/// One action. Read it through `Actions`.
+pub struct Action {
+    pub name: str
+    binds: Vec<Bind>
+    /// What the devices say now, and whether a button went down since the last tick.
+    live: f32 = 0.0
+    tapped: bool = false
+    /// Which way that press goes, 1 or -1: for a tick in which it is already over.
+    way: f32 = 1.0
+    /// Since the last tick nothing held it for a moment, and after that something pressed it.
+    open: bool = false
+    again: bool = false
+    /// `hold` held it in this frame; and whether only the next frame tells if it still does.
+    pushed: bool = false
+    due: bool = false
+    fed: bool = false
+    /// In 1/1024ths, so that a recording holds exactly what the game saw.
+    now: i32 = 0
+    was: i32 = 0
+    /// Let go and pressed again within this tick, so `now` and `was` do not tell.
+    twice: bool = false
+    /// Ticks since it was pressed.
+    since: u32 = 1000
+}
+/// What one tick gives the actions: a value each, and the numbers of those that were let go and pressed again since the tick before.
+struct Given { values: Vec<i32> = [], again: Vec<u64> = [] }
+@derive(Copy) struct Stick { id: u32 = 0, on: bool = false, x0: f32 = 0.0, y0: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, tap: bool = false }
+pub struct Actions {
+    pub list: Vec<Action> = []
+    /// Stick movement below this counts as none. 0..0.5.
+    pub dead_zone: f32 = 0.18
+    /// How long `buffered` remembers a press, in ticks.
+    pub buffer: u32 = 8
+    /// Finger travel for full deflection of a touch stick, as a part of the screen's height.
+    pub touch_reach: f32 = 0.12
+    /// Fingers that press something on the screen, as `Ui.grabbed` tells: sticks and taps leave them alone.
+    pub taken: Vec<u32> = []
+    left: Stick = Stick {}
+    right: Stick = Stick {}
+    listening: str = ""
+    /// What chose something in a menu and may still be down.
+    stale: Vec<Bind> = []
+    /// The pad's buttons as they were in the last read.
+    before: [bool; 17] = [false; 17]
+}
+pub fn Actions.new() -> Actions { Actions {} }
+
+const KEYS: [(str, u32); 25] = [("Enter", 40), ("Escape", 41), ("Backspace", 42), ("Tab", 43), ("Space", 44), ("Minus", 45), ("Equal", 46), ("Comma", 54), ("Period", 55), ("Slash", 56), ("Home", 74), ("PageUp", 75), ("Delete", 76), ("End", 77), ("PageDown", 78), ("Right", 79), ("Left", 80), ("Down", 81), ("Up", 82), ("LeftCtrl", 224), ("LeftShift", 225), ("LeftAlt", 226), ("RightCtrl", 228), ("RightShift", 229), ("RightAlt", 230)]
+const PADS: [str; 17] = ["PadA", "PadB", "PadX", "PadY", "PadBack", "PadGuide", "PadStart", "PadL3", "PadR3", "PadL1", "PadR1", "PadUp", "PadDown", "PadLeft", "PadRight", "PadL2", "PadR2"]
+const AXES: [str; 6] = ["LX", "LY", "RX", "RY", "LT", "RT"]
+
+fn parse_bind(word: str) -> Option<Bind> {
+    let sign: f32 = if word.starts_with("-") { -1.0 } else { 1.0 }
+    let w = if word.starts_with("-") || word.starts_with("+") { word[1..word.len()].clone() } else { word.clone() }
+    if w.len() == 1 {
+        let c = w.byte(0).to_u32()
+        if c >= 65 && c <= 90 { return .Some(Bind { from: .Key, code: c - 61, sign }) }
+        if c == 48 { return .Some(Bind { from: .Key, code: 39, sign }) }
+        if c >= 49 && c <= 57 { return .Some(Bind { from: .Key, code: c - 19, sign }) }
+    }
+    for k in KEYS { if k.0 == w { return .Some(Bind { from: .Key, code: k.1, sign }) } }
+    for k in 0..17u64 { if PADS[k] == w { return .Some(Bind { from: .PadButton, code: k.to_u32(), sign }) } }
+    for k in 0..6u64 { if AXES[k] == w { return .Some(Bind { from: .PadAxis, code: k.to_u32(), sign }) } }
+    for k in 1..=3u32 { if w == "Mouse${k}" { return .Some(Bind { from: .Mouse, code: k, sign }) } }
+    for k in 1..=12u32 { if w == "F${k}" { return .Some(Bind { from: .Key, code: 57 + k, sign }) } }
+    if w == "Wheel" { return .Some(Bind { from: .Wheel, code: 0, sign }) }
+    if w == "TouchLX" { return .Some(Bind { from: .TouchX, code: 0, sign }) }
+    if w == "TouchLY" { return .Some(Bind { from: .TouchY, code: 0, sign }) }
+    if w == "TouchL" { return .Some(Bind { from: .TouchTap, code: 0, sign }) }
+    if w == "TouchRX" { return .Some(Bind { from: .TouchX, code: 1, sign }) }
+    if w == "TouchRY" { return .Some(Bind { from: .TouchY, code: 1, sign }) }
+    if w == "TouchR" { return .Some(Bind { from: .TouchTap, code: 1, sign }) }
+    .None
+}
+fn bind_name(b: Bind) -> str {
+    let side = if b.code == 0 { "L" } else { "R" }
+    let n = match b.from {
+        .Key => key_name(b.code)
+        .Mouse => "Mouse${b.code}"
+        .Wheel => "Wheel"
+        .PadButton => PADS[b.code.to_u64()].clone()
+        .PadAxis => AXES[b.code.to_u64()].clone()
+        .TouchX => "Touch${side}X"
+        .TouchY => "Touch${side}Y"
+        .TouchTap => "Touch${side}"
+    }
+    if b.sign < 0.0 { "-${n}" } else { n }
+}
+/// The word for a key (`app.KEY_…`) in `Actions.add`; empty when it has none.
+pub fn key_name(code: u32) -> str {
+    for k in KEYS { if k.1 == code { return k.0.clone() } }
+    if code >= 4 && code <= 29 { return letter(code + 61) }
+    if code == 39 { return "0" }
+    if code >= 30 && code <= 38 { return letter(code + 19) }
+    if code >= 58 && code <= 69 { return "F${code - 57}" }
+    ""
+}
+fn letter(c: u32) -> str { std.text.from_utf8([c.to_u8()]) ?? "" }
+
+/// Adds an action, or gives it new bindings. Words: `A`..`Z`, `0`..`9`, `Space`, `Enter`, `Left`, `LeftShift`, `F1`,
+/// `Mouse1`..`Mouse3`, `Wheel`, `PadA`, `PadL1`, `PadL2` (the trigger pressed), `PadUp`, `LX LY RX RY LT RT`, `TouchL`, `TouchR` (a tap on that half
+/// of the screen), `TouchLX`, `TouchRY` (dragging there). `-` in front means the negative direction.
+/// Answers "" or what is wrong with the text.
+pub fn Actions.add(mut a: Actions, name: str, binds: str) -> str {
+    let list: Vec<Bind> = []
+    for w in binds.split(" ") {
+        if w.is_empty() { continue }
+        let .Some(b) = parse_bind(w) else { return "action ${brief(name)}: '${brief(w)}' is not a key, button or stick; try Space, LeftShift, Mouse1, PadA, LX or TouchR" }
+        list.push(b)
+    }
+    for k in 0..a.list.len() {
+        if a.list[k].name == name {
+            a.list[k].binds = list
+            return ""
+        }
+    }
+    a.list.push(Action { name: name.clone(), binds: list })
+    ""
+}
+/// All bindings as `name = words` lines, for a settings file. `load` reads them back.
+pub fn Actions.text(a: Actions) -> str {
+    let out = ""
+    for x in a.list { out.push("${x.name} = ${std.text.join([bind_name(b) for b in x.binds], " ")}\n") }
+    out
+}
+pub fn Actions.load(mut a: Actions, text: str) -> str {
+    let n: u64 = 0
+    for l in text.lines() {
+        n += 1
+        if l.trim().is_empty() { continue }
+        let k = l.find("=") ?? 0
+        let name = l[0..k].trim()
+        if name.is_empty() { return "bindings, line ${n}: '${brief(l)}' needs the form `jump = Space PadA`" }
+        if a.list.len() >= 1000 && a.find(name) >= a.list.len() { return "bindings, line ${n}: at most 1000 actions" }
+        let bad = a.add(name, l.replace("\t", " ")[k + 1..])
+        if !bad.is_empty() { return "bindings, line ${n}: ${bad}" }
+    }
+    ""
+}
+/// The next key, button or stick the player touches replaces the bindings of `name`.
+pub fn Actions.listen(mut a: Actions, name: str) { a.listening = name.clone() }
+pub fn Actions.is_listening(a: Actions) -> bool { !a.listening.is_empty() }
+
+fn press_of(i: app.Input, p: Pad) -> Option<Bind> {
+    for e in i.events {
+        if e.kind == app.EV_KEY_DOWN && !key_name(e.code).is_empty() { return .Some(Bind { from: .Key, code: e.code, sign: 1.0 }) }
+        if e.kind == app.EV_BUTTON_DOWN && e.code >= 1 && e.code <= 3 { return .Some(Bind { from: .Mouse, code: e.code, sign: 1.0 }) }
+    }
+    for k in 0..15u64 { if p.press(k) > 0.5 { return .Some(Bind { from: .PadButton, code: k.to_u32(), sign: 1.0 }) } }
+    for k in 0..6u64 { if p.v[k].abs() > 0.7 { return .Some(Bind { from: .PadAxis, code: k.to_u32(), sign: if p.v[k] < 0.0 { -1.0 } else { 1.0 } }) } }
+    .None
+}
+/// Reads the devices. Once per frame; `w` and `h` are the picture's size.
+pub fn Actions.read(mut a: Actions, i: app.Input, p: Pad, w: u32, h: u32) {
+    if a.is_listening() {
+        if press_of(i, p) is .Some(b) {
+            for k in 0..a.list.len() { if a.list[k].name == a.listening { a.list[k].binds = [b] } }
+            a.listening = ""
+        }
+        return
+    }
+    let half = w.to_f32() * 0.5
+    let (left, right) = (a.left, a.right)
+    a.left = follow(a.left, i, a.taken, 0.0, half)
+    a.right = follow(a.right, i, a.taken, half, w.to_f32())
+    a.stale = [b for b in a.stale if still(b, i, p)]
+    // Round dead zones: a stick pushed diagonally is not slower to answer.
+    let axis = p.v.clone()
+    for s in 0..2u64 {
+        let (x, y) = (p.v[s * 2], p.v[s * 2 + 1])
+        let r = (x * x + y * y).sqrt()
+        let k = if r <= a.dead_zone { 0.0f32 } else { std.f32.min((r - a.dead_zone) / (1.0 - a.dead_zone), 1.0) / r }
+        axis[s * 2] = x * k
+        axis[s * 2 + 1] = y * k
+    }
+    let reach = std.f32.max(h.to_f32() * a.touch_reach, 1.0)
+    for x in mut a.list {
+        if x.fed { continue }
+        if x.due { x.open = true }
+        x.due = false
+        let (v, steady, new): (f32, f32, bool) = (0.0, 0.0, false)
+        for b in x.binds {
+            if (a.stale.any { q => q.from == b.from && q.code == b.code }) { continue }
+            let c = b.code.to_u64()
+            let side = if b.code == 0 { a.left } else { a.right }
+            let hit = match b.from {
+                .Key => i.hit(b.code)
+                .Mouse => i.button_pressed[c]
+                .TouchTap => side.tap
+                .Wheel => i.wheel != 0.0
+                // As with keys: a press between two ticks counts, however short.
+                .PadButton => p.press(c) > 0.5 && !a.before[c]
+                _ => false
+            }
+            if hit {
+                new = true
+                x.way = if b.from == .Wheel && i.wheel < 0.0 { -b.sign } else { b.sign }
+            }
+            let on = b.sign * match b.from {
+                .Key => if i.held(b.code) { 1.0f32 } else { 0.0 }
+                .Mouse => if i.button[c] { 1.0f32 } else { 0.0 }
+                .Wheel => i.wheel
+                .PadButton => p.press(c)
+                .PadAxis => axis[c]
+                .TouchX => if side.on { (side.x - side.x0) / reach } else { 0.0 }
+                .TouchY => if side.on { (side.y - side.y0) / reach } else { 0.0 }
+                .TouchTap => if side.on { 1.0f32 } else { 0.0 }
+            }
+            v += on
+            // When in a frame a pad's button went up nobody knows: it counts as held throughout.
+            if b.from == .PadButton && a.before[c] { steady += b.sign } else if b.from != .Key && b.from != .Mouse && b.from != .TouchTap { steady += on }
+        }
+        x.tapped = x.tapped || new
+        // Let go and pressed again within this frame.
+        if new && !x.open {
+            x.open = parted(x.binds, a.stale, i, steady, (left, right), a.taken, half, w.to_f32())
+        }
+        x.live = v.clamp(-1.0, 1.0)
+        let on = x.live.abs() > 0.5
+        if x.open && (new || on) { x.again = true }
+        if !on { if x.pushed { x.due = true } else { x.open = true } }
+        x.pushed = false
+    }
+    for c in 0..17u64 { a.before[c] = p.press(c) > 0.5 }
+}
+/// Whether for a moment within this frame none of `binds` was held any more. `steady` is what sources without events of their own give, `sticks` are as they were before it.
+@cold fn parted(binds: [Bind], stale: [Bind], i: app.Input, steady: f32, sticks: (Stick, Stick), taken: Vec<u32>, half: f32, w: f32) -> bool {
+    let (left, right) = sticks
+    // A key whose first event is that it goes up was down before; one without an event is as it is.
+    let down: Vec<bool> = []
+    for b in binds {
+        down.push(match b.from {
+            .Key => first(i, app.EV_KEY_DOWN, app.EV_KEY_UP, b.code) ?? (i.held(b.code) || b.code < 512 && i.released[b.code.to_u64()])
+            .Mouse => first(i, app.EV_BUTTON_DOWN, app.EV_BUTTON_UP, b.code) ?? i.button[b.code.to_u64()]
+            .TouchTap => if b.code == 0 { left.on } else { right.on }
+            _ => false
+        })
+    }
+    for e in i.events {
+        left = left.hear(e, taken, 0.0, half)
+        right = right.hear(e, taken, half, w)
+        let (v, fell) = (steady, false)
+        for k in 0..binds.len() {
+            let b = binds[k]
+            let on = match b.from {
+                .Key => if e.code == b.code && (e.kind == app.EV_KEY_DOWN || e.kind == app.EV_KEY_UP) { e.kind == app.EV_KEY_DOWN } else { down[k] && e.kind != app.EV_BLUR }
+                .Mouse => if e.code == b.code && (e.kind == app.EV_BUTTON_DOWN || e.kind == app.EV_BUTTON_UP) { e.kind == app.EV_BUTTON_DOWN } else { down[k] && e.kind != app.EV_BLUR }
+                .TouchTap => (if b.code == 0 { left } else { right }).on && e.kind != app.EV_BLUR
+                _ => false
+            }
+            fell = fell || down[k] && !on
+            down[k] = on
+            if on && !(stale.any { q => q.from == b.from && q.code == b.code }) { v += b.sign }
+        }
+        if fell && v.abs() <= 0.5 { return true }
+    }
+    false
+}
+/// Whether a key or button was down before its first event of this frame. When the window went away first, it is taken for one that was.
+fn first(i: app.Input, down: u32, up: u32, code: u32) -> Option<bool> {
+    for e in i.events {
+        if e.kind == app.EV_BLUR { return .Some(true) }
+        if e.code == code && (e.kind == down || e.kind == up) { return .Some(e.kind == up) }
+    }
+    .None
+}
+/// Down since before this frame.
+fn still(b: Bind, i: app.Input, p: Pad) -> bool {
+    match b.from {
+        .Key => i.held(b.code) && !i.hit(b.code)
+        .Mouse => i.button[b.code.to_u64()] && !i.button_pressed[b.code.to_u64()]
+        .PadButton => p.press(b.code.to_u64()) > 0.5
+        _ => false
+    }
+}
+fn follow(s: Stick, i: app.Input, taken: Vec<u32>, x0: f32, x1: f32) -> Stick {
+    let r = Stick { tap: false, ..s }
+    for e in i.events { r = r.hear(e, taken, x0, x1) }
+    // Lifted while nobody read the input, or the window went away.
+    if r.on && !(i.touches.any { t => t.id == r.id }) { r.on = false }
+    r
+}
+fn Stick.hear(s: Stick, e: app.Event, taken: Vec<u32>, x0: f32, x1: f32) -> Stick {
+    if e.kind == app.EV_TOUCH_DOWN && !s.on && e.x >= x0 && e.x < x1 && !taken.contains(e.code) { return Stick { id: e.code, on: true, x0: e.x, y0: e.y, x: e.x, y: e.y, tap: true } }
+    if !s.on || e.code != s.id { return s }
+    if e.kind == app.EV_TOUCH_MOVE { return Stick { x: e.x, y: e.y, ..s } }
+    if e.kind == app.EV_TOUCH_UP { return Stick { on: false, ..s } }
+    s
+}
+/// Sets an action from code instead of from devices: a point under the mouse, a network player, a bot.
+/// Any size of number, kept to 1/1024. Only the last value before a tick counts: to press anew, give 0 for one tick.
+pub fn Actions.feed(mut a: Actions, name: str, value: f32) {
+    for x in mut a.list {
+        if x.name == name {
+            x.fed = true
+            x.live = value
+        }
+    }
+}
+/// Lets the devices set an action again after `feed`.
+pub fn Actions.release(mut a: Actions, name: str) {
+    for x in mut a.list {
+        if x.name == name && x.fed {
+            x.fed = false
+            x.live = 0.0
+        }
+    }
+}
+/// Presses an action for the coming tick only, as a button on the screen does. The devices keep working.
+pub fn Actions.tap(mut a: Actions, name: str) { 
+    for x in mut a.list {
+        if x.name == name {
+            x.tapped = true
+            x.way = 1.0
+        }
+    }
+}
+/// Holds an action down for this frame, as a button on the screen does while a finger is on it. Call it after `read`.
+pub fn Actions.hold(mut a: Actions, name: str) {
+    for x in mut a.list {
+        if x.name == name {
+            x.live = 1.0
+            x.tapped = true
+            x.way = 1.0
+            x.again = x.again || x.open
+            x.pushed = true
+            x.due = false
+        }
+    }
+}
+/// Call it when a menu closes: Space, Enter, Escape, the left mouse button and the gamepad's A, B and Start count only
+/// once they have been let go, so that choosing "Resume" does not also jump.
+pub fn Actions.after_menu(mut a: Actions) {
+    // The values themselves stay as they are, or a tape would play on differently.
+    for x in mut a.list {
+        if x.fed { continue }
+        x.live = 0.0
+        x.tapped = false
+        x.again = false
+    }
+    a.left = Stick {}
+    a.right = Stick {}
+    a.stale = [Bind { from: .Key, code: app.KEY_SPACE, sign: 1.0 }, Bind { from: .Key, code: app.KEY_ENTER, sign: 1.0 }, Bind { from: .Key, code: app.KEY_ESCAPE, sign: 1.0 }, Bind { from: .Mouse, code: 1, sign: 1.0 }, Bind { from: .PadButton, code: 0, sign: 1.0 }, Bind { from: .PadButton, code: 1, sign: 1.0 }, Bind { from: .PadButton, code: 6, sign: 1.0 }]
+}
+/// Fixes the values for one tick. A tap shorter than a tick still counts. With a tape, call `Recorder.step` instead.
+pub fn Actions.step(mut a: Actions) { a.advance(a.sample()) }
+fn Actions.sample(mut a: Actions) -> Given {
+    let g = Given {}
+    for x in mut a.list {
+        let v = ((if x.tapped && x.live == 0.0 { x.way } else { x.live }) * 1024.0).round().to_i32()
+        // After a tick in which it was not held the value itself tells of the press.
+        if x.again && v.abs() > 512 && x.now.abs() > 512 { g.again.push(g.values.len()) }
+        g.values.push(v)
+        // A tap is over with its tick.
+        x.open = x.tapped && x.live == 0.0
+        x.tapped = false
+        x.again = false
+    }
+    g
+}
+fn Actions.advance(mut a: Actions, g: Given) {
+    for k in 0..g.values.len() {
+        let (x, v) = (a.list[k].now, g.values[k])
+        a.list[k].was = x
+        a.list[k].now = v
+        a.list[k].twice = false
+        if a.list[k].since < 1000 { a.list[k].since += 1 }
+        if v.abs() > 512 && x.abs() <= 512 { a.list[k].since = 0 }
+    }
+    for k in g.again {
+        a.list[k].twice = true
+        a.list[k].since = 0
+    }
+}
+/// Forgets everything held, as after a change of level.
+pub fn Actions.reset(mut a: Actions) {
+    for x in mut a.list {
+        x.live = 0.0
+        x.tapped = false
+        x.open = false
+        x.again = false
+        x.pushed = false
+        x.due = false
+        x.twice = false
+        x.now = 0
+        x.was = 0
+        x.since = 1000
+    }
+    a.left = Stick {}
+    a.right = Stick {}
+}
+fn Actions.find(a: Actions, name: str) -> u64 {
+    for k in 0..a.list.len() { if a.list[k].name == name { return k } }
+    a.list.len()
+}
+/// The value this tick; 0 for an unknown name.
+pub fn Actions.value(a: Actions, name: str) -> f32 {
+    let k = a.find(name)
+    if k < a.list.len() { a.list[k].now.to_f32() / 1024.0 } else { 0.0 }
+}
+pub fn Actions.held(a: Actions, name: str) -> bool { a.value(name).abs() > 0.5 }
+/// True in the tick in which it was pressed. Let go and pressed again between two ticks is a press too, and a release.
+pub fn Actions.pressed(a: Actions, name: str) -> bool {
+    let k = a.find(name)
+    k < a.list.len() && a.list[k].since == 0
+}
+pub fn Actions.released(a: Actions, name: str) -> bool {
+    let k = a.find(name)
+    k < a.list.len() && (a.list[k].twice || a.list[k].now.abs() <= 512 && a.list[k].was.abs() > 512)
+}
+/// True when it was pressed within the last `buffer` ticks. `consume` it once you act, or it stays true.
+pub fn Actions.buffered(a: Actions, name: str) -> bool {
+    let k = a.find(name)
+    k < a.list.len() && a.list[k].since <= a.buffer
+}
+pub fn Actions.consume(mut a: Actions, name: str) {
+    let k = a.find(name)
+    if k < a.list.len() { a.list[k].since = 1000 }
+}
+/// Two actions as a direction no longer than 1.
+pub fn Actions.stick(a: Actions, x: str, y: str) -> math.Vec2 {
+    let v = math.Vec2.new(a.value(x), a.value(y))
+    let l = v.length()
+    if l > 1.0 { v.scale(1.0 / l) } else { v }
+}

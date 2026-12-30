@@ -1,0 +1,250 @@
+namespace app
+
+/// Key codes are USB HID usages, the same on every platform: they name the place of a key, as a keyboard with American letters has it. `ui.key_name` gives
+/// the word for a player. The table with the words of `--play` is in the README.
+pub const KEY_A: u32 = 4
+pub const KEY_B: u32 = 5
+pub const KEY_C: u32 = 6
+pub const KEY_D: u32 = 7
+pub const KEY_E: u32 = 8
+pub const KEY_F: u32 = 9
+pub const KEY_G: u32 = 10
+pub const KEY_H: u32 = 11
+pub const KEY_I: u32 = 12
+pub const KEY_J: u32 = 13
+pub const KEY_K: u32 = 14
+pub const KEY_L: u32 = 15
+pub const KEY_M: u32 = 16
+pub const KEY_N: u32 = 17
+pub const KEY_O: u32 = 18
+pub const KEY_P: u32 = 19
+pub const KEY_Q: u32 = 20
+pub const KEY_R: u32 = 21
+pub const KEY_S: u32 = 22
+pub const KEY_T: u32 = 23
+pub const KEY_U: u32 = 24
+pub const KEY_V: u32 = 25
+pub const KEY_W: u32 = 26
+pub const KEY_X: u32 = 27
+pub const KEY_Y: u32 = 28
+pub const KEY_Z: u32 = 29
+pub const KEY_1: u32 = 30
+pub const KEY_2: u32 = 31
+pub const KEY_3: u32 = 32
+pub const KEY_4: u32 = 33
+pub const KEY_5: u32 = 34
+pub const KEY_6: u32 = 35
+pub const KEY_7: u32 = 36
+pub const KEY_8: u32 = 37
+pub const KEY_9: u32 = 38
+pub const KEY_0: u32 = 39
+pub const KEY_ENTER: u32 = 40
+pub const KEY_ESCAPE: u32 = 41
+pub const KEY_BACKSPACE: u32 = 42
+pub const KEY_TAB: u32 = 43
+pub const KEY_SPACE: u32 = 44
+pub const KEY_MINUS: u32 = 45
+pub const KEY_EQUALS: u32 = 46
+pub const KEY_COMMA: u32 = 54
+pub const KEY_PERIOD: u32 = 55
+pub const KEY_SLASH: u32 = 56
+pub const KEY_F1: u32 = 58
+pub const KEY_F2: u32 = 59
+pub const KEY_F3: u32 = 60
+pub const KEY_F4: u32 = 61
+pub const KEY_F5: u32 = 62
+pub const KEY_F6: u32 = 63
+pub const KEY_F7: u32 = 64
+pub const KEY_F8: u32 = 65
+pub const KEY_F9: u32 = 66
+pub const KEY_F10: u32 = 67
+pub const KEY_F11: u32 = 68
+pub const KEY_F12: u32 = 69
+pub const KEY_INSERT: u32 = 73
+pub const KEY_HOME: u32 = 74
+pub const KEY_PAGE_UP: u32 = 75
+pub const KEY_DELETE: u32 = 76
+pub const KEY_END: u32 = 77
+pub const KEY_PAGE_DOWN: u32 = 78
+pub const KEY_RIGHT: u32 = 79
+pub const KEY_LEFT: u32 = 80
+pub const KEY_DOWN: u32 = 81
+pub const KEY_UP: u32 = 82
+pub const KEY_LCTRL: u32 = 224
+pub const KEY_LSHIFT: u32 = 225
+pub const KEY_LALT: u32 = 226
+pub const KEY_LCOMMAND: u32 = 227
+pub const KEY_RCTRL: u32 = 228
+pub const KEY_RSHIFT: u32 = 229
+pub const KEY_RALT: u32 = 230
+pub const KEY_RCOMMAND: u32 = 231
+
+pub const EV_KEY_DOWN: u32 = 1
+pub const EV_KEY_UP: u32 = 2
+pub const EV_MOUSE_MOVE: u32 = 3
+pub const EV_MOUSE_DELTA: u32 = 4
+pub const EV_BUTTON_DOWN: u32 = 5
+pub const EV_BUTTON_UP: u32 = 6
+pub const EV_WHEEL: u32 = 7
+pub const EV_RESIZE: u32 = 8
+pub const EV_QUIT: u32 = 9
+pub const EV_BLUR: u32 = 10
+pub const EV_TOUCH_DOWN: u32 = 11
+pub const EV_TOUCH_MOVE: u32 = 12
+pub const EV_TOUCH_UP: u32 = 13
+pub const EV_TEXT: u32 = 14
+/// Gamepad input from a script or a tool; real pads are read with `plat.Plat.gamepad`. `code` is the button (0..14, as in
+/// `logic.Pad`) or axis (0..5) plus 256 times the pad's index, `x` its value.
+pub const EV_PAD_BUTTON: u32 = 15
+pub const EV_PAD_AXIS: u32 = 16
+/// An input method (Chinese, Japanese, Korean) composes: `code` letters follow as `EV_COMPOSE_TEXT`, `x` is where its caret stands among them.
+/// 0 letters end it; what was chosen comes as `EV_TEXT`.
+pub const EV_COMPOSE: u32 = 17
+pub const EV_COMPOSE_TEXT: u32 = 18
+
+@derive(Copy) pub struct Event { pub kind: u32, pub code: u32 = 0, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+@derive(Copy) pub struct Touch { pub id: u32, pub x: f32, pub y: f32 }
+
+/// Input for one frame. `down` is held; `pressed`/`released` are true only on the frame it changed.
+pub struct Input {
+    pub down: Vec<bool>
+    pub pressed: Vec<bool>
+    pub released: Vec<bool>
+    /// Mouse buttons 1 left, 2 middle, 3 right.
+    pub button: Vec<bool>
+    pub button_pressed: Vec<bool>
+    pub mouse_x: f32 = 0.0
+    pub mouse_y: f32 = 0.0
+    pub mouse_dx: f32 = 0.0
+    pub mouse_dy: f32 = 0.0
+    pub wheel: f32 = 0.0
+    pub touches: Vec<Touch> = []
+    /// Unicode code points typed this frame.
+    pub text: Vec<u32> = []
+    /// Every raw event of this frame, in order.
+    pub events: Vec<Event> = []
+}
+pub fn Input.new() -> Input {
+    Input { down: Vec.filled(512, false), pressed: Vec.filled(512, false), released: Vec.filled(512, false), button: Vec.filled(8, false), button_pressed: Vec.filled(8, false) }
+}
+pub fn Input.held(i: Input, key: u32) -> bool { key < 512 && i.down[key.to_u64()] }
+pub fn Input.hit(i: Input, key: u32) -> bool { key < 512 && i.pressed[key.to_u64()] }
+/// -1, 0 or 1 from a pair of keys.
+pub fn Input.axis(i: Input, neg: u32, pos: u32) -> f32 {
+    let a: f32 = if i.held(pos) { 1.0 } else { 0.0 }
+    let b: f32 = if i.held(neg) { 1.0 } else { 0.0 }
+    a - b
+}
+pub fn Input.clear_edges(mut i: Input) {
+    for k in 0..512u64 {
+        i.pressed[k] = false
+        i.released[k] = false
+    }
+    for k in 0..8u64 { i.button_pressed[k] = false }
+    i.mouse_dx = 0.0
+    i.mouse_dy = 0.0
+    i.wheel = 0.0
+    i.text.clear()
+    i.events.clear()
+}
+/// For a frame of a game that nobody sees yet: what was pressed, let go of, touched and typed goes into `kept`, and nothing counts as held. `give_back` hands it over once there is
+/// something to see. Whoever leaves the window meanwhile has let go of everything, and nothing from before counts; that the window was left stays known.
+pub fn Input.keep_back(mut i: Input, mut kept: Vec<Event>) {
+    for e in i.events {
+        let counts = [EV_KEY_DOWN, EV_KEY_UP, EV_BUTTON_DOWN, EV_BUTTON_UP, EV_TOUCH_DOWN, EV_TOUCH_MOVE, EV_TOUCH_UP, EV_TEXT].any { k => k == e.kind }
+        if e.kind == EV_BLUR { kept.clear() } else if counts && kept.len() < 256 { kept.push(e) }
+    }
+    let left = [e for e in i.events if e.kind == EV_BLUR]
+    i.let_go()
+    i.events = left
+}
+/// All of `kept` happens now, once and in its order, before what this frame brought. What is still held is held, and what was let go of is not.
+pub fn Input.give_back(mut i: Input, mut kept: Vec<Event>) {
+    if kept.is_empty() { return }
+    let all = std.mem.take(mut kept)
+    for e in i.events { all.push(e) }
+    i.let_go()
+    for e in all { i.apply(e) }
+}
+fn Input.let_go(mut i: Input) {
+    i.clear_edges()
+    for k in 0..512u64 { i.down[k] = false }
+    for k in 0..8u64 { i.button[k] = false }
+    i.touches.clear()
+}
+pub fn Input.apply(mut i: Input, e: Event) {
+    i.events.push(e)
+    let c = e.code.to_u64()
+    if e.kind == EV_KEY_DOWN && c < 512 {
+        i.down[c] = true
+        i.pressed[c] = true
+    } else if e.kind == EV_KEY_UP && c < 512 {
+        i.down[c] = false
+        i.released[c] = true
+    } else if e.kind == EV_MOUSE_MOVE {
+        i.mouse_x = e.x
+        i.mouse_y = e.y
+    } else if e.kind == EV_MOUSE_DELTA {
+        i.mouse_dx += e.x
+        i.mouse_dy += e.y
+    } else if e.kind == EV_BUTTON_DOWN && c < 8 {
+        i.button[c] = true
+        i.button_pressed[c] = true
+    } else if e.kind == EV_BUTTON_UP && c < 8 {
+        i.button[c] = false
+    } else if e.kind == EV_WHEEL {
+        i.wheel += e.y
+    } else if e.kind == EV_BLUR {
+        // Whatever is let go of while the window is away is never reported.
+        for k in 0..512u64 {
+            if i.down[k] { i.released[k] = true }
+            i.down[k] = false
+        }
+        for k in 0..8u64 { i.button[k] = false }
+        i.touches.clear()
+    } else if e.kind == EV_TOUCH_DOWN {
+        i.touches.push(Touch { id: e.code, x: e.x, y: e.y })
+    } else if e.kind == EV_TOUCH_MOVE {
+        for k in 0..i.touches.len() { if i.touches[k].id == e.code { i.touches[k] = Touch { id: e.code, x: e.x, y: e.y } } }
+    } else if e.kind == EV_TOUCH_UP {
+        i.touches = [t for t in i.touches if t.id != e.code]
+    } else if e.kind == EV_TEXT {
+        i.text.push(e.code)
+    }
+}
+
+pub fn env(key: str) -> Option<str> needs { plat.Plat } {
+    let v: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = plat.Plat.env(key, mut v)
+    if n < 0 { return .None }
+    let s = std.text.from_utf8_slice(v[0..n.to_u64()]) catch { _ => return .None }
+    .Some(s)
+}
+/// Whether BONES_PACK asks for textures in blocks: then call `gfx.Frame.pack_textures` right after `gfx.Frame.new`.
+pub fn packs() -> bool needs { plat.Plat } { (env("BONES_PACK") ?? "0") != "0" }
+pub fn log(text: str) needs { plat.Plat } { plat.Plat.log(text) }
+/// Says what the author of the game has to mend: a word that a recipe does not know, a name that nothing has. The game goes on with something in its place, so the line, which
+/// begins with `mistake:`, is what tells; `bones screenshot`, `look` and `playtest` repeat it with their answers.
+pub fn mistake(text: str) needs { plat.Plat } { log("mistake: ${text}") }
+/// Reads an asset at once. A browser cannot: there this is `None` until the file has come, so ask once a frame, never in a loop within one, which stops the
+/// game with a message. `asset` does it for you.
+pub fn load_now(path: str) -> Option<Vec<u8>> needs { plat.Plat } {
+    let t = plat.Plat.file_open(path)
+    let n = plat.Plat.file_size(t)
+    if n < 0 {
+        let none: Vec<u8> = []
+        let _ = plat.Plat.file_read(t, mut none)
+        return .None
+    }
+    let v: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let _ = plat.Plat.file_read(t, mut v)
+    .Some(v)
+}
+/// The languages the player's system or browser prefers, best first: `["pt-BR", "en"]`.
+pub fn languages() -> Vec<str> needs { plat.Plat } {
+    let b: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = plat.Plat.languages(mut b)
+    if n < 1 || n > 1024 { return [] }
+    let t = std.text.from_utf8_slice(b[0..n.to_u64()]) catch { std.Malformed { .. } => return [] }
+    [x.trim() for x in t.split(",") if !x.trim().is_empty()]
+}

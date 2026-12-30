@@ -1,0 +1,36 @@
+namespace art
+
+/// One picture on its way, for what is made of a picture, as `puppet.bent`. It reads PNG and nothing else: a `Shelf` knows every format, and a game that has one carries them all.
+///
+/// ```
+/// let flag = art.Png.ask(k.path("flag.png"))              // once, at the start
+/// if g.flag.take() is .Some(a) { g.wake(a) }              // every frame; it comes once
+/// ```
+pub struct Png { name: str, ticket: u32, pub done: bool = false }
+pub fn Png.ask(name: str) -> Png needs { plat.Plat } { Png { name: name.clone(), ticket: plat.Plat.file_start(name) } }
+/// The picture, once, when it is there. What is wrong with the file stands in the log.
+pub fn Png.take(mut p: Png) -> Option<sprite.Art> needs { plat.Plat } {
+    if p.done { return Option.None }
+    let n = plat.Plat.file_size(p.ticket)
+    if n == -1 { return Option.None }
+    p.done = true
+    // Reading gives the ticket back, of a file that is not there as well: there are 255 of them.
+    let b: Vec<u8> = Vec.filled(std.num.max(n, 0).to_u64(), 0u8)
+    let _ = plat.Plat.file_read(p.ticket, mut b)
+    if n < 0 {
+        plat.Plat.log("art: ${p.name} is not there; it must lie in the game's folder of assets")
+        return Option.None
+    }
+    match try unpack(p.name, b) {
+        .Ok(a) => .Some(a)
+        .Err(e) => {
+            plat.Plat.log("art: ${e.message}")
+            Option.None
+        }
+    }
+}
+fn unpack(name: str, bytes: [u8]) -> sprite.Art fails { Error } {
+    let m = image.png_decode(bytes, image.Caps { max_pixels: 4096 * 4096, max_chunks: 4096 }, .Libpng) catch { e => fail no(refusal(name, e)) }
+    let image.Image { w, h, pixels } = move m
+    sprite.Art { w: w.to_i32(), h: h.to_i32(), px: pixels }
+}

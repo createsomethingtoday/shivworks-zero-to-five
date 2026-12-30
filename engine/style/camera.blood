@@ -1,0 +1,95 @@
+namespace style
+
+// Styles that are cameras: they work on the finished picture, after a drawn look, and leave the light of the game alone. Nothing here knows shaders.
+
+/// Each setting of a line `camera`, as in `GAME`.
+const CAMERA: str = """
+bend|n|0|1|0|how far the lens bends straight lines: 0 a flat lens, 1 a full fish-eye; the picture stays full to its corners
+wide|n|0|3|1|how much of the world a bent lens shows: 0 no more than before, so the middle grows; 1 more of it at the rim, and the middle keeps its size; above 1 still more, and the middle shrinks
+rate|n|0|60|0|pictures a second, each kept until the next; 0 takes every one
+expose|n|-4|8|0|stops brighter than the game would be
+follow|n|-1|1|-1|how far exposure follows the brightness of the view; -1 leaves that to the game
+pace|n|0.05|8|1|times the pace at which exposure follows
+most|n|0|12|5|most stops that exposure brightens a dark view
+glow|n|0|0.3|0|how far bright things shine beyond their edge, where the game says less
+lamp|n|0|400|0|brightness of a lamp on the camera itself
+menus|n|0|1|0|above 0.5 it films what the game writes on the screen too; behind bent lenses, which would cut it off
+"""
+/// Two or more styles in one text, each with its own settings: `cel line=3 + tape slip=0.3`.
+pub fn several(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let one = ""
+    for w in words(text) { if w == "+" {
+        if !one.is_empty() { out.push(std.mem.replace(mut one, "")) }
+    } else { one.push(if one.is_empty() { w } else { " $w" }) } }
+    if !one.is_empty() { out.push(one) }
+    out
+}
+/// One line for each setting of a camera.
+pub fn camera_settings() -> str { told(CAMERA) }
+/// The style as a camera of a running game, with what `words` change.
+pub fn Style.film(s: Style, words_: str) -> Game fails { Bad } {
+    if !s.films { fail Bad { text: "the style ${s.id} has no line `camera`" } }
+    s.fill(CAMERA, s.camera, words_)?
+}
+/// Whether a setting behind the name of a style that has both lines is one of the other line alone.
+fn Style.elsewhere(s: Style, table: str, key: str) -> bool { s.plays && s.films && row_of(table, key).len() != 6 && (row_of(GAME, key).len() == 6 || row_of(CAMERA, key).len() == 6) }
+/// Nothing is drawn for a style without `strength`.
+pub fn Game.shown(g: Game) -> bool { !(g.settings.any { s => s.name == "strength" && s.x <= 0.0 }) }
+/// What `strength` does: it multiplies the settings that the line `strength` names, or without that line all that run from 0 to 1.
+fn Style.weaken(s: Style, mut g: Game, table: str) {
+    let k = g.number("strength")
+    if k == 1.0 || !(s.own.any { o => o.name == "strength" }) { return }
+    for i in 0..g.settings.len() {
+        let n = g.settings[i].name.clone()
+        if n == "strength" || g.settings[i].color.is_some() { continue }
+        let named = if s.scales.len() > 0 { s.scales.contains(n) } else {
+            let row = row_of(table, n)
+            if row.len() == 6 { n != "wide" && n != "menus" && row[1] == "n" && row[2] == "0" && row[3] == "1" } else { s.own.any { o => o.name == n && o.low == 0.0 && o.high == 1.0 } }
+        }
+        if named { g.settings[i].x *= k }
+    }
+}
+/// A line `still` or `strength`: names of settings.
+fn Style.names_line(mut s: Style, w: [str]) fails { Bad } {
+    if w.len() < 2 { fail Bad { text: "a line `${w[0]}` names settings, such as `${w[0]} slip weave`" } }
+    for n in w[1..w.len()] { if w[0] == "still" { s.still.push(n.clone()) } else { s.scales.push(n.clone()) } }
+}
+/// The names in `still` and `strength` have to be settings, which only the whole file tells.
+fn Style.unknown(s: Style) -> Option<str> {
+    for n in s.still { if !s.has(n) { return .Some("still names `$n`, which is no setting of this style") } }
+    for n in s.scales { if !s.has(n) { return .Some("strength names `$n`, which is no setting of this style") } }
+    .None
+}
+fn Style.has(s: Style, n: str) -> bool { s.own.any { o => o.name == n && !o.value.starts_with("#") } || (s.plays && row_of(GAME, n).len() == 6) || (s.films && row_of(CAMERA, n).len() == 6) }
+/// For players who want less motion: ` slip=0 weave=0`, words to put behind the others.
+pub fn Style.at_rest(s: Style) -> str { std.text.join([" $n=0" for n in s.still], "") }
+
+test "several styles, and a camera with its settings" {
+    assert several("cel line=3 + tape slip=0.3") == ["cel line=3", "tape slip=0.3"]
+    assert several(" + tape") == ["tape"] && several("").is_empty() && several("cel") == ["cel"]
+    let roles = "ground=#111111 paper=#ffffff ink=#000000 main=#aa0000 second=#00aa00 accent=#0000aa light=#ffffff dark=#000000\n"
+    let s = parse("style tape version=1\nabout x\nfor 3d\n${roles}own slip=0.4 0 1 lines\nown rows=480 100 1080 lines\nown strength=1 0 1 all of it\ncamera shader=tape bend=0.2 expose=1\nstill slip\n")?
+    assert s.films && !s.plays
+    let g = s.film("slip=0.5 strength=0.5")?
+    assert g.shader == "tape" && g.number("slip") == 0.25 && g.number("bend") == 0.1 && g.number("expose") == 1.0 && g.number("rows") == 480.0 && g.number("wide") == 1.0
+    assert s.at_rest() == " slip=0" && s.film("slip=0.5${s.at_rest()}")?.number("slip") == 0.0
+    assert parse(s.text())?.text() == s.text()
+    // A look with a camera of its own takes the settings of both, each where it belongs.
+    let both = parse("${s.text()}game line=2\n")?
+    assert both.film("line=3 bend=0.3")?.number("bend") == 0.3 && both.play("line=3 bend=0.3 slip=0")?.number("line") == 3.0 && s.film("strength=0")?.shown() == false
+    // The file says itself what grows with `strength`.
+    let t = parse("${s.text()}strength expose slip\n")?
+    let h = t.film("strength=0.5")?
+    assert h.number("expose") == 0.5 && h.number("slip") == 0.2 && h.number("bend") == 0.2
+}
+test "mistakes in the lines of a camera are told" {
+    let head = "style x version=1\nabout x\nfor 3d\nground=#111111 paper=#ffffff ink=#000000 main=#aa0000 second=#00aa00 accent=#0000aa light=#ffffff dark=#000000\n"
+    for (line, why) in [("camera bend=2", "is a number from"), ("camera bend=0.1\nstill bent", "no setting"), ("camera line=2", "no setting"), ("still", "names settings"), ("camera bend=0.1\nstrength grid", "no setting"), ("camera shader=../a", "names a file")] {
+        let said = parse("$head$line\n") catch { Bad { text } => {
+            assert text.contains(why)
+            continue
+        } }
+        assert said.id == "refused: $line"
+    }
+}

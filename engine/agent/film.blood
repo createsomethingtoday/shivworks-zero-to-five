@@ -1,0 +1,151 @@
+/// Whether the camera serves whoever plays: it goes smoothly, stays on their side of a wall and keeps the player in the picture. The state tells where it does not, and
+/// `tools/bones playtest` reports it. Games on `kit` need nothing for it; others are watched through `view` and `player`, but for walls, of which nobody tells. Native builds only.
+namespace agent
+
+/// Ticks behind a wall before it counts: a rig lets a post pass between for less.
+const WALLED: u64 = 24
+/// Ticks out of the picture, and behind something, before the player counts as lost.
+const GONE: u64 = 60
+const HIDDEN: u64 = 180
+/// Ticks after the player was put elsewhere, in which the camera may fly after them.
+const FLIES: u64 = 60
+/// Ticks a fault stays in the state, so that whoever repeats a run finds it there too.
+const TOLD: u64 = 30
+
+/// How one tick is filmed.
+@derive(Copy) pub struct Shown {
+    pub eye: math.Vec3
+    pub rot: math.Quat
+    /// The vertical angle of view, and width by height.
+    pub fov: f32
+    pub aspect: f32
+    /// Metres from the bottom to the top of the picture of a camera without perspective, 0 for a lens.
+    pub wide: f32 = 0.0
+    /// The feet of whom the camera follows, and their height.
+    pub who: math.Vec3
+    pub tall: f32
+    /// For a camera that is to stay out of walls: the point from which nothing may stand in its way.
+    pub from: Option<math.Vec3> = Option.None
+    /// The game has just chosen another camera: that one may be anywhere.
+    pub cut: bool = false
+}
+@derive(Copy, Eq) enum Wrong { Jumps, Walled, Gone, Hidden }
+/// `a` and `b`: metres from the player before and after a jump; metres that the camera stands behind a wall; seconds without the player.
+@derive(Copy) struct Fault { what: Wrong, tick: u64, a: f32, b: f32 = 0.0 }
+@derive(std.Default) struct Films {
+    /// The game tells its camera with `films`, so `view` need not guess.
+    told: bool = false
+    last: Option<Shown> = Option.None
+    at: u64 = 0
+    /// Metres the player went in the last tick, and until when the camera may fly after them.
+    pace: f32 = 0.0
+    calm: u64 = 0
+    walled: u64 = 0
+    gone: u64 = 0
+    /// It has shown the player once. A picture that never does, such as a flat one beside which a camera stands idle, loses nobody.
+    had: bool = false
+    hidden: u64 = 0
+    faults: Vec<Fault> = []
+}
+
+/// Tells how this tick is filmed; `blocked(from, to)` says whether something solid is between two points. `kit` does it for its rig. `.None` for a camera that has nobody to
+/// keep in the picture: through the eyes, in free flight, bolted to a wall.
+pub fn Agent.films(mut s: Agent, shown: Option<Shown>, blocked: |math.Vec3, math.Vec3| -> bool from {}) {
+    if std.os.target() is .Wasm {} else { if s.on { s.film.told = true; s.judge(shown, { a, b => blocked(a, b) }) } }
+}
+fn Agent.judge(mut s: Agent, shown: Option<Shown>, blocked: |math.Vec3, math.Vec3| -> bool from {}) {
+    if s.hold || s.film.at == s.tick { return }
+    let f = std.mem.take(mut s.film)
+    let next = f.last.is_some() && f.at + 1 == s.tick
+    f.at = s.tick
+    let old = s.tick
+    f.faults.retain { x => x.tick + TOLD > old }
+    let was = f.last
+    f.last = shown
+    let held = !s.held_by.is_empty() && s.held_at + 1 >= s.tick
+    let .Some(c) = shown else {
+        s.film = move f
+        return
+    }
+    let mid = c.who.add(math.Vec3.new(0.0, c.tall * 0.5, 0.0))
+    let off = c.eye.sub(mid)
+    // Inside the player: through their eyes, or pushed there.
+    let own = off.x * off.x + off.z * off.z < 0.16 && off.y.abs() < c.tall
+    if held || own || c.cut {
+        f.walled = 0
+        f.gone = 0
+        f.hidden = 0
+        if held || c.cut { f.last = .None }
+        s.film = move f
+        return
+    }
+    let far = off.length()
+    if was is .Some(p) { if next {
+        let went = c.who.distance(p.who)
+        // Nobody gathers that much speed in one tick: they were put back onto the road, or to the start.
+        if went > f.pace * 3.0 + 0.5 { f.calm = s.tick + FLIES }
+        f.pace = went
+        let before = p.eye.sub(p.who.add(math.Vec3.new(0.0, p.tall * 0.5, 0.0)))
+        // As the player sees it, and as the world does: one of the two stays as it is when the camera only turns, round them or on the spot.
+        let (now, then) = (c.rot.conjugate().mul_vec3(off), p.rot.conjugate().mul_vec3(before))
+        let turned = c.rot.mul_vec3(math.Vec3.NEG_Z).dot(p.rot.mul_vec3(math.Vec3.NEG_Z))
+        // With a turn of over 10 degrees in one tick it is a cut, or a hand that tears the camera round: nobody sees a jump in that.
+        if s.tick >= f.calm && turned > 0.985 && leaps(now, then) && leaps(off, before) { f.faults.push(Fault { what: .Jumps, tick: s.tick, a: before.length(), b: far }) }
+    } else { f.pace = 1000.0 } }
+    let calm = s.tick >= f.calm
+    let wall = if c.from is .Some(q) { blocked(q, c.eye) } else { false }
+    f.walled = if wall && calm { f.walled + 1 } else { 0 }
+    if f.walled == WALLED { f.faults.push(Fault { what: .Walled, tick: s.tick, a: far }) }
+    let eye = Eye { pos: c.eye, rot: c.rot, fov: c.fov, aspect: c.aspect, wide: c.wide }
+    let (shows, clear) = (false, false)
+    for k in [0.1f32, 0.5, 0.9] {
+        let p = c.who.add(math.Vec3.new(0.0, c.tall * k, 0.0))
+        shows = shows || eye.shows(p)
+        clear = clear || !blocked(c.eye, p)
+    }
+    // Pushed so close by walls that the picture ends above their head: whoever stands with the back in a corner is not lost.
+    let close = far < c.tall
+    f.had = f.had || shows
+    f.gone = if !shows && f.had && !close && calm { f.gone + 1 } else { 0 }
+    if f.gone == GONE { f.faults.push(Fault { what: .Gone, tick: s.tick, a: GONE.to_f32() / 60.0 }) }
+    f.hidden = if shows && !clear && !wall && !close && calm { f.hidden + 1 } else { 0 }
+    if f.hidden == HIDDEN { f.faults.push(Fault { what: .Hidden, tick: s.tick, a: HIDDEN.to_f32() / 60.0 }) }
+    s.film = move f
+}
+/// Whether a camera that was at `b` from the player and is at `a` one tick later makes the picture hop: everything in it an eighth larger or smaller, or a sixteenth of the
+/// distance to the side. Less than that, or than 0.6 m towards the player, is a camera in haste: a rig that keeps out of walls beside somebody who runs needs as much.
+fn leaps(a: math.Vec3, b: math.Vec3) -> bool {
+    let far = b.length()
+    let (by, dir) = (a.sub(b), b.normalize_or_zero())
+    let along = by.dot(dir)
+    along.abs() > (far * 0.125).max(0.6) || by.sub(dir.scale(along)).length() > (far * 0.0625).max(0.25)
+}
+/// A game that only calls `view`, with a player to look at.
+fn Agent.guess(mut s: Agent, c: gfx.Camera) {
+    if !s.on || s.film.told { return }
+    let .Some(p) = s.player else { return }
+    let e = eye_of(c)
+    s.judge(.Some(Shown { eye: e.pos, rot: e.rot, fov: e.fov, aspect: e.aspect, wide: e.wide, who: p, tall: 1.7 }), { _, _ => false })
+}
+/// `"camera":{"at":[x,y,z],"far":m,"faults":[["jumps",tick,a,b]]}`.
+fn Agent.push_film(s: Agent, mut o: str) {
+    let .Some(c) = s.film.last else { return }
+    o.push(",\"camera\":{\"at\":[")
+    for v in [c.eye.x, c.eye.y, c.eye.z] { push_num(mut o, v.to_f64()) }
+    o.push("],\"far\":")
+    push_num(mut o, c.eye.distance(c.who.add(math.Vec3.new(0.0, c.tall * 0.5, 0.0))).to_f64())
+    if !s.film.faults.is_empty() {
+        o.push(",\"faults\":[")
+        for f in s.film.faults {
+            sep(mut o)
+            o.push(match f.what { .Jumps => "[\"jumps\"", .Walled => "[\"walled\"", .Gone => "[\"gone\"", .Hidden => "[\"hidden\"" })
+            for v in [f.tick.to_f64(), f.a.to_f64(), f.b.to_f64()] {
+                o.push(",")
+                push_num(mut o, v)
+            }
+            o.push("]")
+        }
+        o.push("]")
+    }
+    o.push("}")
+}

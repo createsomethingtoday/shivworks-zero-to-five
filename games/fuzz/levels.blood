@@ -1,0 +1,17 @@
+namespace fuzz
+
+const LEVELS: [str; 1] = ["gen/level"]
+/// Texts that players write for levels: whatever they hold, a level or a sentence comes out, in bounded time.
+fn level_samples(name: str) -> (bool, Vec<Vec<u8>>) { let _n = name; (true, of([gen.CRYPT, gen.RIDGE, gen.FARM, gen.CAVE, gen.ISLE, gen.DRAWN])) }
+fn level_call(name: str, b: [u8]) -> str {
+    let _n = name
+    let r = gen.parse(std.text.from_utf8_lossy(b)) catch { gen.Bad { text } => return told(text) }
+    r.tries = std.num.min(r.tries, 2)
+    let s = seed.Seed.new(b.len())
+    let l = if r.side { r.make_for(s, sprite.Jumper.new(16.0, 16.0, sprite.Feel {}, sprite.Walker { x: 0.0, y: 0.0 })) } else { r.make(s) }
+    if l.cells.len() != (l.w * l.h).to_u64() { return "a level of ${l.w}x${l.h} has ${l.cells.len()} cells" }
+    for c in l.cells { if r.kind(c) is .None { return "a cell holds $c, which is no kind" } }
+    for s in l.spots { if !l.has(s.x, s.y) { return "${s.name} lies beside the map" } }
+    if l.ok && !l.side && !l.prove().ok { return "a level that is called good cannot be played" }
+    if l.ok == l.why.is_empty() { "" } else { "it is neither good nor says why it is not" }
+}

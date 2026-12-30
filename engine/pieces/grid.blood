@@ -1,0 +1,174 @@
+/// The ground plan: four-sided cells, in rows or loose, so that nothing looks like a grid. Loose: triangles in a hexagon, joined in pairs by chance, every
+/// shape cut into quads, then all pulled towards squares. After Oskar Stålberg's talks on irregular quad grids; the code is our own.
+namespace pieces
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+/// 0 up to but not including 1 for two numbers, in whatever order it is asked.
+fn roll(s: seed.Seed, a: u64, b: u64) -> f32 { (s.at(a.to_i64(), b.to_i64()).n >> 40).to_f32() / 16777216.0 }
+
+pub struct Grid {
+    pub points: Vec<math.Vec2>
+    /// Four corners each, all turning the same way; side k lies between corner k and the next.
+    pub quads: Vec<[u32; 4]>
+    /// For each quad and side: the quad beyond and the number of that side over there, or -1.
+    pub next: Vec<[(i32, u8); 4]> = []
+    pub middle: Vec<math.Vec2> = []
+    /// Metres from the middle to the rim.
+    pub reach: f32 = 0.0
+}
+/// Rows of squares, `side` metres each.
+pub fn Grid.square(w: u32, h: u32, side: f32) -> Grid {
+    let g = Grid { points: [], quads: [] }
+    for y in 0..=h { for x in 0..=w { g.points.push(math.Vec2.new((x.to_f32() - w.to_f32() * 0.5) * side, (y.to_f32() - h.to_f32() * 0.5) * side)) } }
+    for y in 0..h { for x in 0..w { let a = y * (w + 1) + x; g.quads.push([a, a + 1, a + w + 2, a + w + 1]) } }
+    g.link()
+    g
+}
+/// `rings` rings of triangles about the middle; a cell comes out about `side` metres wide, and there are about 12 for each ring times ring.
+pub fn Grid.loose(rings: u32, side: f32, s: seed.Seed) -> Grid {
+    let (n, long) = (rings.to_i32(), side * 2.0)
+    let points: Vec<math.Vec2> = []
+    let number: Map<i64, u32> = Map.new()
+    for b in -n..=n { for a in -n..=n { if (a + b).abs() <= n {
+        number.insert(a.to_i64() * 1000 + b.to_i64(), points.len().to_u32())
+        points.push(math.Vec2.new(long * (a.to_f32() + b.to_f32() * 0.5), long * b.to_f32() * 0.8660254))
+    } } }
+    let tris: Vec<[u32; 3]> = []
+    for b in -n..=n { for a in -n..=n { for t in [[(0i32, 0i32), (1i32, 0i32), (0i32, 1i32)], [(1i32, 0i32), (1i32, 1i32), (0i32, 1i32)]] {
+        let c: [u32; 3] = [0, 0, 0]
+        let all = true
+        for k in 0..3u64 { match number.lookup((a + t[k].0).to_i64() * 1000 + (b + t[k].1).to_i64()) { .Some(i) => c[k] = i, .None => all = false } }
+        if all { tris.push(c) }
+    } } }
+    // Which triangle lies beyond each edge, then pairs in an order of chance.
+    let edges: Map<i64, (u32, u32)> = Map.new()
+    for i in 0..tris.len() { for k in 0..3u64 {
+        let key = both_ends(tris[i][k], tris[i][(k + 1) % 3])
+        let had = edges.lookup(key)
+        edges.insert(key, if had is .Some(e) { (e.0, i.to_u32()) } else { (i.to_u32(), 4294967295u32) })
+    } }
+    let order: Vec<u32> = [i.to_u32() for i in 0..tris.len()]
+    let dice = s.of("order", 0).dice()
+    dice.shuffle(mut order)
+    let used: Vec<bool> = Vec.filled(tris.len(), false)
+    let shapes: Vec<Vec<u32>> = []
+    for o in order {
+        let i = o.to_u64()
+        if used[i] { continue }
+        used[i] = true
+        let (best, low, side_): (u64, f32, u64) = (tris.len(), 2.0, 0)
+        for k in 0..3u64 {
+            let (a, b) = edges.lookup(both_ends(tris[i][k], tris[i][(k + 1) % 3])) ?? (0u32, 4294967295u32)
+            let j = (if a == o { b } else { a }).to_u64()
+            if j >= tris.len() || used[j] { continue }
+            let r = roll(s, i, j)
+            if r < low {
+                low = r
+                best = j
+                side_ = k
+            }
+        }
+        if best == tris.len() {
+            shapes.push(tris[i].to_vec())
+            continue
+        }
+        used[best] = true
+        let (a, b, c) = (tris[i][side_], tris[i][(side_ + 1) % 3], tris[i][(side_ + 2) % 3])
+        let far: u32 = 0
+        for p in tris[best] { if p != a && p != b { far = p } }
+        shapes.push([a, far, b, c])
+    }
+    // Every shape into quads: its middle, the middles of its edges, its corners.
+    let g = Grid { points, quads: [] }
+    let halves: Map<i64, u32> = Map.new()
+    for q in shapes {
+        let c = math.Vec2.new(0.0, 0.0)
+        for p in q { c = c.add(g.points[p.to_u64()].scale(1.0 / q.len().to_f32())) }
+        let mid = g.points.len().to_u32()
+        g.points.push(c)
+        let half: Vec<u32> = [g.half(mut halves, q[k], q[(k + 1) % q.len()]) for k in 0..q.len()]
+        for k in 0..q.len() { g.quads.push([q[k], half[k], mid, half[(k + q.len() - 1) % q.len()]]) }
+    }
+    for _ in 0..90u32 { g.pull(side) }
+    g.link()
+    g
+}
+fn both_ends(a: u32, b: u32) -> i64 { std.num.min(a, b).to_i64() * 1000000 + std.num.max(a, b).to_i64() }
+fn Grid.half(mut g: Grid, mut made: Map<i64, u32>, a: u32, b: u32) -> u32 {
+    if made.lookup(both_ends(a, b)) is .Some(i) { return i }
+    let i = g.points.len().to_u32()
+    g.points.push(g.points[a.to_u64()].add(g.points[b.to_u64()]).scale(0.5))
+    made.insert(both_ends(a, b), i)
+    i
+}
+/// Moves every corner a little towards where it would stand if its cells were squares of `side`.
+fn Grid.pull(mut g: Grid, side: f32) {
+    let push: Vec<(f32, f32, f32)> = Vec.filled(g.points.len(), (0.0f32, 0.0f32, 0.0f32))
+    for q in g.quads {
+        let (cx, cy, ax, ay): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+        for k in 0..4u64 {
+            cx += g.points[q[k].to_u64()].x * 0.25
+            cy += g.points[q[k].to_u64()].y * 0.25
+        }
+        // The four arms, each turned back by its quarters, added up: the arm of the nearest square.
+        for k in 0..4u64 {
+            let (x, y) = (g.points[q[k].to_u64()].x - cx, g.points[q[k].to_u64()].y - cy)
+            let t = if k == 0 { (x, y) } else if k == 1 { (y, -x) } else if k == 2 { (-x, -y) } else { (-y, x) }
+            ax += t.0
+            ay += t.1
+        }
+        let f = side * 0.70710677 / (ax * ax + ay * ay).sqrt().max(0.0001)
+        ax *= f
+        ay *= f
+        for k in 0..4u64 {
+            let t = if k == 0 { (ax, ay) } else if k == 1 { (-ay, ax) } else if k == 2 { (-ax, -ay) } else { (ay, -ax) }
+            let i = q[k].to_u64()
+            push[i] = (push[i].0 + cx + t.0 - g.points[i].x, push[i].1 + cy + t.1 - g.points[i].y, push[i].2 + 1.0)
+        }
+    }
+    for i in 0..g.points.len() { if push[i].2 > 0.0 { g.points[i] = math.Vec2.new(g.points[i].x + push[i].0 / push[i].2 * 0.35, g.points[i].y + push[i].1 / push[i].2 * 0.35) } }
+}
+fn Grid.link(mut g: Grid) {
+    // All cells turn the same way, x towards z.
+    for i in 0..g.quads.len() {
+        let q = g.quads[i]
+        let (a, b, d) = (g.points[q[0].to_u64()], g.points[q[1].to_u64()], g.points[q[3].to_u64()])
+        if (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) < 0.0 { g.quads[i] = [q[0], q[3], q[2], q[1]] }
+    }
+    let sides: Map<i64, (u32, u8)> = Map.new()
+    g.next = Vec.filled(g.quads.len(), [(-1i32, 0u8), (-1i32, 0u8), (-1i32, 0u8), (-1i32, 0u8)])
+    for i in 0..g.quads.len() {
+        let c = math.Vec2.new(0.0, 0.0)
+        for k in 0..4u64 {
+            c = c.add(g.points[g.quads[i][k].to_u64()].scale(0.25))
+            let key = both_ends(g.quads[i][k], g.quads[i][(k + 1) % 4])
+            match sides.lookup(key) {
+                .Some((o, m)) => {
+                    g.next[i][k] = (o.to_i32(), m)
+                    g.next[o.to_u64()][m.to_u64()] = (i.to_i32(), k.to_u8())
+                }
+                .None => sides.insert(key, (i.to_u32(), k.to_u8()))
+            }
+        }
+        g.reach = g.reach.max(c.length())
+        g.middle.push(c)
+    }
+}
+/// A place in a cell, `u` and `v` 0..1 from its first corner.
+pub fn Grid.at(g: Grid, q: u64, u: f32, v: f32) -> math.Vec2 {
+    let c = g.quads[q]
+    let (a, b, d, e) = (g.points[c[0].to_u64()], g.points[c[1].to_u64()], g.points[c[2].to_u64()], g.points[c[3].to_u64()])
+    math.Vec2.new((a.x * (1.0 - u) + b.x * u) * (1.0 - v) + (e.x * (1.0 - u) + d.x * u) * v, (a.y * (1.0 - u) + b.y * u) * (1.0 - v) + (e.y * (1.0 - u) + d.y * u) * v)
+}
+/// The cell that holds a point, if any.
+pub fn Grid.cell_at(g: Grid, x: f32, z: f32) -> Option<u64> {
+    for q in 0..g.quads.len() {
+        let inside = true
+        for k in 0..4u64 {
+            let (a, b) = (g.points[g.quads[q][k].to_u64()], g.points[g.quads[q][(k + 1) % 4].to_u64()])
+            if (b.x - a.x) * (z - a.y) - (b.y - a.y) * (x - a.x) < 0.0 { inside = false }
+        }
+        if inside { return .Some(q) }
+    }
+    .None
+}

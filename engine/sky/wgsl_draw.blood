@@ -1,0 +1,212 @@
+namespace sky
+
+/// The visible sky behind the scene, clouds in front of it, stars, lightning, rain and snow.
+const DRAW: str = """
+@group(1) @binding(1) var trans: texture_2d<f32>;
+@group(1) @binding(2) var view_tex: texture_2d<f32>;
+@group(1) @binding(3) var clamped: sampler;
+@group(1) @binding(4) var cloud_tex: texture_2d_array<f32>;  // layer 0 colour, 1 depth
+@group(1) @binding(6) var fog_tex: texture_2d<f32>;
+@group(1) @binding(7) var galaxy: texture_2d<f32>;
+@group(1) @binding(8) var tiled: sampler;
+@group(1) @binding(9) var<storage, read> stars: array<vec4f>;  // pairs: direction, size; colour, twinkle
+@group(1) @binding(10) var tiles: texture_2d<f32>;
+struct O { @builtin(position) p: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O { let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u)); return O(vec4f(q * 2.0 - 1.0, 0.0, 1.0), vec2f(q.x, 1.0 - q.y)); }
+/// One quad for every tile with cloud in it or beside it.
+@vertex fn vs_front(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> O {
+  let n = vec2i(textureDimensions(tiles)); let t = vec2i(i32(i) % n.x, i32(i) / n.x); var most = 0.0; for (var j = 0; j < 9; j++) { most = max(most, textureLoad(tiles, clamp(t + vec2i(j % 3, j / 3) - 1, vec2i(0), n - 1), 0).r); }
+  if (most == 0.0) { return O(vec4f(0, 0, -1, 1), vec2f(0)); } let uv = (vec2f(t) + vec2f(f32(v & 1u), f32(v >> 1u))) * 8.0 / k.size.zw; return O(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 1e-8, 1.0), uv);
+}
+fn light_from(d: vec3f) -> vec3f { let g = hits_ground(bones.eye.y, d.y); if (g) { return vec3f(0); } let e = max(bones.eye.y, 1.0); if (e > RT - RG) { let s = shell(e, d.y, RT - RG); if (s.x > s.y || s.y < 0.0) { return vec3f(1); } let q = vec3f(d.x, d.y, d.z) * s.x + vec3f(0.0, e + RG, 0.0); return textureSampleLevel(trans, clamped, trans_uv(RT - RG, dot(normalize(q), d)), 0.0).rgb; }
+  return textureSampleLevel(trans, clamped, trans_uv(e, d.y), 0.0).rgb; }
+/// Air and fog between the eye and a distance.
+fn air_to(uv: vec2f, dist: f32) -> vec4f { let n = f32(textureDimensions(bones_air).z); let z = log(1.0 + min(dist / k.vol.x, 1.0) * (exp(k.vol.y) - 1.0)) / k.vol.y; return mix(vec4f(0, 0, 0, 1), textureSampleLevel(bones_air, clamped, vec3f(uv, z - 0.5 / n), 0.0), min(z * n, 1.0)); }
+/// Smooth enlarging of the half-size cloud picture: a bicubic B-spline mixed with the plain one keeps edges soft and free of steps.
+fn clouds(uv: vec2f) -> vec4f {
+  let plain = textureSampleLevel(cloud_tex, clamped, uv, 0, 0.0); if (plain.a > 0.9999) { return plain; }
+  let n = vec2f(textureDimensions(cloud_tex)); let p = uv * n - 0.5; let i = floor(p); let f = p - i; let a = 0.5 * f * (1.0 - f) * 0.5; let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0; let w1 = 2.0 / 3.0 - 0.5 * f * f * (2.0 - f); let w3 = f * f * f / 6.0; let w2 = 1.0 - w0 - w1 - w3;
+  let g0 = w0 + w1; let g1 = w2 + w3; let h0 = (i - 0.5 + w1 / g0) / n; let h1 = (i + 1.5 + w3 / g1) / n;
+  let s = (textureSampleLevel(cloud_tex, clamped, h0, 0, 0.0) * g0.x + textureSampleLevel(cloud_tex, clamped, vec2f(h1.x, h0.y), 0, 0.0) * g1.x) * g0.y + (textureSampleLevel(cloud_tex, clamped, vec2f(h0.x, h1.y), 0, 0.0) * g0.x + textureSampleLevel(cloud_tex, clamped, h1, 0, 0.0) * g1.x) * g1.y;
+  return max(mix(plain, s, 0.35), vec4f(0));
+}
+fn moon_disc(d: vec3f) -> vec3f {
+  let m = k.moon.xyz; let c = dot(d, m); let r = sqrt(1.0 - k.moon.w * k.moon.w); if (c < k.moon.w - 0.0005 || k.moon_e.w <= 0.0) { return vec3f(0); }
+  let x = normalize(cross(vec3f(0, 1, 0), m)); let y = cross(m, x); let q = vec2f(dot(d, x), dot(d, y)) / r; let q2 = dot(q, q); let edge = 1.0 - smoothstep(0.92, 1.04, q2); if (edge <= 0.0) { return vec3f(0); }
+  let n = normalize(q.x * x + q.y * y - m * sqrt(max(1.0 - q2, 0.0))); let l = smoothstep(-0.02, 0.35, dot(n, k.sun.xyz)); let s = textureSampleLevel(galaxy, tiled, q * vec2f(0.05, 0.07) + vec2f(0.44, 0.52), 0.0).g; let seas = 0.62 + 0.38 * smoothstep(0.25, 0.75, s + 0.2 * sin(q.x * 5.0 + 1.0) * cos(q.y * 4.0));
+  return vec3f(1.0, 0.96, 0.88) * (l * seas + 0.012) * edge * k.moon_e.w;
+}
+@fragment fn sky(i: O) -> @location(0) vec4f {
+  let r = screen_ray(i.uv); let d = r.xyz; let see = light_from(d); var c = textureSampleLevel(view_tex, clamped, view_uv(d, bones.eye.y), 0.0).rgb; let cs = dot(d, k.sun.xyz);
+  if (cs > k.sun.w - 0.0005) { let x = acos(min(cs, 1.0)) / acos(k.sun.w); let e = 1.0 - smoothstep(0.94, 1.04, x); let mu = sqrt(max(1.0 - x * x, 0.0)); c += k.sun_e.rgb * see * e * (0.4 + 0.6 * mu) * 260.0; }
+  if (k.sun_e.w > 0.0) { let q = bones.view * vec4f(k.sun.xyz, 0.0); let p = vec2f(q.x * bones.proj[0][0], -q.y * bones.proj[1][1]) / max(-q.z, 1e-3) * 0.5 + 0.5; let a = degrees(acos(clamp(cs, -1.0, 1.0)));
+    c += k.sun_e.rgb * light_from(k.sun.xyz) * k.sun_e.w * textureSampleLevel(cloud_tex, clamped, clamp(p, vec2f(0.0), vec2f(1.0)), 0, 0.0).a * step(q.z, 0.0) * (0.10 / (0.10 + a * a) + 0.008 * exp(-a * 0.14) * min(dot(see, vec3f(0.4)), 1.0)); }
+  let moon = moon_disc(d); if (k.star_y.w > 0.0) { let s = vec3f(dot(k.star_x.xyz, d), dot(k.star_y.xyz, d), dot(k.star_z.xyz, d));
+    let g = vec3f(-0.0548755 * s.x - 0.8734371 * s.y - 0.4838350 * s.z, 0.4941094 * s.x - 0.4448296 * s.y + 0.7469822 * s.z, -0.8676661 * s.x - 0.1980764 * s.y + 0.4559838 * s.z);
+    let u = vec2f(atan2(g.y, g.x) / (2.0 * PI) + 0.5, asin(clamp(g.z, -1.0, 1.0)) / PI + 0.5); let v = textureSampleLevel(galaxy, tiled, u, 0.0).rgb; c += v * v * see * k.star_y.w * (1.0 - min(dot(moon, vec3f(1)) * 1e3, 1.0));
+    if (!hits_ground(bones.eye.y, d.y) && bones.eye.y < 90000.0) { c += k.star_x.w * vec3f(0.0021, 0.0032, 0.0052) * (1.0 + 1.6 * pow(1.0 - clamp(d.y, 0.0, 1.0), 4.0)); } }
+  c += moon * see; let f = textureSampleLevel(fog_tex, clamped, i.uv, 0.0); c = c * f.a + f.rgb;
+  let q = clouds(i.uv); if (q.a < 0.999) { let m = textureSampleLevel(cloud_tex, clamped, i.uv, 1, 0.0).g; let a = air_to(i.uv, m * 1000.0); c = c * q.a + q.rgb * a.a + a.rgb * (1.0 - q.a); }
+//#ink
+  bones_what = BONES_SKY; bones_way = d; bones_pixel = i.p.xy;
+//#end
+  return bones_weigh(min(c, vec3f(2000.0)));
+}
+/// Where the cloud at a point begins and has its middle, in metres; 0 without cloud. Pixels that hold none (distance 0) do
+/// not count: mixed in, they would pull far clouds in front of everything.
+fn cloud_span(uv: vec2f) -> vec2f {
+  let n = vec2i(textureDimensions(cloud_tex)); let p = uv * vec2f(n) - 0.5; let i = vec2i(floor(p)); let f = p - floor(p); var s = vec3f(0.0);
+  for (var k = 0; k < 4; k++) { let o = vec2i(k & 1, k >> 1u); let v = textureLoad(cloud_tex, clamp(i + o, vec2i(0), n - 1), 1, 0).rg; let w = mix(1.0 - f.x, f.x, f32(o.x)) * mix(1.0 - f.y, f.y, f32(o.y)); if (v.g > 0.0) { s += vec3f(v, 1.0) * w; } }
+  return s.xy / max(s.z, 1e-6) * 1000.0;
+}
+/// Clouds between the eye and the scene: a mountain in a cloud, or the ground below one.
+@fragment fn front(i: O) -> @location(0) vec4f { return clouds_before(i); }
+fn clouds_before(i: O) -> vec4f {
+  let z = textureLoad(bones_scene_depth, vec2i(i.p.xy), 0).r; let r = screen_ray(i.uv); let t = bones_deep(max(z, 1e-7)) * r.w; let d = cloud_span(i.uv); if (d.y <= 0.0) { discard; }
+  let f = clamp((t - d.x) / max(2.0 * (d.y - d.x), 60.0), 0.0, 1.0); if (f <= 0.0) { discard; } let q = clouds(i.uv); if (q.a > 0.999) { discard; }
+  let x = pow(max(q.a, 1e-4), f); let g = (1.0 - x) / max(1.0 - q.a, 1e-4); let a = air_to(i.uv, min(d.y, t)); return vec4f(q.rgb * g * a.a + a.rgb * (1.0 - x), 1.0 - x);
+}
+struct S { @builtin(position) p: vec4f, @location(0) q: vec2f, @location(1) c: vec3f };
+@vertex fn vs_star(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> S {
+  let a = stars[i * 2u]; let b = stars[i * 2u + 1u]; let d = k.star_x.xyz * a.x + k.star_y.xyz * a.y + k.star_z.xyz * a.z; let w = (bones.view * vec4f(d, 0.0)).xyz; let off = S(vec4f(0, 0, -1, 1), vec2f(0), vec3f(0));
+  if (w.z >= -0.01 || hits_ground(bones.eye.y, d.y)) { return off; } let n = vec2f(w.x * bones.proj[0][0] + w.z * bones.proj[2][0], w.y * bones.proj[1][1] + w.z * bones.proj[2][1]) / -w.z; if (any(abs(n) > vec2f(1.05))) { return off; }
+  let uv = n * vec2f(0.5, -0.5) + 0.5; let see = light_from(d) * textureSampleLevel(cloud_tex, clamped, uv, 0, 0.0).a * textureSampleLevel(fog_tex, clamped, uv, 0.0).a; let q = vec2f(f32(v & 1u), f32(v >> 1u)) * 2.0 - 1.0; let px = a.w * max(bones.screen.y / 720.0, 1.0);
+  let low = 1.0 - clamp(d.y, 0.0, 1.0); let tw = 1.0 + 0.35 * low * low * sin(k.star_z.w * (5.0 + b.w * 7.0) + b.w * 60.0); let c = b.rgb * see * k.star_x.w * tw; if (max(c.r, max(c.g, c.b)) < 0.0008) { return off; }
+  return S(vec4f(n + q * px * 2.0 * bones.screen.zw, 0.0, 1.0), q, c);
+}
+@fragment fn star(i: S) -> @location(0) vec4f { let r = dot(i.q, i.q); return vec4f(i.c * max(exp(-r * 4.5) - 0.011, 0.0), 0.0); }
+fn dice(a: u32, b: u32) -> f32 { var h = a * 0x9E3779B1u + b * 0x85EBCA77u; h = (h ^ (h >> 15u)) * 0x2C1B3C6Du; h = (h ^ (h >> 12u)) * 0x297A2D39u; return f32((h ^ (h >> 15u)) >> 8u) / 16777216.0; }
+/// How much light of something `t` metres away passes the clouds in front of it.
+fn past_clouds(uv: vec2f, t: f32) -> f32 { let d = textureSampleLevel(cloud_tex, clamped, uv, 1, 0.0).rg * 1000.0; let a = textureSampleLevel(cloud_tex, clamped, uv, 0, 0.0).a; return pow(max(a, 1e-4), clamp((t - d.x) / max(2.0 * (d.y - d.x), 60.0), 0.0, 1.0)); }
+
+const TWIGS = 9u; const TWIG = 14u; const TRUNK = 128u;
+/// A broken line with ever smaller kinks, 0 at its start.
+fn kinks(seed: u32, s: f32) -> vec2f { var p = vec2f(0); var a = 0.10; var n = 4.0; for (var o = 0u; o < 6u; o++) { let x = s * n; let i = u32(floor(x)) + o * 97u; let f = fract(x); p += a * (mix(vec2f(dice(seed, i * 2u), dice(seed, i * 2u + 1u)), vec2f(dice(seed, i * 2u + 2u), dice(seed, i * 2u + 3u)), f) - 0.5); a *= 0.52; n *= 2.0; } return p * min(s * 8.0, 1.0); }
+fn trunk(seed: u32, s: f32) -> vec3f { let h = k.flash.y - k.bolt.y; let j = kinks(seed, s) * h; return vec3f(k.flash.x + j.x, k.flash.y - h * s, k.flash.z + j.y); }
+fn channel(seed: u32, twig: u32, s: f32) -> vec3f {
+  if (twig == 0u) { return trunk(seed, s); } let q = seed + twig * 7919u; let from_ = 0.08 + 0.72 * dice(q, 1u); let turn = dice(q, 2u) * 2.0 * PI; let l = (k.flash.y - k.bolt.y) * (0.10 + 0.28 * dice(q, 3u)) * (1.1 - from_);
+  let j = kinks(q, s) * l * 1.6; return trunk(seed, from_) + vec3f(cos(turn) * l * s + j.x, -l * s * (0.35 + 0.6 * dice(q, 4u)), sin(turn) * l * s + j.y);
+}
+struct L { @builtin(position) p: vec4f, @location(0) x: f32, @location(1) uv: vec2f, @location(2) @interpolate(flat) c: vec2f, @location(3) t: f32 };
+/// One piece of the channel per instance; neighbours share their corners, so nothing is counted twice.
+@vertex fn vs_bolt(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> L {
+  let seed = u32(k.bolt.x * 65536.0); var twig = 0u; var n = TRUNK; var at = i; if (i >= TRUNK) { twig = (i - TRUNK) / TWIG + 1u; at = (i - TRUNK) % TWIG; n = TWIG; }
+  let s = f32(at + (v >> 1u)) / f32(n); let w = channel(seed, twig, s); let a = sky_at(channel(seed, twig, max(s - 1.0 / f32(n), 0.0))); let b = sky_at(channel(seed, twig, min(s + 1.0 / f32(n), 1.0))); let c = sky_at(w);
+  if (min(c.w, min(a.w, b.w)) < 1.0) { return L(vec4f(0, 0, -1, 1), 0.0, vec2f(0), vec2f(0), 0.0); } let along = (b.xy / b.w - a.xy / a.w) * bones.screen.xy; let side = normalize(vec2f(-along.y, along.x) + vec2f(1e-5, 0));
+  let thin = select(1.0, 0.45 * (1.0 - 0.8 * s), twig > 0u); let core = max(2.2 * thin * bones.proj[1][1] * bones.screen.y * 0.5 / c.w, 0.6); let e = f32(v & 1u) * 2.0 - 1.0; let q = c.xy + side * e * core * 14.0 * 2.0 * bones.screen.zw * c.w;
+  return L(vec4f(q, c.zw), e, q / c.w * vec2f(0.5, -0.5) + 0.5, vec2f(select(1.0, 0.30 * (1.0 - s), twig > 0u) * min(2.2 * thin * bones.proj[1][1] * bones.screen.y * 0.5 / c.w / 0.6, 1.0), 0.0), distance(w, bones.eye.xyz));
+}
+@fragment fn bolt(i: L) -> @location(0) vec4f {
+  let x = abs(i.x) * 14.0; let b = smoothstep(1.4, 0.6, x) * 9.0 + 0.32 * max(1.0 / (1.0 + x * x * 0.35) - 0.0144, 0.0); return vec4f(vec3f(0.62, 0.74, 1.0) * b * i.c.x * k.flash.w * past_clouds(i.uv, i.t) * air_to(i.uv, i.t).a, 0.0);
+}
+
+struct R { @builtin(position) p: vec4f, @location(0) q: vec2f, @location(1) @interpolate(flat) c: vec4f, @location(2) @interpolate(flat) w: vec3f };
+/// Drops and flakes in three boxes around the eye, one within the other. They repeat, so the boxes follow without a seam.
+@vertex fn vs_fall(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> R {
+  let off = R(vec4f(0, 0, -1, 1), vec2f(0), vec4f(0), vec3f(0)); let h = vec3f(dice(i, 1u), dice(i, 2u), dice(i, 3u)); let snow = dice(i, 4u) < k.fall.y; let size = array<f32, 6>(8.0, 18.0, 18.0, 40.0, 40.0, 40.0)[i % 6u] * select(1.0, 0.7, snow); let time = k.star_z.w;
+  var mid = bones.eye.xyz; var room = size; var open = true;
+//#parallel
+  // Seen from everywhere at once, all of them fall in one box as wide as the picture, around its middle.
+  if (bones.proj[3][3] > 0.0) { room = 2.2 * bones.proj[3][3] * max(1.0 / bones.proj[0][0], 1.0 / bones.proj[1][1]); mid -= bones_back() * bones.proj[3][3]; open = false; }
+//#end
+  let speed = select(7.0 + 2.5 * dice(i, 5u), 0.9 + 0.7 * dice(i, 5u), snow); let vel = vec3f(k.fall.z * 0.55, -speed, k.fall.w * 0.55); var w = h * room + vel * time; if (snow) { w += 0.18 * sin(time * (0.7 + h.y) + h.zxy * 40.0) * vec3f(1.0, 0.3, 1.0); }
+  let r = (fract((w - mid) / room + 0.5) - 0.5) * room; let p = mid + r; let t = select(bones.proj[3][3], length(r), open); if (open && (t > size * 0.5 || t < 0.35)) { return off; }
+  for (var j = 0u; j < 8u; j++) { if (all(abs(p - k.dry[j * 2u].xyz) < k.dry[j * 2u + 1u].xyz)) { return off; } }
+  let px = bones.proj[1][1] * bones.screen.y * 0.5 / t;
+  let near_w = select(0.0, 1.0 - smoothstep(1.0, 7.5, t), open);
+  let real = select(0.0016 + 0.0026 * near_w + 0.0005 * h.x, 0.0045 + 0.004 * h.x, snow);
+  let min_px = select(mix(1.15, 1.95, near_w), 0.55, snow);
+  let half_ = max(real, min_px / px); let to = select(-bones_to_eye(p), r / t, open);
+  var along = normalize(cross(to, vec3f(0, 1, 0.01))) * half_; var side = cross(to, along); if (!snow) { along = vel * (0.0068 + 0.0030 * h.y); side = normalize(cross(vel, to)) * half_; }
+  let q = vec2f(f32(v & 1u), f32(v >> 1u)) * 2.0 - 1.0; let sky_ = mix(k.up.rgb, k.under.rgb, k.under.w); let cs = dot(to, k.key.xyz); let sun = k.key_e.rgb * light_from(k.key.xyz) * (1.0 - k.under.w);
+  let lit = select(sky_ * 0.96 + sun * hg(0.75, cs) * 0.36, sky_ * 0.95 + sun * 0.16, snow); let fade = select(1.0, smoothstep(0.5, 0.36, t / size) * smoothstep(0.45, 1.35, t), open) * sqrt(min(real / half_, 1.0));
+  return R(bones.vp * vec4f(p + along * q.y + side * q.x, 1), q, vec4f(lit, fade * select(0.177, 0.95, snow) * select(1.0, -1.0, snow)), p);
+}
+@fragment fn fall(i: R) -> @location(0) vec4f {
+  let snow = i.c.a < 0.0;
+  let dist = length(i.w - bones.eye.xyz);
+  let depth_t = smoothstep(1.2, 14.0, dist);
+  let edge_x = max(1.0 - i.q.x * i.q.x, 0.0);
+  let gx = exp(-i.q.x * i.q.x * mix(1.65, 2.85, depth_t)) * edge_x * sqrt(edge_x);
+  let head = 1.0 - smoothstep(-0.04, 1.0, i.q.y);
+  let tail = smoothstep(-1.0, 0.56, i.q.y);
+  let gy = head * tail * (0.44 + 0.56 * smoothstep(-0.75, 0.45, i.q.y));
+  let depth_fade = mix(0.30, 1.0, smoothstep(0.55, 3.4, dist)) * mix(1.0, 0.34, smoothstep(6.2, 20.0, dist));
+  let a = select(gx * gy * depth_fade * 0.56, smoothstep(1.0, 0.35, length(i.q)), snow) * abs(i.c.a);
+  if (a <= 1e-4) { return vec4f(0.0); }
+  var lit = i.c.rgb;
+  let plain = bones.counts.x;
+  let n_plain = min(plain, 32u);
+  let n_shaped = min(bones.counts.w, 32u);
+  if (n_plain + n_shaped > 0u) {
+    let to = normalize(i.w - bones.eye.xyz);
+    var lamps = vec3f(0.0);
+    for (var j = 0u; j < n_plain; j++) {
+      let g = bones_lights[j];
+      let d = g.pos - i.w;
+      let r2 = dot(d, d);
+      let rr = g.range * g.range;
+      if (r2 >= rr || g.kind < -0.5) { continue; }
+      let l = d * inverseSqrt(max(r2, 1e-6));
+      let u2 = r2 / rr;
+      let rw = clamp(1.0 - u2 * u2, 0.0, 1.0);
+      var att = rw * rw / (1.0 + r2 * 0.45);
+      if (g.kind > 0.5) { att *= bones_rim(g.kind, g.cone, dot(-l, g.dir)); }
+      else if (!bones_in_room(g, i.w)) { continue; }
+      if (att <= 1e-5) { continue; }
+      let ph = select(0.45 + 0.55 * min(hg(0.65, dot(to, l)), 2.5), 0.75, snow);
+      lamps += g.color * att * ph;
+    }
+    for (var s_i = 0u; s_i < n_shaped; s_i++) {
+      let idx = plain + s_i;
+      let g = bones_lights[idx];
+      let d = g.pos - i.w;
+      let r2 = dot(d, d);
+      let rr = g.range * g.range;
+      if (r2 >= rr) { continue; }
+      let h = bones_lights[idx + bones.counts.w];
+      let l = d * inverseSqrt(max(r2, 1e-6));
+      let u2 = r2 / rr;
+      let rw = clamp(1.0 - u2 * u2, 0.0, 1.0);
+      var att = rw * rw / (1.0 + r2 * 0.45);
+      var col = g.color;
+      if (g.kind > 4.5) {
+        if (g.kind > 5.5) {
+          let c_ang = dot(-l, g.dir);
+          if (c_ang <= g.cone) { continue; }
+          let inner = select(h.dir.z, g.cone + (1.0 - g.cone) * 0.3, h.dir.y > 0.0);
+          att *= smoothstep(g.cone, inner, c_ang);
+        }
+      } else {
+        let c_ang = dot(-l, g.dir);
+        var area = 4.0 * length(h.pos) * length(h.color);
+        if (g.kind > 3.5) { area = 4.0 * length(h.pos) * h.color.x; }
+        else {
+          if (g.cone < 0.5 && c_ang <= 0.0) { continue; }
+          if (g.kind > 2.5) { area *= 0.7853982; }
+          att *= select(max(abs(c_ang), 0.25), c_ang, g.cone < 0.5);
+        }
+        col *= area * 0.50;
+      }
+      if (att <= 1e-5) { continue; }
+      let ph = select(0.45 + 0.55 * min(hg(0.65, dot(to, l)), 2.5), 0.75, snow);
+      lamps += col * att * ph;
+    }
+    let s_lamps = lamps * select(0.030, 0.085, snow);
+    let lamp_add = s_lamps / (1.0 + s_lamps * 0.34);
+    if (!snow) {
+      let l_lum = dot(lamp_add, vec3f(0.2126, 0.7152, 0.0722));
+      lit += mix(lamp_add, vec3f(0.84, 0.90, 1.00) * l_lum, 0.28);
+    } else {
+      lit += lamp_add;
+    }
+  }
+  if (!snow) {
+    let base_lum = dot(lit, vec3f(0.2126, 0.7152, 0.0722));
+    let atm_tint = mix(vec3f(1.04, 0.97, 0.90), vec3f(0.76, 0.86, 1.02), depth_t);
+    lit = mix(lit, vec3f(0.84, 0.89, 0.96) * base_lum, 0.24) * atm_tint;
+    lit = lit / (1.0 + lit * 0.45);
+  }
+  return vec4f(lit * a, a);
+}
+"""
